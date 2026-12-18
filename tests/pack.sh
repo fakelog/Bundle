@@ -17,6 +17,7 @@ bundle=target/debug/bundle
 "$bundle" doctor
 "$bundle" pack "$dir/AppDir" org.demo AppRun "$file"
 "$bundle" verify "$file"
+"$bundle" check "$file"
 info=$("$bundle" inspect "$file")
 echo "$info"
 offset=${info#*offset=}

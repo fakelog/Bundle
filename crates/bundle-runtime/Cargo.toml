@@ -8,3 +8,7 @@ bundle-core.workspace = true
 bundle-format.workspace = true
 bundle-fs.workspace = true
 bundle-fs-erofs.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,7 @@
+[package]
+name = "bundle-sandbox"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bundle-core.workspace = true

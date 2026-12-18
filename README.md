@@ -14,6 +14,7 @@
 | bundle-format | Секции, контрольная сумма и выбор драйвера по ID |
 | bundle-fs | Интерфейс FilesystemBackend для упаковки и проверки образа |
 | bundle-fs-erofs | mkfs.erofs и проверка сигнатуры EROFS |
+| bundle-sandbox | Изолированная проверка чтения через FUSE |
 | bundle-runtime | Общая проверка пакета и отдельный ELF-загрузчик |
 | bundle-cli | Интерфейс командной строки и сборка пакета |
 
@@ -34,11 +35,17 @@ target/debug/bundle doctor
 target/debug/bundle pack ./AppDir org.example.Demo bin/demo ./demo.bundle
 target/debug/bundle inspect ./demo.bundle
 target/debug/bundle verify ./demo.bundle
+target/debug/bundle check ./demo.bundle
 ```
 
 Для pack нужен доверенный каталог и исполняемый файл внутри него.
 Выходной путь должен находиться вне AppDir и не существовать.
 doctor проверяет наличие инструментов в PATH и устройства FUSE.
+check создаёт запечатанную копию в памяти (до 512 МиБ), проверяет
+контейнер и читает первый байт непустого файла точки входа через FUSE.
+Ссылки в пути точки входа для check пока запрещены. Для проверки нужны
+доверенные системные инструменты, абсолютный путь к каталогу erofsfuse
+в PATH и /usr/bin/bwrap. На этап монтирования и чтения отводится 15 секунд.
 Проверка возможностей ядра выполняется отдельно.
 
 ```sh
@@ -46,6 +53,7 @@ bash tests/probe.sh
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 bash tests/pack.sh
+bash tests/check.sh
 ```
 
 Все сборки и тесты проводим только внутри VM, без sudo.

@@ -7,6 +7,8 @@ version = "0.1.0-dev"
 edition = "2024"
 
 [workspace.dependencies]
+libc = "0.2"
+bundle-sandbox = { path = "crates/bundle-sandbox" }
 bundle-core = { path = "crates/bundle-core" }
 bundle-fs = { path = "crates/bundle-fs" }
 bundle-format = { path = "crates/bundle-format" }

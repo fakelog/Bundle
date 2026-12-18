@@ -44,6 +44,10 @@ fn pack(root: &Path, id: &str, entry: &str, dest: &Path) -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
+        [cmd, path] if cmd == "check" => {
+            bundle_runtime::check(&mut File::open(path)?)?;
+            println!("OK (isolated EROFS read)");
+        }
         [cmd, path] if cmd == "run" => bundle_runtime::run(&mut File::open(path)?)?,
         [cmd, path] if cmd == "inspect" || cmd == "verify" => {
             let p = verify(&mut File::open(path)?)?;
@@ -82,7 +86,7 @@ fn main() -> Result<()> {
         }
         _ => {
             return Err(
-                "bundle doctor | inspect FILE | verify FILE | pack APPDIR -o OUTPUT | pack APPDIR ID ENTRY OUTPUT".into(),
+                "bundle doctor | check FILE | inspect FILE | verify FILE | pack APPDIR -o OUTPUT | pack APPDIR ID ENTRY OUTPUT".into(),
             );
         }
     }

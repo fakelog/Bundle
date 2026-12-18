@@ -7,4 +7,8 @@ pub trait FilesystemBackend {
     fn pack(&self, source: &Path, output: &Path) -> Result<()>;
     /// The reader is limited to the image section.
     fn check_image(&self, image: &mut dyn Read) -> Result<()>;
+    /// Own the image descriptor for the lifetime of the isolated read.
+    fn check_entry(&self, _image: std::fs::File, _offset: u64, _entry: &str) -> Result<()> {
+        Err("isolated reads unsupported by this driver".into())
+    }
 }
