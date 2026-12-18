@@ -7,8 +7,8 @@ use std::{
     path::Path,
 };
 
-const MEMFD_THRESHOLD: u64 = 64 * 1024 * 1024;
-const SEALS: i32 =
+pub(super) const MEMFD_THRESHOLD: u64 = 64 * 1024 * 1024;
+pub(super) const SEALS: i32 =
     libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
 const RAMFS_MAGIC: libc::c_long = 0x858458f6; // linux/magic.h
 

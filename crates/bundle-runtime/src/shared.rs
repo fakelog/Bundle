@@ -1,0 +1,111 @@
+//! Each single-threaded launcher advertises its own live snapshot fd via a
+//! POSIX read lock at byte fd of the private per-digest directory. Linux flock
+//! is independent of these record locks and serializes lookup and publication.
+//! Neither mechanism leaves stale records after SIGKILL.
+use super::{snapshot, verify};
+use bundle_core::Result;
+use bundle_format::Package;
+use bundle_permissions::Policy;
+use std::{
+    fs::{File, OpenOptions},
+    io::{self, Seek},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
+};
+
+pub(super) struct Shared {
+    // Closing this fd releases our record before the image fd can be reused.
+    _profile: File,
+    pub image: File,
+    pub package: Package,
+}
+
+fn record(
+    profile: &File,
+    command: i32,
+    kind: i32,
+    start: i64,
+    len: i64,
+) -> io::Result<libc::flock> {
+    let mut lock = libc::flock {
+        l_type: kind as _,
+        l_whence: libc::SEEK_SET as _,
+        l_start: start,
+        l_len: len,
+        l_pid: 0,
+    };
+    // SAFETY: both F_GETLK and F_SETLK take a pointer to a live flock.
+    if unsafe { libc::fcntl(profile.as_raw_fd(), command, &mut lock) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(lock)
+}
+
+fn existing(profile: &File, len: u64) -> Result<Option<File>> {
+    let lock = record(profile, libc::F_GETLK, libc::F_WRLCK, 0, 0)?;
+    if i32::from(lock.l_type) != libc::F_RDLCK || lock.l_pid <= 0 || lock.l_len != 1 {
+        return Ok(None);
+    }
+    // Pin the inode before opening for I/O. An exiting peer or PID reuse must
+    // never cause us to open a device, block on a FIFO, or trust stale data.
+    let Ok(pin) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(format!("/proc/{}/fd/{}", lock.l_pid, lock.l_start))
+    else {
+        return Ok(None);
+    };
+    let meta = pin.metadata()?;
+    // SAFETY: geteuid takes no arguments.
+    let uid = unsafe { libc::geteuid() };
+    if !meta.is_file() || meta.nlink() != 0 || meta.uid() != uid || meta.len() != len {
+        return Ok(None);
+    }
+    let image = File::open(format!("/proc/self/fd/{}", pin.as_raw_fd()))?;
+    if len <= snapshot::MEMFD_THRESHOLD {
+        // SAFETY: F_GET_SEALS only queries a live descriptor.
+        let seals = unsafe { libc::fcntl(image.as_raw_fd(), libc::F_GET_SEALS) };
+        if seals < 0 || seals & snapshot::SEALS != snapshot::SEALS {
+            return Ok(None);
+        }
+    } else if meta.mode() & 0o777 != 0o400 {
+        return Ok(None);
+    }
+    Ok(Some(image))
+}
+
+pub(super) fn acquire(source: &mut File) -> Result<Shared> {
+    let meta = source.metadata()?;
+    if !meta.is_file() {
+        return Err("expected regular bundle".into());
+    }
+    // Never select a running image by an unverified footer or pathname.
+    let digest = verify(source)?.digest;
+    let profile = File::open(Policy::profile_dir(&digest)?)?;
+    profile.lock()?;
+    let mut image = match existing(&profile, meta.len())? {
+        Some(image) => image,
+        None => snapshot::snapshot(source)?,
+    };
+    // Parse permissions and entry only from the pinned, verified image.
+    let package = verify(&mut image)?;
+    if package.digest != digest {
+        return Err("bundle changed during snapshot".into());
+    }
+    image.rewind()?;
+    record(
+        &profile,
+        libc::F_SETLK,
+        libc::F_RDLCK,
+        i64::from(image.as_raw_fd()),
+        1,
+    )?;
+    profile.unlock()?;
+    Ok(Shared {
+        _profile: profile,
+        image,
+        package,
+    })
+}

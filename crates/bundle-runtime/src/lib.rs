@@ -25,8 +25,8 @@ pub fn run_pinned(
     args: &[String],
     expected: Option<&str>,
 ) -> Result<i32> {
-    let mut image = snapshot::snapshot(file)?;
-    let package = verify(&mut image)?;
+    let shared = shared::acquire(file)?;
+    let package = &shared.package;
     if expected.is_some_and(|key| key != package.key()) {
         return Err("desktop package changed".into());
     }
@@ -34,10 +34,9 @@ pub fn run_pinned(
         return Err("no runtime for filesystem".into());
     }
     let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest.permissions)?;
-    image.rewind()?;
     bundle_sandbox::launch(
         &bundle_fs_erofs::driver_path()?,
-        image,
+        shared.image.try_clone()?,
         package.offset,
         &package.manifest.entry,
         &policy,
@@ -45,6 +44,7 @@ pub fn run_pinned(
     )
 }
 
+mod shared;
 mod snapshot;
 
 pub fn check(file: &mut std::fs::File) -> Result<()> {

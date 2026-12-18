@@ -8,3 +8,4 @@ for test in probe pack check run fail-closed lifecycle bus gui; do
     echo "== $test =="
     bash "tests/$test.sh"
 done
+python3 tests/shared.py

@@ -26,7 +26,7 @@ fn private_dir(dir: &Path) -> Result<()> {
 }
 
 impl Policy {
-    pub fn open(digest: &[u8; 32], requested: &[Permission]) -> Result<Self> {
+    pub fn profile_dir(digest: &[u8; 32]) -> Result<PathBuf> {
         let root = env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
@@ -43,8 +43,12 @@ impl Policy {
         let key: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         let base = parent.join(key);
         private_dir(&base)?;
+        Ok(base)
+    }
+
+    pub fn open(digest: &[u8; 32], requested: &[Permission]) -> Result<Self> {
         Ok(Self {
-            base,
+            base: Self::profile_dir(digest)?,
             requested: requested.to_vec(),
         })
     }
