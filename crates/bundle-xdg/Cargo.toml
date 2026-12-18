@@ -1,0 +1,8 @@
+[package]
+name = "bundle-xdg"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bundle-core.workspace = true
+tempfile.workspace = true

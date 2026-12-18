@@ -40,6 +40,7 @@ if "$bundle" verify "$file"; then exit 1; fi
 for m in "$dir"/mnt*; do
     cmp "$dir/AppDir/AppRun" "$m/AppRun"
     [[ -x "$m/AppRun" && $(readlink "$m/link") == AppRun ]]
+    [[ $(stat -c %a "$m/AppRun") == $(stat -c %a "$dir/AppDir/AppRun") ]]
     fusermount3 -u "$m"
 done
 echo "pack OK"

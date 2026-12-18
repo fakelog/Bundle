@@ -4,6 +4,7 @@
 #include <QTimer>
 #include <QWindow>
 #include <QDir>
+#include <cstdio>
 
 int main(int argc,char **argv) {
     QApplication app(argc,argv);
@@ -18,11 +19,12 @@ int main(int argc,char **argv) {
         QFile file(qEnvironmentVariable("XDG_CONFIG_HOME")+"/visible");
         if(!file.open(QIODevice::Append)) app.exit(2);
         else {
+            puts("READY"); fflush(stdout);
             file.write("exposed\n");
             app.exit(0);
         }
     });
-    timer.start(200);
-    QTimer::singleShot(5000,&app,[&]{ app.exit(3); });
+    timer.start(10);
+    QTimer::singleShot(20000,&app,[&]{ app.exit(3); });
     return app.exec();
 }

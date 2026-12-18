@@ -42,15 +42,33 @@ fn pack(root: &Path, id: &str, entry: &str, dest: &Path, requests: &[String]) ->
         &manifest,
         &Erofs,
     )?;
+    if out.as_file().metadata()?.len() > bundle_runtime::MAX_PACKAGE_SIZE {
+        return Err("bundle exceeds the 512 MiB snapshot limit".into());
+    }
     out.as_file()
         .set_permissions(std::fs::Permissions::from_mode(0o700))?;
     out.persist_noclobber(dest)?;
     Ok(())
 }
 
+const HELP: &str = "Bundle — Linux application containers
+  bundle doctor
+  bundle pack APPDIR -o OUTPUT [network] [wayland] [notifications]
+  bundle pack APPDIR ID ENTRY OUTPUT [network] [wayland] [notifications]
+  bundle inspect|verify|check FILE
+  bundle run FILE [ARGS...]
+  bundle permissions FILE
+  bundle grant|revoke FILE PERMISSION
+  bundle install|uninstall FILE
+
+Only execute trusted builds directly. Use bundle run in a test VM.";
+
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
+        [] => println!("{HELP}"),
+        [flag] if flag == "--help" || flag == "-h" => println!("{HELP}"),
+        [flag] if flag == "--version" => println!("bundle {}", env!("CARGO_PKG_VERSION")),
         [cmd, path] if cmd == "check" => {
             bundle_runtime::check(&mut File::open(path)?)?;
             println!("OK (isolated EROFS read)");
@@ -58,8 +76,23 @@ fn main() -> Result<()> {
         [cmd, path, rest @ ..] if cmd == "run" => {
             std::process::exit(bundle_runtime::run(&mut File::open(path)?, rest)?)
         }
+        [cmd, key, path] if cmd == "run-pinned" => std::process::exit(bundle_runtime::run_pinned(
+            &mut File::open(path)?,
+            &[],
+            Some(key),
+        )?),
+        [cmd, path] if cmd == "install" || cmd == "uninstall" => {
+            let package = verify(&mut File::open(path)?)?;
+            bundle_xdg::integrate(
+                Path::new(path),
+                &package.manifest.id,
+                &package.key(),
+                cmd == "install",
+            )?;
+        }
         [cmd, path] if cmd == "permissions" => {
             let (package, policy) = bundle_runtime::policy(&mut File::open(path)?)?;
+            println!("{} {}", package.manifest.id, package.key());
             for p in package.manifest.permissions {
                 println!("{}: {}", p.name(), policy.allows(p)?);
             }
@@ -71,6 +104,7 @@ fn main() -> Result<()> {
         [cmd, path] if cmd == "inspect" || cmd == "verify" => {
             let p = verify(&mut File::open(path)?)?;
             if cmd == "inspect" {
+                println!("sha256={}", p.key());
                 println!(
                     "v1 x86_64 {} offset={} size={} {}",
                     p.filesystem,
@@ -93,6 +127,7 @@ fn main() -> Result<()> {
             pack(root.as_ref(), id, entry, dest.as_ref(), requests)?
         }
         [cmd] if cmd == "doctor" => {
+            let mut ready = true;
             for name in [
                 "mkfs.erofs",
                 "erofsfuse",
@@ -101,21 +136,43 @@ fn main() -> Result<()> {
                 "setpriv",
                 "timeout",
                 "bash",
+                "xdg-dbus-proxy",
+                "update-desktop-database",
+                "update-mime-database",
             ] {
+                let optional = matches!(
+                    name,
+                    "xdg-dbus-proxy" | "update-desktop-database" | "update-mime-database"
+                );
                 let found = env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| {
-                    p.join(name)
-                        .metadata()
-                        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                    p.is_absolute()
+                        && p.join(name)
+                            .metadata()
+                            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
                 });
-                println!("{name}: {found}");
+                println!(
+                    "{}{}: {}",
+                    name,
+                    if optional { " (optional)" } else { "" },
+                    found
+                );
+                ready &= optional || found;
             }
-            println!("/dev/fuse: {}", Path::new("/dev/fuse").exists());
+            let fuse = File::options()
+                .read(true)
+                .write(true)
+                .open("/dev/fuse")
+                .is_ok();
+            println!("/dev/fuse: {fuse}");
+            let runtime = env::current_exe()?
+                .with_file_name("bundle-runtime")
+                .is_file();
+            println!("bundle-runtime: {runtime}");
+            if !ready || !fuse || !runtime {
+                return Err("missing Bundle prerequisites".into());
+            }
         }
-        _ => {
-            return Err(
-                "bundle doctor | run FILE [ARGS...] | permissions FILE | grant/revoke FILE NAME | check FILE | inspect FILE | verify FILE | pack APPDIR -o OUTPUT | pack APPDIR ID ENTRY OUTPUT".into(),
-            );
-        }
+        _ => return Err(HELP.into()),
     }
     Ok(())
 }

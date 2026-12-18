@@ -13,6 +13,12 @@ pub struct Package {
     pub size: u64,
 }
 
+impl Package {
+    pub fn key(&self) -> String {
+        self.digest.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
 fn checksum(file: &mut (impl Read + Seek), len: u64) -> Result<[u8; 32]> {
     file.rewind()?;
     let mut hash = Sha256::new();

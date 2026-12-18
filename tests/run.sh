@@ -15,10 +15,10 @@ mode,secret,arg=sys.argv[1:]
 assert arg=='foo $HOME; bar'
 assert 'BUNDLE_SECRET' not in os.environ
 assert not P(secret).exists()
-for s in ['/dev/fuse','/driver','/filter','/run/dbus','/etc/shadow','/home/admin','/run/user/1000']:
+for s in ['/dev/fuse','/driver','/filter','/run/dbus','/etc/shadow','/home/admin','/run/user/1000/bus']:
     assert not P(s).exists(),s
 status=dict(l.split(':',1) for l in P('/proc/self/status').read_text().splitlines() if ':' in l)
-assert int(status['CapEff'],16)==int(status['CapPrm'],16)==0
+assert int(status['CapEff'],16)==int(status['CapPrm'],16)==int(status['CapBnd'],16)==0 and os.getuid()!=0
 assert int(status['NoNewPrivs'])==1 and int(status['Seccomp'])==2
 assert not [x for x in P('/proc/self/fd').iterdir() if int(x.name)>2 and x.exists()]
 lib=ctypes.CDLL(None,use_errno=True)

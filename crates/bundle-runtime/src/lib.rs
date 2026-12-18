@@ -17,8 +17,19 @@ pub fn policy(file: &mut std::fs::File) -> Result<(Package, bundle_permissions::
 }
 
 pub fn run(file: &mut std::fs::File, args: &[String]) -> Result<i32> {
+    run_pinned(file, args, None)
+}
+
+pub fn run_pinned(
+    file: &mut std::fs::File,
+    args: &[String],
+    expected: Option<&str>,
+) -> Result<i32> {
     let mut image = snapshot::snapshot(file)?;
     let package = verify(&mut image)?;
+    if expected.is_some_and(|key| key != package.key()) {
+        return Err("desktop package changed".into());
+    }
     if package.filesystem != Erofs.name() {
         return Err("no runtime for filesystem".into());
     }
@@ -35,6 +46,7 @@ pub fn run(file: &mut std::fs::File, args: &[String]) -> Result<i32> {
 }
 
 mod snapshot;
+pub use snapshot::LIMIT as MAX_PACKAGE_SIZE;
 
 pub fn check(file: &mut std::fs::File) -> Result<()> {
     let mut image = snapshot::snapshot(file)?;

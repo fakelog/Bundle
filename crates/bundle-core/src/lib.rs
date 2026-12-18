@@ -34,6 +34,7 @@ impl Manifest {
 pub enum Permission {
     Network,
     Wayland,
+    Notifications,
 }
 
 impl Permission {
@@ -41,12 +42,14 @@ impl Permission {
         match self {
             Self::Network => "network",
             Self::Wayland => "wayland",
+            Self::Notifications => "notifications",
         }
     }
     pub fn parse(value: &str) -> Result<Self> {
         match value {
             "network" => Ok(Self::Network),
             "wayland" => Ok(Self::Wayland),
+            "notifications" => Ok(Self::Notifications),
             _ => Err("unknown permission".into()),
         }
     }

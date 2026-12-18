@@ -6,7 +6,7 @@ use std::{
 };
 
 // Limit allocations until we have a disk-backed snapshot strategy.
-const LIMIT: u64 = 512 * 1024 * 1024;
+pub const LIMIT: u64 = 512 * 1024 * 1024;
 
 pub(super) fn snapshot(source: &mut File) -> Result<File> {
     let metadata = source.metadata()?;

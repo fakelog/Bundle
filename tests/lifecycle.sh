@@ -58,4 +58,7 @@ body=(d/'prefix').read_bytes()+data[-64-image-manifest:-32]
 PY
 cli=$PWD/$bundle
 (cd "$dir"; "$cli" run foreign.bundle normal | grep -x started; [[ ! -e side-effect ]])
-echo "crash recovery and foreign ELF OK"
+key=$("$cli" inspect "$file" | sed -n 's/^sha256=//p')
+[[ ${#key} == 64 ]]
+if "$cli" run-pinned "$key" "$dir/foreign.bundle"; then exit 1; fi
+echo "crash recovery, pinned shortcut and foreign ELF OK"

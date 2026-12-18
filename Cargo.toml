@@ -3,11 +3,12 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0-dev"
+version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
 libc = "0.2"
+bundle-xdg = { path = "crates/bundle-xdg" }
 bundle-permissions = { path = "crates/bundle-permissions" }
 bundle-sandbox = { path = "crates/bundle-sandbox" }
 bundle-core = { path = "crates/bundle-core" }
@@ -23,3 +24,7 @@ tempfile = "3"
 
 [profile.dev]
 debug = 0
+
+[profile.release]
+strip = "debuginfo"
+lto = "thin"

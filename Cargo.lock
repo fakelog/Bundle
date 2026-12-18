@@ -19,28 +19,28 @@ dependencies = [
 
 [[package]]
 name = "bundle-cli"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "bundle-core",
  "bundle-format",
  "bundle-fs",
  "bundle-fs-erofs",
- "bundle-permissions",
  "bundle-runtime",
+ "bundle-xdg",
  "serde_json",
  "tempfile",
 ]
 
 [[package]]
 name = "bundle-core"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "bundle-format"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "bundle-core",
  "bundle-fs",
@@ -51,14 +51,14 @@ dependencies = [
 
 [[package]]
 name = "bundle-fs"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "bundle-core",
 ]
 
 [[package]]
 name = "bundle-fs-erofs"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "bundle-core",
  "bundle-fs",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "bundle-permissions"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "bundle-core",
  "libc",
@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "bundle-runtime"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "bundle-core",
  "bundle-format",
@@ -89,11 +89,20 @@ dependencies = [
 
 [[package]]
 name = "bundle-sandbox"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "bundle-core",
  "bundle-permissions",
  "libc",
+ "tempfile",
+]
+
+[[package]]
+name = "bundle-xdg"
+version = "0.1.0"
+dependencies = [
+ "bundle-core",
+ "tempfile",
 ]
 
 [[package]]
