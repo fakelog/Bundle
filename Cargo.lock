@@ -18,13 +18,59 @@ dependencies = [
 ]
 
 [[package]]
-name = "bundle"
+name = "bundle-cli"
+version = "0.1.0-dev"
+dependencies = [
+ "bundle-core",
+ "bundle-format",
+ "bundle-fs",
+ "bundle-fs-erofs",
+ "bundle-runtime",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "bundle-core"
 version = "0.1.0-dev"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "bundle-format"
+version = "0.1.0-dev"
+dependencies = [
+ "bundle-core",
+ "bundle-fs",
+ "bundle-fs-erofs",
  "serde_json",
  "sha2",
- "tempfile",
+]
+
+[[package]]
+name = "bundle-fs"
+version = "0.1.0-dev"
+dependencies = [
+ "bundle-core",
+]
+
+[[package]]
+name = "bundle-fs-erofs"
+version = "0.1.0-dev"
+dependencies = [
+ "bundle-core",
+ "bundle-fs",
+]
+
+[[package]]
+name = "bundle-runtime"
+version = "0.1.0-dev"
+dependencies = [
+ "bundle-core",
+ "bundle-format",
+ "bundle-fs",
+ "bundle-fs-erofs",
 ]
 
 [[package]]

@@ -1,11 +1,9 @@
-use bundle::{Manifest, Result, assemble, verify};
-use std::{
-    env,
-    fs::File,
-    os::unix::fs::PermissionsExt,
-    path::Path,
-    process::Command,
-};
+use bundle_core::{Manifest, Result};
+use bundle_format::assemble;
+use bundle_fs::FilesystemBackend;
+use bundle_fs_erofs::Erofs;
+use bundle_runtime::verify;
+use std::{env, fs::File, os::unix::fs::PermissionsExt, path::Path};
 
 fn pack(root: &Path, id: &str, entry: &str, dest: &Path) -> Result<()> {
     let manifest = Manifest {
@@ -29,20 +27,15 @@ fn pack(root: &Path, id: &str, entry: &str, dest: &Path) -> Result<()> {
     }
     let temp = tempfile::tempdir_in(&parent)?;
     let image = temp.path().join("image");
-    if !Command::new("mkfs.erofs")
-        .arg(&image)
-        .arg(&root)
-        .status()?
-        .success()
-    {
-        return Err("mkfs.erofs failed".into());
-    }
+    Erofs.pack(&root, &image)?;
+    let runtime = env::current_exe()?.with_file_name("bundle-runtime");
     let mut out = tempfile::NamedTempFile::new_in(parent)?;
     assemble(
         out.as_file_mut(),
-        &mut File::open("/proc/self/exe")?,
+        &mut File::open(runtime)?,
         &mut File::open(image)?,
         &manifest,
+        &Erofs,
     )?;
     out.persist_noclobber(dest)?;
     Ok(())
@@ -51,11 +44,13 @@ fn pack(root: &Path, id: &str, entry: &str, dest: &Path) -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
+        [cmd, path] if cmd == "run" => bundle_runtime::run(&mut File::open(path)?)?,
         [cmd, path] if cmd == "inspect" || cmd == "verify" => {
             let p = verify(&mut File::open(path)?)?;
             if cmd == "inspect" {
                 println!(
-                    "v1 x86_64 erofs offset={} size={} {}",
+                    "v1 x86_64 {} offset={} size={} {}",
+                    p.filesystem,
                     p.offset,
                     p.size,
                     serde_json::to_string(&p.manifest)?
@@ -63,6 +58,13 @@ fn main() -> Result<()> {
             } else {
                 println!("OK (SHA-256 and structure)");
             }
+        }
+        [cmd, root, flag, dest] if cmd == "pack" && flag == "-o" => {
+            let id = Path::new(dest)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .ok_or("invalid output name")?;
+            pack(root.as_ref(), id, "AppRun", dest.as_ref())?
         }
         [cmd, root, id, entry, dest] if cmd == "pack" => {
             pack(root.as_ref(), id, entry, dest.as_ref())?
@@ -80,7 +82,7 @@ fn main() -> Result<()> {
         }
         _ => {
             return Err(
-                "bundle doctor | inspect FILE | verify FILE | pack APPDIR ID ENTRY OUTPUT".into(),
+                "bundle doctor | inspect FILE | verify FILE | pack APPDIR -o OUTPUT | pack APPDIR ID ENTRY OUTPUT".into(),
             );
         }
     }

@@ -1,0 +1,10 @@
+[package]
+name = "bundle-runtime"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bundle-core.workspace = true
+bundle-format.workspace = true
+bundle-fs.workspace = true
+bundle-fs-erofs.workspace = true

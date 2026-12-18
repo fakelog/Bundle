@@ -1,4 +1,11 @@
-use bundle::{Manifest, assemble, verify};
+use bundle_core::Manifest;
+use bundle_format::assemble;
+use bundle_fs_erofs::Erofs;
+fn verify(
+    file: &mut (impl std::io::Read + std::io::Seek),
+) -> bundle_core::Result<bundle_format::Package> {
+    bundle_format::verify(file, &[&Erofs])
+}
 use sha2::{Digest, Sha256};
 use std::io::Cursor;
 
@@ -17,6 +24,7 @@ fn fixture() -> Vec<u8> {
             id: "org.demo".into(),
             entry: "bin/run".into(),
         },
+        &Erofs,
     )
     .unwrap();
     out.into_inner()
@@ -75,4 +83,41 @@ fn mutations() {
         assert!(verify(&mut Cursor::new(&data)).is_err());
         data[pos] ^= 1;
     }
+}
+
+#[test]
+fn selects_backend_and_limits_its_reader() {
+    struct TestFs;
+    impl bundle_fs::FilesystemBackend for TestFs {
+        fn id(&self) -> u16 {
+            42
+        }
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        fn pack(&self, _: &std::path::Path, _: &std::path::Path) -> bundle_core::Result<()> {
+            unreachable!()
+        }
+        fn check_image(&self, reader: &mut dyn std::io::Read) -> bundle_core::Result<()> {
+            let mut image = Vec::new();
+            reader.read_to_end(&mut image)?;
+            assert_eq!(image, b"test image");
+            Ok(())
+        }
+    }
+    let mut out = Cursor::new(Vec::new());
+    assemble(
+        &mut out,
+        &mut &fixture()[..64],
+        &mut &b"test image"[..],
+        &Manifest {
+            id: "org.test".into(),
+            entry: "AppRun".into(),
+        },
+        &TestFs,
+    )
+    .unwrap();
+    assert!(verify(&mut out).is_err());
+    let p = bundle_format::verify(&mut out, &[&Erofs, &TestFs]).unwrap();
+    assert_eq!(p.filesystem, "test");
 }

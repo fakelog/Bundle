@@ -1,0 +1,17 @@
+[package]
+name = "bundle-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bundle-core.workspace = true
+bundle-format.workspace = true
+bundle-fs.workspace = true
+bundle-fs-erofs.workspace = true
+bundle-runtime.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[[bin]]
+name = "bundle"
+path = "src/main.rs"
