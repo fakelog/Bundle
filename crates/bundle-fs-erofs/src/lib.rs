@@ -30,12 +30,17 @@ impl FilesystemBackend for Erofs {
         Ok(())
     }
     fn check_entry(&self, image: std::fs::File, offset: u64, entry: &str) -> Result<()> {
-        let driver = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .filter(|p| p.is_absolute())
-            .map(|p| p.join("erofsfuse"))
-            .find(|p| p.is_file())
-            .ok_or("erofsfuse missing")?
-            .canonicalize()?;
+        let driver = driver_path()?;
         bundle_sandbox::check_fuse(&driver, image, &format!("--offset={offset}"), entry)
     }
+}
+
+pub fn driver_path() -> Result<std::path::PathBuf> {
+    let driver = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join("erofsfuse"))
+        .find(|p| p.is_file())
+        .ok_or("erofsfuse missing")?
+        .canonicalize()?;
+    Ok(driver)
 }

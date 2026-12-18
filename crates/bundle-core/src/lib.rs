@@ -3,6 +3,8 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permissions: Vec<Permission>,
     pub id: String,
     pub entry: String,
 }
@@ -24,5 +26,28 @@ impl Manifest {
             return Err("invalid relative entry path".into());
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Permission {
+    Network,
+    Wayland,
+}
+
+impl Permission {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Network => "network",
+            Self::Wayland => "wayland",
+        }
+    }
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "network" => Ok(Self::Network),
+            "wayland" => Ok(Self::Wayland),
+            _ => Err("unknown permission".into()),
+        }
     }
 }

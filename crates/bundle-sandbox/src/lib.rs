@@ -1,5 +1,9 @@
-//! A short-lived namespace for filesystem inspection only. Never run an app here.
+//! FUSE runs in a private namespace. Applications require a second sandbox.
+mod filter;
+mod launch;
+mod supervisor;
 use bundle_core::Result;
+pub use launch::launch;
 use std::{
     fs::File,
     path::Path,
@@ -12,7 +16,7 @@ use std::{
 // without following links. Read one byte to exercise the FUSE read operation.
 const CHECK: &str = r#"
 set -euo pipefail
-/driver -o ro,nosuid,nodev,noexec "$1" /proc/self/fd/0 /app
+setpriv --no-new-privs --seccomp-filter /driver-filter /driver -o ro,nosuid,nodev,noexec "$1" /proc/self/fd/0 /app
 grep -q ' /app fuse\.driver ro,' /proc/mounts
 trap 'fusermount3 -u /app' EXIT
 IFS=/ read -ra parts <<< "$2"
@@ -25,8 +29,27 @@ done
 head -c 1 -- "$path" >/dev/null
 "#;
 
-pub fn check_fuse(driver: &Path, image: File, offset_arg: &str, entry: &str) -> Result<()> {
-    let mut child = Command::new("/usr/bin/bwrap")
+fn pass_filter(command: &mut Command, filter: File, target: &str) {
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    command
+        .arg("--ro-bind-data")
+        .arg(filter.as_raw_fd().to_string())
+        .arg(target);
+    // Keep ownership until spawn. Only this fd needs to survive exec into bwrap.
+    // SAFETY: fcntl is async-signal-safe and changes only the child's descriptor.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(filter.as_raw_fd(), libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+fn mount_command(driver: &Path) -> Result<Command> {
+    let mut command = Command::new("/usr/bin/bwrap");
+    command
         .env_clear()
         .args([
             "--unshare-all",
@@ -70,15 +93,18 @@ pub fn check_fuse(driver: &Path, image: File, offset_arg: &str, entry: &str) -> 
             "--ro-bind",
         ])
         .arg(driver)
-        .args([
-            "/driver",
-            "--cap-add",
-            "CAP_SYS_ADMIN",
-            "/bin/bash",
-            "-ec",
-            CHECK,
-            "bundle-check",
-        ])
+        .args(["/driver", "--cap-add", "CAP_SYS_ADMIN"]);
+    pass_filter(
+        &mut command,
+        filter::compile(filter::Profile::Driver)?,
+        "/driver-filter",
+    );
+    Ok(command)
+}
+
+pub fn check_fuse(driver: &Path, image: File, offset_arg: &str, entry: &str) -> Result<()> {
+    let mut child = mount_command(driver)?
+        .args(["/bin/bash", "-ec", CHECK, "bundle-check"])
         .arg(offset_arg)
         .arg(entry)
         .stdin(image)

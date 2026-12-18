@@ -1,0 +1,8 @@
+[package]
+name = "bundle-permissions"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bundle-core.workspace = true
+libc.workspace = true

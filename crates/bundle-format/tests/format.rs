@@ -21,6 +21,7 @@ fn fixture() -> Vec<u8> {
         &mut &elf[..],
         &mut &image[..],
         &Manifest {
+            permissions: vec![],
             id: "org.demo".into(),
             entry: "bin/run".into(),
         },
@@ -63,6 +64,7 @@ fn paths() {
     ] {
         assert!(
             Manifest {
+                permissions: vec![],
                 id: "org.demo".into(),
                 entry: entry.into()
             }
@@ -111,6 +113,7 @@ fn selects_backend_and_limits_its_reader() {
         &mut &fixture()[..64],
         &mut &b"test image"[..],
         &Manifest {
+            permissions: vec![],
             id: "org.test".into(),
             entry: "AppRun".into(),
         },

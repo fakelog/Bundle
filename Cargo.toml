@@ -8,6 +8,7 @@ edition = "2024"
 
 [workspace.dependencies]
 libc = "0.2"
+bundle-permissions = { path = "crates/bundle-permissions" }
 bundle-sandbox = { path = "crates/bundle-sandbox" }
 bundle-core = { path = "crates/bundle-core" }
 bundle-fs = { path = "crates/bundle-fs" }

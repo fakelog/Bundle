@@ -4,4 +4,6 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+bundle-permissions.workspace = true
 bundle-core.workspace = true
+libc.workspace = true

@@ -10,9 +10,28 @@ pub fn verify(file: &mut (impl Read + Seek)) -> Result<Package> {
     bundle_format::verify(file, BACKENDS)
 }
 
-pub fn run(file: &mut std::fs::File) -> Result<()> {
-    let _package = verify(&mut snapshot::snapshot(file)?)?;
-    Err("launch disabled: sandbox is not implemented".into())
+pub fn policy(file: &mut std::fs::File) -> Result<(Package, bundle_permissions::Policy)> {
+    let package = verify(&mut snapshot::snapshot(file)?)?;
+    let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest.permissions)?;
+    Ok((package, policy))
+}
+
+pub fn run(file: &mut std::fs::File, args: &[String]) -> Result<i32> {
+    let mut image = snapshot::snapshot(file)?;
+    let package = verify(&mut image)?;
+    if package.filesystem != Erofs.name() {
+        return Err("no runtime for filesystem".into());
+    }
+    let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest.permissions)?;
+    image.rewind()?;
+    bundle_sandbox::launch(
+        &bundle_fs_erofs::driver_path()?,
+        image,
+        package.offset,
+        &package.manifest.entry,
+        &policy,
+        args,
+    )
 }
 
 mod snapshot;

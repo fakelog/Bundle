@@ -25,6 +25,7 @@ dependencies = [
  "bundle-format",
  "bundle-fs",
  "bundle-fs-erofs",
+ "bundle-permissions",
  "bundle-runtime",
  "serde_json",
  "tempfile",
@@ -65,6 +66,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "bundle-permissions"
+version = "0.1.0-dev"
+dependencies = [
+ "bundle-core",
+ "libc",
+]
+
+[[package]]
 name = "bundle-runtime"
 version = "0.1.0-dev"
 dependencies = [
@@ -72,6 +81,8 @@ dependencies = [
  "bundle-format",
  "bundle-fs",
  "bundle-fs-erofs",
+ "bundle-permissions",
+ "bundle-sandbox",
  "libc",
  "tempfile",
 ]
@@ -81,6 +92,8 @@ name = "bundle-sandbox"
 version = "0.1.0-dev"
 dependencies = [
  "bundle-core",
+ "bundle-permissions",
+ "libc",
 ]
 
 [[package]]

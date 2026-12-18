@@ -6,6 +6,7 @@ const HEADER: &[u8; 12] = b"BUNDLE01\x01\0\x3e\0";
 const MAX_JSON: u64 = 65536;
 #[derive(Debug)]
 pub struct Package {
+    pub digest: [u8; 32],
     pub filesystem: &'static str,
     pub manifest: Manifest,
     pub offset: u64,
@@ -62,6 +63,7 @@ pub fn verify(
     let manifest: Manifest = serde_json::from_slice(&bytes)?;
     manifest.validate()?;
     Ok(Package {
+        digest: footer[32..].try_into()?,
         filesystem: backend.name(),
         manifest,
         offset,

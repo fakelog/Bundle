@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+bundle-permissions.workspace = true
 bundle-core.workspace = true
 bundle-format.workspace = true
 bundle-fs.workspace = true

@@ -1,12 +1,17 @@
-use bundle_core::{Manifest, Result};
+use bundle_core::{Manifest, Permission, Result};
 use bundle_format::assemble;
 use bundle_fs::FilesystemBackend;
 use bundle_fs_erofs::Erofs;
 use bundle_runtime::verify;
 use std::{env, fs::File, os::unix::fs::PermissionsExt, path::Path};
 
-fn pack(root: &Path, id: &str, entry: &str, dest: &Path) -> Result<()> {
+fn pack(root: &Path, id: &str, entry: &str, dest: &Path, requests: &[String]) -> Result<()> {
+    let permissions = requests
+        .iter()
+        .map(|value| Permission::parse(value))
+        .collect::<Result<Vec<_>>>()?;
     let manifest = Manifest {
+        permissions,
         id: id.into(),
         entry: entry.into(),
     };
@@ -37,6 +42,8 @@ fn pack(root: &Path, id: &str, entry: &str, dest: &Path) -> Result<()> {
         &manifest,
         &Erofs,
     )?;
+    out.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o700))?;
     out.persist_noclobber(dest)?;
     Ok(())
 }
@@ -48,7 +55,19 @@ fn main() -> Result<()> {
             bundle_runtime::check(&mut File::open(path)?)?;
             println!("OK (isolated EROFS read)");
         }
-        [cmd, path] if cmd == "run" => bundle_runtime::run(&mut File::open(path)?)?,
+        [cmd, path, rest @ ..] if cmd == "run" => {
+            std::process::exit(bundle_runtime::run(&mut File::open(path)?, rest)?)
+        }
+        [cmd, path] if cmd == "permissions" => {
+            let (package, policy) = bundle_runtime::policy(&mut File::open(path)?)?;
+            for p in package.manifest.permissions {
+                println!("{}: {}", p.name(), policy.allows(p)?);
+            }
+        }
+        [cmd, path, name] if cmd == "grant" || cmd == "revoke" => {
+            let (_, policy) = bundle_runtime::policy(&mut File::open(path)?)?;
+            policy.set(Permission::parse(name)?, cmd == "grant")?;
+        }
         [cmd, path] if cmd == "inspect" || cmd == "verify" => {
             let p = verify(&mut File::open(path)?)?;
             if cmd == "inspect" {
@@ -63,18 +82,26 @@ fn main() -> Result<()> {
                 println!("OK (SHA-256 and structure)");
             }
         }
-        [cmd, root, flag, dest] if cmd == "pack" && flag == "-o" => {
+        [cmd, root, flag, dest, requests @ ..] if cmd == "pack" && flag == "-o" => {
             let id = Path::new(dest)
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .ok_or("invalid output name")?;
-            pack(root.as_ref(), id, "AppRun", dest.as_ref())?
+            pack(root.as_ref(), id, "AppRun", dest.as_ref(), requests)?
         }
-        [cmd, root, id, entry, dest] if cmd == "pack" => {
-            pack(root.as_ref(), id, entry, dest.as_ref())?
+        [cmd, root, id, entry, dest, requests @ ..] if cmd == "pack" => {
+            pack(root.as_ref(), id, entry, dest.as_ref(), requests)?
         }
         [cmd] if cmd == "doctor" => {
-            for name in ["mkfs.erofs", "erofsfuse", "fusermount3", "bwrap"] {
+            for name in [
+                "mkfs.erofs",
+                "erofsfuse",
+                "fusermount3",
+                "bwrap",
+                "setpriv",
+                "timeout",
+                "bash",
+            ] {
                 let found = env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| {
                     p.join(name)
                         .metadata()
@@ -86,7 +113,7 @@ fn main() -> Result<()> {
         }
         _ => {
             return Err(
-                "bundle doctor | check FILE | inspect FILE | verify FILE | pack APPDIR -o OUTPUT | pack APPDIR ID ENTRY OUTPUT".into(),
+                "bundle doctor | run FILE [ARGS...] | permissions FILE | grant/revoke FILE NAME | check FILE | inspect FILE | verify FILE | pack APPDIR -o OUTPUT | pack APPDIR ID ENTRY OUTPUT".into(),
             );
         }
     }
