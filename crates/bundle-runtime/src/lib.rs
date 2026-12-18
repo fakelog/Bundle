@@ -46,7 +46,6 @@ pub fn run_pinned(
 }
 
 mod snapshot;
-pub use snapshot::LIMIT as MAX_PACKAGE_SIZE;
 
 pub fn check(file: &mut std::fs::File) -> Result<()> {
     let mut image = snapshot::snapshot(file)?;

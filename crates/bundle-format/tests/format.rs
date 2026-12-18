@@ -124,3 +124,21 @@ fn selects_backend_and_limits_its_reader() {
     let p = bundle_format::verify(&mut out, &[&Erofs, &TestFs]).unwrap();
     assert_eq!(p.filesystem, "test");
 }
+
+#[test]
+fn rejects_oversized_manifest_before_writing() {
+    let mut out = Cursor::new(Vec::new());
+    let result = assemble(
+        &mut out,
+        &mut &fixture()[..64],
+        &mut &fixture()[64..1092],
+        &Manifest {
+            permissions: vec![bundle_core::Permission::Network; 7000],
+            id: "org.test".into(),
+            entry: "AppRun".into(),
+        },
+        &Erofs,
+    );
+    assert!(result.is_err());
+    assert!(out.into_inner().is_empty());
+}

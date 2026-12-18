@@ -3,7 +3,9 @@ use bundle_fs::FilesystemBackend;
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 const HEADER: &[u8; 12] = b"BUNDLE01\x01\0\x3e\0";
-const MAX_JSON: u64 = 65536;
+const MAX_JSON: u32 = 65536;
+// SHA-256 encodes the input length in bits in a 64-bit field.
+const MAX_HASH_BYTES: u64 = u64::MAX / 8;
 #[derive(Debug)]
 pub struct Package {
     pub digest: [u8; 32],
@@ -33,6 +35,10 @@ pub fn verify(
     backends: &[&dyn FilesystemBackend],
 ) -> Result<Package> {
     let end = file.seek(SeekFrom::End(0))?;
+    let hashed = end.checked_sub(32).ok_or("missing digest")?;
+    if hashed > MAX_HASH_BYTES {
+        return Err("package exceeds SHA-256 length range".into());
+    }
     let base = end.checked_sub(64).ok_or("missing footer")?;
     file.seek(SeekFrom::Start(base))?;
     let mut footer = [0; 64];
@@ -45,14 +51,16 @@ pub fn verify(
         .iter()
         .find(|b| b.id() == id)
         .ok_or("unsupported filesystem")?;
-    let len = u32::from_le_bytes(footer[16..20].try_into()?) as u64;
+    let len = u32::from_le_bytes(footer[16..20].try_into()?);
     let size = u64::from_le_bytes(footer[20..28].try_into()?);
-    let json = base.checked_sub(len).ok_or("manifest out of bounds")?;
+    let json = base
+        .checked_sub(u64::from(len))
+        .ok_or("manifest out of bounds")?;
     let offset = json.checked_sub(size).ok_or("image out of bounds")?;
     if len > MAX_JSON || offset < 64 || size == 0 {
         return Err("invalid section length".into());
     }
-    if checksum(file, end - 32)? != footer[32..] {
+    if checksum(file, hashed)? != footer[32..] {
         return Err("SHA-256 mismatch".into());
     }
     file.rewind()?;
@@ -64,7 +72,7 @@ pub fn verify(
     file.seek(SeekFrom::Start(offset))?;
     backend.check_image(&mut file.take(size))?;
     file.seek(SeekFrom::Start(json))?;
-    let mut bytes = vec![0; len as usize];
+    let mut bytes = vec![0; usize::try_from(len)?];
     file.read_exact(&mut bytes)?;
     let manifest: Manifest = serde_json::from_slice(&bytes)?;
     manifest.validate()?;
@@ -77,6 +85,28 @@ pub fn verify(
     })
 }
 
+struct HashWriter<W> {
+    output: W,
+    hash: Sha256,
+    remaining: u64,
+}
+
+impl<W: Write> Write for HashWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() as u64 > self.remaining {
+            return Err(io::Error::other("package exceeds SHA-256 length range"));
+        }
+        let written = self.output.write(buf)?;
+        self.hash.update(&buf[..written]);
+        self.remaining -= written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
+}
+
 pub fn assemble(
     out: &mut (impl Read + Write + Seek),
     elf: &mut impl Read,
@@ -86,18 +116,40 @@ pub fn assemble(
 ) -> Result<()> {
     manifest.validate()?;
     let json = serde_json::to_vec(manifest)?;
-    io::copy(elf, out)?;
-    let size = io::copy(image, out)?;
-    out.write_all(&json)?;
-    out.write_all(HEADER)?;
-    out.write_all(&backend.id().to_le_bytes())?;
-    out.write_all(&[0; 2])?;
-    out.write_all(&(json.len() as u32).to_le_bytes())?;
-    out.write_all(&size.to_le_bytes())?;
-    out.write_all(&[0; 4])?;
-    let pos = out.stream_position()?;
-    let sum = checksum(out, pos)?;
-    out.write_all(&sum)?;
+    let len = u32::try_from(json.len())?;
+    if len > MAX_JSON {
+        return Err("manifest too large".into());
+    }
+    let mut writer = HashWriter {
+        output: &mut *out,
+        hash: Sha256::new(),
+        remaining: MAX_HASH_BYTES,
+    };
+    io::copy(elf, &mut writer)?;
+    let size = io::copy(image, &mut writer)?;
+    writer.write_all(&json)?;
+    writer.write_all(HEADER)?;
+    writer.write_all(&backend.id().to_le_bytes())?;
+    writer.write_all(&[0; 2])?;
+    writer.write_all(&len.to_le_bytes())?;
+    writer.write_all(&size.to_le_bytes())?;
+    writer.write_all(&[0; 4])?;
+    let digest = writer.hash.finalize();
+    out.write_all(&digest)?;
     verify(out, &[backend])?;
     Ok(())
+}
+
+#[test]
+fn hashes_only_written_bytes_and_rejects_length_overflow() {
+    let mut buf = [0; 3];
+    let mut writer = HashWriter {
+        output: &mut buf[..],
+        hash: Sha256::new(),
+        remaining: 4,
+    };
+    assert_eq!(writer.write(b"abcd").unwrap(), 3);
+    assert_eq!(writer.remaining, 1);
+    assert!(writer.write(b"de").is_err());
+    assert_eq!(writer.hash.finalize(), Sha256::digest(b"abc"));
 }

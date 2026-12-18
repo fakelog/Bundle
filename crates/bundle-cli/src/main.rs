@@ -42,9 +42,6 @@ fn pack(root: &Path, id: &str, entry: &str, dest: &Path, requests: &[String]) ->
         &manifest,
         &Erofs,
     )?;
-    if out.as_file().metadata()?.len() > bundle_runtime::MAX_PACKAGE_SIZE {
-        return Err("bundle exceeds the 512 MiB snapshot limit".into());
-    }
     out.as_file()
         .set_permissions(std::fs::Permissions::from_mode(0o700))?;
     out.persist_noclobber(dest)?;
