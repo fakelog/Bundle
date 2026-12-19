@@ -95,6 +95,8 @@ if [[ ${GPU_TEST:-0} == 1 ]]; then
     "$bundle" run "$file" software
     echo "Wayland GPU grant and revocation OK"
 fi
+make -C gui PROFILE="${PROFILE:-debug}" all manager-test
+bash tests/manager.sh "$bundle"
 bash tests/documents.sh "$bundle"
 bash tests/portal-probe.sh "$bundle"
 SESSION

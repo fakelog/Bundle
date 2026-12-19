@@ -1,0 +1,438 @@
+#include "manager.h"
+
+#include <QApplication>
+#include <QCloseEvent>
+#include <QFileDialog>
+#include <QFontDatabase>
+#include <QFrame>
+#include <QGridLayout>
+#include <QHBoxLayout>
+#include <QIcon>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QKeySequence>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMap>
+#include <QProcess>
+#include <QProgressBar>
+#include <QPushButton>
+#include <QRegularExpression>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QSet>
+#include <QStyle>
+#include <QVBoxLayout>
+
+QString choosePackage(QWidget *parent)
+{
+    return QFileDialog::getOpenFileName(parent, "Открыть пакет Bundle", {},
+                                        "Пакеты Bundle (*.bundle);;Все файлы (*)");
+}
+
+namespace {
+
+struct Scope {
+    QString icon;
+    QString title;
+    QString description;
+};
+
+const QMap<QString, Scope> scopes{
+    {"wayland", {"video-display", "Окна Wayland",
+                 "Доступ к выбранному сокету Wayland. Без GPU отрисовка программная."}},
+    {"gpu", {"video-card", "Графическое ускорение",
+             "Один узел virtio-gpu с ограниченным набором команд."}},
+    {"playback", {"audio-volume-high", "Воспроизведение звука",
+                  "Вывод звука через устройство PipeWire по умолчанию."}},
+    {"record", {"audio-input-microphone", "Запись звука",
+                "Запись с источника PipeWire по умолчанию, включая микрофон."}},
+    {"network", {"network-wired", "Сеть",
+                 "Доступ к сети, локальным службам, DNS и системным сертификатам."}},
+    {"documents", {"folder-documents", "Документы",
+                   "Только чтение выбранных файлов. Отзыв касается всех файлов. После ошибки его можно повторить."}},
+    {"notifications", {"preferences-desktop-notification", "Уведомления",
+                       "Показ и закрытие уведомлений через системную службу."}},
+};
+
+bool validPackage(const QJsonObject &data)
+{
+    static const QRegularExpression digest("\\A[0-9a-fA-F]{64}\\z");
+    if (data["id"].toString().isEmpty() || !digest.match(data["sha256"].toString()).hasMatch()
+        || !(data["desktop_name"].isNull() || data["desktop_name"].isString())
+        || !(data["publisher_sha256"].isNull()
+             || digest.match(data["publisher_sha256"].toString()).hasMatch())
+        || !data["allowed"].isBool() || !data["installed"].isBool()
+        || !data["permissions"].isArray())
+        return false;
+
+    QSet<QString> seen;
+    for (const auto &item : data["permissions"].toArray()) {
+        const QJsonObject permission = item.toObject();
+        const QString name = permission["name"].toString();
+        if (!scopes.contains(name) || seen.contains(name) || !permission["granted"].isBool())
+            return false;
+        seen.insert(name);
+    }
+    return true;
+}
+
+QLabel *label(const QString &text, bool bold = false)
+{
+    auto *result = new QLabel;
+    result->setTextFormat(Qt::PlainText);
+    result->setText(text);
+    if (bold) {
+        QFont font = result->font();
+        font.setBold(true);
+        result->setFont(font);
+    }
+    return result;
+}
+
+QLabel *valueLabel(const QString &name, const QString &text)
+{
+    auto *result = label(text);
+    result->setObjectName(name);
+    result->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+    result->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    result->setWordWrap(true);
+    return result;
+}
+
+QLabel *symbol(const QString &name)
+{
+    auto *result = new QLabel;
+    const int side = result->style()->pixelMetric(QStyle::PM_SmallIconSize);
+    result->setPixmap(QIcon::fromTheme(name).pixmap(side, side));
+    return result;
+}
+
+QVBoxLayout *description(const QString &title, const QString &text)
+{
+    auto *layout = new QVBoxLayout;
+    layout->setSpacing(1);
+    layout->addWidget(label(title, true));
+    auto *summary = label(text);
+    summary->setWordWrap(true);
+    layout->addWidget(summary);
+    return layout;
+}
+
+class Manager final : public QWidget
+{
+public:
+    explicit Manager(const QString &initialPath)
+    {
+        setWindowTitle("Разрешения пакета — Bundle");
+        resize(744, 504);
+        auto *root = new QVBoxLayout(this);
+        auto *toolbar = new QHBoxLayout;
+        open = new QPushButton(QIcon::fromTheme("document-open"), "&Открыть…");
+        open->setObjectName("open");
+        open->setShortcut(QKeySequence::Open);
+        file->setReadOnly(true);
+        file->setAccessibleName("Путь к пакету");
+        file->setPlaceholderText("Выберите пакет Bundle");
+        refresh = new QPushButton(QIcon::fromTheme("view-refresh"), "Обновить");
+        refresh->setObjectName("refresh");
+        refresh->setShortcut(QKeySequence::Refresh);
+        toolbar->addWidget(open);
+        toolbar->addWidget(file, 1);
+        toolbar->addWidget(refresh);
+        root->addLayout(toolbar);
+
+        auto *status = new QHBoxLayout(activity);
+        status->setContentsMargins(0, 0, 0, 0);
+        auto *progress = new QProgressBar;
+        progress->setRange(0, 0);
+        progress->setAccessibleName("Выполнение операции");
+        status->addWidget(message);
+        status->addWidget(progress, 1);
+        root->addWidget(activity);
+        root->addWidget(error);
+        root->addLayout(content, 1);
+        activity->hide();
+        error->hide();
+
+        connect(open, &QPushButton::clicked, this, [this] {
+            const QString selected = choosePackage(this);
+            if (!selected.isEmpty())
+                load(selected);
+        });
+        connect(refresh, &QPushButton::clicked, this, [this] { run(); });
+        connect(&cli, &QProcess::errorOccurred, this, [this](QProcess::ProcessError reason) {
+            if (reason == QProcess::FailedToStart)
+                complete("Не удалось запустить bundle: " + cli.errorString());
+        }, Qt::QueuedConnection);
+        connect(&cli, &QProcess::finished, this, [this](int code, QProcess::ExitStatus exitStatus) {
+            if (exitStatus == QProcess::NormalExit && code == 0) {
+                complete({});
+                return;
+            }
+            QString detail = QString::fromUtf8(cli.readAllStandardError()).trimmed();
+            if (detail.isEmpty())
+                detail = exitStatus == QProcess::CrashExit ? "Аварийное завершение bundle."
+                                                          : QString("Код выхода bundle: %1.").arg(code);
+            complete(detail);
+        });
+        cli.setProgram(QCoreApplication::applicationDirPath() + "/bundle");
+        refresh->setEnabled(!initialPath.isEmpty());
+        if (!initialPath.isEmpty())
+            load(initialPath);
+    }
+
+    ~Manager() override
+    {
+        cli.disconnect(this);
+    }
+
+private:
+    QProcess cli;
+    QPushButton *open;
+    QPushButton *refresh;
+    QLineEdit *file = new QLineEdit;
+    QWidget *activity = new QWidget;
+    QLabel *message = label({});
+    QLabel *error = valueLabel("error", {});
+    QVBoxLayout *content = new QVBoxLayout;
+    QWidget *details = nullptr;
+    QScrollArea *permissions = nullptr;
+    QString path;
+    QString digest;
+    bool allowed = false;
+    bool mutating = false;
+    bool closeRequested = false;
+
+    void closeEvent(QCloseEvent *event) override
+    {
+        if (!mutating) {
+            QWidget::closeEvent(event);
+            return;
+        }
+        event->ignore();
+        closeRequested = true;
+        message->setText(choosingDocument()
+                             ? "Завершите выбор файла. При отмене или ошибке окно останется открытым."
+                             : "Окно закроется после успешного завершения операции.");
+    }
+
+    bool choosingDocument() const
+    {
+        const auto args = cli.arguments();
+        return args.first() == "grant" && args.last() == "documents";
+    }
+
+    void clearDetails()
+    {
+        delete details;
+        details = nullptr;
+        permissions = nullptr;
+    }
+
+    void load(const QString &selected)
+    {
+        clearDetails();
+        path = selected;
+        file->setText(path);
+        run();
+    }
+
+    void readPackage()
+    {
+        message->setText("Чтение пакета…");
+        cli.setArguments({"permissions", "--json", path});
+        cli.start();
+    }
+
+    void run(const QStringList &args = {})
+    {
+        error->clear();
+        error->hide();
+        open->setEnabled(false);
+        refresh->setEnabled(false);
+        if (details)
+            details->setEnabled(false);
+        activity->show();
+        if (args.isEmpty()) {
+            readPackage();
+            return;
+        }
+        mutating = true;
+        cli.setArguments(args);
+        if (choosingDocument())
+            message->setText("Выберите файл в системном диалоге…");
+        else
+            message->setText("Применение изменений…");
+        cli.start();
+    }
+
+    void showError(const QString &text)
+    {
+        error->setText(error->text().isEmpty() ? text : error->text() + '\n' + text);
+        error->show();
+    }
+
+    void complete(const QString &failure)
+    {
+        if (mutating) {
+            mutating = false;
+            if (!failure.isEmpty())
+                showError("Не удалось применить изменение: " + failure);
+            readPackage();
+            return;
+        }
+
+        const auto data = failure.isEmpty() ? QJsonDocument::fromJson(cli.readAllStandardOutput()).object()
+                                            : QJsonObject{};
+        const bool changed = details && data["sha256"].toString() != digest;
+        const int offset = permissions && !changed ? permissions->verticalScrollBar()->value() : 0;
+        clearDetails();
+        if (!failure.isEmpty())
+            showError("Не удалось прочитать пакет: " + failure);
+        else if (!validPackage(data))
+            showError("Команда bundle вернула некорректные сведения о пакете.");
+        else {
+            if (changed)
+                showError("Файл изменился. Показаны разрешения новой сборки.");
+            showPackage(data);
+            permissions->verticalScrollBar()->setValue(offset);
+        }
+        activity->hide();
+        open->setEnabled(true);
+        refresh->setEnabled(true);
+        if (closeRequested) {
+            closeRequested = false;
+            if (error->isHidden())
+                close();
+        }
+    }
+
+    QPushButton *action(const QString &verb, const QString &caption, const QString &name = {})
+    {
+        auto *button = new QPushButton(caption);
+        button->setObjectName(name.isEmpty() ? verb : verb + "-" + name);
+        QStringList args{verb, "--sha256", digest, path};
+        if (!name.isEmpty()) {
+            args.append(name);
+            button->setAccessibleName(caption + ": " + scopes.value(name).title);
+        }
+        if (!allowed && (verb == "grant" || verb == "install")) {
+            button->setEnabled(false);
+            button->setToolTip("Локальная политика блокирует запуск этой сборки.");
+        }
+        connect(button, &QPushButton::clicked, this, [this, args] { run(args); });
+        return button;
+    }
+
+    void showPackage(const QJsonObject &data)
+    {
+        digest = data["sha256"].toString();
+        allowed = data["allowed"].toBool();
+        details = new QWidget;
+        auto *panel = new QVBoxLayout(details);
+        panel->setContentsMargins(0, 0, 0, 0);
+        auto *heading = new QHBoxLayout;
+        auto *title = label(data["desktop_name"].toString("Пакет Bundle"), true);
+        title->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        title->setWordWrap(true);
+        heading->addWidget(title, 1);
+        heading->addWidget(symbol(allowed ? "dialog-ok" : "dialog-warning"));
+        heading->addWidget(label(allowed ? "Запуск разрешён локально" : "Запуск заблокирован локально"));
+        panel->addLayout(heading);
+
+        auto *identity = new QGridLayout;
+        identity->setVerticalSpacing(2);
+        identity->setColumnStretch(1, 1);
+        auto *id = valueLabel("packageId", data["id"].toString());
+        auto *hash = valueLabel("sha256", digest);
+        auto *publisher = valueLabel("publisher", data["publisher_sha256"].toString("Пакет не подписан"));
+        const auto fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+        hash->setFont(fixed);
+        if (!data["publisher_sha256"].isNull()) {
+            publisher->setFont(fixed);
+            publisher->setToolTip("Отпечаток открытого ключа издателя (SHA-256)");
+        }
+        identity->addWidget(label("ID приложения:"), 0, 0);
+        identity->addWidget(id, 0, 1);
+        identity->addWidget(label("Хеш Bundle (SHA-256):"), 1, 0);
+        identity->addWidget(hash, 1, 1);
+        identity->addWidget(label("Издатель (SHA-256):"), 2, 0);
+        identity->addWidget(publisher, 2, 1);
+        panel->addLayout(identity);
+        if (!allowed)
+            panel->addWidget(label("Можно только отозвать разрешения и удалить ярлык."));
+
+        auto *section = new QHBoxLayout;
+        section->addWidget(label("Разрешения", true));
+        section->addStretch();
+        section->addWidget(label("Изменения вступят в силу при следующем запуске."));
+        panel->addLayout(section);
+        permissions = new QScrollArea;
+        permissions->setWidgetResizable(true);
+        permissions->setAccessibleName("Запрошенные разрешения");
+        permissions->setWidget(permissionRows(data["permissions"].toArray()));
+        panel->addWidget(permissions, 1);
+
+        const bool installed = data["installed"].toBool();
+        auto *desktop = new QHBoxLayout;
+        desktop->addWidget(symbol("applications-other"));
+        desktop->addLayout(description("Ярлык в меню приложений",
+                                       installed ? "Удаление сохранит пакет и его данные."
+                                                 : "Также добавится обработчик файлов .bundle."), 1);
+        desktop->addWidget(label(installed ? "Создан" : "Не создан"));
+        desktop->addWidget(installed ? action("uninstall", "Удалить ярлык")
+                                     : action("install", "Создать ярлык"));
+        panel->addLayout(desktop);
+        content->addWidget(details);
+    }
+
+    QWidget *permissionRows(const QJsonArray &items)
+    {
+        auto *list = new QWidget;
+        auto *grid = new QGridLayout(list);
+        if (items.isEmpty()) {
+            grid->addWidget(label("Пакет не запрашивает разрешений."), 0, 0, Qt::AlignCenter);
+            return list;
+        }
+        grid->setColumnStretch(1, 1);
+        int row = 0;
+        for (const auto &item : items) {
+            if (row) {
+                auto *line = new QFrame;
+                line->setFrameShape(QFrame::HLine);
+                line->setFrameShadow(QFrame::Sunken);
+                grid->addWidget(line, row++, 0, 1, 4);
+            }
+            const QJsonObject permission = item.toObject();
+            const QString name = permission["name"].toString();
+            const Scope scope = scopes.value(name);
+            const bool granted = permission["granted"].toBool();
+            const bool documents = name == "documents";
+            grid->addWidget(symbol(scope.icon), row, 0);
+            grid->addLayout(description(scope.title, scope.description), row, 1);
+            const QString state = documents ? (granted ? "Включено" : "Отключено")
+                                            : (granted ? "Доступ есть" : "Нет доступа");
+            grid->addWidget(label(state), row, 2);
+            auto *actions = new QHBoxLayout;
+            actions->addStretch();
+            if (documents)
+                actions->addWidget(action("grant", granted ? "Добавить файл…" : "Выбрать файл…", name));
+            else if (!granted)
+                actions->addWidget(action("grant", "Разрешить", name));
+            if (granted || documents)
+                actions->addWidget(action("revoke", documents ? "Отозвать всё" : "Отозвать", name));
+            grid->addLayout(actions, row++, 3);
+        }
+        grid->setRowStretch(row, 1);
+        return list;
+    }
+};
+
+}
+
+QWidget *createManager(const QString &path)
+{
+    return new Manager(path);
+}
