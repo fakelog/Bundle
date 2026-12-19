@@ -25,7 +25,7 @@ fn disk_file(dir: &Path) -> io::Result<File> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: fstatfs succeeded.
-    let kind = unsafe { info.assume_init() }.f_type;
+    let kind: libc::c_long = unsafe { info.assume_init() }.f_type as _;
     if matches!(kind, libc::TMPFS_MAGIC | RAMFS_MAGIC) {
         return Err(io::Error::other("snapshot needs disk storage"));
     }

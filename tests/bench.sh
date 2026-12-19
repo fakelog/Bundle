@@ -4,8 +4,8 @@ set -euo pipefail
 dir=$(mktemp -d)
 trap 'rm -rf -- "$dir"' EXIT
 export XDG_STATE_HOME="$dir/state"
-export PROFILE=release BENCH=1
-cli=$PWD/target/release/bundle
+export PROFILE=x86_64-unknown-linux-musl/release BENCH=1
+cli=$PWD/target/$PROFILE/bundle
 "$cli" doctor
 mkdir "$dir/app"
 printf '#!/bin/bash\necho READY\n' > "$dir/app/AppRun"
