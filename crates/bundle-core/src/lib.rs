@@ -98,6 +98,7 @@ pub enum Permission {
     Gpu,
     Playback,
     Record,
+    Documents,
     Notifications,
 }
 
@@ -109,6 +110,7 @@ impl Permission {
             Self::Gpu => "gpu",
             Self::Playback => "playback",
             Self::Record => "record",
+            Self::Documents => "documents",
             Self::Notifications => "notifications",
         }
     }
@@ -119,6 +121,7 @@ impl Permission {
             "gpu" => Ok(Self::Gpu),
             "playback" => Ok(Self::Playback),
             "record" => Ok(Self::Record),
+            "documents" => Ok(Self::Documents),
             "notifications" => Ok(Self::Notifications),
             _ => Err("unknown permission".into()),
         }

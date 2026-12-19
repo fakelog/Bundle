@@ -10,6 +10,7 @@ use std::{
 pub struct Policy {
     base: PathBuf,
     requested: Vec<Permission>,
+    portal_id: String,
 }
 
 fn private_dir(dir: &Path) -> Result<()> {
@@ -23,6 +24,10 @@ fn private_dir(dir: &Path) -> Result<()> {
         return Err(format!("expected private directory: {}", dir.display()).into());
     }
     Ok(())
+}
+
+fn digest_key(digest: &[u8; 32]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl Policy {
@@ -40,8 +45,7 @@ impl Policy {
         fs::create_dir_all(&root)?;
         let parent = root.canonicalize()?.join("bundle");
         private_dir(&parent)?;
-        let key: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        let base = parent.join(key);
+        let base = parent.join(digest_key(digest));
         private_dir(&base)?;
         Ok(base)
     }
@@ -50,6 +54,7 @@ impl Policy {
         Ok(Self {
             base: Self::profile_dir(digest)?,
             requested: requested.to_vec(),
+            portal_id: format!("os.medusa.Bundle.h{}", digest_key(digest)),
         })
     }
 
@@ -74,7 +79,59 @@ impl Policy {
         }
     }
 
+    fn portal(&self, operation: &str) -> Result<()> {
+        let status = std::process::Command::new("/usr/bin/python3")
+            .args([
+                "-I",
+                "-c",
+                include_str!("documents.py"),
+                operation,
+                &self.portal_id,
+            ])
+            .status()?;
+        if !status.success() {
+            return Err(format!("document portal {operation} failed ({status})").into());
+        }
+        Ok(())
+    }
+
+    pub fn documents(&self) -> Result<Option<PathBuf>> {
+        if !self.allows(Permission::Documents)? {
+            return Ok(None);
+        }
+        self.portal("mount")?;
+        let runtime = env::var_os("XDG_RUNTIME_DIR").ok_or("missing XDG_RUNTIME_DIR")?;
+        Ok(Some(
+            PathBuf::from(runtime)
+                .join("doc/by-app")
+                .join(&self.portal_id),
+        ))
+    }
+
     pub fn set(&self, p: Permission, grant: bool) -> Result<()> {
+        if p != Permission::Documents {
+            return self.set_marker(p, grant);
+        }
+        if !self.requested.contains(&p) {
+            return Err("permission not requested".into());
+        }
+        let lock = fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(self.base.join("documents.lock"))?;
+        lock.try_lock()?;
+        if grant {
+            self.portal(if self.allows(p)? { "add" } else { "first" })?;
+            self.set_marker(p, true)
+        } else {
+            self.set_marker(p, false)?;
+            self.portal("revoke")
+        }
+    }
+
+    fn set_marker(&self, p: Permission, grant: bool) -> Result<()> {
         let marker = self.base.join(p.name());
         if grant {
             if !self.requested.contains(&p) {

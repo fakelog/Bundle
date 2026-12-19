@@ -13,6 +13,7 @@ cleanup(){
 trap cleanup EXIT
 export HOME="$d" XDG_RUNTIME_DIR="$d/runtime" XDG_CONFIG_HOME="$d/config" XDG_DATA_HOME="$d/data" XDG_CACHE_HOME="$d/cache" XDG_STATE_HOME="$d/state"
 mkdir -m700 "$XDG_RUNTIME_DIR"
+export QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 QT_ACCESSIBILITY=1
 export LIBGL_ALWAYS_SOFTWARE=1 QT_QPA_PLATFORM=wayland WAYLAND_DISPLAY=wayland-bundle
 export XDG_MENU_PREFIX=plasma- XDG_CURRENT_DESKTOP=KDE KDE_FULL_SESSION=true
 dbus-run-session -- bash -se <<'SESSION'
@@ -94,5 +95,6 @@ if [[ ${GPU_TEST:-0} == 1 ]]; then
     "$bundle" run "$file" software
     echo "Wayland GPU grant and revocation OK"
 fi
+bash tests/documents.sh "$bundle"
 bash tests/portal-probe.sh "$bundle"
 SESSION

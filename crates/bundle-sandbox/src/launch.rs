@@ -43,6 +43,10 @@ pub fn launch(
     if let Some(bus) = &proxy {
         command.arg("--ro-bind").arg(&bus.socket).arg("/bus");
     }
+    let documents = policy.documents()?;
+    if let Some(dir) = &documents {
+        command.arg("--ro-bind").arg(dir).arg("/documents");
+    }
     let mut audio = super::audio::Audio::prepare(policy, &mut command)?;
     let gpu = policy.allows(Permission::Gpu)?;
     if gpu {
@@ -115,6 +119,16 @@ pub fn launch(
     ]);
     if gpu {
         super::gpu::bind(&mut command);
+    }
+    if documents.is_some() {
+        command.args([
+            "--ro-bind",
+            "/documents",
+            &format!("{runtime}/doc"),
+            "--setenv",
+            "BUNDLE_DOCUMENTS",
+            &format!("{runtime}/doc"),
+        ]);
     }
     if let Some(audio) = &audio {
         audio.expose(&mut command);

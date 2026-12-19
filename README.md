@@ -28,6 +28,8 @@ ELF начинает выполняться до создания песочни
   Для уведомлений нужен xdg-dbus-proxy. Для показа окон нужны
   действующий Wayland-сеанс и шрифты. Для аудио нужны сеанс PipeWire
   с настроенной маршрутизацией и `/usr/bin/pw-cat` с поддержкой `--raw`.
+  Для выбора файлов нужны Python 3 с dbus-python и PyGObject, сеансовая
+  шина D-Bus, xdg-desktop-portal с Registry, Documents и бэкенд FileChooser.
 
 Соберите проект либо распакуйте релизный архив и добавьте каталог с обоими
 исполняемыми файлами в PATH. Для сборки из исходников выполните
@@ -112,6 +114,7 @@ bundle run org.example.Hello.bundle
 | `playback` | Отправка PCM в выход PipeWire по умолчанию |
 | `record` | Чтение PCM из источника PipeWire по умолчанию, в том числе микрофона |
 | `network` | Сеть VM, включая локальные службы, DNS и системные сертификаты |
+| `documents` | Чтение файлов, которые пользователь выбрал в системном диалоге |
 | `notifications` | Четыре метода org.freedesktop.Notifications через xdg-dbus-proxy |
 
 Для готового GUI-приложения с точкой входа AppRun можно выполнить
@@ -131,6 +134,21 @@ bundle revoke org.example.Window.bundle wayland
 Команда `bundle revoke org.example.Window.bundle gpu` сохранит доступ к Wayland.
 Если разрешение выдано, но подходящего устройства нет, запуск завершится ошибкой.
 Ускорение зависит от возможностей виртуального GPU и драйверов гостевой ОС.
+
+Для доступа к файлам запросите `documents` при упаковке. Каждая команда
+`grant` открывает диалог выбора одного файла. Отмена сохраняет предыдущие
+разрешения. Команда `revoke` отзывает доступ ко всем выбранным файлам
+для данной сборки.
+
+```sh
+bundle pack ./ReaderAppDir -o org.example.Reader.bundle documents
+bundle grant org.example.Reader.bundle documents
+bundle run org.example.Reader.bundle
+bundle revoke org.example.Reader.bundle documents
+```
+
+Приложение читает файлы из `$BUNDLE_DOCUMENTS/<id документа>/<имя файла>`.
+Диалог вызывает доверенная CLI. [Как устроена идентификация и отзыв](docs/format.md#выбор-файлов-m18).
 
 Для аудио приложение должно поддерживать [PCM-каналы Bundle](docs/format.md#звук-через-pipewire-m17).
 Прямого подключения к PipeWire, PulseAudio или ALSA нет. Можно выдать только
@@ -198,6 +216,8 @@ grep, fusermount3, GNU readelf из binutils, Clippy, Python 3 с dbus-python, p
 компиляторы C и C++, pkg-config, Qt6 Widgets и Wayland, KF6 Service
 и CoreAddons с заголовками, KWin, меню Plasma, kstart, wayland-info,
 GIO, D-Bus с dbus-test-tool, xdg-desktop-portal и его KDE-бэкенд.
+Для управления тестовым диалогом KDE нужны PyGObject, AT-SPI с
+типами Atspi 2.0 и английские подписи элементов интерфейса.
 Для `tests/audio.sh` нужны PipeWire, WirePlumber, pw-cat, pw-loopback и pw-link.
 Тест использует временный сеанс с виртуальными источником и выходом в VM
 без звуковых устройств.

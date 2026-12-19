@@ -57,9 +57,9 @@ fn pack(root: &Path, manifest: Manifest, dest: &Path) -> Result<()> {
 
 const HELP: &str = "Bundle — Linux application containers
   bundle doctor
-  bundle pack APPDIR -o OUTPUT [network] [wayland] [gpu] [playback] [record] [notifications]
+  bundle pack APPDIR -o OUTPUT [network] [wayland] [gpu] [playback] [record] [documents] [notifications]
   bundle pack PAYLOAD --manifest FILE -o OUTPUT
-  bundle pack PAYLOAD ID ENTRY OUTPUT [network] [wayland] [gpu] [playback] [record] [notifications]
+  bundle pack PAYLOAD ID ENTRY OUTPUT [network] [wayland] [gpu] [playback] [record] [documents] [notifications]
   bundle inspect [--manifest] FILE
   bundle verify|check FILE
   bundle run FILE [ARGS...]
