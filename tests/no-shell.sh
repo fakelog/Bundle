@@ -39,3 +39,10 @@ root=(bwrap --unshare-all --die-with-parent --clearenv --setenv PATH /usr/bin
 "${root[@]}" /bundle check /demo.bundle
 "${root[@]}" /bundle run /demo.bundle 'a $HOME; *'
 "${root[@]}" /demo.bundle 'a $HOME; *'
+# A distributor can provide a dedicated driver. Test priority and fail closed
+# even if the fallback in PATH is valid.
+dedicated=/usr/libexec/bundle/erofsfuse
+"${root[@]}" --ro-bind "$(command -v erofsfuse)" "$dedicated" --setenv PATH /missing /bundle check /demo.bundle
+touch "$dir/disabled"
+if "${root[@]}" --ro-bind "$dir/disabled" "$dedicated" /bundle check /demo.bundle; then exit 1; fi
+echo "dedicated driver selection OK"

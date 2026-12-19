@@ -284,7 +284,9 @@ pub fn restrict_driver(command: &mut Command) -> Result<()> {
                 len,
                 filter: rules.as_mut_ptr(),
             };
-            if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+            // A network grant belongs to the application, never the parser.
+            if unshare(CLONE_NEWNET) != 0
+                || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
                 || syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &program) != 0
             {
                 return Err(io::Error::last_os_error());

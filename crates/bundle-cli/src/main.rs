@@ -125,10 +125,18 @@ fn main() -> Result<()> {
             pack(root.as_ref(), id, entry, dest.as_ref(), requests)?
         }
         [cmd] if cmd == "doctor" => {
-            let mut ready = true;
+            let mut ready = match bundle_fs_erofs::driver_path() {
+                Ok(path) => {
+                    println!("erofsfuse: {}", path.display());
+                    true
+                }
+                Err(error) => {
+                    println!("erofsfuse: {error}");
+                    false
+                }
+            };
             for name in [
                 "mkfs.erofs",
-                "erofsfuse",
                 "bwrap",
                 "xdg-dbus-proxy",
                 "update-desktop-database",

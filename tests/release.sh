@@ -13,7 +13,7 @@ trap 'rm -rf -- "$stage"' EXIT
 mkdir -p "$stage/$name/docs" dist
 install -m755 "$bin"/{bundle,bundle-runtime} "$stage/$name/"
 install -m644 README.md "$stage/$name/"
-install -m644 docs/format.md "$stage/$name/docs/"
+install -m644 docs/format.md docs/erofs.md "$stage/$name/docs/"
 "$stage/$name/bundle" doctor
 mkdir "$stage/AppDir"
 cp /usr/bin/true "$stage/AppDir/AppRun"

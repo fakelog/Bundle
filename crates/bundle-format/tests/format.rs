@@ -13,8 +13,10 @@ fn fixture() -> Vec<u8> {
     let mut elf = [0; 64];
     elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
     elf[18] = 62;
-    let mut image = [0; 1028];
-    image[1024..].copy_from_slice(&0xe0f5e1e2u32.to_le_bytes());
+    let mut image = [0; 4096];
+    image[1024..1028].copy_from_slice(&0xe0f5e1e2u32.to_le_bytes());
+    image[1036] = 12;
+    image[1060] = 1;
     let mut out = Cursor::new(Vec::new());
     assemble(
         &mut out,
@@ -35,7 +37,7 @@ fn fixture() -> Vec<u8> {
 fn boundaries() {
     let data = fixture();
     let pkg = verify(&mut Cursor::new(&data)).unwrap();
-    assert_eq!((pkg.offset, pkg.size), (64, 1028));
+    assert_eq!((pkg.offset, pkg.size), (64, 4096));
     for i in 0..data.len() {
         assert!(verify(&mut Cursor::new(&data[..i])).is_err());
     }
@@ -100,9 +102,14 @@ fn selects_backend_and_limits_its_reader() {
         fn pack(&self, _: &std::path::Path, _: &std::path::Path) -> bundle_core::Result<()> {
             unreachable!()
         }
-        fn check_image(&self, reader: &mut dyn std::io::Read) -> bundle_core::Result<()> {
+        fn check_image(
+            &self,
+            reader: &mut dyn std::io::Read,
+            size: u64,
+        ) -> bundle_core::Result<()> {
             let mut image = Vec::new();
             reader.read_to_end(&mut image)?;
+            assert_eq!(image.len() as u64, size);
             assert_eq!(image, b"test image");
             Ok(())
         }
@@ -131,7 +138,7 @@ fn rejects_oversized_manifest_before_writing() {
     let result = assemble(
         &mut out,
         &mut &fixture()[..64],
-        &mut &fixture()[64..1092],
+        &mut &fixture()[64..4160],
         &Manifest {
             permissions: vec![bundle_core::Permission::Network; 7000],
             id: "org.test".into(),

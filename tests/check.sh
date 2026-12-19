@@ -36,7 +36,8 @@ cat > "$dir/tools/erofsfuse" <<'DRIVER'
 [[ ! -e /home && ! -e /run/user && ! -e /etc/passwd ]] || exit 1
 grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status || exit 1
 grep -Eq '^Seccomp:[[:space:]]+2$' /proc/self/status || exit 1
-tail -n +10 /driver > /tmp/driver
+[[ $(readlink /proc/self/ns/net) != "$(readlink /proc/1/ns/net)" ]] || exit 1
+tail -n +11 /driver > /tmp/driver
 chmod +x /tmp/driver
 /tmp/driver "$@"
 grep -q ' /app fuse.driver ro,' /proc/mounts || exit 1

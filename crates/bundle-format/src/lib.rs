@@ -70,7 +70,7 @@ pub fn verify(
         return Err("expected x86_64 ELF".into());
     }
     file.seek(SeekFrom::Start(offset))?;
-    backend.check_image(&mut file.take(size))?;
+    backend.check_image(&mut file.take(size), size)?;
     file.seek(SeekFrom::Start(json))?;
     let mut bytes = vec![0; usize::try_from(len)?];
     file.read_exact(&mut bytes)?;
