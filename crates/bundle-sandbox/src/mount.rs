@@ -34,11 +34,12 @@ pub fn enter_if_helper() -> Result<()> {
     let code = match args.as_slice() {
         [mode, offset, entry] if mode == "check" => {
             let _mount = Mount::start(offset, true)?;
-            check_entry(entry)?;
+            check_entry(entry, true)?;
             0
         }
-        [mode, offset, rest @ ..] if mode == "run" || mode == "run-network" => {
+        [mode, offset, entry, rest @ ..] if mode == "run" || mode == "run-network" => {
             let _mount = Mount::start(offset, false)?;
+            check_entry(entry, false)?;
             run_inner(rest, mode == "run-network")?
         }
         _ => return Err("invalid mount helper arguments".into()),
@@ -100,13 +101,19 @@ impl Drop for Mount {
     }
 }
 
-fn check_entry(entry: &str) -> Result<()> {
+fn check_entry(entry: &str, probe: bool) -> Result<()> {
     let root = File::open("/app")?;
     let name = CString::new(entry)?;
     // SAFETY: the extensible Linux open_how ABI requires zeroed unused fields.
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags = (libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) as u64;
-    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS;
+    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS;
+    if probe {
+        how.flags = (libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) as u64;
+        how.resolve |= libc::RESOLVE_NO_SYMLINKS;
+    } else {
+        // Preserve legacy in-tree symlinks without opening a FIFO or device.
+        how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+    }
     // SAFETY: live directory fd, NUL-terminated name and sized open_how.
     let fd = unsafe {
         libc::syscall(
@@ -125,7 +132,9 @@ fn check_entry(entry: &str) -> Result<()> {
     if !file.metadata()?.is_file() {
         return Err("expected regular entry".into());
     }
-    file.read_exact(&mut [0])?;
+    if probe {
+        file.read_exact(&mut [0])?;
+    }
     Ok(())
 }
 

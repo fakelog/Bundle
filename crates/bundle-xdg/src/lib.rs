@@ -75,7 +75,14 @@ fn refresh(root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn integrate(path: &Path, id: &str, key: &str, install: bool) -> Result<()> {
+pub fn integrate(
+    path: &Path,
+    manifest: &bundle_core::Manifest,
+    key: &str,
+    install: bool,
+) -> Result<()> {
+    manifest.validate()?;
+    let id = &manifest.id;
     if key.len() != 64
         || !key.bytes().all(|b| b.is_ascii_hexdigit())
         || id.chars().any(char::is_control)
@@ -87,8 +94,15 @@ pub fn integrate(path: &Path, id: &str, key: &str, install: bool) -> Result<()> 
     let package = quote(&path.canonicalize()?)?;
     let name = format!("os-medusa-bundle-{key}");
     let icon = "os-medusa-bundle";
+    let label = manifest.desktop.as_ref().map_or(id, |d| &d.name);
+    let comment = manifest
+        .desktop
+        .as_ref()
+        .and_then(|d| d.comment.as_ref())
+        .map(|text| format!("Comment={text}\n"))
+        .unwrap_or_default();
     let entry = format!(
-        "[Desktop Entry]\nType=Application\nName={id} (Bundle)\nExec={cli} run-pinned {key} {package}\nIcon={icon}\nTerminal=false\nCategories=Utility;\n"
+        "[Desktop Entry]\nType=Application\nName={label} (Bundle)\n{comment}Exec={cli} run-pinned {key} {package}\nIcon={icon}\nTerminal=false\nCategories=Utility;\n"
     );
     let handler = format!(
         "[Desktop Entry]\nType=Application\nName=Bundle\nExec={cli} run %f\nIcon={icon}\nNoDisplay=true\nMimeType=application/x-os-medusa-bundle;\n"

@@ -1,26 +1,33 @@
+mod appdir;
 use bundle_core::{Manifest, Permission, Result};
 use bundle_format::assemble;
 use bundle_fs::FilesystemBackend;
 use bundle_fs_erofs::Erofs;
 use bundle_runtime::verify;
-use std::{env, fs::File, os::unix::fs::PermissionsExt, path::Path};
+use std::{env, fs::File, io::Read, os::unix::fs::PermissionsExt, path::Path};
 
-fn pack(root: &Path, id: &str, entry: &str, dest: &Path, requests: &[String]) -> Result<()> {
-    let permissions = requests
+fn permissions(requests: &[String]) -> Result<Vec<Permission>> {
+    requests
         .iter()
         .map(|value| Permission::parse(value))
-        .collect::<Result<Vec<_>>>()?;
-    let manifest = Manifest {
-        permissions,
-        id: id.into(),
-        entry: entry.into(),
-    };
+        .collect()
+}
+
+fn read_manifest(path: &Path) -> Result<Manifest> {
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(u64::from(bundle_format::MAX_JSON) + 1)
+        .read_to_end(&mut bytes)?;
+    bundle_format::native_manifest(&bytes)
+}
+
+fn pack(root: &Path, manifest: Manifest, dest: &Path) -> Result<()> {
     manifest.validate()?;
     let root = root.canonicalize()?;
-    let exe = root.join(entry).canonicalize()?;
+    let exe = root.join(&manifest.entrypoint).canonicalize()?;
     let meta = exe.metadata()?;
     if !exe.starts_with(&root) || !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
-        return Err("entry must be executable inside AppDir".into());
+        return Err("entry must be executable inside payload".into());
     }
     let parent = dest
         .parent()
@@ -28,7 +35,7 @@ fn pack(root: &Path, id: &str, entry: &str, dest: &Path, requests: &[String]) ->
         .unwrap_or(Path::new("."))
         .canonicalize()?;
     if parent.starts_with(&root) {
-        return Err("output inside AppDir".into());
+        return Err("output inside payload".into());
     }
     let temp = tempfile::tempdir_in(&parent)?;
     let image = temp.path().join("image");
@@ -51,8 +58,10 @@ fn pack(root: &Path, id: &str, entry: &str, dest: &Path, requests: &[String]) ->
 const HELP: &str = "Bundle — Linux application containers
   bundle doctor
   bundle pack APPDIR -o OUTPUT [network] [wayland] [notifications]
-  bundle pack APPDIR ID ENTRY OUTPUT [network] [wayland] [notifications]
-  bundle inspect|verify|check FILE
+  bundle pack PAYLOAD --manifest FILE -o OUTPUT
+  bundle pack PAYLOAD ID ENTRY OUTPUT [network] [wayland] [notifications]
+  bundle inspect [--manifest] FILE
+  bundle verify|check FILE
   bundle run FILE [ARGS...]
   bundle permissions FILE
   bundle grant|revoke FILE PERMISSION
@@ -83,7 +92,7 @@ fn main() -> Result<()> {
             let package = verify(&mut File::open(path)?)?;
             bundle_xdg::integrate(
                 Path::new(path),
-                &package.manifest.id,
+                &package.manifest,
                 &package.key(),
                 cmd == "install",
             )?;
@@ -98,6 +107,10 @@ fn main() -> Result<()> {
         [cmd, path, name] if cmd == "grant" || cmd == "revoke" => {
             let (_, policy) = bundle_runtime::policy(&mut File::open(path)?)?;
             policy.set(Permission::parse(name)?, cmd == "grant")?;
+        }
+        [cmd, flag, path] if cmd == "inspect" && flag == "--manifest" => {
+            let p = verify(&mut File::open(path)?)?;
+            println!("{}", serde_json::to_string(&p.manifest)?);
         }
         [cmd, path] if cmd == "inspect" || cmd == "verify" => {
             let p = verify(&mut File::open(path)?)?;
@@ -114,15 +127,22 @@ fn main() -> Result<()> {
                 println!("OK (SHA-256 and structure)");
             }
         }
+        [cmd, root, flag, file, out, dest]
+            if cmd == "pack" && flag == "--manifest" && out == "-o" =>
+        {
+            pack(root.as_ref(), read_manifest(file.as_ref())?, dest.as_ref())?
+        }
         [cmd, root, flag, dest, requests @ ..] if cmd == "pack" && flag == "-o" => {
             let id = Path::new(dest)
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .ok_or("invalid output name")?;
-            pack(root.as_ref(), id, "AppRun", dest.as_ref(), requests)?
+            let manifest = appdir::import(root.as_ref(), id, permissions(requests)?)?;
+            pack(root.as_ref(), manifest, dest.as_ref())?
         }
-        [cmd, root, id, entry, dest, requests @ ..] if cmd == "pack" => {
-            pack(root.as_ref(), id, entry, dest.as_ref(), requests)?
+        [cmd, root, id, entry, dest, requests @ ..] if cmd == "pack" && id != "--manifest" => {
+            let manifest = Manifest::new(id.clone(), entry.clone(), permissions(requests)?);
+            pack(root.as_ref(), manifest, dest.as_ref())?
         }
         [cmd] if cmd == "doctor" => {
             let mut ready = match bundle_fs_erofs::driver_path() {

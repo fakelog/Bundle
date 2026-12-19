@@ -25,7 +25,7 @@ runtime=target/debug/bundle-runtime
 [[ ${offset%% *} == "$(stat -c%s "$runtime")" ]]
 cmp -n "${offset%% *}" "$runtime" "$file"
 "$bundle" pack "$dir/AppDir" -o "$dir/org.demo.bundle"
-"$bundle" inspect "$dir/org.demo.bundle" | grep -F '"entry":"AppRun"'
+"$bundle" inspect "$dir/org.demo.bundle" | grep -F '"entrypoint":"AppRun"'
 # Only the locally built test fixture is executed.
 export XDG_STATE_HOME="$dir/state"
 "$bundle" run "$file"

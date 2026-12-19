@@ -1,6 +1,6 @@
-# Bundle 0.1.0
+# Bundle 0.2.0-dev
 
-Bundle упаковывает готовый AppDir в один исполняемый файл для Linux x86_64.
+Bundle упаковывает дерево приложения в исполняемый файл для Linux x86_64.
 Внутри находятся загрузчик ELF, образ EROFS и манифест. Устанавливать
 приложение или монтировать образ от root не требуется.
 
@@ -36,6 +36,25 @@ rustup target add x86_64-unknown-linux-musl
 cargo build --locked --release --target x86_64-unknown-linux-musl
 export PATH="$PWD/target/x86_64-unknown-linux-musl/release:$PATH"
 ```
+
+## Нативный пакет
+
+Для произвольного дерева достаточно указать исполняемый файл и ID.
+Пример без AppRun
+
+```sh
+mkdir -p payload/tools
+cp /usr/bin/true payload/tools/demo
+printf '%s\n' '{"version":1,"id":"org.demo","entrypoint":"tools/demo"}' > manifest.json
+bundle pack payload --manifest manifest.json -o demo.bundle
+bundle inspect --manifest demo.bundle
+bundle run demo.bundle
+```
+
+В [спецификации](docs/format.md) описаны аргументы, переменные окружения,
+метаданные ярлыка, запросы разрешений и миграция пакетов 0.1.0.
+
+## Импорт AppDir
 
 Минимальный пример создаёт AppDir в новом каталоге. Для повторной сборки
 выберите другое имя выходного файла.
@@ -131,8 +150,8 @@ bundle revoke org.example.Window.bundle wayland
 * Нет прямого доступа к D-Bus и XDG Desktop Portals. При ошибке
   обязательного прокси запуск завершается. Уведомления не дают доступа
   к другим службам. Системные библиотеки и утилиты берутся из гостевой ОС.
-* Поддерживается упаковка AppDir в EROFS. Импорт AppImage, подписи
-  и обновления не входят в 0.1.
+* Доступен EROFS. Импорт AppImage, подписи и автоматические обновления
+  пока не реализованы.
 
 ## Компоненты
 
@@ -156,6 +175,9 @@ grep, fusermount3, GNU readelf из binutils, Clippy, Python 3 с dbus-python, p
 и CoreAddons с заголовками, KWin, меню Plasma, kstart, wayland-info,
 GIO, D-Bus с dbus-test-tool, xdg-desktop-portal и его KDE-бэкенд.
 Графические тесты создают частный сеанс KWin и временный профиль пользователя.
+Сценарий `tests/native.sh` проверяет нативный формат и адаптер AppDir.
+Для проверки миграции задайте `LEGACY_CLI` с абсолютным путём к CLI версии
+0.1.0 рядом с соответствующим старым runtime.
 Сценарий `tests/no-shell.sh` запускает проверку и оба способа старта нативного
 приложения в отдельном окружении, где в `/usr/bin` есть только bwrap и erofsfuse.
 В составе `suite.sh` тест `tests/shared.py` проверяет общий снимок, измеряет

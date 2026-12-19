@@ -1,16 +1,48 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
+pub struct Desktop {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct Manifest {
+    pub version: u32,
+    pub id: String,
+    pub entrypoint: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub argv: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub environment: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<Desktop>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<Permission>,
-    pub id: String,
-    pub entry: String,
 }
 
 impl Manifest {
+    pub fn new(id: String, entrypoint: String, permissions: Vec<Permission>) -> Self {
+        Self {
+            version: 1,
+            id,
+            entrypoint,
+            permissions,
+            argv: Vec::new(),
+            environment: BTreeMap::new(),
+            desktop: None,
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
+        if self.version != 1 {
+            return Err("unsupported manifest version".into());
+        }
         if self.id.len() > 255
             || self
                 .id
@@ -19,11 +51,40 @@ impl Manifest {
         {
             return Err("invalid app id".into());
         }
-        if self.entry.len() > 4095
-            || self.entry.chars().any(char::is_control)
-            || self.entry.split('/').any(|s| matches!(s, "" | "." | ".."))
+        if self.entrypoint.len() > 4095
+            || self.entrypoint.chars().any(char::is_control)
+            || self
+                .entrypoint
+                .split('/')
+                .any(|s| matches!(s, "" | "." | ".."))
         {
             return Err("invalid relative entry path".into());
+        }
+        if self.argv.iter().any(|arg| arg.contains('\0')) {
+            return Err("NUL in argument".into());
+        }
+        for (key, value) in &self.environment {
+            if !key.starts_with("APP_")
+                || !(5..=128).contains(&key.len())
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                || value.contains('\0')
+            {
+                return Err("expected APP_ environment variable and NUL-free value".into());
+            }
+        }
+        if let Some(desktop) = &self.desktop {
+            for text in std::iter::once(&desktop.name).chain(&desktop.comment) {
+                if text.is_empty()
+                    || text.len() > 255
+                    || text.trim() != text
+                    || text.contains('\\')
+                    || text.chars().any(char::is_control)
+                {
+                    return Err("invalid desktop text".into());
+                }
+            }
         }
         Ok(())
     }

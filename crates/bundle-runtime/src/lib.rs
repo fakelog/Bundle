@@ -39,7 +39,7 @@ pub fn run_pinned(
         &bundle_fs_erofs::driver_path()?,
         shared.image.try_clone()?,
         package.offset,
-        &package.manifest.entry,
+        &package.manifest,
         &policy,
         args,
     )
@@ -56,5 +56,5 @@ pub fn check(file: &mut std::fs::File) -> Result<()> {
         .iter()
         .find(|b| b.name() == package.filesystem)
         .ok_or("filesystem not registered")?;
-    backend.check_entry(image, package.offset, &package.manifest.entry)
+    backend.check_entry(image, package.offset, &package.manifest.entrypoint)
 }

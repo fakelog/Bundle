@@ -1,4 +1,4 @@
-use bundle_core::{Permission, Result};
+use bundle_core::{Manifest, Permission, Result};
 use bundle_permissions::{Directory, Policy};
 use std::{fs::File, os::unix::process::ExitStatusExt, path::Path};
 
@@ -22,7 +22,7 @@ pub fn launch(
     driver: &Path,
     image: File,
     offset: u64,
-    entry: &str,
+    manifest: &Manifest,
     policy: &Policy,
     args: &[String],
 ) -> Result<i32> {
@@ -67,6 +67,7 @@ pub fn launch(
     super::helper(&mut command, if network { "run-network" } else { "run" })?;
     command
         .arg(format!("--offset={offset}"))
+        .arg(&manifest.entrypoint)
         .args(["--unshare-user", "--disable-userns", "--uid"])
         .arg(uid.to_string())
         .arg("--gid")
@@ -116,6 +117,7 @@ pub fn launch(
         ("XDG_CONFIG_HOME", "/home/app/config"),
         ("XDG_CACHE_HOME", "/home/app/cache"),
         ("XDG_RUNTIME_DIR", &runtime),
+        ("BUNDLE_ROOT", "/app"),
         ("APPDIR", "/app"),
     ] {
         command.args(["--setenv", key, value]);
@@ -159,9 +161,13 @@ pub fn launch(
             "1",
         ]);
     }
+    for (key, value) in &manifest.environment {
+        command.args(["--setenv", key, value]);
+    }
     command
         .arg("--")
-        .arg(format!("/app/{entry}"))
+        .arg(format!("/app/{}", manifest.entrypoint))
+        .args(&manifest.argv)
         .args(args)
         .stdin(image);
     let signals = super::supervisor::Signals::install()?;

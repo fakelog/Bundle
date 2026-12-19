@@ -3,7 +3,7 @@ use bundle_fs::FilesystemBackend;
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 const HEADER: &[u8; 12] = b"BUNDLE01\x01\0\x3e\0";
-const MAX_JSON: u32 = 65536;
+pub const MAX_JSON: u32 = 65536;
 // SHA-256 encodes the input length in bits in a 64-bit field.
 const MAX_HASH_BYTES: u64 = u64::MAX / 8;
 #[derive(Debug)]
@@ -74,8 +74,7 @@ pub fn verify(
     file.seek(SeekFrom::Start(json))?;
     let mut bytes = vec![0; usize::try_from(len)?];
     file.read_exact(&mut bytes)?;
-    let manifest: Manifest = serde_json::from_slice(&bytes)?;
-    manifest.validate()?;
+    let manifest = parse_manifest(&bytes, true)?;
     Ok(Package {
         digest: footer[32..].try_into()?,
         filesystem: backend.name(),
@@ -83,6 +82,37 @@ pub fn verify(
         offset,
         size,
     })
+}
+
+/// New builds require an explicit version. Legacy decoding is read-only.
+pub fn native_manifest(bytes: &[u8]) -> Result<Manifest> {
+    parse_manifest(bytes, false)
+}
+
+fn parse_manifest(bytes: &[u8], allow_legacy: bool) -> Result<Manifest> {
+    // Serde structs also accept positional arrays. Require named fields.
+    if bytes.len() > MAX_JSON as usize || !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err("expected manifest object up to 65536 bytes".into());
+    }
+    // Only the exact 0.1.0 shape can omit the manifest version.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Legacy {
+        id: String,
+        entry: String,
+        #[serde(default)]
+        permissions: Vec<bundle_core::Permission>,
+    }
+    let manifest: Manifest = match serde_json::from_slice(bytes) {
+        Ok(native) => native,
+        Err(error) if allow_legacy => {
+            let old: Legacy = serde_json::from_slice(bytes).map_err(|_| error)?;
+            Manifest::new(old.id, old.entry, old.permissions)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    manifest.validate()?;
+    Ok(manifest)
 }
 
 struct HashWriter<W> {

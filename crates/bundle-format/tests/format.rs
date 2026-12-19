@@ -22,11 +22,7 @@ fn fixture() -> Vec<u8> {
         &mut out,
         &mut &elf[..],
         &mut &image[..],
-        &Manifest {
-            permissions: vec![],
-            id: "org.demo".into(),
-            entry: "bin/run".into(),
-        },
+        &Manifest::new("org.demo".into(), "bin/run".into(), vec![]),
         &Erofs,
     )
     .unwrap();
@@ -65,13 +61,9 @@ fn paths() {
         "a/../b",
     ] {
         assert!(
-            Manifest {
-                permissions: vec![],
-                id: "org.demo".into(),
-                entry: entry.into()
-            }
-            .validate()
-            .is_err()
+            Manifest::new("org.demo".into(), entry.into(), vec![])
+                .validate()
+                .is_err()
         );
     }
 }
@@ -119,11 +111,7 @@ fn selects_backend_and_limits_its_reader() {
         &mut out,
         &mut &fixture()[..64],
         &mut &b"test image"[..],
-        &Manifest {
-            permissions: vec![],
-            id: "org.test".into(),
-            entry: "AppRun".into(),
-        },
+        &Manifest::new("org.test".into(), "AppRun".into(), vec![]),
         &TestFs,
     )
     .unwrap();
@@ -139,13 +127,39 @@ fn rejects_oversized_manifest_before_writing() {
         &mut out,
         &mut &fixture()[..64],
         &mut &fixture()[64..4160],
-        &Manifest {
-            permissions: vec![bundle_core::Permission::Network; 7000],
-            id: "org.test".into(),
-            entry: "AppRun".into(),
-        },
+        &Manifest::new(
+            "org.test".into(),
+            "AppRun".into(),
+            vec![bundle_core::Permission::Network; 7000],
+        ),
         &Erofs,
     );
     assert!(result.is_err());
     assert!(out.into_inner().is_empty());
+}
+
+#[test]
+fn legacy_shape_is_upgraded_without_accepting_version_downgrades() {
+    for (json, valid) in [
+        (r#"{"id":"org.demo","entry":"bin/run"}"#, true),
+        (r#"["org.demo","bin/run",[]]"#, false),
+        (r#"{"id":"org.demo","entry":"bin/run","version":1}"#, false),
+        (r#"{"id":"org.demo","entry":"bin/run","argv":[]}"#, false),
+        (r#"{"id":"org.demo","entrypoint":"bin/run"}"#, false),
+    ] {
+        let mut data = fixture();
+        let mut footer = data.split_off(data.len() - 64);
+        data.truncate(64 + 4096);
+        data.extend_from_slice(json.as_bytes());
+        footer[16..20].copy_from_slice(&(json.len() as u32).to_le_bytes());
+        data.extend_from_slice(&footer[..32]);
+        data.extend_from_slice(&Sha256::digest(&data));
+        let package = verify(&mut Cursor::new(data));
+        assert_eq!(package.is_ok(), valid, "{json}");
+        if let Ok(p) = package {
+            assert_eq!(p.manifest.version, 1);
+            assert_eq!(p.manifest.entrypoint, "bin/run");
+            assert!(p.manifest.permissions.is_empty());
+        }
+    }
 }
