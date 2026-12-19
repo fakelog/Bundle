@@ -26,6 +26,17 @@ pub struct Manifest {
     pub permissions: Vec<Permission>,
 }
 
+pub fn validate_id(id: &str) -> Result<()> {
+    if id.len() > 255
+        || id
+            .split('.')
+            .any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    {
+        return Err("invalid app id".into());
+    }
+    Ok(())
+}
+
 impl Manifest {
     pub fn new(id: String, entrypoint: String, permissions: Vec<Permission>) -> Self {
         Self {
@@ -43,14 +54,7 @@ impl Manifest {
         if self.version != 1 {
             return Err("unsupported manifest version".into());
         }
-        if self.id.len() > 255
-            || self
-                .id
-                .split('.')
-                .any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-        {
-            return Err("invalid app id".into());
-        }
+        validate_id(&self.id)?;
         if self.entrypoint.len() > 4095
             || self.entrypoint.chars().any(char::is_control)
             || self

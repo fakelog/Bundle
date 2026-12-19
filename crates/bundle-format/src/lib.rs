@@ -1,13 +1,17 @@
+mod signature;
 use bundle_core::{Manifest, Result};
 use bundle_fs::FilesystemBackend;
 use sha2::{Digest, Sha256};
+pub use signature::publisher;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 const HEADER: &[u8; 12] = b"BUNDLE01\x01\0\x3e\0";
+const SIGNED: &[u8; 12] = b"BUNDLE01\x02\0\x3e\0";
 pub const MAX_JSON: u32 = 65536;
 // SHA-256 encodes the input length in bits in a 64-bit field.
 const MAX_HASH_BYTES: u64 = u64::MAX / 8;
 #[derive(Debug)]
 pub struct Package {
+    pub publisher: Option<[u8; 32]>,
     pub digest: [u8; 32],
     pub filesystem: &'static str,
     pub manifest: Manifest,
@@ -21,13 +25,13 @@ impl Package {
     }
 }
 
-fn checksum(file: &mut (impl Read + Seek), len: u64) -> Result<[u8; 32]> {
+fn prefix_hash(file: &mut (impl Read + Seek), len: u64) -> Result<Sha256> {
     file.rewind()?;
     let mut hash = Sha256::new();
     if io::copy(&mut file.take(len), &mut hash)? != len {
         return Err("truncated package".into());
     }
-    Ok(hash.finalize().into())
+    Ok(hash)
 }
 
 pub fn verify(
@@ -43,7 +47,9 @@ pub fn verify(
     file.seek(SeekFrom::Start(base))?;
     let mut footer = [0; 64];
     file.read_exact(&mut footer)?;
-    if &footer[..12] != HEADER || footer[14..16] != [0; 2] || footer[28..32] != [0; 4] {
+    let signed = &footer[..12] == SIGNED;
+    if (!signed && &footer[..12] != HEADER) || footer[14..16] != [0; 2] || footer[28..32] != [0; 4]
+    {
         return Err("unsupported format, architecture or filesystem".into());
     }
     let id = u16::from_le_bytes(footer[12..14].try_into()?);
@@ -54,13 +60,33 @@ pub fn verify(
     let len = u32::from_le_bytes(footer[16..20].try_into()?);
     let size = u64::from_le_bytes(footer[20..28].try_into()?);
     let json = base
+        .checked_sub(if signed { signature::SIZE } else { 0 })
+        .ok_or("missing signature block")?
         .checked_sub(u64::from(len))
         .ok_or("manifest out of bounds")?;
     let offset = json.checked_sub(size).ok_or("image out of bounds")?;
     if len > MAX_JSON || offset < 64 || size == 0 {
         return Err("invalid section length".into());
     }
-    if checksum(file, hashed)? != footer[32..] {
+    // Parse exactly the metadata bytes included in the checksum, even if
+    // the input pathname is concurrently being updated.
+    let mut hash = prefix_hash(file, json)?;
+    let mut bytes = vec![0; usize::try_from(len)?];
+    file.read_exact(&mut bytes)?;
+    hash.update(&bytes);
+    let mut key = [0; 44];
+    let mut sig = [0; 64];
+    if signed {
+        file.read_exact(&mut key)?;
+        file.read_exact(&mut sig)?;
+        hash.update(key);
+    }
+    let mut checksum = hash.clone();
+    if signed {
+        checksum.update(sig);
+    }
+    checksum.update(&footer[..32]);
+    if checksum.finalize()[..] != footer[32..] {
         return Err("SHA-256 mismatch".into());
     }
     file.rewind()?;
@@ -71,11 +97,14 @@ pub fn verify(
     }
     file.seek(SeekFrom::Start(offset))?;
     backend.check_image(&mut file.take(size), size)?;
-    file.seek(SeekFrom::Start(json))?;
-    let mut bytes = vec![0; usize::try_from(len)?];
-    file.read_exact(&mut bytes)?;
+    let publisher = if signed {
+        Some(signature::verify(&hash, &footer[..32], &key, &sig)?)
+    } else {
+        None
+    };
     let manifest = parse_manifest(&bytes, true)?;
     Ok(Package {
+        publisher,
         digest: footer[32..].try_into()?,
         filesystem: backend.name(),
         manifest,
@@ -167,6 +196,29 @@ pub fn assemble(
     let digest = writer.hash.finalize();
     out.write_all(&digest)?;
     verify(out, &[backend])?;
+    Ok(())
+}
+
+pub fn sign(
+    source: &mut std::fs::File,
+    private: &std::path::Path,
+    output: &std::path::Path,
+    backend: &dyn FilesystemBackend,
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let mut out = tempfile::NamedTempFile::new_in(dir)?;
+    source.rewind()?;
+    io::copy(source, out.as_file_mut())?;
+    let package = verify(out.as_file_mut(), &[backend])?;
+    signature::sign(out.as_file_mut(), &package, private)?;
+    verify(out.as_file_mut(), &[backend])?;
+    out.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    out.persist_noclobber(output)?;
     Ok(())
 }
 

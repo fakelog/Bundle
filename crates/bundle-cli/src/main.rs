@@ -6,6 +6,10 @@ use bundle_fs_erofs::Erofs;
 use bundle_runtime::verify;
 use std::{env, fs::File, io::Read, os::unix::fs::PermissionsExt, path::Path};
 
+fn fingerprint(key: &[u8; 32]) -> String {
+    key.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn permissions(requests: &[String]) -> Result<Vec<Permission>> {
     requests
         .iter()
@@ -60,6 +64,9 @@ const HELP: &str = "Bundle — Linux application containers
   bundle pack APPDIR -o OUTPUT [network] [wayland] [gpu] [playback] [record] [documents] [notifications]
   bundle pack PAYLOAD --manifest FILE -o OUTPUT
   bundle pack PAYLOAD ID ENTRY OUTPUT [network] [wayland] [gpu] [playback] [record] [documents] [notifications]
+  bundle sign FILE PRIVATE.pem -o OUTPUT
+  bundle trust ID PUBLIC.pem
+  bundle untrust ID
   bundle inspect [--manifest] FILE
   bundle verify|check FILE
   bundle run FILE [ARGS...]
@@ -76,6 +83,23 @@ fn main() -> Result<()> {
         [] => println!("{HELP}"),
         [flag] if flag == "--help" || flag == "-h" => println!("{HELP}"),
         [flag] if flag == "--version" => println!("bundle {}", env!("CARGO_PKG_VERSION")),
+        [cmd, path, private, flag, output] if cmd == "sign" && flag == "-o" => {
+            bundle_format::sign(
+                &mut File::open(path)?,
+                private.as_ref(),
+                output.as_ref(),
+                &Erofs,
+            )?;
+        }
+        [cmd, id, public] if cmd == "trust" => {
+            let key = bundle_format::publisher(public.as_ref())?;
+            bundle_runtime::set_publisher(id, Some(&key))?;
+            println!("trusted {id} {}", fingerprint(&key));
+        }
+        [cmd, id] if cmd == "untrust" => {
+            bundle_runtime::set_publisher(id, None)?;
+            println!("revoked publisher for {id}");
+        }
         [cmd, path] if cmd == "check" => {
             bundle_runtime::check(&mut File::open(path)?)?;
             println!("OK (isolated EROFS read)");
@@ -90,6 +114,9 @@ fn main() -> Result<()> {
         )?),
         [cmd, path] if cmd == "install" || cmd == "uninstall" => {
             let package = verify(&mut File::open(path)?)?;
+            if cmd == "install" {
+                bundle_runtime::require_trust(&package)?;
+            }
             bundle_xdg::integrate(
                 Path::new(path),
                 &package.manifest,
@@ -105,7 +132,10 @@ fn main() -> Result<()> {
             }
         }
         [cmd, path, name] if cmd == "grant" || cmd == "revoke" => {
-            let (_, policy) = bundle_runtime::policy(&mut File::open(path)?)?;
+            let (package, policy) = bundle_runtime::policy(&mut File::open(path)?)?;
+            if cmd == "grant" {
+                bundle_runtime::require_trust(&package)?;
+            }
             policy.set(Permission::parse(name)?, cmd == "grant")?;
         }
         [cmd, flag, path] if cmd == "inspect" && flag == "--manifest" => {
@@ -116,15 +146,26 @@ fn main() -> Result<()> {
             let p = verify(&mut File::open(path)?)?;
             if cmd == "inspect" {
                 println!("sha256={}", p.key());
+                if let Some(key) = &p.publisher {
+                    println!("publisher-sha256={}", fingerprint(key));
+                } else {
+                    println!("unsigned");
+                }
                 println!(
-                    "v1 x86_64 {} offset={} size={} {}",
+                    "v{} x86_64 {} offset={} size={} {}",
+                    if p.publisher.is_some() { 2 } else { 1 },
                     p.filesystem,
                     p.offset,
                     p.size,
                     serde_json::to_string(&p.manifest)?
                 );
             } else {
-                println!("OK (SHA-256 and structure)");
+                bundle_runtime::require_trust(&p)?;
+                if let Some(key) = &p.publisher {
+                    println!("OK (trusted Ed25519 publisher {})", fingerprint(key));
+                } else {
+                    println!("OK (unsigned, SHA-256 and structure only)");
+                }
             }
         }
         [cmd, root, flag, file, out, dest]

@@ -48,6 +48,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
 ]
 
 [[package]]
@@ -72,6 +73,7 @@ version = "0.2.0-dev"
 dependencies = [
  "bundle-core",
  "libc",
+ "tempfile",
 ]
 
 [[package]]

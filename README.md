@@ -85,6 +85,40 @@ bundle run org.example.Hello.bundle
 в изолированной среде. На эту проверку отведено 15 секунд. Для неё
 нужен непустой файл без символьных ссылок в пути.
 
+## Подписи издателей
+
+Для подписанных пакетов нужен OpenSSL 3 с Ed25519 в `/usr/bin/openssl`.
+Команда `pack` создаёт совместимый пакет v1. У издателя `sign` создаёт
+новый файл v2 с подписью. Держите закрытый ключ вне AppDir.
+Пример с одноразовым тестовым ключом в VM
+
+```sh
+openssl genpkey -algorithm ED25519 -out test.key
+openssl pkey -in test.key -pubout -out test.pem
+bundle sign org.example.Hello.bundle test.key -o hello-signed.bundle
+bundle inspect hello-signed.bundle
+```
+
+У получателя сверяйте отпечаток открытого ключа с издателем по независимому
+доверенному каналу. `inspect` проверяет подпись и выводит `publisher-sha256`.
+Для разрешения запуска закрепите проверенный ключ за ID приложения.
+
+```sh
+openssl pkey -pubin -in test.pem -outform DER | openssl dgst -sha256
+bundle trust org.example.Hello test.pem
+bundle verify hello-signed.bundle
+bundle run hello-signed.bundle
+bundle untrust org.example.Hello
+```
+
+Для ID без закреплённого ключа по-прежнему допускаются неподписанные пакеты.
+Команда `verify` явно помечает их как `unsigned`. Подписанный пакет требует
+доверенного ключа. После `untrust` все сборки этого ID заблокированы до
+нового `trust`, включая неподписанные. Уже запущенные процессы продолжают работу.
+Смена ключа требует явного отзыва. Каждая новая сборка с другим SHA-256
+получает отдельные данные и пустой набор разрешений. Повторное доверие
+тому же ключу возвращает доступ к прежнему профилю того же файла.
+
 ## Зависимости приложения
 
 В релизной сборке CLI и встроенный загрузчик статически связаны с musl.
@@ -192,7 +226,7 @@ bundle revoke org.example.Audio.bundle record
 * Нет прямого доступа к D-Bus и XDG Desktop Portals. При ошибке
   обязательного прокси запуск завершается. Уведомления не дают доступа
   к другим службам. Системные библиотеки и утилиты берутся из гостевой ОС.
-* Доступен EROFS. Импорт AppImage, подписи и автоматические обновления
+* Доступен EROFS. Импорт AppImage и автоматические обновления
   пока не реализованы.
 
 ## Компоненты
@@ -200,7 +234,7 @@ bundle revoke org.example.Audio.bundle record
 | Крейт | Назначение |
 | --- | --- |
 | bundle-core | Манифест, ID, разрешения и относительный путь |
-| bundle-format | Секции, SHA-256 и выбор драйвера |
+| bundle-format | Секции, SHA-256, подписи Ed25519 и выбор драйвера |
 | bundle-fs | Интерфейс файловой системы |
 | bundle-fs-erofs | Упаковка и чтение EROFS |
 | bundle-sandbox | Bubblewrap, seccomp, прокси и обработка сигналов |
@@ -226,6 +260,8 @@ GIO, D-Bus с dbus-test-tool, xdg-desktop-portal и его KDE-бэкенд.
 `-device virtio-gpu-pci` и доступным пользователю renderD128. Нужны заголовки
 и библиотеки libdrm, EGL, OpenGL, Vulkan и рабочие драйверы, например Mesa
 с Lavapipe. В VM без GPU после сборки выполните `GPU_MISSING=1 bash tests/gpu.sh`.
+Тест `tests/signatures.sh` создаёт ключи двух издателей в VM, проверяет
+подмену, отзыв доверия и раздельные профили.
 В составе `suite.sh` тест `tests/hardening.sh` запускает нативную проверку
 в профилях приложения и FUSE. `tests/fail-closed.sh` проверяет отказ запуска
 при запрете создания пространств имён, установки seccomp и лимитов.

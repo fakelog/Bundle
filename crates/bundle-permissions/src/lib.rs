@@ -1,4 +1,4 @@
-//! Only per-content grants are persisted. The package never chooses a host path.
+//! Per-content grants and separate publisher pins for validated application IDs.
 use bundle_core::{Permission, Result};
 use std::{
     env, fs,
@@ -18,7 +18,10 @@ fn private_dir(dir: &Path) -> Result<()> {
         Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
         _ => {}
     }
-    let meta = dir.symlink_metadata()?;
+    check_private(dir, dir.symlink_metadata()?)
+}
+
+fn check_private(dir: &Path, meta: fs::Metadata) -> Result<()> {
     // SAFETY: geteuid has no arguments and no preconditions.
     if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
         return Err(format!("expected private directory: {}", dir.display()).into());
@@ -31,8 +34,8 @@ fn digest_key(digest: &[u8; 32]) -> String {
 }
 
 impl Policy {
-    pub fn profile_dir(digest: &[u8; 32]) -> Result<PathBuf> {
-        let root = env::var_os("XDG_STATE_HOME")
+    fn state_home() -> Result<PathBuf> {
+        env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .or_else(|| {
@@ -41,11 +44,19 @@ impl Policy {
                     .filter(|p| p.is_absolute())
                     .map(|p| p.join(".local/state"))
             })
-            .ok_or("missing home directory")?;
+            .ok_or_else(|| "missing home directory".into())
+    }
+
+    fn root() -> Result<PathBuf> {
+        let root = Self::state_home()?;
         fs::create_dir_all(&root)?;
         let parent = root.canonicalize()?.join("bundle");
         private_dir(&parent)?;
-        let base = parent.join(digest_key(digest));
+        Ok(parent)
+    }
+
+    pub fn profile_dir(digest: &[u8; 32]) -> Result<PathBuf> {
+        let base = Self::root()?.join(digest_key(digest));
         private_dir(&base)?;
         Ok(base)
     }
@@ -157,4 +168,77 @@ pub enum Directory {
     Data,
     Cache,
     Config,
+}
+
+fn current_publisher(id: &str) -> Result<Option<Vec<u8>>> {
+    bundle_core::validate_id(id)?;
+    let root = Policy::state_home()?.join("bundle");
+    let dir = root.join("publishers");
+    for path in [&root, &dir] {
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            meta => check_private(path, meta?)?,
+        }
+    }
+    pin(&dir.join(id))
+}
+
+fn pin(path: &Path) -> Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let file = match fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.mode() & 0o077 != 0 {
+        return Err("invalid publisher pin".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(33).read_to_end(&mut bytes)?;
+    if !matches!(bytes.len(), 0 | 32) {
+        return Err("invalid publisher pin".into());
+    }
+    Ok(Some(bytes))
+}
+
+pub fn require_publisher(id: &str, publisher: Option<&[u8; 32]>) -> Result<()> {
+    match (current_publisher(id)?, publisher) {
+        (None, None) => Ok(()),
+        (Some(bytes), _) if bytes.is_empty() => Err("publisher trust revoked".into()),
+        (Some(bytes), Some(key)) if bytes == key => Ok(()),
+        (Some(_), None) => Err("signature required for this application".into()),
+        _ => Err("untrusted publisher for this application".into()),
+    }
+}
+
+// A zero-length pin is a revocation, never a return to unsigned mode.
+pub fn set_publisher(id: &str, publisher: Option<&[u8; 32]>) -> Result<()> {
+    use std::io::Write;
+    bundle_core::validate_id(id)?;
+    let dir = Policy::root()?.join("publishers");
+    private_dir(&dir)?;
+    let lock = fs::File::open(&dir)?;
+    lock.lock()?;
+    let path = dir.join(id);
+    let current = pin(&path)?;
+    if let Some(key) = publisher {
+        if current.is_some_and(|p| !p.is_empty() && p != key) {
+            return Err("untrust the current publisher before changing keys".into());
+        }
+    } else if current.is_none() {
+        return Err("no publisher pin for this application".into());
+    }
+    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+    if let Some(key) = publisher {
+        file.write_all(key)?;
+    }
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    lock.sync_all()?;
+    Ok(())
 }

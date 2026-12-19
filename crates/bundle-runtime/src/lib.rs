@@ -2,6 +2,7 @@ use bundle_core::Result;
 use bundle_format::Package;
 use bundle_fs::FilesystemBackend;
 use bundle_fs_erofs::Erofs;
+pub use bundle_permissions::set_publisher;
 pub use bundle_sandbox::enter_if_helper;
 use std::io::{Read, Seek};
 
@@ -9,6 +10,10 @@ const BACKENDS: &[&dyn FilesystemBackend] = &[&Erofs];
 
 pub fn verify(file: &mut (impl Read + Seek)) -> Result<Package> {
     bundle_format::verify(file, BACKENDS)
+}
+
+pub fn require_trust(package: &Package) -> Result<()> {
+    bundle_permissions::require_publisher(&package.manifest.id, package.publisher.as_ref())
 }
 
 pub fn policy(file: &mut std::fs::File) -> Result<(Package, bundle_permissions::Policy)> {
@@ -28,6 +33,7 @@ pub fn run_pinned(
 ) -> Result<i32> {
     let shared = shared::acquire(file)?;
     let package = &shared.package;
+    require_trust(package)?;
     if expected.is_some_and(|key| key != package.key()) {
         return Err("desktop package changed".into());
     }
@@ -51,6 +57,7 @@ mod snapshot;
 pub fn check(file: &mut std::fs::File) -> Result<()> {
     let mut image = snapshot::snapshot(file)?;
     let package = verify(&mut image)?;
+    require_trust(&package)?;
     image.rewind()?;
     let backend = BACKENDS
         .iter()
