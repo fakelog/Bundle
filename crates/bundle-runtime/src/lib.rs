@@ -17,7 +17,17 @@ pub fn require_trust(package: &Package) -> Result<()> {
 }
 
 pub fn policy(file: &mut std::fs::File) -> Result<(Package, bundle_permissions::Policy)> {
+    policy_pinned(file, None)
+}
+
+pub fn policy_pinned(
+    file: &mut std::fs::File,
+    expected: Option<&str>,
+) -> Result<(Package, bundle_permissions::Policy)> {
     let package = verify(&mut snapshot::snapshot(file)?)?;
+    if expected.is_some_and(|key| key != package.key()) {
+        return Err("package SHA-256 does not match expected digest".into());
+    }
     let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest.permissions)?;
     Ok((package, policy))
 }

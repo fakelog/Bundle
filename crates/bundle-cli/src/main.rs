@@ -4,7 +4,13 @@ use bundle_format::assemble;
 use bundle_fs::FilesystemBackend;
 use bundle_fs_erofs::Erofs;
 use bundle_runtime::verify;
-use std::{env, fs::File, io::Read, os::unix::fs::PermissionsExt, path::Path};
+use std::{
+    env,
+    fs::File,
+    io::Read,
+    os::{fd::AsRawFd, unix::fs::PermissionsExt},
+    path::{Path, PathBuf},
+};
 
 fn fingerprint(key: &[u8; 32]) -> String {
     key.iter().map(|b| format!("{b:02x}")).collect()
@@ -23,6 +29,70 @@ fn read_manifest(path: &Path) -> Result<Manifest> {
         .take(u64::from(bundle_format::MAX_JSON) + 1)
         .read_to_end(&mut bytes)?;
     bundle_format::native_manifest(&bytes)
+}
+
+fn expected_digest(value: &str) -> Result<String> {
+    if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid expected SHA-256".into());
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
+fn integrate(path: &str, expected: Option<&str>, install: bool) -> Result<()> {
+    let expected = expected.map(expected_digest).transpose()?;
+    let mut file = File::open(path)?;
+    let package = verify(&mut file)?;
+    let key = package.key();
+    if expected.as_ref().is_some_and(|digest| digest != &key) {
+        return Err("package SHA-256 does not match expected digest".into());
+    }
+    if install {
+        bundle_runtime::require_trust(&package)?;
+    }
+    let source = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    bundle_xdg::integrate(&source, &package.manifest, &key, install)?;
+    Ok(())
+}
+
+fn change_permissions(path: &str, expected: Option<&str>, name: &str, grant: bool) -> Result<()> {
+    let digest = expected.map(expected_digest).transpose()?;
+    let (package, policy) =
+        bundle_runtime::policy_pinned(&mut File::open(path)?, digest.as_deref())?;
+    if grant {
+        bundle_runtime::require_trust(&package)?;
+    }
+    policy.set(Permission::parse(name)?, grant)?;
+    Ok(())
+}
+
+fn report_permissions(path: &Path) -> Result<()> {
+    let (package, policy) = bundle_runtime::policy(&mut File::open(path)?)?;
+    let allowed = bundle_runtime::require_trust(&package).is_ok();
+    let installed = bundle_xdg::installed(&package.key())?;
+    let mut permissions: Vec<serde_json::Value> = Vec::new();
+    let mut seen = Vec::new();
+    for p in &package.manifest.permissions {
+        if seen.contains(p) {
+            continue;
+        }
+        seen.push(*p);
+        let granted = policy.allows(*p)?;
+        permissions.push(serde_json::json!({
+            "name": p.name(),
+            "granted": granted,
+        }));
+    }
+    let report = serde_json::json!({
+        "id": &package.manifest.id,
+        "sha256": package.key(),
+        "desktop_name": package.manifest.desktop.as_ref().map(|d| d.name.as_str()),
+        "publisher_sha256": package.publisher.as_ref().map(fingerprint),
+        "allowed": allowed,
+        "installed": installed,
+        "permissions": permissions,
+    });
+    println!("{}", serde_json::to_string(&report)?);
+    Ok(())
 }
 
 fn pack(root: &Path, manifest: Manifest, dest: &Path) -> Result<()> {
@@ -70,9 +140,9 @@ const HELP: &str = "Bundle — Linux application containers
   bundle inspect [--manifest] FILE
   bundle verify|check FILE
   bundle run FILE [ARGS...]
-  bundle permissions FILE
-  bundle grant|revoke FILE PERMISSION
-  bundle install|uninstall FILE
+  bundle permissions [--json] FILE
+  bundle grant|revoke [--sha256 DIGEST] FILE PERMISSION
+  bundle install|uninstall [--sha256 DIGEST] FILE
 
 Only execute trusted builds directly. Use bundle run in a test VM.";
 
@@ -113,16 +183,12 @@ fn main() -> Result<()> {
             Some(key),
         )?),
         [cmd, path] if cmd == "install" || cmd == "uninstall" => {
-            let package = verify(&mut File::open(path)?)?;
-            if cmd == "install" {
-                bundle_runtime::require_trust(&package)?;
-            }
-            bundle_xdg::integrate(
-                Path::new(path),
-                &package.manifest,
-                &package.key(),
-                cmd == "install",
-            )?;
+            integrate(path, None, cmd == "install")?
+        }
+        [cmd, flag, digest, path]
+            if (cmd == "install" || cmd == "uninstall") && flag == "--sha256" =>
+        {
+            integrate(path, Some(digest), cmd == "install")?
         }
         [cmd, path] if cmd == "permissions" => {
             let (package, policy) = bundle_runtime::policy(&mut File::open(path)?)?;
@@ -131,12 +197,16 @@ fn main() -> Result<()> {
                 println!("{}: {}", p.name(), policy.allows(p)?);
             }
         }
+        [cmd, flag, path] if cmd == "permissions" && flag == "--json" => {
+            report_permissions(Path::new(path))?
+        }
         [cmd, path, name] if cmd == "grant" || cmd == "revoke" => {
-            let (package, policy) = bundle_runtime::policy(&mut File::open(path)?)?;
-            if cmd == "grant" {
-                bundle_runtime::require_trust(&package)?;
-            }
-            policy.set(Permission::parse(name)?, cmd == "grant")?;
+            change_permissions(path, None, name, cmd == "grant")?
+        }
+        [cmd, flag, digest, path, name]
+            if (cmd == "grant" || cmd == "revoke") && flag == "--sha256" =>
+        {
+            change_permissions(path, Some(digest), name, cmd == "grant")?
         }
         [cmd, flag, path] if cmd == "inspect" && flag == "--manifest" => {
             let p = verify(&mut File::open(path)?)?;

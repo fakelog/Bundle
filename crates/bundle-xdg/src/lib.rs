@@ -165,3 +165,15 @@ pub fn integrate(
     }
     Ok(())
 }
+
+pub fn installed(key: &str) -> Result<bool> {
+    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid desktop identity".into());
+    }
+    let path = data_home()?.join(format!("applications/os-medusa-bundle-{key}.desktop"));
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.is_file()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}

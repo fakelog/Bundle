@@ -13,10 +13,46 @@ reject(){
     fi
     cat log
 }
+file_digest(){
+    python3 - "$1" <<'PY'
+import hashlib, pathlib, sys
+data = pathlib.Path(sys.argv[1]).read_bytes()
+assert len(data) > 64 and data[-32:] == hashlib.sha256(data[:-32]).digest()
+print(data[-32:].hex())
+PY
+}
+check_json(){
+    local file=$1 app_id=$2 digest=$3 desktop=$4 publisher=$5 allowed=$6 installed=$7 granted=$8
+    "$cli" permissions --json "$file" >json
+    python3 - "$app_id" "$digest" "$desktop" "$publisher" "$allowed" "$installed" "$granted" <<'PY'
+import json, sys
+app_id, digest, desktop, publisher, allowed, installed, granted = sys.argv[1:]
+assert allowed in ('true', 'false') and installed in ('true', 'false') and granted in ('true', 'false')
+with open('json', encoding='utf-8') as fh:
+    actual = json.load(fh)
+expected = {
+    'id': app_id,
+    'sha256': digest,
+    'desktop_name': None if desktop == 'null' else desktop,
+    'publisher_sha256': None if publisher == 'null' else publisher,
+    'allowed': allowed == 'true',
+    'installed': installed == 'true',
+    'permissions': [{'name': 'network', 'granted': granted == 'true'}],
+}
+assert set(actual) == set(expected), actual
+for key, value in expected.items():
+    assert type(actual[key]) is type(value), (key, actual[key])
+    assert actual[key] == value, (key, actual[key], value)
+for item in actual['permissions']:
+    assert set(item) == {'name', 'granted'} and isinstance(item['name'], str) and type(item['granted']) is bool, item
+PY
+}
 for k in alice bob; do
     openssl genpkey -algorithm ED25519 -out "$k.key"
     openssl pkey -in "$k.key" -pubout -out "$k.pem"
 done
+fingerprint=$(openssl pkey -pubin -in alice.pem -outform DER | sha256sum | cut -d' ' -f1)
+bob_fingerprint=$(openssl pkey -pubin -in bob.pem -outform DER | sha256sum | cut -d' ' -f1)
 mkdir app
 cat >app/AppRun <<'PY'
 #!/usr/bin/python3
@@ -32,11 +68,13 @@ chmod +x app/AppRun
 id=org.demo.Reader
 "$cli" pack app -o "$id.bundle" network
 "$cli" verify "$id.bundle" | grep unsigned
+check_json "$id.bundle" "$id" "$(file_digest "$id.bundle")" null null true false false
 for k in alice bob; do
     "$cli" sign "$id.bundle" "$k.key" -o "$k.bundle"
     reject "$cli" verify "$k.bundle"
     grep 'untrusted publisher' log
 done
+check_json alice.bundle "$id" "$(file_digest alice.bundle)" null "$fingerprint" false false false
 reject "$cli" sign alice.bundle bob.key -o nested.bundle
 reject "$cli" trust ../invalid alice.pem
 reject "$cli" run alice.bundle write
@@ -46,7 +84,6 @@ reject "$cli" install alice.bundle
 reject "$cli" verify alice.bundle
 "$cli" trust "$id" alice.pem
 reject "$cli" trust "$id" bob.pem
-fingerprint=$(openssl pkey -pubin -in alice.pem -outform DER | sha256sum | cut -d' ' -f1)
 "$cli" inspect alice.bundle | grep -x "publisher-sha256=$fingerprint"
 "$cli" verify alice.bundle | grep "$fingerprint"
 "$cli" check alice.bundle
@@ -54,7 +91,10 @@ fingerprint=$(openssl pkey -pubin -in alice.pem -outform DER | sha256sum | cut -
 "$cli" run alice.bundle write
 ./alice.bundle write
 "$cli" install alice.bundle
+check_json alice.bundle "$id" "$(file_digest alice.bundle)" null "$fingerprint" true true true
 key=$("$cli" inspect alice.bundle | sed -n 's/^sha256=//p')
+[[ $key == "$(file_digest alice.bundle)" ]]
+check_json "$id.bundle" "$id" "$(file_digest "$id.bundle")" null null false false false
 reject "$cli" verify "$id.bundle"
 reject "$cli" run "$id.bundle" fresh
 reject "$cli" verify bob.bundle
@@ -88,8 +128,21 @@ echo updated >app/version
 "$cli" pack app "$id" AppRun updated.bundle network
 "$cli" sign updated.bundle alice.key -o next.bundle
 "$cli" permissions next.bundle | grep -x 'network: false'
+next_key=$(file_digest next.bundle)
 "$cli" run next.bundle fresh
+stale=$key
+reject "$cli" grant --sha256 "$stale" next.bundle network
+reject "$cli" install --sha256 "$stale" next.bundle
+check_json next.bundle "$id" "$next_key" null "$fingerprint" true false false
+"$cli" grant --sha256 "$next_key" next.bundle network
+check_json next.bundle "$id" "$next_key" null "$fingerprint" true false true
+reject "$cli" revoke --sha256 "$stale" next.bundle network
+"$cli" permissions next.bundle | grep -x 'network: true'
+"$cli" install --sha256 "$next_key" next.bundle
+reject "$cli" uninstall --sha256 "$stale" next.bundle
+[[ -f $XDG_DATA_HOME/applications/os-medusa-bundle-$next_key.desktop ]]
 "$cli" untrust "$id"
+check_json next.bundle "$id" "$next_key" null "$fingerprint" false true true
 for cmd in verify check run install; do
     reject "$cli" "$cmd" alice.bundle
     grep 'trust revoked' log
@@ -98,11 +151,29 @@ reject "$cli" run-pinned "$key" alice.bundle
 reject ./alice.bundle write
 reject "$cli" verify "$id.bundle"
 reject "$cli" grant alice.bundle network
+"$cli" revoke --sha256 "$next_key" next.bundle network
+check_json next.bundle "$id" "$next_key" null "$fingerprint" false true false
+reject "$cli" grant --sha256 "$next_key" next.bundle network
+"$cli" permissions next.bundle | grep -x 'network: false'
+"$cli" uninstall --sha256 "$next_key" next.bundle
+reject "$cli" install --sha256 "$next_key" next.bundle
+[[ ! -e $XDG_DATA_HOME/applications/os-medusa-bundle-$next_key.desktop ]]
+[[ -f next.bundle ]]
 "$cli" uninstall alice.bundle
+[[ ! -e $XDG_DATA_HOME/applications/os-medusa-bundle-$key.desktop ]]
+[[ -f alice.bundle ]]
 "$cli" trust "$id" bob.pem
+bob_key=$(file_digest bob.bundle)
+check_json bob.bundle "$id" "$bob_key" null "$bob_fingerprint" true false false
 reject "$cli" verify alice.bundle
 "$cli" verify bob.bundle
 "$cli" permissions bob.bundle | grep -x 'network: false'
 "$cli" run bob.bundle fresh
 "$cli" revoke alice.bundle network
+check_json alice.bundle "$id" "$key" null "$fingerprint" false false false
+reject "$cli" grant --sha256 "$key" alice.bundle network
+"$cli" grant --sha256 "$bob_key" bob.bundle network
+check_json bob.bundle "$id" "$bob_key" null "$bob_fingerprint" true false true
+"$cli" revoke --sha256 "$bob_key" bob.bundle network
+check_json bob.bundle "$id" "$bob_key" null "$bob_fingerprint" true false false
 echo "publisher trust, revocation and isolation OK"
