@@ -46,7 +46,7 @@ fn allow_values(out: &mut Vec<sock_filter>, nr: c_long, index: u32, values: &[u3
 }
 
 enum Profile {
-    Application { network: bool },
+    Application { network: bool, gpu: bool },
     Driver { check: bool },
 }
 
@@ -135,7 +135,10 @@ fn compile(profile: Profile) -> Vec<sock_filter> {
                 instruction(b, RET, 0, 0, DENY);
             });
         }
-        Profile::Application { network } => {
+        Profile::Application { network, gpu } => {
+            if gpu {
+                requests.extend_from_slice(super::gpu::REQUESTS);
+            }
             requests.extend([FIONBIO as u32, FIOCLEX as u32, FIONCLEX as u32]);
             let mut families = vec![AF_UNIX as u32];
             if network {
@@ -362,9 +365,9 @@ pub fn restrict_driver(command: &mut Command, check: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn application(network: bool) -> Result<File> {
+pub fn application(network: bool, gpu: bool) -> Result<File> {
     let mut out = Vec::new();
-    for rule in compile(Profile::Application { network }) {
+    for rule in compile(Profile::Application { network, gpu }) {
         out.extend(rule.code.to_le_bytes());
         out.extend([rule.jt, rule.jf]);
         out.extend(rule.k.to_le_bytes());

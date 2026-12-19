@@ -7,6 +7,13 @@
 #include <cstdio>
 
 int main(int argc,char **argv) {
+    if (argc == 2) {
+        const bool gpu = QByteArray(argv[1]) == "gpu";
+        if (QFile::exists("/dev/dri/renderD128") != gpu ||
+            QFile::exists("/dev/dri/card0") ||
+            qEnvironmentVariableIsSet("LIBGL_ALWAYS_SOFTWARE") == gpu ||
+            qEnvironmentVariableIsSet("QT_QUICK_BACKEND") == gpu) return 4;
+    }
     QApplication app(argc,argv);
     QLabel label("Bundle • Wayland");
     label.setWindowTitle("Bundle demo");

@@ -106,7 +106,8 @@ bundle run org.example.Hello.bundle
 
 | Разрешение | Что получает приложение |
 | --- | --- |
-| `wayland` | Выбранный сокет композитора из XDG_RUNTIME_DIR, программная отрисовка |
+| `wayland` | Выбранный сокет композитора из XDG_RUNTIME_DIR, без `gpu` используется программная отрисовка |
+| `gpu` | Один узел `/dev/dri/renderD128` для virtio-gpu PCI и ограниченный набор DRM ioctl |
 | `network` | Сеть VM, включая локальные службы, DNS и системные сертификаты |
 | `notifications` | Четыре метода org.freedesktop.Notifications через xdg-dbus-proxy |
 
@@ -121,6 +122,12 @@ bundle install org.example.Window.bundle
 bundle uninstall org.example.Window.bundle
 bundle revoke org.example.Window.bundle wayland
 ```
+
+Чтобы дать приложению доступ к виртуальному GPU, добавьте `gpu` к аргументам
+`pack` после `wayland` и отдельно выполните `bundle grant org.example.Window.bundle gpu`.
+Команда `bundle revoke org.example.Window.bundle gpu` сохранит доступ к Wayland.
+Если разрешение выдано, но подходящего устройства нет, запуск завершится ошибкой.
+Ускорение зависит от возможностей виртуального GPU и драйверов гостевой ОС.
 
 `install` создаёт пользовательский ярлык, иконку и MIME-обработчик.
 Ярлык использует доверенный CLI и сверяет SHA-256 пакета перед запуском.
@@ -146,7 +153,7 @@ bundle revoke org.example.Window.bundle wayland
 * Код приложения работает во вложенной песочнице с фильтром seccomp.
   Стандартный ввод закрыт, stdout и stderr наследуются. На процесс приложения
   отводится до 8 ГиБ виртуального адресного пространства и 4096 дескрипторов.
-  Программы, которым нужны JIT, терминал, GPU, звук или специальные ioctl,
+  Программы, которым нужны JIT, терминал, другие GPU, звук или специальные ioctl,
   могут не работать. См. [профили и лимиты](docs/format.md#профили-seccomp-и-лимиты-процессов-m14).
 * Нет прямого доступа к D-Bus и XDG Desktop Portals. При ошибке
   обязательного прокси запуск завершается. Уведомления не дают доступа
@@ -176,6 +183,10 @@ grep, fusermount3, GNU readelf из binutils, Clippy, Python 3 с dbus-python, p
 и CoreAddons с заголовками, KWin, меню Plasma, kstart, wayland-info,
 GIO, D-Bus с dbus-test-tool, xdg-desktop-portal и его KDE-бэкенд.
 Графические тесты создают частный сеанс KWin и временный профиль пользователя.
+Для проверки GPU выполните `GPU_TEST=1 bash tests/suite.sh` в VM с
+`-device virtio-gpu-pci` и доступным пользователю renderD128. Нужны заголовки
+и библиотеки libdrm, EGL, OpenGL, Vulkan и рабочие драйверы, например Mesa
+с Lavapipe. В VM без GPU после сборки выполните `GPU_MISSING=1 bash tests/gpu.sh`.
 В составе `suite.sh` тест `tests/hardening.sh` запускает нативную проверку
 в профилях приложения и FUSE. `tests/fail-closed.sh` проверяет отказ запуска
 при запрете создания пространств имён, установки seccomp и лимитов.

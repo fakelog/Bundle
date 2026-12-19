@@ -1,6 +1,7 @@
 //! FUSE runs in a private namespace. Applications require a second sandbox.
 mod bus;
 mod filter;
+mod gpu;
 mod launch;
 mod limits;
 mod mount;

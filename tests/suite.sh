@@ -8,4 +8,5 @@ for test in probe pack check erofs no-shell native run hardening fail-closed lif
     echo "== $test =="
     bash "tests/$test.sh"
 done
+if [[ ${GPU_TEST:-0} == 1 ]]; then bash tests/gpu.sh; fi
 python3 tests/shared.py

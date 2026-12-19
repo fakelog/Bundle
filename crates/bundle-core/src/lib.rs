@@ -95,6 +95,7 @@ impl Manifest {
 pub enum Permission {
     Network,
     Wayland,
+    Gpu,
     Notifications,
 }
 
@@ -103,6 +104,7 @@ impl Permission {
         match self {
             Self::Network => "network",
             Self::Wayland => "wayland",
+            Self::Gpu => "gpu",
             Self::Notifications => "notifications",
         }
     }
@@ -110,6 +112,7 @@ impl Permission {
         match value {
             "network" => Ok(Self::Network),
             "wayland" => Ok(Self::Wayland),
+            "gpu" => Ok(Self::Gpu),
             "notifications" => Ok(Self::Notifications),
             _ => Err("unknown permission".into()),
         }

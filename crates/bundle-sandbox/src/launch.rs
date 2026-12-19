@@ -43,6 +43,10 @@ pub fn launch(
     if let Some(bus) = &proxy {
         command.arg("--ro-bind").arg(&bus.socket).arg("/bus");
     }
+    let gpu = policy.allows(Permission::Gpu)?;
+    if gpu {
+        super::gpu::prepare(&mut command)?;
+    }
     let wayland = policy.allows(Permission::Wayland)?;
     if wayland {
         command.args(["--ro-bind", "/etc/fonts", "/etc/fonts"]);
@@ -64,8 +68,10 @@ pub fn launch(
     ] {
         command.arg("--bind").arg(policy.directory(name)?).arg(path);
     }
-    super::helper(&mut command, if network { "run-network" } else { "run" })?;
+    super::helper(&mut command, "run")?;
     command
+        .arg(network.to_string())
+        .arg(gpu.to_string())
         .arg(format!("--offset={offset}"))
         .arg(&manifest.entrypoint)
         .args(["--unshare-user", "--disable-userns", "--uid"])
@@ -106,6 +112,9 @@ pub fn launch(
         "--dir",
         &runtime,
     ]);
+    if gpu {
+        super::gpu::bind(&mut command);
+    }
     for name in ["data", "config", "cache"] {
         command.args(["--bind", &format!("/{name}"), &format!("/home/app/{name}")]);
     }
@@ -151,15 +160,19 @@ pub fn launch(
             "QT_QPA_PLATFORM",
             "wayland",
             "--setenv",
-            "QT_QUICK_BACKEND",
-            "software",
-            "--setenv",
             "GDK_BACKEND",
             "wayland",
-            "--setenv",
-            "LIBGL_ALWAYS_SOFTWARE",
-            "1",
         ]);
+        if !gpu {
+            command.args([
+                "--setenv",
+                "QT_QUICK_BACKEND",
+                "software",
+                "--setenv",
+                "LIBGL_ALWAYS_SOFTWARE",
+                "1",
+            ]);
+        }
     }
     for (key, value) in &manifest.environment {
         command.args(["--setenv", key, value]);
