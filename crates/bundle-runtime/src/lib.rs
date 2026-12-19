@@ -2,6 +2,7 @@ use bundle_core::Result;
 use bundle_format::Package;
 use bundle_fs::FilesystemBackend;
 use bundle_fs_erofs::Erofs;
+pub use bundle_sandbox::enter_if_helper;
 use std::io::{Read, Seek};
 
 const BACKENDS: &[&dyn FilesystemBackend] = &[&Erofs];

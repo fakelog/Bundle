@@ -2,53 +2,20 @@
 mod bus;
 mod filter;
 mod launch;
+mod mount;
 mod supervisor;
 use bundle_core::Result;
 pub use launch::launch;
+pub use mount::enter_if_helper;
 use std::{
     fs::File,
+    os::fd::AsRawFd,
     path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
-// Positional parameters are data. No shell source comes from the package.
-// The mount only exists inside the private namespace. Check each path component
-// without following links. Read one byte to exercise the FUSE read operation.
-const CHECK: &str = r#"
-set -euo pipefail
-setpriv --no-new-privs --seccomp-filter /driver-filter /driver -o ro,nosuid,nodev,noexec "$1" /proc/self/fd/0 /app
-grep -q ' /app fuse\.driver ro,' /proc/mounts
-trap 'fusermount3 -u /app' EXIT
-IFS=/ read -ra parts <<< "$2"
-path=/app
-for part in "${parts[@]}"; do
-    path="$path/$part"
-    [[ ! -L "$path" ]] || exit 1
-done
-[[ -f "$path" && -s "$path" ]]
-head -c 1 -- "$path" >/dev/null
-"#;
-
-fn pass_filter(command: &mut Command, filter: File, target: &str) {
-    use std::os::{fd::AsRawFd, unix::process::CommandExt};
-    command
-        .arg("--ro-bind-data")
-        .arg(filter.as_raw_fd().to_string())
-        .arg(target);
-    // Keep ownership until spawn. Only this fd needs to survive exec into bwrap.
-    // SAFETY: fcntl is async-signal-safe and changes only the child's descriptor.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::fcntl(filter.as_raw_fd(), libc::F_SETFD, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-}
-
-fn mount_command(driver: &Path) -> Result<Command> {
+fn mount_command(driver: &Path) -> Command {
     let mut command = Command::new("/usr/bin/bwrap");
     command
         .env_clear()
@@ -95,22 +62,29 @@ fn mount_command(driver: &Path) -> Result<Command> {
         ])
         .arg(driver)
         .args(["/driver", "--cap-add", "CAP_SYS_ADMIN"]);
-    pass_filter(
-        &mut command,
-        filter::compile(filter::Profile::Driver)?,
-        "/driver-filter",
-    );
-    Ok(command)
+    command
+}
+
+// Re-exec the already running CLI or trusted embedded loader by descriptor.
+// No pathname lookup after a rename and no copying of the appended image.
+fn helper(command: &mut Command, mode: &str) -> Result<()> {
+    let executable = File::open("/proc/self/exe")?;
+    command
+        .args(["--argv0", mount::HELPER])
+        .arg(format!("/proc/self/fd/{}", executable.as_raw_fd()))
+        .arg(mode);
+    mount::inherit(command, executable);
+    Ok(())
 }
 
 pub fn check_fuse(driver: &Path, image: File, offset_arg: &str, entry: &str) -> Result<()> {
-    let mut child = mount_command(driver)?
-        .args(["/bin/bash", "-ec", CHECK, "bundle-check"])
+    let mut command = mount_command(driver);
+    helper(&mut command, "check")?;
+    let mut child = command
         .arg(offset_arg)
         .arg(entry)
         .stdin(image)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
         .spawn()?;
     let start = Instant::now();
     loop {

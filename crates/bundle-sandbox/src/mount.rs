@@ -1,0 +1,157 @@
+//! Runs as the command inside the outer Bubblewrap namespace.
+use crate::filter;
+use bundle_core::Result;
+use std::{
+    env,
+    ffi::CString,
+    fs::{self, File},
+    io::{self, Read},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::process::{CommandExt, ExitStatusExt},
+    },
+    process::{self, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+pub(super) const HELPER: &str = "bundle-mount-init";
+
+pub fn enter_if_helper() -> Result<()> {
+    if env::args_os().next().as_deref() != Some(HELPER.as_ref()) {
+        return Ok(());
+    }
+    // SAFETY: identity queries have no preconditions. Bubblewrap is PID 1.
+    if process::id() != 2 || unsafe { libc::geteuid() } != 0 {
+        return Err("invalid mount helper context".into());
+    }
+    // Bubblewrap may preserve the descriptor used to execute this helper.
+    // The helper needs only stdin (image), stdout and stderr.
+    // SAFETY: this freshly execed, single-threaded helper owns no other files.
+    if unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let args: Vec<_> = env::args().skip(1).collect();
+    let code = match args.as_slice() {
+        [mode, offset, entry] if mode == "check" => {
+            let _mount = Mount::start(offset, true)?;
+            check_entry(entry)?;
+            0
+        }
+        [mode, offset, rest @ ..] if mode == "run" || mode == "run-network" => {
+            let _mount = Mount::start(offset, false)?;
+            run_inner(rest, mode == "run-network")?
+        }
+        _ => return Err("invalid mount helper arguments".into()),
+    };
+    process::exit(code)
+}
+
+struct Mount;
+
+impl Mount {
+    fn start(offset: &str, check: bool) -> Result<Self> {
+        let options = if check {
+            "ro,nosuid,nodev,noexec"
+        } else {
+            "ro,nosuid,nodev"
+        };
+        let mut driver = Command::new("/driver");
+        driver
+            .args(["-o", options, offset, "/proc/self/fd/0", "/app"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        filter::restrict_driver(&mut driver)?;
+        let mut child = driver.spawn()?;
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait()? {
+                if !status.success() {
+                    return Err(format!("isolated EROFS driver failed ({status})").into());
+                }
+                break;
+            }
+            if start.elapsed() >= Duration::from_secs(12) {
+                let _ = child.kill();
+                child.wait()?;
+                return Err("EROFS driver timed out".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mounts = fs::read_to_string("/proc/self/mounts")?;
+        if !mounts.lines().any(|line| {
+            let mut fields = line.split_ascii_whitespace().skip(1);
+            matches!(
+                (fields.next(), fields.next(), fields.next()),
+                (Some("/app"), Some("fuse.driver"), Some(flags))
+                    if options.split(',').all(|flag| flags.split(',').any(|f| f == flag))
+            )
+        }) {
+            return Err("missing or unsafe EROFS mount".into());
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for Mount {
+    fn drop(&mut self) {
+        // SAFETY: this fixed path belongs to the private mount namespace.
+        // Namespace destruction also releases the mount on abnormal exit.
+        unsafe { libc::umount2(c"/app".as_ptr(), libc::MNT_DETACH) };
+    }
+}
+
+fn check_entry(entry: &str) -> Result<()> {
+    let root = File::open("/app")?;
+    let name = CString::new(entry)?;
+    // SAFETY: the extensible Linux open_how ABI requires zeroed unused fields.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS;
+    // SAFETY: live directory fd, NUL-terminated name and sized open_how.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            root.as_raw_fd(),
+            name.as_ptr(),
+            &how,
+            size_of_val(&how),
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: openat2 returned a fresh owned descriptor.
+    let mut file = unsafe { File::from_raw_fd(fd as i32) };
+    if !file.metadata()?.is_file() {
+        return Err("expected regular entry".into());
+    }
+    file.read_exact(&mut [0])?;
+    Ok(())
+}
+
+fn run_inner(args: &[String], network: bool) -> Result<i32> {
+    let filter = filter::application(network)?;
+    let mut command = Command::new("/usr/bin/bwrap");
+    command
+        .arg("--seccomp")
+        .arg(filter.as_raw_fd().to_string())
+        .args(args)
+        .stdin(Stdio::null());
+    inherit(&mut command, filter);
+    let status = command.status()?;
+    Ok(status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))
+}
+
+pub(super) fn inherit(command: &mut Command, file: File) {
+    // SAFETY: only the child changes its copy of this owned descriptor.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}

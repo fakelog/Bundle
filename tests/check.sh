@@ -17,12 +17,26 @@ second=$!
 wait "$first"
 wait "$second"
 echo "parallel checks OK"
+mkdir "$dir/root/bin"
+cp /usr/bin/true "$dir/root/bin/native"
+ln -s bin "$dir/root/alias"
+ln -s bin/native "$dir/root/link"
+touch "$dir/root/empty"
+chmod +x "$dir/root/empty"
+for path in alias/native link empty; do
+    invalid="$dir/${path##*/}.bundle"
+    "$bundle" pack "$dir/root" org.test "$path" "$invalid" >/dev/null
+    if "$bundle" check "$invalid"; then exit 1; fi
+done
+echo "symlinks and empty entry rejected"
 # Delay return from the driver after a real mount in the namespace.
 # This lets the test observe the namespace and kill its owner.
 cat > "$dir/tools/erofsfuse" <<'DRIVER'
 #!/bin/bash
 [[ ! -e /home && ! -e /run/user && ! -e /etc/passwd ]] || exit 1
-tail -n +8 /driver > /tmp/driver
+grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status || exit 1
+grep -Eq '^Seccomp:[[:space:]]+2$' /proc/self/status || exit 1
+tail -n +10 /driver > /tmp/driver
 chmod +x /tmp/driver
 /tmp/driver "$@"
 grep -q ' /app fuse.driver ro,' /proc/mounts || exit 1

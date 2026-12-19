@@ -4,7 +4,7 @@ set -euo pipefail
 cargo build --locked
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
-for test in probe pack check run fail-closed lifecycle bus gui; do
+for test in probe pack check no-shell run fail-closed lifecycle bus gui; do
     echo "== $test =="
     bash "tests/$test.sh"
 done

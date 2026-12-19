@@ -4,20 +4,19 @@ use libc::*;
 use std::{
     fs::File,
     io::{self, Seek, Write},
-    os::fd::FromRawFd,
+    os::{fd::FromRawFd, unix::process::CommandExt},
+    process::Command,
 };
 
-fn instruction(out: &mut Vec<u8>, op: u16, yes: u8, no: u8, k: u32) {
-    out.extend(op.to_le_bytes());
-    out.extend([yes, no]);
-    out.extend(k.to_le_bytes());
+fn instruction(out: &mut Vec<sock_filter>, code: u16, jt: u8, jf: u8, k: u32) {
+    out.push(sock_filter { code, jt, jf, k });
 }
 
-pub enum Profile {
+enum Profile {
     Application { network: bool },
     Driver,
 }
-pub fn compile(profile: Profile) -> Result<File> {
+fn compile(profile: Profile) -> Vec<sock_filter> {
     let network = matches!(profile, Profile::Application { network: true });
     let mut out = Vec::new();
     let deny = SECCOMP_RET_ERRNO | EPERM as u32;
@@ -271,6 +270,38 @@ pub fn compile(profile: Profile) -> Result<File> {
         instruction(&mut out, RET, 0, 0, SECCOMP_RET_ALLOW);
     }
     instruction(&mut out, RET, 0, 0, deny);
+    out
+}
+
+pub fn restrict_driver(command: &mut Command) -> Result<()> {
+    let mut rules = compile(Profile::Driver);
+    let len = u16::try_from(rules.len())?;
+    // SAFETY: the closure owns the filter through the syscall. Only
+    // async-signal-safe syscalls run between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            let program = sock_fprog {
+                len,
+                filter: rules.as_mut_ptr(),
+            };
+            if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                || syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &program) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
+pub fn application(network: bool) -> Result<File> {
+    let mut out = Vec::new();
+    for rule in compile(Profile::Application { network }) {
+        out.extend(rule.code.to_le_bytes());
+        out.extend([rule.jt, rule.jf]);
+        out.extend(rule.k.to_le_bytes());
+    }
     // SAFETY: NUL-terminated literal, successful return is a new owned fd.
     let fd = unsafe { memfd_create(c"bundle-filter".as_ptr(), MFD_CLOEXEC) };
     if fd < 0 {

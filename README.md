@@ -19,9 +19,9 @@ ELF начинает выполняться до создания песочни
 * Для упаковки нужен `mkfs.erofs` из erofs-utils. В каталоге рядом
   с `bundle` должен лежать `bundle-runtime` той же версии.
 * Для запуска нужны ядро с непривилегированными user namespaces,
-  FUSE и seccomp, доступ к `/dev/fuse`, erofsfuse с поддержкой
-  `--offset`, fuse3, Bubblewrap, util-linux с `setpriv --seccomp-filter`,
-  Bash, grep и coreutils. Используйте доверенные абсолютные каталоги в PATH.
+  FUSE, seccomp, `close_range` и `openat2`, доступ к `/dev/fuse`, erofsfuse
+  с поддержкой `--offset`, libfuse и Bubblewrap с `--argv0` и `--seccomp`.
+  Используйте доверенные абсолютные каталоги в PATH.
   Раскладка системных каталогов соответствует Arch Linux.
 * Интеграция с меню использует shared-mime-info и desktop-file-utils.
   Для уведомлений нужен xdg-dbus-proxy. Для показа окон нужны
@@ -67,6 +67,7 @@ bundle run org.example.Hello.bundle
 В релизной сборке CLI и встроенный загрузчик статически связаны с musl.
 Они запускаются без glibc. Для монтирования образа и запуска приложения
 по-прежнему нужны перечисленные выше системные утилиты и их библиотеки.
+Сам Bundle выполняет `check` и запуск без Bash, coreutils, grep и setpriv.
 
 `pack` сохраняет содержимое AppDir. Он не меняет интерпретатор ELF и
 не собирает зависимости автоматически. Например, динамическому приложению
@@ -148,11 +149,14 @@ bundle revoke org.example.Window.bundle wayland
 
 ## Проверка сборки
 
-В VM дополнительно нужны GNU readelf из binutils, Clippy, Python 3 с dbus-python, procps-ng,
+Для сценариев тестирования и сборки в VM дополнительно нужны Bash, coreutils,
+grep, fusermount3, GNU readelf из binutils, Clippy, Python 3 с dbus-python, procps-ng,
 компиляторы C и C++, pkg-config, Qt6 Widgets и Wayland, KF6 Service
 и CoreAddons с заголовками, KWin, меню Plasma, kstart, wayland-info,
 GIO, D-Bus с dbus-test-tool, xdg-desktop-portal и его KDE-бэкенд.
 Графические тесты создают частный сеанс KWin и временный профиль пользователя.
+Сценарий `tests/no-shell.sh` запускает проверку и оба способа старта нативного
+приложения в отдельном окружении, где в `/usr/bin` есть только bwrap и erofsfuse.
 В составе `suite.sh` тест `tests/shared.py` проверяет общий снимок, измеряет
 память при одном и трёх запусках и проверяет очистку после SIGKILL.
 Для замеров нужна отдельная VM без параллельных нагрузок.

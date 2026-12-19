@@ -61,6 +61,7 @@ const HELP: &str = "Bundle — Linux application containers
 Only execute trusted builds directly. Use bundle run in a test VM.";
 
 fn main() -> Result<()> {
+    bundle_runtime::enter_if_helper()?;
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
         [] => println!("{HELP}"),
@@ -128,11 +129,7 @@ fn main() -> Result<()> {
             for name in [
                 "mkfs.erofs",
                 "erofsfuse",
-                "fusermount3",
                 "bwrap",
-                "setpriv",
-                "timeout",
-                "bash",
                 "xdg-dbus-proxy",
                 "update-desktop-database",
                 "update-mime-database",
