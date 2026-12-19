@@ -12,17 +12,46 @@ fn instruction(out: &mut Vec<sock_filter>, code: u16, jt: u8, jf: u8, k: u32) {
     out.push(sock_filter { code, jt, jf, k });
 }
 
+const LOAD: u16 = 0x20;
+const JEQ: u16 = 0x15;
+const JSET: u16 = 0x45;
+const RET: u16 = 0x06;
+const DENY: u32 = SECCOMP_RET_ERRNO | EPERM as u32;
+const ALLOW: u32 = SECCOMP_RET_ALLOW;
+
+// Little-endian x86_64 seccomp_data.args. Integer selectors use their low
+// 32 bits. Pointer comparisons must also test the high word.
+const fn arg(index: u32) -> u32 {
+    16 + index * 8
+}
+
+// Each body terminates in RET. On a miss skip it with the syscall number
+// still in the accumulator, independent of the number of argument checks.
+fn rule(out: &mut Vec<sock_filter>, nr: c_long, body: impl FnOnce(&mut Vec<sock_filter>)) {
+    let start = out.len();
+    instruction(out, JEQ, 0, 0, nr as u32);
+    body(out);
+    out[start].jf = u8::try_from(out.len() - start - 1).expect("static BPF rule too long");
+}
+
+fn allow_values(out: &mut Vec<sock_filter>, nr: c_long, index: u32, values: &[u32]) {
+    rule(out, nr, |b| {
+        instruction(b, LOAD, 0, 0, arg(index));
+        for value in values {
+            instruction(b, JEQ, 0, 1, *value);
+            instruction(b, RET, 0, 0, ALLOW);
+        }
+        instruction(b, RET, 0, 0, DENY);
+    });
+}
+
 enum Profile {
     Application { network: bool },
-    Driver,
+    Driver { check: bool },
 }
+
 fn compile(profile: Profile) -> Vec<sock_filter> {
-    let network = matches!(profile, Profile::Application { network: true });
     let mut out = Vec::new();
-    let deny = SECCOMP_RET_ERRNO | EPERM as u32;
-    const LOAD: u16 = 0x20;
-    const JEQ: u16 = 0x15;
-    const RET: u16 = 0x06;
     instruction(&mut out, LOAD, 0, 0, 4);
     instruction(&mut out, JEQ, 1, 0, 0xc000003e);
     instruction(&mut out, RET, 0, 0, SECCOMP_RET_KILL_PROCESS);
@@ -31,7 +60,7 @@ fn compile(profile: Profile) -> Vec<sock_filter> {
     instruction(&mut out, JEQ, 0, 1, SYS_clone3 as u32);
     instruction(&mut out, RET, 0, 0, SECCOMP_RET_ERRNO | ENOSYS as u32);
     instruction(&mut out, JEQ, 0, 4, SYS_clone as u32);
-    instruction(&mut out, LOAD, 0, 0, 16);
+    instruction(&mut out, LOAD, 0, 0, arg(0));
     let ns = CLONE_NEWUSER
         | CLONE_NEWNS
         | CLONE_NEWIPC
@@ -40,45 +69,94 @@ fn compile(profile: Profile) -> Vec<sock_filter> {
         | CLONE_NEWUTS
         | CLONE_NEWCGROUP
         | CLONE_UNTRACED;
-    instruction(&mut out, 0x45, 0, 1, ns as u32);
-    instruction(&mut out, RET, 0, 0, deny);
-    instruction(&mut out, RET, 0, 0, SECCOMP_RET_ALLOW);
+    instruction(&mut out, JSET, 0, 1, ns as u32);
+    instruction(&mut out, RET, 0, 0, DENY);
+    instruction(&mut out, RET, 0, 0, ALLOW);
 
-    let families = if network {
-        vec![AF_UNIX, AF_INET, AF_INET6]
-    } else {
-        vec![AF_UNIX]
-    };
-    instruction(
+    allow_values(
         &mut out,
-        JEQ,
+        SYS_prctl,
         0,
-        (2 + families.len() * 2) as u8,
-        SYS_socket as u32,
+        &[
+            PR_GET_NAME as u32,
+            PR_SET_NAME as u32,
+            PR_GET_PDEATHSIG as u32,
+            PR_SET_PDEATHSIG as u32,
+            PR_GET_DUMPABLE as u32,
+            PR_GET_SECCOMP as u32,
+            PR_GET_NO_NEW_PRIVS as u32,
+            PR_SET_NO_NEW_PRIVS as u32,
+            PR_CAPBSET_READ as u32,
+            PR_SET_VMA as u32,
+        ],
     );
-    instruction(&mut out, LOAD, 0, 0, 16);
-    for family in families {
-        instruction(&mut out, JEQ, 0, 1, family as u32);
-        instruction(&mut out, RET, 0, 0, SECCOMP_RET_ALLOW);
-    }
-    instruction(&mut out, RET, 0, 0, deny);
-    if matches!(profile, Profile::Driver) {
-        for nr in [
-            SYS_mount,
-            SYS_umount2,
-            SYS_setfsuid,
-            SYS_setfsgid,
-            SYS_setuid,
-            SYS_setgid,
-            SYS_setresuid,
-            SYS_setresgid,
-            SYS_capset,
-            SYS_setrlimit,
-        ] {
-            instruction(&mut out, JEQ, 0, 1, nr as u32);
-            instruction(&mut out, RET, 0, 0, SECCOMP_RET_ALLOW);
+    // Allow loading executable file segments, but no anonymous executable
+    // mappings, writable executable mappings or executable transitions.
+    rule(&mut out, SYS_mmap, |b| {
+        instruction(b, LOAD, 0, 0, arg(2));
+        instruction(b, JSET, 1, 0, PROT_EXEC as u32);
+        instruction(b, RET, 0, 0, ALLOW);
+        instruction(b, JSET, 0, 1, PROT_WRITE as u32);
+        instruction(b, RET, 0, 0, DENY);
+        instruction(b, LOAD, 0, 0, arg(3));
+        instruction(b, JSET, 0, 1, MAP_ANONYMOUS as u32);
+        instruction(b, RET, 0, 0, DENY);
+        instruction(b, RET, 0, 0, ALLOW);
+    });
+    rule(&mut out, SYS_mprotect, |b| {
+        instruction(b, LOAD, 0, 0, arg(2));
+        instruction(b, JSET, 0, 1, PROT_EXEC as u32);
+        instruction(b, RET, 0, 0, DENY);
+        instruction(b, RET, 0, 0, ALLOW);
+    });
+    // Query only: new_limit must be NULL.
+    rule(&mut out, SYS_prlimit64, |b| {
+        for offset in [arg(2), arg(2) + 4] {
+            instruction(b, LOAD, 0, 0, offset);
+            instruction(b, JEQ, 1, 0, 0);
+            instruction(b, RET, 0, 0, DENY);
+        }
+        instruction(b, RET, 0, 0, ALLOW);
+    });
+    let mut requests = vec![TCGETS as u32, TIOCGWINSZ as u32, FIONREAD as u32];
+    allow_values(&mut out, SYS_socketpair, 0, &[AF_UNIX as u32]);
+    match profile {
+        Profile::Driver { check } => {
+            // libfuse mounts read-only. Never grant bind, remount, move,
+            // propagation changes, or the ability to unmount other paths.
+            let flags = MS_RDONLY | MS_NOSUID | MS_NODEV | if check { MS_NOEXEC } else { 0 };
+            rule(&mut out, SYS_mount, |b| {
+                instruction(b, LOAD, 0, 0, arg(3) + 4);
+                instruction(b, JEQ, 1, 0, 0);
+                instruction(b, RET, 0, 0, DENY);
+                instruction(b, LOAD, 0, 0, arg(3));
+                instruction(b, JEQ, 0, 1, flags as u32);
+                instruction(b, RET, 0, 0, ALLOW);
+                instruction(b, RET, 0, 0, DENY);
+            });
+        }
+        Profile::Application { network } => {
+            requests.extend([FIONBIO as u32, FIOCLEX as u32, FIONCLEX as u32]);
+            let mut families = vec![AF_UNIX as u32];
+            if network {
+                families.extend([AF_INET as u32, AF_INET6 as u32]);
+            }
+            allow_values(&mut out, SYS_socket, 0, &families);
+            for nr in [
+                SYS_connect,
+                SYS_accept,
+                SYS_bind,
+                SYS_listen,
+                SYS_accept4,
+                SYS_memfd_create,
+                SYS_execveat,
+            ] {
+                instruction(&mut out, JEQ, 0, 1, nr as u32);
+                instruction(&mut out, RET, 0, 0, ALLOW);
+            }
         }
     }
+    allow_values(&mut out, SYS_ioctl, 1, &requests);
     for nr in [
         SYS_read,
         SYS_write,
@@ -89,14 +167,11 @@ fn compile(profile: Profile) -> Vec<sock_filter> {
         SYS_lstat,
         SYS_poll,
         SYS_lseek,
-        SYS_mmap,
-        SYS_mprotect,
         SYS_munmap,
         SYS_brk,
         SYS_rt_sigaction,
         SYS_rt_sigprocmask,
         SYS_rt_sigreturn,
-        SYS_ioctl,
         SYS_pread64,
         SYS_pwrite64,
         SYS_readv,
@@ -118,18 +193,13 @@ fn compile(profile: Profile) -> Vec<sock_filter> {
         SYS_setitimer,
         SYS_getpid,
         SYS_sendfile,
-        SYS_connect,
-        SYS_accept,
         SYS_sendto,
         SYS_recvfrom,
         SYS_sendmsg,
         SYS_recvmsg,
         SYS_shutdown,
-        SYS_bind,
-        SYS_listen,
         SYS_getsockname,
         SYS_getpeername,
-        SYS_socketpair,
         SYS_setsockopt,
         SYS_getsockopt,
         SYS_fork,
@@ -189,7 +259,6 @@ fn compile(profile: Profile) -> Vec<sock_filter> {
         SYS_sched_getscheduler,
         SYS_sched_get_priority_max,
         SYS_sched_get_priority_min,
-        SYS_prctl,
         SYS_arch_prctl,
         SYS_gettid,
         SYS_getxattr,
@@ -236,7 +305,6 @@ fn compile(profile: Profile) -> Vec<sock_filter> {
         SYS_fallocate,
         SYS_timerfd_settime,
         SYS_timerfd_gettime,
-        SYS_accept4,
         SYS_signalfd4,
         SYS_eventfd2,
         SYS_epoll_create1,
@@ -248,13 +316,10 @@ fn compile(profile: Profile) -> Vec<sock_filter> {
         SYS_preadv,
         SYS_pwritev,
         SYS_recvmmsg,
-        SYS_prlimit64,
         SYS_sendmmsg,
         SYS_getcpu,
         SYS_renameat2,
         SYS_getrandom,
-        SYS_memfd_create,
-        SYS_execveat,
         SYS_copy_file_range,
         SYS_preadv2,
         SYS_pwritev2,
@@ -267,14 +332,14 @@ fn compile(profile: Profile) -> Vec<sock_filter> {
         SYS_restart_syscall,
     ] {
         instruction(&mut out, JEQ, 0, 1, nr as u32);
-        instruction(&mut out, RET, 0, 0, SECCOMP_RET_ALLOW);
+        instruction(&mut out, RET, 0, 0, ALLOW);
     }
-    instruction(&mut out, RET, 0, 0, deny);
+    instruction(&mut out, RET, 0, 0, DENY);
     out
 }
 
-pub fn restrict_driver(command: &mut Command) -> Result<()> {
-    let mut rules = compile(Profile::Driver);
+pub fn restrict_driver(command: &mut Command, check: bool) -> Result<()> {
+    let mut rules = compile(Profile::Driver { check });
     let len = u16::try_from(rules.len())?;
     // SAFETY: the closure owns the filter through the syscall. Only
     // async-signal-safe syscalls run between fork and exec.
@@ -305,12 +370,17 @@ pub fn application(network: bool) -> Result<File> {
         out.extend(rule.k.to_le_bytes());
     }
     // SAFETY: NUL-terminated literal, successful return is a new owned fd.
-    let fd = unsafe { memfd_create(c"bundle-filter".as_ptr(), MFD_CLOEXEC) };
+    let fd = unsafe { memfd_create(c"bundle-filter".as_ptr(), MFD_CLOEXEC | MFD_ALLOW_SEALING) };
     if fd < 0 {
         return Err(io::Error::last_os_error().into());
     }
     let mut file = unsafe { File::from_raw_fd(fd) };
     file.write_all(&out)?;
+    let seals = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
+    // SAFETY: fd belongs to file and F_ADD_SEALS takes an integer mask.
+    if unsafe { fcntl(fd, F_ADD_SEALS, seals) } < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
     file.rewind()?;
     Ok(file)
 }

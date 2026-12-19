@@ -9,7 +9,7 @@ touch "$dir/secret"
 mkdir "$dir/root"
 cat > "$dir/root/AppRun" <<'PY'
 #!/usr/bin/python3
-import os,sys,errno,socket,ctypes,pathlib
+import os,sys,errno,socket,pathlib
 P=pathlib.Path
 mode,secret,arg=sys.argv[1:]
 assert arg=='foo $HOME; bar'
@@ -21,6 +21,8 @@ status=dict(l.split(':',1) for l in P('/proc/self/status').read_text().splitline
 assert int(status['CapEff'],16)==int(status['CapPrm'],16)==int(status['CapBnd'],16)==0 and os.getuid()!=0
 assert int(status['NoNewPrivs'])==1 and int(status['Seccomp'])==2
 assert not [x for x in P('/proc/self/fd').iterdir() if int(x.name)>2 and x.exists()]
+# libffi can open a memfd during import. Check inheritance first.
+import ctypes
 lib=ctypes.CDLL(None,use_errno=True)
 assert lib.syscall(272,0x10000000)==-1 and ctypes.get_errno()==errno.EPERM
 assert lib.syscall(110)>=0

@@ -1,5 +1,5 @@
 //! Runs as the command inside the outer Bubblewrap namespace.
-use crate::filter;
+use crate::{filter, limits};
 use bundle_core::Result;
 use std::{
     env,
@@ -61,7 +61,8 @@ impl Mount {
             .args(["-o", options, offset, "/proc/self/fd/0", "/app"])
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        filter::restrict_driver(&mut driver)?;
+        limits::restrict(&mut driver, limits::Target::Driver);
+        filter::restrict_driver(&mut driver, check)?;
         let mut child = driver.spawn()?;
         let start = Instant::now();
         loop {
@@ -146,6 +147,7 @@ fn run_inner(args: &[String], network: bool) -> Result<i32> {
         .arg(filter.as_raw_fd().to_string())
         .args(args)
         .stdin(Stdio::null());
+    limits::restrict(&mut command, limits::Target::Application);
     inherit(&mut command, filter);
     let status = command.status()?;
     Ok(status

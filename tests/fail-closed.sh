@@ -8,10 +8,10 @@ export XDG_STATE_HOME="$dir/state"
 mkdir "$dir/app"
 printf '#!/bin/bash\ntouch "$XDG_DATA_HOME/started"\n' > "$dir/app/AppRun"
 chmod +x "$dir/app/AppRun"
-cli=$PWD/target/debug/bundle
+cli=$PWD/target/${PROFILE:-debug}/bundle
 file=$dir/test.bundle
 "$cli" pack "$dir/app" -o "$file" >/dev/null
-for failure in namespace seccomp; do
+for failure in namespace seccomp limits; do
     rc=0
     python3 - "$failure" "$cli" "$file" <<'PY' || rc=$?
 import ctypes as c, os, sys
@@ -23,6 +23,10 @@ deny=(6,0,0,0x50001)
 ops=[(32,0,0,0)]
 if sys.argv[1]=='namespace':
     ops.extend([(21,0,1,272),deny])
+elif sys.argv[1]=='limits':
+    # Deny setrlimit and prlimit64 changes, preserving getrlimit queries.
+    ops.extend([(21,0,1,160),deny,(21,0,5,302),(32,0,0,32),(21,0,2,0),
+                (32,0,0,36),(21,1,0,0),deny])
 else:
     ops.extend([(21,0,1,317),deny,(21,0,3,157),(32,0,0,16),(21,0,1,22),deny])
 ops.append((6,0,0,0x7fff0000))
