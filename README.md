@@ -26,7 +26,8 @@ ELF начинает выполняться до создания песочни
   [Поставка, лицензии и обновления драйвера EROFS](docs/erofs.md).
 * Интеграция с меню использует shared-mime-info и desktop-file-utils.
   Для уведомлений нужен xdg-dbus-proxy. Для показа окон нужны
-  действующий Wayland-сеанс и шрифты.
+  действующий Wayland-сеанс и шрифты. Для аудио нужны сеанс PipeWire
+  с настроенной маршрутизацией и `/usr/bin/pw-cat` с поддержкой `--raw`.
 
 Соберите проект либо распакуйте релизный архив и добавьте каталог с обоими
 исполняемыми файлами в PATH. Для сборки из исходников выполните
@@ -108,6 +109,8 @@ bundle run org.example.Hello.bundle
 | --- | --- |
 | `wayland` | Выбранный сокет композитора из XDG_RUNTIME_DIR, без `gpu` используется программная отрисовка |
 | `gpu` | Один узел `/dev/dri/renderD128` для virtio-gpu PCI и ограниченный набор DRM ioctl |
+| `playback` | Отправка PCM в выход PipeWire по умолчанию |
+| `record` | Чтение PCM из источника PipeWire по умолчанию, в том числе микрофона |
 | `network` | Сеть VM, включая локальные службы, DNS и системные сертификаты |
 | `notifications` | Четыре метода org.freedesktop.Notifications через xdg-dbus-proxy |
 
@@ -128,6 +131,19 @@ bundle revoke org.example.Window.bundle wayland
 Команда `bundle revoke org.example.Window.bundle gpu` сохранит доступ к Wayland.
 Если разрешение выдано, но подходящего устройства нет, запуск завершится ошибкой.
 Ускорение зависит от возможностей виртуального GPU и драйверов гостевой ОС.
+
+Для аудио приложение должно поддерживать [PCM-каналы Bundle](docs/format.md#звук-через-pipewire-m17).
+Прямого подключения к PipeWire, PulseAudio или ALSA нет. Можно выдать только
+воспроизведение и добавить запись позже, если она нужна.
+
+```sh
+bundle pack ./AudioAppDir -o org.example.Audio.bundle playback record
+bundle grant org.example.Audio.bundle playback
+bundle run org.example.Audio.bundle
+bundle grant org.example.Audio.bundle record
+bundle run org.example.Audio.bundle
+bundle revoke org.example.Audio.bundle record
+```
 
 `install` создаёт пользовательский ярлык, иконку и MIME-обработчик.
 Ярлык использует доверенный CLI и сверяет SHA-256 пакета перед запуском.
@@ -153,7 +169,7 @@ bundle revoke org.example.Window.bundle wayland
 * Код приложения работает во вложенной песочнице с фильтром seccomp.
   Стандартный ввод закрыт, stdout и stderr наследуются. На процесс приложения
   отводится до 8 ГиБ виртуального адресного пространства и 4096 дескрипторов.
-  Программы, которым нужны JIT, терминал, другие GPU, звук или специальные ioctl,
+  Программы, которым нужны JIT, терминал, другие GPU или специальные ioctl,
   могут не работать. См. [профили и лимиты](docs/format.md#профили-seccomp-и-лимиты-процессов-m14).
 * Нет прямого доступа к D-Bus и XDG Desktop Portals. При ошибке
   обязательного прокси запуск завершается. Уведомления не дают доступа
@@ -182,6 +198,9 @@ grep, fusermount3, GNU readelf из binutils, Clippy, Python 3 с dbus-python, p
 компиляторы C и C++, pkg-config, Qt6 Widgets и Wayland, KF6 Service
 и CoreAddons с заголовками, KWin, меню Plasma, kstart, wayland-info,
 GIO, D-Bus с dbus-test-tool, xdg-desktop-portal и его KDE-бэкенд.
+Для `tests/audio.sh` нужны PipeWire, WirePlumber, pw-cat, pw-loopback и pw-link.
+Тест использует временный сеанс с виртуальными источником и выходом в VM
+без звуковых устройств.
 Графические тесты создают частный сеанс KWin и временный профиль пользователя.
 Для проверки GPU выполните `GPU_TEST=1 bash tests/suite.sh` в VM с
 `-device virtio-gpu-pci` и доступным пользователю renderD128. Нужны заголовки

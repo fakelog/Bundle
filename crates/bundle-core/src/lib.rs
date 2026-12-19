@@ -96,6 +96,8 @@ pub enum Permission {
     Network,
     Wayland,
     Gpu,
+    Playback,
+    Record,
     Notifications,
 }
 
@@ -105,6 +107,8 @@ impl Permission {
             Self::Network => "network",
             Self::Wayland => "wayland",
             Self::Gpu => "gpu",
+            Self::Playback => "playback",
+            Self::Record => "record",
             Self::Notifications => "notifications",
         }
     }
@@ -113,6 +117,8 @@ impl Permission {
             "network" => Ok(Self::Network),
             "wayland" => Ok(Self::Wayland),
             "gpu" => Ok(Self::Gpu),
+            "playback" => Ok(Self::Playback),
+            "record" => Ok(Self::Record),
             "notifications" => Ok(Self::Notifications),
             _ => Err("unknown permission".into()),
         }

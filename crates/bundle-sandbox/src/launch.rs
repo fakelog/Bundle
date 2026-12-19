@@ -43,6 +43,7 @@ pub fn launch(
     if let Some(bus) = &proxy {
         command.arg("--ro-bind").arg(&bus.socket).arg("/bus");
     }
+    let mut audio = super::audio::Audio::prepare(policy, &mut command)?;
     let gpu = policy.allows(Permission::Gpu)?;
     if gpu {
         super::gpu::prepare(&mut command)?;
@@ -115,6 +116,9 @@ pub fn launch(
     if gpu {
         super::gpu::bind(&mut command);
     }
+    if let Some(audio) = &audio {
+        audio.expose(&mut command);
+    }
     for name in ["data", "config", "cache"] {
         command.args(["--bind", &format!("/{name}"), &format!("/home/app/{name}")]);
     }
@@ -185,7 +189,7 @@ pub fn launch(
         .stdin(image);
     let signals = super::supervisor::Signals::install()?;
     let mut child = command.spawn()?;
-    let status = signals.wait(&mut child)?;
+    let status = signals.wait(&mut child, audio.as_mut())?;
     Ok(status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))
