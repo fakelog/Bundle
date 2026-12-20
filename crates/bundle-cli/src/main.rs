@@ -28,6 +28,25 @@ fn read_manifest(path: &Path) -> Result<Manifest> {
     File::open(path)?
         .take(u64::from(bundle_format::MAX_JSON) + 1)
         .read_to_end(&mut bytes)?;
+    if path.extension().is_some_and(|ext| ext == "toml") {
+        if bytes.len() > bundle_format::MAX_JSON as usize {
+            return Err("manifest too large".into());
+        }
+        let mut table: toml::Table = toml::from_str(std::str::from_utf8(&bytes)?)?;
+        if let Some(section) = table.remove("application") {
+            let toml::Value::Table(fields) = section else {
+                return Err("expected [application] table".into());
+            };
+            for (name, value) in fields {
+                if table.insert(name, value).is_some() {
+                    return Err("duplicate application field".into());
+                }
+            }
+        }
+        let manifest: Manifest = table.try_into()?;
+        manifest.validate()?;
+        return Ok(manifest);
+    }
     bundle_format::native_manifest(&bytes)
 }
 
@@ -61,7 +80,7 @@ fn change_permissions(path: &str, expected: Option<&str>, name: &str, grant: boo
     if grant {
         bundle_runtime::require_trust(&package)?;
     }
-    policy.set(Permission::parse(name)?, grant)?;
+    policy.change(name, grant)?;
     Ok(())
 }
 
@@ -71,16 +90,22 @@ fn report_permissions(path: &Path) -> Result<()> {
     let installed = bundle_xdg::installed(&package.key())?;
     let mut permissions: Vec<serde_json::Value> = Vec::new();
     let mut seen = Vec::new();
-    for p in &package.manifest.permissions {
-        if seen.contains(p) {
+    for p in package.manifest.builtins() {
+        if seen.contains(&p) {
             continue;
         }
-        seen.push(*p);
-        let granted = policy.allows(*p)?;
-        permissions.push(serde_json::json!({
-            "name": p.name(),
-            "granted": granted,
-        }));
+        seen.push(p);
+        let granted = policy.allows(p)?;
+        let mut row = serde_json::json!({"name": p.name(),"granted": granted});
+        if package.manifest.permission.is_some() {
+            row["required"] = package.manifest.required(p).into();
+        }
+        permissions.push(row);
+    }
+    for (name, selector, required) in package.manifest.devices() {
+        let key = format!("device={name}");
+        let granted = policy.allows_device(&key)?;
+        permissions.push(serde_json::json!({"name":key,"required":required,"granted":granted,"selector":selector}));
     }
     let report = serde_json::json!({
         "id": &package.manifest.id,
@@ -131,9 +156,9 @@ fn pack(root: &Path, manifest: Manifest, dest: &Path) -> Result<()> {
 
 const HELP: &str = "Bundle — Linux application containers
   bundle doctor
-  bundle pack APPDIR -o OUTPUT [network] [wayland] [gpu] [playback] [record] [documents] [notifications]
+  bundle pack APPDIR -o OUTPUT [network] [wayland] [--device=dri] [playback] [record] [documents] [notifications]
   bundle pack PAYLOAD --manifest FILE -o OUTPUT
-  bundle pack PAYLOAD ID ENTRY OUTPUT [network] [wayland] [gpu] [playback] [record] [documents] [notifications]
+  bundle pack PAYLOAD ID ENTRY OUTPUT [network] [wayland] [--device=dri] [playback] [record] [documents] [notifications]
   bundle sign FILE PRIVATE.pem -o OUTPUT
   bundle trust ID PUBLIC.pem
   bundle untrust ID
@@ -144,6 +169,7 @@ const HELP: &str = "Bundle — Linux application containers
   bundle grant|revoke [--sha256 DIGEST] FILE PERMISSION
   bundle install|uninstall [--sha256 DIGEST] FILE
 
+Use --device=dri for DRI, or grant/revoke --device=NAME declared in a JSON or TOML manifest.
 Only execute trusted builds directly. Use bundle run in a test VM.";
 
 fn main() -> Result<()> {
@@ -193,8 +219,22 @@ fn main() -> Result<()> {
         [cmd, path] if cmd == "permissions" => {
             let (package, policy) = bundle_runtime::policy(&mut File::open(path)?)?;
             println!("{} {}", package.manifest.id, package.key());
-            for p in package.manifest.permissions {
-                println!("{}: {}", p.name(), policy.allows(p)?);
+            for p in package.manifest.builtins() {
+                let suffix = if package.manifest.required(p) {
+                    " (required)"
+                } else {
+                    ""
+                };
+                println!("{}: {}{suffix}", p.name(), policy.allows(p)?);
+            }
+            for (name, selector, required) in package.manifest.devices() {
+                let key = format!("device={name}");
+                println!(
+                    "{key}: {} ({}) {}",
+                    policy.allows_device(&key)?,
+                    if required { "required" } else { "optional" },
+                    serde_json::to_string(selector)?
+                );
             }
         }
         [cmd, flag, path] if cmd == "permissions" && flag == "--json" => {
@@ -308,4 +348,69 @@ fn main() -> Result<()> {
         _ => return Err(HELP.into()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Result<Manifest> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("app.toml");
+        std::fs::write(
+            &file,
+            format!("version=1\nid='org.demo'\nentrypoint='app'\n{text}"),
+        )?;
+        read_manifest(&file)
+    }
+
+    #[test]
+    fn typed_requests_roundtrip_through_package_json() {
+        let manifest = parse(
+            r#"
+            [permission.required]
+            network=true
+            device.compute.paths=["/dev/nvidia[0-9]*", "/dev/nvidiactl"]
+            [permission.optional]
+            device.dri=true
+            record=true
+            [permission.optional.device.scanner]
+            subsystem="usb"
+            vendor="046D"
+            product="c534"
+        "#,
+        )
+        .unwrap();
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let decoded = bundle_format::native_manifest(&bytes).unwrap();
+        assert!(decoded.required(Permission::Network));
+        assert!(!decoded.required(Permission::Record));
+        assert!(decoded.builtins().any(|p| p == Permission::DeviceDri));
+        assert_eq!(
+            decoded
+                .devices()
+                .map(|(n, _, r)| (n, r))
+                .collect::<Vec<_>>(),
+            [("compute", true), ("scanner", false)]
+        );
+    }
+
+    #[test]
+    fn reject_ambiguous_or_invalid_requests() {
+        for text in [
+            "permission.required.record=true",
+            "permission.optional.network=true\npermission.required.network=true",
+            "permission.required.device.a.paths=['/dev/a']\npermission.optional.device.a.paths=['/dev/b']",
+            "permission.optional.device.dri.paths=['/dev/test']",
+            "permission.optional.device.fake=true",
+            "permission.optional.device.a.paths=['/dev/../etc/passwd']",
+            "permission.optional.device.a.paths=['/dev/*']",
+            "permission.optional.device.a.paths=['/dev/foo/*/bar']",
+            "permission.optional.device.a={subsystem='usb',vendor='12',product='2345'}",
+            "permission.optional.device.a={subsystem='usb',vendor='1234',product='2345',paths=['/dev/foo']}",
+            "permissions=['network']\npermission.optional.wayland=true",
+        ] {
+            assert!(parse(text).is_err(), "{text}");
+        }
+    }
 }

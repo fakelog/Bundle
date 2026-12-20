@@ -163,3 +163,29 @@ fn legacy_shape_is_upgraded_without_accepting_version_downgrades() {
         }
     }
 }
+
+#[test]
+fn dri_permission_names() {
+    use bundle_core::Permission;
+    let dri = Permission::parse("--device=dri").unwrap();
+    assert_eq!(dri.name(), "device=dri");
+    assert_eq!(Permission::parse(dri.name()).unwrap(), dri);
+    let json = br#"{"version":1,"id":"org.demo","entrypoint":"run","permissions":["device=dri"]}"#;
+    let manifest = bundle_format::native_manifest(json).unwrap();
+    assert_eq!(manifest.permissions, [dri]);
+    assert_eq!(
+        serde_json::to_value(manifest).unwrap()["permissions"][0],
+        "device=dri"
+    );
+    for name in [
+        "gpu",
+        "device=all",
+        "--device=all",
+        "--device=/dev/sda",
+        "--device=",
+        "device=dri2",
+    ] {
+        assert!(Permission::parse(name).is_err());
+        assert!(serde_json::from_value::<Permission>(name.into()).is_err());
+    }
+}

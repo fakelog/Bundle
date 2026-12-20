@@ -28,7 +28,7 @@ pub fn policy_pinned(
     if expected.is_some_and(|key| key != package.key()) {
         return Err("package SHA-256 does not match expected digest".into());
     }
-    let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest.permissions)?;
+    let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
     Ok((package, policy))
 }
 
@@ -50,7 +50,8 @@ pub fn run_pinned(
     if package.filesystem != Erofs.name() {
         return Err("no runtime for filesystem".into());
     }
-    let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest.permissions)?;
+    let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
+    policy.check_required()?;
     bundle_sandbox::launch(
         &bundle_fs_erofs::driver_path()?,
         shared.image.try_clone()?,

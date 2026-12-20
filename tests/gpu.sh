@@ -9,18 +9,18 @@ mkdir "$d/app"
 file="$d/org.gpu.bundle"
 cc tests/gpu.c -o "$d/app/AppRun" $(pkg-config --cflags --libs libdrm egl gl) -lvulkan
 "$bundle" pack "$d/app" -o "$d/org.original.bundle" >/dev/null
-if "$bundle" grant "$d/org.original.bundle" gpu; then exit 1; fi
-"$bundle" pack "$d/app" -o "$file" gpu >/dev/null
+if "$bundle" grant "$d/org.original.bundle" --device=dri; then exit 1; fi
+"$bundle" pack "$d/app" -o "$file" --device=dri >/dev/null
 "$bundle" run "$file" denied
-"$bundle" grant "$file" gpu
-"$bundle" permissions "$file" | grep -x 'gpu: true'
+"$bundle" grant "$file" --device=dri
+"$bundle" permissions "$file" | grep -x 'device=dri: true'
 if [[ ${GPU_MISSING:-0} == 1 ]]; then
     if "$bundle" run "$file" allowed >"$d/log" 2>&1; then exit 1; fi
-    grep 'gpu: /dev/dri/renderD128' "$d/log"
+    grep 'device=dri: /dev/dri/renderD128' "$d/log"
 else
     "$bundle" run "$file" allowed
     "$file" allowed
 fi
-"$bundle" revoke "$file" gpu
+"$bundle" revoke "$file" --device=dri
 "$file" denied
 echo "GPU policy OK"

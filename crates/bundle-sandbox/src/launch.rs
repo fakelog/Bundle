@@ -2,6 +2,16 @@ use bundle_core::{Manifest, Permission, Result};
 use bundle_permissions::{Directory, Policy};
 use std::{fs::File, os::unix::process::ExitStatusExt, path::Path};
 
+fn available<T>(result: Result<T>, optional: bool) -> Result<Option<T>> {
+    match result {
+        Err(error) if optional => {
+            eprintln!("optional resource unavailable: {error}");
+            Ok(None)
+        }
+        other => other.map(Some),
+    }
+}
+
 fn wayland_socket() -> Result<std::path::PathBuf> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let dir = std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR missing")?;
@@ -33,32 +43,46 @@ pub fn launch(
         return Err("refusing root execution".into());
     }
     let runtime = format!("/run/user/{uid}");
+    let optional = |p| manifest.permission.is_some() && !manifest.required(p);
     let network = policy.allows(Permission::Network)?;
     let mut command = super::mount_command(driver);
     command.args(["--cap-add", "CAP_SETFCAP"]);
-    let proxy = policy
-        .allows(Permission::Notifications)?
-        .then(super::bus::Proxy::start)
-        .transpose()?;
+    let proxy = if policy.allows(Permission::Notifications)? {
+        available(
+            super::bus::Proxy::start(),
+            optional(Permission::Notifications),
+        )?
+    } else {
+        None
+    };
     if let Some(bus) = &proxy {
         command.arg("--ro-bind").arg(&bus.socket).arg("/bus");
     }
-    let documents = policy.documents()?;
+    let documents = available(policy.documents(), optional(Permission::Documents))?.flatten();
     if let Some(dir) = &documents {
         command.arg("--ro-bind").arg(dir).arg("/documents");
     }
-    let mut audio = super::audio::Audio::prepare(policy, &mut command)?;
-    let gpu = policy.allows(Permission::Gpu)?;
-    if gpu {
-        super::gpu::prepare(&mut command)?;
-    }
-    let wayland = policy.allows(Permission::Wayland)?;
-    if wayland {
+    let nodes = super::devices::collect(manifest, policy)?;
+    super::devices::bind(&mut command, &nodes, true);
+    let mut audio = available(
+        super::audio::Audio::prepare(policy, &mut command),
+        optional(Permission::Playback),
+    )?
+    .flatten();
+    let gpu = policy.allows(Permission::DeviceDri)?
+        && available(
+            super::gpu::prepare(&mut command),
+            optional(Permission::DeviceDri),
+        )?
+        .is_some();
+    let display = if policy.allows(Permission::Wayland)? {
+        available(wayland_socket(), optional(Permission::Wayland))?
+    } else {
+        None
+    };
+    if let Some(socket) = &display {
         command.args(["--ro-bind", "/etc/fonts", "/etc/fonts"]);
-        command
-            .arg("--ro-bind")
-            .arg(wayland_socket()?)
-            .arg("/display");
+        command.arg("--ro-bind").arg(socket).arg("/display");
     }
     if network {
         command.arg("--share-net");
@@ -77,6 +101,7 @@ pub fn launch(
     command
         .arg(network.to_string())
         .arg(gpu.to_string())
+        .arg(super::devices::identities(&nodes))
         .arg(format!("--offset={offset}"))
         .arg(&manifest.entrypoint)
         .args(["--unshare-user", "--disable-userns", "--uid"])
@@ -120,6 +145,7 @@ pub fn launch(
     if gpu {
         super::gpu::bind(&mut command);
     }
+    super::devices::bind(&mut command, &nodes, false);
     if documents.is_some() {
         command.args([
             "--ro-bind",
@@ -165,7 +191,7 @@ pub fn launch(
             command.args(["--ro-bind-try", path, path]);
         }
     }
-    if wayland {
+    if display.is_some() {
         command.args(["--ro-bind", "/etc/fonts", "/etc/fonts"]);
         command.args([
             "--ro-bind",

@@ -41,8 +41,8 @@ struct Scope {
 
 const QMap<QString, Scope> scopes{
     {"wayland", {"video-display", "Окна Wayland",
-                 "Доступ к выбранному сокету Wayland. Без GPU отрисовка программная."}},
-    {"gpu", {"video-card", "Графическое ускорение",
+                 "Доступ к выбранному сокету Wayland. Без доступа к DRI отрисовка программная."}},
+    {"device=dri", {"video-card", "Устройство рендеринга DRI",
              "Один узел virtio-gpu с ограниченным набором команд."}},
     {"playback", {"audio-volume-high", "Воспроизведение звука",
                   "Вывод звука через устройство PipeWire по умолчанию."}},
@@ -55,6 +55,12 @@ const QMap<QString, Scope> scopes{
     {"notifications", {"preferences-desktop-notification", "Уведомления",
                        "Показ и закрытие уведомлений через системную службу."}},
 };
+
+bool customDevice(const QString &name)
+{
+    static const QRegularExpression pattern(R"(\Adevice=[a-zA-Z0-9_-]{1,64}\z)");
+    return name != "device=dri" && pattern.match(name).hasMatch();
+}
 
 bool validPackage(const QJsonObject &data)
 {
@@ -71,7 +77,14 @@ bool validPackage(const QJsonObject &data)
     for (const auto &item : data["permissions"].toArray()) {
         const QJsonObject permission = item.toObject();
         const QString name = permission["name"].toString();
-        if (!scopes.contains(name) || seen.contains(name) || !permission["granted"].isBool())
+        if (customDevice(name)) {
+            if (!permission["selector"].isObject() || permission["selector"].toObject().isEmpty())
+                return false;
+        } else if (!scopes.contains(name)) {
+            return false;
+        }
+        if (seen.contains(name) || !permission["granted"].isBool()
+            || (permission.contains("required") && !permission["required"].isBool()))
             return false;
         seen.insert(name);
     }
@@ -316,7 +329,7 @@ private:
         QStringList args{verb, "--sha256", digest, path};
         if (!name.isEmpty()) {
             args.append(name);
-            button->setAccessibleName(caption + ": " + scopes.value(name).title);
+            button->setAccessibleName(caption + ": " + (customDevice(name) ? name : scopes.value(name).title));
         }
         if (!allowed && (verb == "grant" || verb == "install")) {
             button->setEnabled(false);
@@ -407,7 +420,15 @@ private:
             }
             const QJsonObject permission = item.toObject();
             const QString name = permission["name"].toString();
-            const Scope scope = scopes.value(name);
+            Scope scope = scopes.value(name);
+            if (customDevice(name)) {
+                const auto selector = QJsonDocument(permission["selector"].toObject());
+                scope = {"preferences-devices", name,
+                         "Прямой доступ к устройствам. " + QString::fromUtf8(selector.toJson(QJsonDocument::Compact))};
+            }
+            if (permission.contains("required"))
+                scope.description.prepend(permission["required"].toBool()
+                    ? "Обязательно для запуска. " : "Необязательно. ");
             const bool granted = permission["granted"].toBool();
             const bool documents = name == "documents";
             grid->addWidget(symbol(scope.icon), row, 0);

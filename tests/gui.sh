@@ -86,12 +86,12 @@ grep -c exposed "$HOME"/state/bundle/*/config/visible | grep -x 3
 echo "Wayland revocation OK"
 if [[ ${GPU_TEST:-0} == 1 ]]; then
     file="$HOME/org.window.bundle"
-    "$bundle" pack "$HOME/gui" -o "$file" wayland gpu >/dev/null
+    "$bundle" pack "$HOME/gui" -o "$file" wayland --device=dri >/dev/null
     "$bundle" grant "$file" wayland
     "$bundle" run "$file" software
-    "$bundle" grant "$file" gpu
+    "$bundle" grant "$file" --device=dri
     "$file" gpu
-    "$bundle" revoke "$file" gpu
+    "$bundle" revoke "$file" --device=dri
     "$bundle" run "$file" software
     echo "Wayland GPU grant and revocation OK"
 fi

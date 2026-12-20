@@ -10,13 +10,13 @@ const NODE: &str = "/dev/dri/renderD128";
 const PCI: &str = "/sys/dev/char/226:128/device";
 
 pub(super) fn prepare(command: &mut Command) -> Result<()> {
-    let meta = fs::symlink_metadata(NODE).map_err(|e| format!("gpu: {NODE}: {e}"))?;
+    let meta = fs::symlink_metadata(NODE).map_err(|e| format!("device=dri: {NODE}: {e}"))?;
     if !meta.file_type().is_char_device() || meta.rdev() != libc::makedev(226, 128) {
-        return Err("gpu: expected DRM renderD128".into());
+        return Err("device=dri: expected DRM renderD128".into());
     }
     let info = fs::read_to_string(format!("{PCI}/uevent"))?;
     if !info.lines().any(|l| l == "PCI_ID=1AF4:1050") {
-        return Err("gpu: expected virtio-gpu PCI on renderD128".into());
+        return Err("device=dri: expected virtio-gpu PCI on renderD128".into());
     }
     bind(command);
     Ok(())

@@ -1,3 +1,5 @@
+mod devices;
+pub use devices::{Device, Requests};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -24,6 +26,8 @@ pub struct Manifest {
     pub desktop: Option<Desktop>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<Permission>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<Requests>,
 }
 
 pub fn validate_id(id: &str) -> Result<()> {
@@ -44,10 +48,29 @@ impl Manifest {
             id,
             entrypoint,
             permissions,
+            permission: None,
             argv: Vec::new(),
             environment: BTreeMap::new(),
             desktop: None,
         }
+    }
+
+    pub fn builtins(&self) -> impl Iterator<Item = Permission> {
+        self.permissions.iter().copied().chain(
+            self.permission
+                .iter()
+                .flat_map(|r| r.required.builtins().chain(r.optional.builtins())),
+        )
+    }
+
+    pub fn devices(&self) -> impl Iterator<Item = (&str, &Device, bool)> {
+        self.permission.iter().flat_map(Requests::devices)
+    }
+
+    pub fn required(&self, p: Permission) -> bool {
+        self.permission
+            .as_ref()
+            .is_some_and(|r| r.required.builtins().any(|item| item == p))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -55,6 +78,12 @@ impl Manifest {
             return Err("unsupported manifest version".into());
         }
         validate_id(&self.id)?;
+        if let Some(r) = &self.permission {
+            r.validate()?;
+            if !self.permissions.is_empty() || r.optional.builtins().any(|p| self.required(p)) {
+                return Err("conflicting permission declarations".into());
+            }
+        }
         if self.entrypoint.len() > 4095
             || self.entrypoint.chars().any(char::is_control)
             || self
@@ -99,7 +128,8 @@ impl Manifest {
 pub enum Permission {
     Network,
     Wayland,
-    Gpu,
+    #[serde(rename = "device=dri")]
+    DeviceDri,
     Playback,
     Record,
     Documents,
@@ -111,7 +141,7 @@ impl Permission {
         match self {
             Self::Network => "network",
             Self::Wayland => "wayland",
-            Self::Gpu => "gpu",
+            Self::DeviceDri => "device=dri",
             Self::Playback => "playback",
             Self::Record => "record",
             Self::Documents => "documents",
@@ -122,7 +152,7 @@ impl Permission {
         match value {
             "network" => Ok(Self::Network),
             "wayland" => Ok(Self::Wayland),
-            "gpu" => Ok(Self::Gpu),
+            "--device=dri" | "device=dri" => Ok(Self::DeviceDri),
             "playback" => Ok(Self::Playback),
             "record" => Ok(Self::Record),
             "documents" => Ok(Self::Documents),

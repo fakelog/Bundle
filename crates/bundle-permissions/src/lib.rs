@@ -1,5 +1,5 @@
 //! Per-content grants and separate publisher pins for validated application IDs.
-use bundle_core::{Permission, Result};
+use bundle_core::{Manifest, Permission, Result};
 use std::{
     env, fs,
     io::ErrorKind,
@@ -10,6 +10,8 @@ use std::{
 pub struct Policy {
     base: PathBuf,
     requested: Vec<Permission>,
+    devices: Vec<String>,
+    required: Vec<Permission>,
     portal_id: String,
 }
 
@@ -61,10 +63,18 @@ impl Policy {
         Ok(base)
     }
 
-    pub fn open(digest: &[u8; 32], requested: &[Permission]) -> Result<Self> {
+    pub fn open(digest: &[u8; 32], manifest: &Manifest) -> Result<Self> {
         Ok(Self {
             base: Self::profile_dir(digest)?,
-            requested: requested.to_vec(),
+            requested: manifest.builtins().collect(),
+            required: manifest
+                .builtins()
+                .filter(|p| manifest.required(*p))
+                .collect(),
+            devices: manifest
+                .devices()
+                .map(|(name, _, _)| format!("device={name}"))
+                .collect(),
             portal_id: format!("os.medusa.Bundle.h{}", digest_key(digest)),
         })
     }
@@ -83,7 +93,35 @@ impl Policy {
         if !self.requested.contains(&p) {
             return Ok(false);
         }
-        match self.base.join(p.name()).symlink_metadata() {
+        self.marker(p.name())
+    }
+
+    pub fn check_required(&self) -> Result<()> {
+        for &p in &self.required {
+            if !self.allows(p)? {
+                return Err(format!("required permission not granted: {}", p.name()).into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn allows_device(&self, key: &str) -> Result<bool> {
+        if !self.devices.iter().any(|d| d == key) {
+            return Err("device not requested".into());
+        }
+        self.marker(key)
+    }
+
+    pub fn change(&self, name: &str, grant: bool) -> Result<()> {
+        let key = name.strip_prefix("--").unwrap_or(name);
+        if self.devices.iter().any(|d| d == key) {
+            return self.write_marker(key, grant);
+        }
+        self.set(Permission::parse(name)?, grant)
+    }
+
+    fn marker(&self, name: &str) -> Result<bool> {
+        match self.base.join(name).symlink_metadata() {
             Ok(m) => Ok(m.is_file() && m.len() == 0),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e.into()),
@@ -143,12 +181,16 @@ impl Policy {
     }
 
     fn set_marker(&self, p: Permission, grant: bool) -> Result<()> {
-        let marker = self.base.join(p.name());
+        if grant && !self.requested.contains(&p) {
+            return Err("permission not requested".into());
+        }
+        self.write_marker(p.name(), grant)
+    }
+
+    fn write_marker(&self, name: &str, grant: bool) -> Result<()> {
+        let marker = self.base.join(name);
         if grant {
-            if !self.requested.contains(&p) {
-                return Err("permission not requested".into());
-            }
-            if !self.allows(p)? {
+            if !self.marker(name)? {
                 fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)

@@ -8,21 +8,28 @@ cd "$dir"
 export XDG_STATE_HOME="$dir/state" XDG_DATA_HOME="$dir/data"
 mkdir app
 cp /usr/bin/true app/notes
-cat > manifest.json <<'JSON'
-{
-  "version": 1,
-  "id": "org.example.Notes",
-  "desktop": {"name": "Заметки"},
-  "entrypoint": "notes",
-  "permissions": ["wayland", "network", "notifications", "network", "documents"]
-}
-JSON
+cat > manifest.toml <<'TOML'
+[application]
+version = 1
+id = "org.example.Notes"
+desktop.name = "Заметки"
+entrypoint = "notes"
+[permission.required]
+device.serial.paths = ["/dev/ttyUSB*"]
+[permission.optional]
+wayland = true
+device.dri = true
+network = true
+notifications = true
+documents = true
+device.scanner = {subsystem="usb", vendor="046d", product="c534"}
+TOML
 openssl genpkey -algorithm ED25519 -out editor.key
 openssl pkey -in editor.key -pubout -out editor.pem
 "$cli" trust org.example.Notes editor.pem >/dev/null
 for build in original update; do
     echo "$build" >app/version
-    "$cli" pack app --manifest manifest.json -o "$build.unsigned" >/dev/null
+    "$cli" pack app --manifest manifest.toml -o "$build.unsigned" >/dev/null
     "$cli" sign "$build.unsigned" editor.key -o "$build.bundle"
 done
 mv original.bundle 'Заметки 1.bundle'

@@ -72,7 +72,17 @@ int main(int argc, char **argv) try
     require(label("packageId") == "org.example.Notes" && label("sha256") == hash
             && label("publisher") == publisher, "Incorrect identity");
     require(window->findChildren<QAbstractButton *>("grant-network").size() == 1,
-            "Expected a single row for a repeated permission");
+            "Expected one network row");
+    click("grant-device=serial");
+    require(rights().contains("device=serial: true (required)"), "Missing serial grant");
+    click("revoke-device=serial");
+    click("grant-device=scanner");
+    require(rights().contains("device=scanner: true (optional)"), "Missing scanner grant");
+    click("revoke-device=scanner");
+    click("grant-device=dri");
+    require(rights().contains("device=dri: true\n"), "CLI did not observe DRI grant");
+    click("revoke-device=dri");
+    require(rights().contains("device=dri: false\n"), "CLI did not observe DRI revocation");
     click("grant-wayland");
     require(rights().contains("wayland: true\n"), "CLI did not observe Wayland grant");
     click("install");

@@ -12,6 +12,7 @@ bundle-fs-erofs.workspace = true
 bundle-runtime.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+toml = "0.8"
 
 [[bin]]
 name = "bundle"

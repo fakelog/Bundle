@@ -105,3 +105,27 @@ unlink "$app/AppRun"
 ln -s ../root/sub/main "$app/AppRun"
 if "$cli" pack "$app" -o "$d/org.escape.bundle"; then exit 1; fi
 echo 'native manifest and AppDir import OK'
+
+cat >"$d/devices.toml" <<'TOML'
+version = 1
+id = "org.example.Devices"
+entrypoint = "sub/main"
+[permission.required]
+device.reader.paths = ["/dev/nonexistentBundleReader*"]
+[permission.optional]
+device.extra.paths = ["/dev/nonexistentBundleExtra*"]
+TOML
+devices=$d/devices.bundle
+"$cli" pack "$d/root" --manifest "$d/devices.toml" -o "$devices"
+if "$cli" grant "$devices" --device=other; then exit 1; fi
+if "$cli" run "$devices" >"$d/log" 2>&1; then exit 1; fi
+grep -F 'required permission not granted: device=reader' "$d/log"
+"$cli" grant "$devices" --device=reader
+if "$cli" run "$devices" >"$d/log" 2>&1; then exit 1; fi
+grep -F 'required device unavailable: device=reader' "$d/log"
+cp /usr/bin/true "$d/root/demo"
+sed -e '/^\[permission.required\]/,+1d' -e 's@sub/main@demo@' "$d/devices.toml" >"$d/optional.toml"
+"$cli" pack "$d/root" --manifest "$d/optional.toml" -o "$d/optional.bundle"
+"$cli" grant "$d/optional.bundle" --device=extra
+"$cli" run "$d/optional.bundle"
+echo "Required and optional devices OK"

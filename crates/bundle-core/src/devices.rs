@@ -1,0 +1,129 @@
+use crate::{Permission, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Default, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Requests {
+    pub required: Group,
+    pub optional: Group,
+}
+
+#[derive(Default, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Group {
+    pub device: BTreeMap<String, Device>,
+    pub network: bool,
+    pub wayland: bool,
+    pub playback: bool,
+    pub record: bool,
+    pub documents: bool,
+    pub notifications: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Device {
+    Dri(bool),
+    Paths {
+        paths: Vec<String>,
+    },
+    Hardware {
+        subsystem: String,
+        vendor: String,
+        product: String,
+    },
+}
+
+impl Group {
+    pub fn builtins(&self) -> impl Iterator<Item = Permission> {
+        use Permission::*;
+        [
+            (Network, self.network),
+            (Wayland, self.wayland),
+            (
+                DeviceDri,
+                matches!(self.device.get("dri"), Some(Device::Dri(true))),
+            ),
+            (Playback, self.playback),
+            (Record, self.record),
+            (Documents, self.documents),
+            (Notifications, self.notifications),
+        ]
+        .into_iter()
+        .filter_map(|(p, on)| on.then_some(p))
+    }
+}
+
+impl Requests {
+    pub fn devices(&self) -> impl Iterator<Item = (&str, &Device, bool)> {
+        [(&self.required, true), (&self.optional, false)]
+            .into_iter()
+            .flat_map(|(g, r)| {
+                g.device
+                    .iter()
+                    .filter(|(name, _)| name.as_str() != "dri")
+                    .map(move |(n, d)| (n.as_str(), d, r))
+            })
+    }
+    pub fn validate(&self) -> Result<()> {
+        if self.required.record || self.required.documents || self.required.notifications {
+            return Err("record, documents and notifications must be optional".into());
+        }
+        for group in [&self.required, &self.optional] {
+            if group.device.len() > 32 {
+                return Err("too many device requests".into());
+            }
+            for (name, device) in &group.device {
+                if !identifier(name)
+                    || self.required.device.contains_key(name)
+                        && self.optional.device.contains_key(name)
+                {
+                    return Err(format!("invalid or conflicting device name: {name}").into());
+                }
+                let valid = match device {
+                    Device::Dri(_) => name == "dri",
+                    Device::Paths { paths } => {
+                        name != "dri"
+                            && (1..=32).contains(&paths.len())
+                            && paths.iter().all(|p| valid_pattern(p))
+                    }
+                    Device::Hardware {
+                        subsystem,
+                        vendor,
+                        product,
+                    } => {
+                        name != "dri"
+                            && matches!(subsystem.as_str(), "usb" | "pci")
+                            && [vendor, product].iter().all(|id| {
+                                id.len() == 4 && id.bytes().all(|b| b.is_ascii_hexdigit())
+                            })
+                    }
+                };
+                if !valid {
+                    return Err(format!("invalid selector for device={name}").into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn identifier(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+fn valid_pattern(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/dev/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let leaf = parts.next_back().unwrap();
+    let prefix = leaf
+        .strip_suffix("[0-9]*")
+        .or_else(|| leaf.strip_suffix('*'))
+        .unwrap_or(leaf);
+    parts.all(identifier) && identifier(prefix)
+}
