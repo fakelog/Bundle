@@ -70,6 +70,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bundle-fs-squashfs"
+version = "0.3.0"
+dependencies = [
+ "bundle-core",
+ "bundle-fs",
+ "tempfile",
+]
+
+[[package]]
 name = "bundle-permissions"
 version = "0.3.0"
 dependencies = [

@@ -1,0 +1,11 @@
+[package]
+name = "bundle-fs-squashfs"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bundle-core.workspace = true
+bundle-fs.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
