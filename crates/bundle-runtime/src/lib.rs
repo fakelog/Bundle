@@ -1,4 +1,4 @@
-use bundle_core::Result;
+use bundle_core::{Permission, Result};
 use bundle_format::Package;
 use bundle_fs::FilesystemBackend;
 use bundle_fs_erofs::Erofs;
@@ -41,6 +41,27 @@ pub fn run_pinned(
     args: &[String],
     expected: Option<&str>,
 ) -> Result<i32> {
+    launch(file, Action::Run(args), expected)
+}
+
+enum Action<'a> {
+    Run(&'a [String]),
+    ChooseFile,
+    RevokeDocuments,
+}
+
+// Only direct execution interprets these switches. CLI and desktop launches
+// must never turn forwarded application arguments into permission changes.
+pub fn run_embedded(file: &mut std::fs::File, args: &[String]) -> Result<i32> {
+    let action = match args {
+        [arg] if arg == "--bundle-choose-file" => Action::ChooseFile,
+        [arg] if arg == "--bundle-revoke-documents" => Action::RevokeDocuments,
+        _ => Action::Run(args),
+    };
+    launch(file, action, None)
+}
+
+fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) -> Result<i32> {
     let shared = shared::acquire(file)?;
     let package = &shared.package;
     require_trust(package)?;
@@ -51,6 +72,19 @@ pub fn run_pinned(
         return Err("no runtime for filesystem".into());
     }
     let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
+    let args = match action {
+        Action::Run(args) => args,
+        Action::RevokeDocuments => {
+            policy.set(Permission::Documents, false)?;
+            return Ok(0);
+        }
+        Action::ChooseFile => {
+            policy.check_required()?;
+            policy.set(Permission::Documents, true)?;
+            require_trust(package)?;
+            &[]
+        }
+    };
     policy.check_required()?;
     bundle_sandbox::launch(
         &bundle_fs_erofs::driver_path()?,

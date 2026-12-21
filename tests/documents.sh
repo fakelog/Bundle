@@ -22,6 +22,12 @@ cat >"$HOME/reader/AppRun" <<'PY'
 #!/usr/bin/python3
 import os, sys
 from pathlib import Path
+if sys.argv[1:] == ['--bundle-revoke-documents']:
+    print('forwarded')
+    sys.exit(0)
+if len(sys.argv) == 1:
+    print('embedded launch', flush=True)
+    sys.argv.append(Path('/app/build').read_text().strip())
 root = Path(os.environ["XDG_RUNTIME_DIR"]) / "doc"
 assert not Path('/.flatpak-info').exists()
 assert 'DBUS_SESSION_BUS_ADDRESS' not in os.environ
@@ -60,17 +66,26 @@ for name in first second; do
     "$bundle" run "$file" denied
     digest=$("$bundle" permissions "$file" | awk 'NR == 1 {print $2}')
     if [[ $name == first ]]; then
-        timeout 30 "$bundle" grant "$file" documents &
-        pid=$!
-        python3 tests/portal-ui.py "$digest"
-        if wait "$pid"; then exit 1; fi
-        "$bundle" permissions "$file" | grep -x 'documents: false'
-        "$file" denied
+        choose=("$bundle" grant "$file" documents)
+    else
+        choose=("$file" --bundle-choose-file)
     fi
-    timeout 30 "$bundle" grant "$file" documents &
+    timeout 30 "${choose[@]}" >"$HOME/cancelled" &
+    pid=$!
+    python3 tests/portal-ui.py "$digest"
+    if wait "$pid"; then exit 1; fi
+    [[ ! -s $HOME/cancelled ]]
+    check_grants "$digest" 0
+    "$bundle" permissions "$file" | grep -x 'documents: false'
+    "$file" denied
+    timeout 30 "${choose[@]}" >"$HOME/selected" &
     pid=$!
     python3 tests/portal-ui.py "$digest" "$HOME/$name.txt"
     wait "$pid"
+    if [[ $name == second ]]; then
+        "$bundle" run "$file" --bundle-revoke-documents | grep -x forwarded
+        grep -x 'documents OK second' "$HOME/selected"
+    fi
     check_grants "$digest" 1
     "$file" "$name"
 done
@@ -83,7 +98,11 @@ for name in first second; do
         sleep .05
     done
     grep -x "documents OK $name" "$HOME/watch-$name"
-    "$bundle" revoke "$file" documents
+    if [[ $name == second ]]; then
+        "$file" --bundle-revoke-documents
+    else
+        "$bundle" revoke "$file" documents
+    fi
     digest=$("$bundle" permissions "$file" | awk 'NR == 1 {print $2}')
     check_grants "$digest" 0
     wait "$pid"
