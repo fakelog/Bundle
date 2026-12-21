@@ -9,10 +9,16 @@
 int main(int argc,char **argv) {
     if (argc == 2) {
         const bool gpu = QByteArray(argv[1]) == "gpu";
-        if (QDir("/dev/dri").entryList({"renderD*"}, QDir::System).isEmpty() == gpu ||
-            QFile::exists("/dev/dri/card0") ||
+        const auto nodes = QDir("/dev/dri").entryList(QDir::System | QDir::Files);
+        const auto render = nodes.filter("renderD");
+        if (render.isEmpty() == gpu || !nodes.filter("card").isEmpty() ||
             qEnvironmentVariableIsSet("LIBGL_ALWAYS_SOFTWARE") == gpu ||
-            qEnvironmentVariableIsSet("QT_QUICK_BACKEND") == gpu) return 4;
+            qEnvironmentVariableIsSet("QT_QUICK_BACKEND") == gpu) {
+            fprintf(stderr, "GPU expected=%d nodes=%s software=%d quick=%d\n", gpu,
+                    qPrintable(nodes.join(',')), qEnvironmentVariableIsSet("LIBGL_ALWAYS_SOFTWARE"),
+                    qEnvironmentVariableIsSet("QT_QUICK_BACKEND"));
+            return 4;
+        }
     }
     QApplication app(argc,argv);
     QLabel label("Bundle • Wayland");

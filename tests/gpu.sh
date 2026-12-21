@@ -17,6 +17,15 @@ if "$bundle" grant "$d/org.original.bundle" --device=dri; then exit 1; fi
 if [[ ${GPU_MISSING:-0} == 1 ]]; then
     if "$bundle" run "$file" allowed >"$d/log" 2>&1; then exit 1; fi
     grep 'device=dri: no DRM render nodes available' "$d/log"
+    cat >"$d/required.toml" <<'TOML'
+version = 1
+id = "org.example.RequiredGPU"
+entrypoint = "AppRun"
+permission.required.device.dri = true
+TOML
+    "$bundle" pack "$d/app" --manifest "$d/required.toml" -o "$d/required.bundle" >/dev/null
+    if "$d/required.bundle" allowed >"$d/log" 2>&1; then exit 1; fi
+    grep 'device=dri: no DRM render nodes available' "$d/log"
 else
     "$bundle" run "$file" allowed
     "$file" allowed
