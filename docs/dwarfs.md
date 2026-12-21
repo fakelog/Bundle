@@ -35,3 +35,9 @@ Integration requirements:
 numbers and exact boundaries for DwarFS 2.5 and hands the verified offset
 and size to FUSE. It does not auto-detect the payload or fall back to a
 different backend. EROFS remains the default.
+
+In one QEMU/KVM run, the same Mixdog 1.5.8 input and manifest produced a
+348,823,619-byte DwarFS Bundle in 18.0 s. Isolated `bundle check` passed.
+For comparison, the previous SquashFS run yielded 284,989,287 bytes in
+45.7 s. These are single import runs, not a controlled benchmark or a
+successful Mixdog GUI test.
