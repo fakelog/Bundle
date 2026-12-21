@@ -8,7 +8,6 @@ bundle-xdg.workspace = true
 bundle-core.workspace = true
 bundle-format.workspace = true
 bundle-fs.workspace = true
-bundle-fs-erofs.workspace = true
 bundle-runtime.workspace = true
 libc.workspace = true
 serde_json.workspace = true

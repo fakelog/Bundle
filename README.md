@@ -282,9 +282,26 @@ bundle import-appimage Program.AppImage --manifest app.toml -o Program.bundle
 Используйте только манифест, который подготовили или проверили сами.
 Полная совместимость с `APPIMAGE` и `ARGV0` не гарантируется.
 
+## SquashFS вместо EROFS
+
+EROFS остаётся форматом по умолчанию. Чтобы упаковать в сжатый SquashFS,
+нужен `mksquashfs` из `squashfs-tools`. Для проверки содержимого и запуска
+нужен `squashfuse_ll` из `squashfuse`. Драйвер работает в той же внешней
+изоляции, что и EROFS; песочница приложения не меняется.
+
+```sh
+bundle pack payload --manifest app.toml --filesystem squashfs -o Program.bundle
+bundle import-appimage Program.AppImage --manifest app.toml --filesystem squashfs -o Program.bundle
+bundle check Program.bundle
+```
+
+CLI Bundle без поддержки типа ФС 2 не может проверить такой пакет.
+Самозапускаемый пакет включает актуальный runtime, но использует
+установленный в системе `squashfuse_ll`.
+
 ## Совместимость и ограничения
 
-- Bundle использует EROFS и системные каталоги в раскладке Arch Linux.
+- Bundle использует EROFS по умолчанию и системные каталоги в раскладке Arch Linux.
   Автоматические обновления пока не поддерживаются.
 - Для пакетов больше 64 МиБ нужен [дисковый снимок](docs/format.md#общий-снимок-при-запуске).
   Оставьте место под размер пакета в `/var/tmp` или домашнем каталоге

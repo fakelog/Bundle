@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 bundle-core.workspace = true
 bundle-fs.workspace = true
+bundle-sandbox.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

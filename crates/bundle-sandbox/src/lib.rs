@@ -19,6 +19,36 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy)]
+pub enum FuseKind {
+    Erofs,
+    Squashfs,
+}
+
+impl FuseKind {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Erofs => "erofs",
+            Self::Squashfs => "squashfs",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Erofs => "EROFS",
+            Self::Squashfs => "SquashFS",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "erofs" => Ok(Self::Erofs),
+            "squashfs" => Ok(Self::Squashfs),
+            _ => Err("unknown isolated FUSE driver".into()),
+        }
+    }
+}
+
 fn mount_command(driver: &Path) -> Command {
     let mut command = Command::new("/usr/bin/bwrap");
     command
@@ -81,11 +111,18 @@ fn helper(command: &mut Command, mode: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn check_fuse(driver: &Path, image: File, offset_arg: &str, entry: &str) -> Result<()> {
+pub fn check_fuse(
+    driver: &Path,
+    kind: FuseKind,
+    image: File,
+    offset: u64,
+    entry: &str,
+) -> Result<()> {
     let mut command = mount_command(driver);
     helper(&mut command, "check")?;
     let mut child = command
-        .arg(offset_arg)
+        .arg(kind.key())
+        .arg(offset.to_string())
         .arg(entry)
         .stdin(image)
         .stdout(Stdio::null())
@@ -94,14 +131,14 @@ pub fn check_fuse(driver: &Path, image: File, offset_arg: &str, entry: &str) -> 
     loop {
         if let Some(status) = child.try_wait()? {
             if !status.success() {
-                return Err(format!("isolated EROFS check failed ({status})").into());
+                return Err(format!("isolated {} check failed ({status})", kind.name()).into());
             }
             return Ok(());
         }
         if start.elapsed() >= Duration::from_secs(15) {
             let _ = child.kill();
             child.wait()?;
-            return Err("isolated EROFS check timed out".into());
+            return Err(format!("isolated {} check timed out", kind.name()).into());
         }
         std::thread::sleep(Duration::from_millis(20));
     }

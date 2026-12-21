@@ -1,5 +1,5 @@
 //! Runs as the command inside the outer Bubblewrap namespace.
-use crate::{filter, limits};
+use crate::{FuseKind, filter, limits};
 use bundle_core::Result;
 use std::{
     env,
@@ -32,18 +32,18 @@ pub fn enter_if_helper() -> Result<()> {
     }
     let args: Vec<_> = env::args().skip(1).collect();
     let code = match args.as_slice() {
-        [mode, offset, entry] if mode == "check" => {
-            let _mount = Mount::start(offset, true)?;
+        [mode, kind, offset, entry] if mode == "check" => {
+            let _mount = Mount::start(FuseKind::parse(kind)?, offset.parse()?, true)?;
             check_entry(entry, true)?;
             0
         }
-        [mode, network, devices, offset, entry, rest @ ..] if mode == "run" => {
+        [mode, network, devices, kind, offset, entry, rest @ ..] if mode == "run" => {
             let network = network.parse::<bool>()?;
             let access = super::devices::verify_staged(
                 devices,
                 std::path::Path::new("/run/bundle-devices"),
             )?;
-            let _mount = Mount::start(offset, false)?;
+            let _mount = Mount::start(FuseKind::parse(kind)?, offset.parse()?, false)?;
             check_entry(entry, false)?;
             run_inner(rest, network, access)?
         }
@@ -55,15 +55,27 @@ pub fn enter_if_helper() -> Result<()> {
 struct Mount;
 
 impl Mount {
-    fn start(offset: &str, check: bool) -> Result<Self> {
+    fn start(kind: FuseKind, offset: u64, check: bool) -> Result<Self> {
         let options = if check {
             "ro,nosuid,nodev,noexec"
         } else {
             "ro,nosuid,nodev"
         };
         let mut driver = Command::new("/driver");
+        match kind {
+            FuseKind::Erofs => {
+                driver
+                    .args(["-o", options])
+                    .arg(format!("--offset={offset}"));
+            }
+            FuseKind::Squashfs => {
+                driver
+                    .arg("-o")
+                    .arg(format!("{options},offset={offset},subtype=driver"));
+            }
+        }
         driver
-            .args(["-o", options, offset, "/proc/self/fd/0", "/app"])
+            .args(["/proc/self/fd/0", "/app"])
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         limits::restrict(&mut driver, limits::Target::Driver);
@@ -73,14 +85,14 @@ impl Mount {
         loop {
             if let Some(status) = child.try_wait()? {
                 if !status.success() {
-                    return Err(format!("isolated EROFS driver failed ({status})").into());
+                    return Err(format!("isolated {} driver failed ({status})", kind.name()).into());
                 }
                 break;
             }
             if start.elapsed() >= Duration::from_secs(12) {
                 let _ = child.kill();
                 child.wait()?;
-                return Err("EROFS driver timed out".into());
+                return Err(format!("{} driver timed out", kind.name()).into());
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -93,7 +105,7 @@ impl Mount {
                     if options.split(',').all(|flag| flags.split(',').any(|f| f == flag))
             )
         }) {
-            return Err("missing or unsafe EROFS mount".into());
+            return Err(format!("missing or unsafe {} mount", kind.name()).into());
         }
         Ok(Self)
     }

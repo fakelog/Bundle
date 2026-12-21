@@ -29,7 +29,7 @@ fn wayland_socket() -> Result<std::path::PathBuf> {
 }
 
 pub fn launch(
-    driver: &Path,
+    driver: (&Path, super::FuseKind),
     image: File,
     offset: u64,
     manifest: &Manifest,
@@ -45,7 +45,8 @@ pub fn launch(
     let runtime = format!("/run/user/{uid}");
     let optional = |p| manifest.permission.is_some() && !manifest.required(p);
     let network = policy.allows(Permission::Network)?;
-    let mut command = super::mount_command(driver);
+    let (path, kind) = driver;
+    let mut command = super::mount_command(path);
     command.args(["--cap-add", "CAP_SETFCAP"]);
     let proxy = if policy.allows(Permission::Notifications)? {
         available(
@@ -100,7 +101,8 @@ pub fn launch(
     command
         .arg(network.to_string())
         .arg(super::devices::identities(&nodes))
-        .arg(format!("--offset={offset}"))
+        .arg(kind.key())
+        .arg(offset.to_string())
         .arg(&manifest.entrypoint)
         .args(["--unshare-user", "--disable-userns", "--uid"])
         .arg(uid.to_string())

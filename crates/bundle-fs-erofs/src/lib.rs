@@ -49,7 +49,13 @@ impl FilesystemBackend for Erofs {
     }
     fn check_entry(&self, image: std::fs::File, offset: u64, entry: &str) -> Result<()> {
         let driver = driver_path()?;
-        bundle_sandbox::check_fuse(&driver, image, &format!("--offset={offset}"), entry)
+        bundle_sandbox::check_fuse(
+            &driver,
+            bundle_sandbox::FuseKind::Erofs,
+            image,
+            offset,
+            entry,
+        )
     }
 }
 

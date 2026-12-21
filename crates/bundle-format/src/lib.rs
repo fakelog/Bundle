@@ -203,7 +203,7 @@ pub fn sign(
     source: &mut std::fs::File,
     private: &std::path::Path,
     output: &std::path::Path,
-    backend: &dyn FilesystemBackend,
+    backends: &[&dyn FilesystemBackend],
 ) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let dir = output
@@ -213,9 +213,9 @@ pub fn sign(
     let mut out = tempfile::NamedTempFile::new_in(dir)?;
     source.rewind()?;
     io::copy(source, out.as_file_mut())?;
-    let package = verify(out.as_file_mut(), &[backend])?;
+    let package = verify(out.as_file_mut(), backends)?;
     signature::sign(out.as_file_mut(), &package, private)?;
-    verify(out.as_file_mut(), &[backend])?;
+    verify(out.as_file_mut(), backends)?;
     out.as_file()
         .set_permissions(std::fs::Permissions::from_mode(0o700))?;
     out.persist_noclobber(output)?;

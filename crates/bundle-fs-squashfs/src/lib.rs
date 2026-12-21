@@ -1,6 +1,12 @@
 use bundle_core::Result;
 use bundle_fs::FilesystemBackend;
-use std::{fs, io::Read, path::Path, process::Command};
+use std::{
+    env, fs,
+    io::Read,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 pub struct Squashfs;
 
@@ -96,6 +102,35 @@ impl FilesystemBackend for Squashfs {
         }
         Ok(())
     }
+    fn check_entry(&self, image: fs::File, offset: u64, entry: &str) -> Result<()> {
+        bundle_sandbox::check_fuse(
+            &driver_path()?,
+            bundle_sandbox::FuseKind::Squashfs,
+            image,
+            offset,
+            entry,
+        )
+    }
+}
+
+pub fn driver_path() -> Result<PathBuf> {
+    let dedicated = Path::new("/usr/libexec/bundle/squashfuse_ll");
+    let path = if dedicated.try_exists()? {
+        dedicated.to_owned()
+    } else {
+        env::split_paths(&env::var_os("PATH").unwrap_or_default())
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join("squashfuse_ll"))
+            .find(|p| p.is_file())
+            .ok_or("squashfuse_ll missing")?
+    }
+    .canonicalize()?;
+    let metadata = path.metadata()?;
+    let mode = metadata.permissions().mode();
+    if !metadata.is_file() || mode & 0o111 == 0 || mode & 0o6022 != 0 {
+        return Err("unsafe or non-executable squashfuse_ll".into());
+    }
+    Ok(path)
 }
 
 #[cfg(test)]

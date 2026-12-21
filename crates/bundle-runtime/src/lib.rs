@@ -2,11 +2,37 @@ use bundle_core::{Permission, Result};
 use bundle_format::Package;
 use bundle_fs::FilesystemBackend;
 use bundle_fs_erofs::Erofs;
+use bundle_fs_squashfs::Squashfs;
 pub use bundle_permissions::set_publisher;
+use bundle_sandbox::FuseKind;
 pub use bundle_sandbox::enter_if_helper;
 use std::io::{Read, Seek};
 
-const BACKENDS: &[&dyn FilesystemBackend] = &[&Erofs];
+const BACKENDS: &[&dyn FilesystemBackend] = &[&Erofs, &Squashfs];
+
+pub fn filesystem(name: &str) -> Result<&'static dyn FilesystemBackend> {
+    BACKENDS
+        .iter()
+        .copied()
+        .find(|backend| backend.name() == name)
+        .ok_or("filesystem not registered".into())
+}
+
+pub fn driver(filesystem: &str) -> Result<(std::path::PathBuf, FuseKind)> {
+    Ok(match filesystem {
+        "erofs" => (bundle_fs_erofs::driver_path()?, FuseKind::Erofs),
+        "squashfs" => (bundle_fs_squashfs::driver_path()?, FuseKind::Squashfs),
+        _ => return Err("no runtime for filesystem".into()),
+    })
+}
+
+pub fn sign(
+    source: &mut std::fs::File,
+    private: &std::path::Path,
+    output: &std::path::Path,
+) -> Result<()> {
+    bundle_format::sign(source, private, output, BACKENDS)
+}
 
 pub fn verify(file: &mut (impl Read + Seek)) -> Result<Package> {
     bundle_format::verify(file, BACKENDS)
@@ -69,9 +95,6 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
     if expected.is_some_and(|key| key != package.key()) {
         return Err("desktop package changed".into());
     }
-    if package.filesystem != Erofs.name() {
-        return Err("no runtime for filesystem".into());
-    }
     let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
     let args = match action {
         Action::Run(args) => args,
@@ -91,8 +114,9 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
         }
     };
     policy.check_required()?;
+    let (driver, kind) = driver(package.filesystem)?;
     bundle_sandbox::launch(
-        &bundle_fs_erofs::driver_path()?,
+        (&driver, kind),
         shared.image.try_clone()?,
         package.offset,
         &package.manifest,
@@ -104,14 +128,15 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
 mod shared;
 mod snapshot;
 
-pub fn check(file: &mut std::fs::File) -> Result<()> {
+pub fn check(file: &mut std::fs::File) -> Result<&'static str> {
     let mut image = snapshot::snapshot(file)?;
     let package = verify(&mut image)?;
     require_trust(&package)?;
     image.rewind()?;
-    let backend = BACKENDS
-        .iter()
-        .find(|b| b.name() == package.filesystem)
-        .ok_or("filesystem not registered")?;
-    backend.check_entry(image, package.offset, &package.manifest.entrypoint)
+    filesystem(package.filesystem)?.check_entry(
+        image,
+        package.offset,
+        &package.manifest.entrypoint,
+    )?;
+    Ok(package.filesystem)
 }

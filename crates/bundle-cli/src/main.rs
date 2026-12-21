@@ -3,7 +3,6 @@ mod appimage;
 use bundle_core::{Manifest, Permission, Result};
 use bundle_format::assemble;
 use bundle_fs::FilesystemBackend;
-use bundle_fs_erofs::Erofs;
 use bundle_runtime::verify;
 use std::{
     env,
@@ -127,6 +126,15 @@ fn report_permissions(path: &Path) -> Result<()> {
 }
 
 fn pack(root: &Path, manifest: Manifest, dest: &Path) -> Result<()> {
+    pack_with(root, manifest, dest, bundle_runtime::filesystem("erofs")?)
+}
+
+fn pack_with(
+    root: &Path,
+    manifest: Manifest,
+    dest: &Path,
+    backend: &dyn FilesystemBackend,
+) -> Result<()> {
     manifest.validate()?;
     let root = root.canonicalize()?;
     let exe = root.join(&manifest.entrypoint).canonicalize()?;
@@ -144,7 +152,7 @@ fn pack(root: &Path, manifest: Manifest, dest: &Path) -> Result<()> {
     }
     let temp = tempfile::tempdir_in(&parent)?;
     let image = temp.path().join("image");
-    Erofs.pack(&root, &image)?;
+    backend.pack(&root, &image)?;
     let runtime = env::current_exe()?.with_file_name("bundle-runtime");
     let mut out = tempfile::NamedTempFile::new_in(parent)?;
     assemble(
@@ -152,7 +160,7 @@ fn pack(root: &Path, manifest: Manifest, dest: &Path) -> Result<()> {
         &mut File::open(runtime)?,
         &mut File::open(image)?,
         &manifest,
-        &Erofs,
+        backend,
     )?;
     out.as_file()
         .set_permissions(std::fs::Permissions::from_mode(0o700))?;
@@ -163,9 +171,9 @@ fn pack(root: &Path, manifest: Manifest, dest: &Path) -> Result<()> {
 const HELP: &str = "Bundle — Linux application containers
   bundle doctor
   bundle import-appimage INPUT ID -o OUTPUT
-  bundle import-appimage INPUT --manifest FILE -o OUTPUT
+  bundle import-appimage INPUT --manifest FILE [--filesystem erofs|squashfs] -o OUTPUT
   bundle pack APPDIR -o OUTPUT [network] [wayland] [--device=dri] [audio] [documents] [notifications]
-  bundle pack PAYLOAD --manifest FILE -o OUTPUT
+  bundle pack PAYLOAD --manifest FILE [--filesystem erofs|squashfs] -o OUTPUT
   bundle pack PAYLOAD ID ENTRY OUTPUT [network] [wayland] [--device=dri] [audio] [documents] [notifications]
   bundle sign FILE PRIVATE.pem -o OUTPUT
   bundle trust ID PUBLIC.pem
@@ -189,12 +197,7 @@ fn main() -> Result<()> {
         [flag] if flag == "--help" || flag == "-h" => println!("{HELP}"),
         [flag] if flag == "--version" => println!("bundle {}", env!("CARGO_PKG_VERSION")),
         [cmd, path, private, flag, output] if cmd == "sign" && flag == "-o" => {
-            bundle_format::sign(
-                &mut File::open(path)?,
-                private.as_ref(),
-                output.as_ref(),
-                &Erofs,
-            )?;
+            bundle_runtime::sign(&mut File::open(path)?, private.as_ref(), output.as_ref())?;
         }
         [cmd, id, public] if cmd == "trust" => {
             let key = bundle_format::publisher(public.as_ref())?;
@@ -206,8 +209,13 @@ fn main() -> Result<()> {
             println!("revoked publisher for {id}");
         }
         [cmd, path] if cmd == "check" => {
-            bundle_runtime::check(&mut File::open(path)?)?;
-            println!("OK (isolated EROFS read)");
+            let filesystem = bundle_runtime::check(&mut File::open(path)?)?;
+            let label = if filesystem == "erofs" {
+                "EROFS"
+            } else {
+                "SquashFS"
+            };
+            println!("OK (isolated {label} read)");
         }
         [cmd, path, rest @ ..] if cmd == "run" => {
             std::process::exit(bundle_runtime::run(&mut File::open(path)?, rest)?)
@@ -287,6 +295,28 @@ fn main() -> Result<()> {
                 }
             }
         }
+        [
+            cmd,
+            input,
+            manifest_flag,
+            manifest,
+            fs_flag,
+            name,
+            flag,
+            dest,
+        ] if cmd == "import-appimage"
+            && manifest_flag == "--manifest"
+            && fs_flag == "--filesystem"
+            && flag == "-o" =>
+        {
+            let manifest = read_manifest(manifest.as_ref())?;
+            appimage::convert(
+                input.as_ref(),
+                appimage::Launch::Explicit(Box::new(manifest)),
+                dest.as_ref(),
+                bundle_runtime::filesystem(name)?,
+            )?
+        }
         [cmd, input, manifest_flag, manifest, flag, dest]
             if cmd == "import-appimage" && manifest_flag == "--manifest" && flag == "-o" =>
         {
@@ -295,10 +325,29 @@ fn main() -> Result<()> {
                 input.as_ref(),
                 appimage::Launch::Explicit(Box::new(manifest)),
                 dest.as_ref(),
+                bundle_runtime::filesystem("erofs")?,
             )?
         }
         [cmd, input, id, flag, dest] if cmd == "import-appimage" && flag == "-o" => {
-            appimage::convert(input.as_ref(), appimage::Launch::Detect(id), dest.as_ref())?
+            appimage::convert(
+                input.as_ref(),
+                appimage::Launch::Detect(id),
+                dest.as_ref(),
+                bundle_runtime::filesystem("erofs")?,
+            )?
+        }
+        [cmd, root, flag, file, fs_flag, name, out, dest]
+            if cmd == "pack"
+                && flag == "--manifest"
+                && fs_flag == "--filesystem"
+                && out == "-o" =>
+        {
+            pack_with(
+                root.as_ref(),
+                read_manifest(file.as_ref())?,
+                dest.as_ref(),
+                bundle_runtime::filesystem(name)?,
+            )?
         }
         [cmd, root, flag, file, out, dest]
             if cmd == "pack" && flag == "--manifest" && out == "-o" =>
@@ -318,8 +367,8 @@ fn main() -> Result<()> {
             pack(root.as_ref(), manifest, dest.as_ref())?
         }
         [cmd] if cmd == "doctor" => {
-            let mut ready = match bundle_fs_erofs::driver_path() {
-                Ok(path) => {
+            let mut ready = match bundle_runtime::driver("erofs") {
+                Ok((path, _)) => {
                     println!("erofsfuse: {}", path.display());
                     true
                 }
@@ -328,6 +377,10 @@ fn main() -> Result<()> {
                     false
                 }
             };
+            match bundle_runtime::driver("squashfs") {
+                Ok((path, _)) => println!("squashfuse_ll: {} (optional)", path.display()),
+                Err(error) => println!("squashfuse_ll: {error} (optional)"),
+            }
             for name in [
                 "mkfs.erofs",
                 "bwrap",

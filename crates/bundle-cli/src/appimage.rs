@@ -152,7 +152,12 @@ pub enum Launch<'a> {
     Explicit(Box<bundle_core::Manifest>),
 }
 
-pub fn convert(source: &Path, launch: Launch<'_>, output: &Path) -> bundle_core::Result<()> {
+pub fn convert(
+    source: &Path,
+    launch: Launch<'_>,
+    output: &Path,
+    backend: &dyn bundle_fs::FilesystemBackend,
+) -> bundle_core::Result<()> {
     match &launch {
         Launch::Detect(id) => bundle_core::validate_id(id)?,
         Launch::Explicit(manifest) => manifest.validate()?,
@@ -248,7 +253,7 @@ pub fn convert(source: &Path, launch: Launch<'_>, output: &Path) -> bundle_core:
             *manifest
         }
     };
-    crate::pack(&root, manifest, output)
+    crate::pack_with(&root, manifest, output, backend)
 }
 
 #[cfg(test)]
