@@ -8,7 +8,7 @@
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <xf86drm.h>
-#include <virtgpu_drm.h>
+#include <ctype.h>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GL/gl.h>
@@ -55,27 +55,30 @@ int main(int argc, char **argv) {
     DIR *dir = opendir("/dev/dri");
     assert(dir);
     struct dirent *ent;
-    while ((ent = readdir(dir)))
-        assert(!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..") ||
-               !strcmp(ent->d_name, "renderD128"));
+    unsigned seen = 0;
+    while ((ent = readdir(dir))) {
+        const char *name = ent->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        assert(!strncmp(name, "renderD", 7) && name[7]);
+        for (const char *p = name + 7; *p; p++) assert(isdigit((unsigned char)*p));
+        int fd = openat(dirfd(dir), name, O_RDWR | O_CLOEXEC);
+        if (fd < 0 && errno == EACCES) continue;
+        assert(fd >= 0 && drmGetNodeTypeFromFd(fd) == DRM_NODE_RENDER);
+        drmVersionPtr version = drmGetVersion(fd);
+        assert(version);
+        printf("%s: %s\n", name, version->name);
+        drmFreeVersion(version);
+        drmDevicePtr dev;
+        if (drmGetDevice2(fd, 0, &dev) == 0) {
+            assert(dev->available_nodes & (1 << DRM_NODE_RENDER));
+            drmFreeDevice(&dev);
+        }
+        assert(ioctl(fd, DRM_IOCTL_SET_MASTER, NULL) == -1);
+        close(fd);
+        seen++;
+    }
     closedir(dir);
-    int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
-    assert(fd >= 0 && drmGetNodeTypeFromFd(fd) == DRM_NODE_RENDER);
-    drmVersionPtr version = drmGetVersion(fd);
-    assert(version && !strcmp(version->name, "virtio_gpu"));
-    drmFreeVersion(version);
-    drmDevicePtr dev;
-    assert(drmGetDevice2(fd, 0, &dev) == 0);
-    assert(dev->available_nodes == (1 << DRM_NODE_RENDER));
-    drmFreeDevice(&dev);
-    uint64_t caps = 0;
-    struct drm_virtgpu_getparam query = {
-        .param = VIRTGPU_PARAM_3D_FEATURES, .value = (uintptr_t)&caps
-    };
-    assert(ioctl(fd, DRM_IOCTL_VIRTGPU_GETPARAM, &query) == 0);
-    assert(ioctl(fd, DRM_IOCTL_SET_MASTER, NULL) == -1 && errno == EPERM);
-    close(fd);
-    printf("virtio 3D=%lu\n", caps);
+    assert(seen);
     check_vulkan();
     fflush(stdout);
     EGLDisplay display = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, NULL, NULL);

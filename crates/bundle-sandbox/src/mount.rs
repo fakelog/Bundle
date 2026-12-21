@@ -37,13 +37,15 @@ pub fn enter_if_helper() -> Result<()> {
             check_entry(entry, true)?;
             0
         }
-        [mode, network, gpu, devices, offset, entry, rest @ ..] if mode == "run" => {
+        [mode, network, devices, offset, entry, rest @ ..] if mode == "run" => {
             let network = network.parse::<bool>()?;
-            let gpu = gpu.parse::<bool>()?;
-            super::devices::verify_staged(devices, std::path::Path::new("/run/bundle-devices"))?;
+            let access = super::devices::verify_staged(
+                devices,
+                std::path::Path::new("/run/bundle-devices"),
+            )?;
             let _mount = Mount::start(offset, false)?;
             check_entry(entry, false)?;
-            run_inner(rest, network, gpu)?
+            run_inner(rest, network, access)?
         }
         _ => return Err("invalid mount helper arguments".into()),
     };
@@ -142,8 +144,8 @@ fn check_entry(entry: &str, probe: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_inner(args: &[String], network: bool, gpu: bool) -> Result<i32> {
-    let filter = filter::application(network, gpu)?;
+fn run_inner(args: &[String], network: bool, access: filter::DeviceAccess) -> Result<i32> {
+    let filter = filter::application(network, access)?;
     let mut command = Command::new("/usr/bin/bwrap");
     command
         .arg("--seccomp")

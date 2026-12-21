@@ -9,7 +9,7 @@
 int main(int argc,char **argv) {
     if (argc == 2) {
         const bool gpu = QByteArray(argv[1]) == "gpu";
-        if (QFile::exists("/dev/dri/renderD128") != gpu ||
+        if (QDir("/dev/dri").entryList({"renderD*"}, QDir::System).isEmpty() == gpu ||
             QFile::exists("/dev/dri/card0") ||
             qEnvironmentVariableIsSet("LIBGL_ALWAYS_SOFTWARE") == gpu ||
             qEnvironmentVariableIsSet("QT_QUICK_BACKEND") == gpu) return 4;

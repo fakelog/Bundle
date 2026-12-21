@@ -69,12 +69,8 @@ pub fn launch(
         optional(Permission::Playback),
     )?
     .flatten();
-    let gpu = policy.allows(Permission::DeviceDri)?
-        && available(
-            super::gpu::prepare(&mut command),
-            optional(Permission::DeviceDri),
-        )?
-        .is_some();
+    let gpu = super::gpu::graphics(&nodes);
+    super::gpu::bind_metadata(&mut command, &nodes);
     let display = if policy.allows(Permission::Wayland)? {
         available(wayland_socket(), optional(Permission::Wayland))?
     } else {
@@ -100,7 +96,6 @@ pub fn launch(
     super::helper(&mut command, "run")?;
     command
         .arg(network.to_string())
-        .arg(gpu.to_string())
         .arg(super::devices::identities(&nodes))
         .arg(format!("--offset={offset}"))
         .arg(&manifest.entrypoint)
@@ -142,9 +137,7 @@ pub fn launch(
         "--dir",
         &runtime,
     ]);
-    if gpu {
-        super::gpu::bind(&mut command);
-    }
+    super::gpu::bind_metadata(&mut command, &nodes);
     super::devices::bind(&mut command, &nodes, false);
     if documents.is_some() {
         command.args([

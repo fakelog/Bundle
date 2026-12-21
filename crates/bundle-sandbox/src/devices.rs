@@ -1,6 +1,6 @@
 //! Resolve explicitly approved selectors on the host. Only bind individual
 //! character nodes, never a manifest-supplied directory or symlink.
-use bundle_core::{Device, Manifest, Result};
+use bundle_core::{Device, Manifest, Permission, Result};
 use bundle_permissions::Policy;
 use std::{
     collections::BTreeMap,
@@ -32,7 +32,7 @@ fn trusted_dir(dir: &Path) -> bool {
             })
 }
 
-type Nodes = BTreeMap<PathBuf, fs::Metadata>;
+pub(super) type Nodes = BTreeMap<PathBuf, fs::Metadata>;
 
 fn valid_node(path: &Path) -> Option<fs::Metadata> {
     let name = path.strip_prefix("/dev").ok()?.to_str()?;
@@ -181,6 +181,17 @@ fn resolve(selector: &Device) -> Nodes {
 
 pub(super) fn collect(manifest: &Manifest, policy: &Policy) -> Result<Nodes> {
     let mut nodes = BTreeMap::new();
+    if policy.allows(Permission::DeviceDri)? {
+        nodes = resolve(&Device::Paths {
+            paths: vec!["/dev/dri/renderD[0-9]*".into()],
+        });
+        nodes.retain(|path, meta| super::gpu::render_node(path, meta.rdev()));
+        if nodes.is_empty()
+            && (manifest.permission.is_none() || manifest.required(Permission::DeviceDri))
+        {
+            return Err("device=dri: no DRM render nodes available".into());
+        }
+    }
     for (name, selector, required) in manifest.devices() {
         let key = format!("device={name}");
         if !policy.allows_device(&key)? {
@@ -200,9 +211,9 @@ pub(super) fn collect(manifest: &Manifest, policy: &Policy) -> Result<Nodes> {
                 return Err("device changed during selection".into());
             }
         }
-        if nodes.len() > 256 {
-            return Err("too many matching devices".into());
-        }
+    }
+    if nodes.len() > 256 {
+        return Err("too many matching devices".into());
     }
     Ok(nodes)
 }
@@ -216,17 +227,22 @@ pub(super) fn identities(nodes: &Nodes) -> String {
 }
 
 // Verify the actual bind mounts before the filesystem driver or application starts.
-pub(super) fn verify_staged(expected: &str, root: &Path) -> Result<()> {
+use super::filter::DeviceAccess;
+pub(super) fn verify_staged(expected: &str, root: &Path) -> Result<DeviceAccess> {
     if expected.is_empty() {
-        return Ok(());
+        return Ok(DeviceAccess::None);
     }
+    let mut access = DeviceAccess::Drm;
     for (index, expected) in expected.split(',').enumerate() {
         let meta = root.join(index.to_string()).symlink_metadata()?;
         if !meta.file_type().is_char_device() || identity(&meta) != expected {
             return Err("device changed before launch".into());
         }
+        if libc::major(meta.rdev()) != 226 {
+            access = DeviceAccess::Custom;
+        }
     }
-    Ok(())
+    Ok(access)
 }
 
 pub(super) fn bind(command: &mut Command, nodes: &Nodes, outer: bool) {

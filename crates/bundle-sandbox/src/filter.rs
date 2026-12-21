@@ -25,7 +25,7 @@ const fn arg(index: u32) -> u32 {
     16 + index * 8
 }
 
-// Each body terminates in RET. On a miss skip it with the syscall number
+// Each body returns a decision or restores the syscall number. On a miss skip it with the syscall number
 // still in the accumulator, independent of the number of argument checks.
 fn rule(out: &mut Vec<sock_filter>, nr: c_long, body: impl FnOnce(&mut Vec<sock_filter>)) {
     let start = out.len();
@@ -45,8 +45,15 @@ fn allow_values(out: &mut Vec<sock_filter>, nr: c_long, index: u32, values: &[u3
     });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DeviceAccess {
+    None,
+    Drm,
+    Custom,
+}
+
 enum Profile {
-    Application { network: bool, gpu: bool },
+    Application { network: bool, access: DeviceAccess },
     Driver { check: bool },
 }
 
@@ -135,9 +142,28 @@ fn compile(profile: Profile) -> Vec<sock_filter> {
                 instruction(b, RET, 0, 0, DENY);
             });
         }
-        Profile::Application { network, gpu } => {
-            if gpu {
-                requests.extend_from_slice(super::gpu::REQUESTS);
+        Profile::Application { network, access } => {
+            // Classic seccomp cannot resolve file descriptors. Select this
+            // profile only after verifying the actual staged character nodes.
+            match access {
+                DeviceAccess::None => {}
+                DeviceAccess::Drm => rule(&mut out, SYS_ioctl, |b| {
+                    instruction(b, LOAD, 0, 0, arg(1));
+                    // Linux x86_64 _IOC_TYPE: all DRM drivers use 'd'.
+                    instruction(b, 0x54, 0, 0, 0xff00); // BPF_ALU | BPF_AND | BPF_K
+                    instruction(b, JEQ, 0, 1, u32::from(b'd') << 8);
+                    instruction(b, RET, 0, 0, ALLOW);
+                    instruction(b, LOAD, 0, 0, 0); // restore syscall for the base rules
+                }),
+                DeviceAccess::Custom => rule(&mut out, SYS_ioctl, |b| {
+                    instruction(b, LOAD, 0, 0, arg(1));
+                    // Never allow terminal input injection via inherited terminals.
+                    for cmd in [TIOCSTI as u32, TIOCLINUX as u32] {
+                        instruction(b, JEQ, 0, 1, cmd);
+                        instruction(b, RET, 0, 0, DENY);
+                    }
+                    instruction(b, RET, 0, 0, ALLOW);
+                }),
             }
             requests.extend([FIONBIO as u32, FIOCLEX as u32, FIONCLEX as u32]);
             let mut families = vec![AF_UNIX as u32];
@@ -365,9 +391,9 @@ pub fn restrict_driver(command: &mut Command, check: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn application(network: bool, gpu: bool) -> Result<File> {
+pub fn application(network: bool, access: DeviceAccess) -> Result<File> {
     let mut out = Vec::new();
-    for rule in compile(Profile::Application { network, gpu }) {
+    for rule in compile(Profile::Application { network, access }) {
         out.extend(rule.code.to_le_bytes());
         out.extend([rule.jt, rule.jf]);
         out.extend(rule.k.to_le_bytes());
@@ -386,4 +412,84 @@ pub fn application(network: bool, gpu: bool) -> Result<File> {
     }
     file.rewind()?;
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kernel_enforces_device_profiles() {
+        use DeviceAccess::*;
+        for (profile, drm, custom) in [
+            (Profile::Driver { check: false }, EPERM, EPERM),
+            (
+                Profile::Application {
+                    network: false,
+                    access: None,
+                },
+                EPERM,
+                EPERM,
+            ),
+            (
+                Profile::Application {
+                    network: false,
+                    access: Drm,
+                },
+                EBADF,
+                EPERM,
+            ),
+            (
+                Profile::Application {
+                    network: false,
+                    access: Custom,
+                },
+                EBADF,
+                EBADF,
+            ),
+        ] {
+            let mut code = compile(profile);
+            let program = sock_fprog {
+                len: code.len().try_into().unwrap(),
+                filter: code.as_mut_ptr(),
+            };
+            // Use an invalid fd: EBADF means the request reached the kernel's
+            // ioctl handler, EPERM means the filter rejected it. No device needed.
+            let cases = [
+                (0xc01064fe_u32, drm),
+                (0xc00846fe, custom),
+                (FIONREAD as u32, EBADF),
+                (TIOCSTI as u32, EPERM),
+                (TIOCLINUX as u32, EPERM),
+            ];
+            // SAFETY: the child installs its own filter and uses only direct
+            // system calls and _exit. The BPF program remains live until exit.
+            unsafe {
+                let pid = fork();
+                if pid == 0 {
+                    if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                        || syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &program) != 0
+                    {
+                        _exit(100);
+                    }
+                    for (i, (cmd, expected)) in cases.iter().enumerate() {
+                        if syscall(SYS_ioctl, -1, *cmd, 0) != -1 || *__errno_location() != *expected
+                        {
+                            _exit(1 + i as i32);
+                        }
+                    }
+                    _exit(0)
+                }
+                assert!(pid > 0);
+                let mut status = 0;
+                assert_eq!(waitpid(pid, &mut status, 0), pid);
+                assert_eq!(
+                    status,
+                    0,
+                    "drm={drm} custom={custom} exit={}",
+                    WEXITSTATUS(status)
+                );
+            }
+        }
+    }
 }

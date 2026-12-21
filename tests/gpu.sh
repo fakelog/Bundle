@@ -16,7 +16,7 @@ if "$bundle" grant "$d/org.original.bundle" --device=dri; then exit 1; fi
 "$bundle" permissions "$file" | grep -x 'device=dri: true'
 if [[ ${GPU_MISSING:-0} == 1 ]]; then
     if "$bundle" run "$file" allowed >"$d/log" 2>&1; then exit 1; fi
-    grep 'device=dri: /dev/dri/renderD128' "$d/log"
+    grep 'device=dri: no DRM render nodes available' "$d/log"
 else
     "$bundle" run "$file" allowed
     "$file" allowed

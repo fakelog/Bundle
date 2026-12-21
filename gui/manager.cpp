@@ -41,9 +41,9 @@ struct Scope {
 
 const QMap<QString, Scope> scopes{
     {"wayland", {"video-display", "Окна Wayland",
-                 "Доступ к выбранному сокету Wayland. Без доступа к DRI отрисовка программная."}},
+                 "Доступ к выбранному сокету Wayland. Без графических устройств отрисовка программная."}},
     {"device=dri", {"video-card", "Устройство рендеринга DRI",
-             "Один узел virtio-gpu с ограниченным набором команд."}},
+             "Все узлы рендеринга /dev/dri/renderD*. Разрешены команды драйверов DRM."}},
     {"playback", {"audio-volume-high", "Воспроизведение звука",
                   "Вывод звука через устройство PipeWire по умолчанию."}},
     {"record", {"audio-input-microphone", "Запись звука",
@@ -424,7 +424,7 @@ private:
             if (customDevice(name)) {
                 const auto selector = QJsonDocument(permission["selector"].toObject());
                 scope = {"preferences-devices", name,
-                         "Прямой доступ к устройствам. " + QString::fromUtf8(selector.toJson(QJsonDocument::Compact))};
+                         "Устройства вне DRM разрешают почти все команды ioctl для всех дескрипторов приложения. " + QString::fromUtf8(selector.toJson(QJsonDocument::Compact))};
             }
             if (permission.contains("required"))
                 scope.description.prepend(permission["required"].toBool()
