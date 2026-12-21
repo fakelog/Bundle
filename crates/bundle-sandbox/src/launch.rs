@@ -31,7 +31,7 @@ fn wayland_socket() -> Result<std::path::PathBuf> {
 pub fn launch(
     driver: (&Path, super::FuseKind),
     image: File,
-    offset: u64,
+    bounds: (u64, u64),
     manifest: &Manifest,
     policy: &Policy,
     args: &[String],
@@ -102,7 +102,8 @@ pub fn launch(
         .arg(network.to_string())
         .arg(super::devices::identities(&nodes))
         .arg(kind.key())
-        .arg(offset.to_string())
+        .arg(bounds.0.to_string())
+        .arg(bounds.1.to_string())
         .arg(&manifest.entrypoint)
         .args(["--unshare-user", "--disable-userns", "--uid"])
         .arg(uid.to_string())

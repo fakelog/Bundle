@@ -102,12 +102,13 @@ impl FilesystemBackend for Squashfs {
         }
         Ok(())
     }
-    fn check_entry(&self, image: fs::File, offset: u64, entry: &str) -> Result<()> {
+    fn check_entry(&self, image: fs::File, offset: u64, size: u64, entry: &str) -> Result<()> {
         bundle_sandbox::check_fuse(
             &driver_path()?,
             bundle_sandbox::FuseKind::Squashfs,
             image,
             offset,
+            size,
             entry,
         )
     }

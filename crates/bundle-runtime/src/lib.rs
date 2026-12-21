@@ -1,6 +1,7 @@
 use bundle_core::{Permission, Result};
 use bundle_format::Package;
 use bundle_fs::FilesystemBackend;
+use bundle_fs_dwarfs::Dwarfs;
 use bundle_fs_erofs::Erofs;
 use bundle_fs_squashfs::Squashfs;
 pub use bundle_permissions::set_publisher;
@@ -8,7 +9,7 @@ use bundle_sandbox::FuseKind;
 pub use bundle_sandbox::enter_if_helper;
 use std::io::{Read, Seek};
 
-const BACKENDS: &[&dyn FilesystemBackend] = &[&Erofs, &Squashfs];
+const BACKENDS: &[&dyn FilesystemBackend] = &[&Erofs, &Squashfs, &Dwarfs];
 
 pub fn filesystem(name: &str) -> Result<&'static dyn FilesystemBackend> {
     BACKENDS
@@ -21,6 +22,7 @@ pub fn filesystem(name: &str) -> Result<&'static dyn FilesystemBackend> {
 pub fn driver(filesystem: &str) -> Result<(std::path::PathBuf, FuseKind)> {
     Ok(match filesystem {
         "erofs" => (bundle_fs_erofs::driver_path()?, FuseKind::Erofs),
+        "dwarfs" => (bundle_fs_dwarfs::driver_path()?, FuseKind::Dwarfs),
         "squashfs" => (bundle_fs_squashfs::driver_path()?, FuseKind::Squashfs),
         _ => return Err("no runtime for filesystem".into()),
     })
@@ -118,7 +120,7 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
     bundle_sandbox::launch(
         (&driver, kind),
         shared.image.try_clone()?,
-        package.offset,
+        (package.offset, package.size),
         &package.manifest,
         &policy,
         args,
@@ -136,6 +138,7 @@ pub fn check(file: &mut std::fs::File) -> Result<&'static str> {
     filesystem(package.filesystem)?.check_entry(
         image,
         package.offset,
+        package.size,
         &package.manifest.entrypoint,
     )?;
     Ok(package.filesystem)

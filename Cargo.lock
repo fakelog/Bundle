@@ -60,6 +60,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bundle-fs-dwarfs"
+version = "0.3.0"
+dependencies = [
+ "bundle-core",
+ "bundle-fs",
+ "bundle-sandbox",
+ "tempfile",
+]
+
+[[package]]
 name = "bundle-fs-erofs"
 version = "0.3.0"
 dependencies = [
@@ -94,6 +104,7 @@ dependencies = [
  "bundle-core",
  "bundle-format",
  "bundle-fs",
+ "bundle-fs-dwarfs",
  "bundle-fs-erofs",
  "bundle-fs-squashfs",
  "bundle-permissions",

@@ -171,9 +171,9 @@ fn pack_with(
 const HELP: &str = "Bundle — Linux application containers
   bundle doctor
   bundle import-appimage INPUT ID -o OUTPUT
-  bundle import-appimage INPUT --manifest FILE [--filesystem erofs|squashfs] -o OUTPUT
+  bundle import-appimage INPUT --manifest FILE [--filesystem erofs|squashfs|dwarfs] -o OUTPUT
   bundle pack APPDIR -o OUTPUT [network] [wayland] [--device=dri] [audio] [documents] [notifications]
-  bundle pack PAYLOAD --manifest FILE [--filesystem erofs|squashfs] -o OUTPUT
+  bundle pack PAYLOAD --manifest FILE [--filesystem erofs|squashfs|dwarfs] -o OUTPUT
   bundle pack PAYLOAD ID ENTRY OUTPUT [network] [wayland] [--device=dri] [audio] [documents] [notifications]
   bundle sign FILE PRIVATE.pem -o OUTPUT
   bundle trust ID PUBLIC.pem
@@ -210,10 +210,11 @@ fn main() -> Result<()> {
         }
         [cmd, path] if cmd == "check" => {
             let filesystem = bundle_runtime::check(&mut File::open(path)?)?;
-            let label = if filesystem == "erofs" {
-                "EROFS"
-            } else {
-                "SquashFS"
+            let label = match filesystem {
+                "erofs" => "EROFS",
+                "squashfs" => "SquashFS",
+                "dwarfs" => "DwarFS",
+                _ => filesystem,
             };
             println!("OK (isolated {label} read)");
         }
@@ -380,6 +381,10 @@ fn main() -> Result<()> {
             match bundle_runtime::driver("squashfs") {
                 Ok((path, _)) => println!("squashfuse_ll: {} (optional)", path.display()),
                 Err(error) => println!("squashfuse_ll: {error} (optional)"),
+            }
+            match bundle_runtime::driver("dwarfs") {
+                Ok((path, _)) => println!("dwarfs: {} (optional)", path.display()),
+                Err(error) => println!("dwarfs: {error} (optional)"),
             }
             for name in [
                 "mkfs.erofs",

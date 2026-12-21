@@ -23,6 +23,7 @@ use std::{
 pub enum FuseKind {
     Erofs,
     Squashfs,
+    Dwarfs,
 }
 
 impl FuseKind {
@@ -30,6 +31,7 @@ impl FuseKind {
         match self {
             Self::Erofs => "erofs",
             Self::Squashfs => "squashfs",
+            Self::Dwarfs => "dwarfs",
         }
     }
 
@@ -37,6 +39,7 @@ impl FuseKind {
         match self {
             Self::Erofs => "EROFS",
             Self::Squashfs => "SquashFS",
+            Self::Dwarfs => "DwarFS",
         }
     }
 
@@ -44,6 +47,7 @@ impl FuseKind {
         match raw {
             "erofs" => Ok(Self::Erofs),
             "squashfs" => Ok(Self::Squashfs),
+            "dwarfs" => Ok(Self::Dwarfs),
             _ => Err("unknown isolated FUSE driver".into()),
         }
     }
@@ -116,6 +120,7 @@ pub fn check_fuse(
     kind: FuseKind,
     image: File,
     offset: u64,
+    size: u64,
     entry: &str,
 ) -> Result<()> {
     let mut command = mount_command(driver);
@@ -123,6 +128,7 @@ pub fn check_fuse(
     let mut child = command
         .arg(kind.key())
         .arg(offset.to_string())
+        .arg(size.to_string())
         .arg(entry)
         .stdin(image)
         .stdout(Stdio::null())

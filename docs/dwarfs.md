@@ -27,3 +27,11 @@ Integration requirements:
 - In QEMU/KVM, check interpreter/argument forwarding, no access to the
   caller's files or network by default, damaged input rejection, and
   namespace cleanup after killing the owner. Re-run EROFS and SquashFS.
+
+
+## Bundle integration
+
+`--filesystem dwarfs` selects the external backend. Bundle checks section
+numbers and exact boundaries for DwarFS 2.5 and hands the verified offset
+and size to FUSE. It does not auto-detect the payload or fall back to a
+different backend. EROFS remains the default.

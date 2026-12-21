@@ -32,18 +32,24 @@ pub fn enter_if_helper() -> Result<()> {
     }
     let args: Vec<_> = env::args().skip(1).collect();
     let code = match args.as_slice() {
-        [mode, kind, offset, entry] if mode == "check" => {
-            let _mount = Mount::start(FuseKind::parse(kind)?, offset.parse()?, true)?;
+        [mode, kind, offset, size, entry] if mode == "check" => {
+            let _mount =
+                Mount::start(FuseKind::parse(kind)?, offset.parse()?, size.parse()?, true)?;
             check_entry(entry, true)?;
             0
         }
-        [mode, network, devices, kind, offset, entry, rest @ ..] if mode == "run" => {
+        [mode, network, devices, kind, offset, size, entry, rest @ ..] if mode == "run" => {
             let network = network.parse::<bool>()?;
             let access = super::devices::verify_staged(
                 devices,
                 std::path::Path::new("/run/bundle-devices"),
             )?;
-            let _mount = Mount::start(FuseKind::parse(kind)?, offset.parse()?, false)?;
+            let _mount = Mount::start(
+                FuseKind::parse(kind)?,
+                offset.parse()?,
+                size.parse()?,
+                false,
+            )?;
             check_entry(entry, false)?;
             run_inner(rest, network, access)?
         }
@@ -55,7 +61,7 @@ pub fn enter_if_helper() -> Result<()> {
 struct Mount;
 
 impl Mount {
-    fn start(kind: FuseKind, offset: u64, check: bool) -> Result<Self> {
+    fn start(kind: FuseKind, offset: u64, size: u64, check: bool) -> Result<Self> {
         let options = if check {
             "ro,nosuid,nodev,noexec"
         } else {
@@ -72,6 +78,15 @@ impl Mount {
                 driver
                     .arg("-o")
                     .arg(format!("{options},offset={offset},subtype=driver"));
+            }
+            FuseKind::Dwarfs => {
+                let length = fs::metadata("/proc/self/fd/0")?.len();
+                if size == 0 || !offset.checked_add(size).is_some_and(|end| end <= length) {
+                    return Err("DwarFS image exceeds bundle".into());
+                }
+                driver.arg("-o").arg(format!(
+                    "{options},offset={offset},imagesize={size},workers=2,cachesize=16777216"
+                ));
             }
         }
         driver
@@ -96,13 +111,17 @@ impl Mount {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        let expected = match kind {
+            FuseKind::Dwarfs => "fuse.dwarfs",
+            _ => "fuse.driver",
+        };
         let mounts = fs::read_to_string("/proc/self/mounts")?;
         if !mounts.lines().any(|line| {
             let mut fields = line.split_ascii_whitespace().skip(1);
             matches!(
                 (fields.next(), fields.next(), fields.next()),
-                (Some("/app"), Some("fuse.driver"), Some(flags))
-                    if options.split(',').all(|flag| flags.split(',').any(|f| f == flag))
+                (Some("/app"), Some(kind), Some(flags))
+                    if kind == expected && options.split(',').all(|flag| flags.split(',').any(|f| f == flag))
             )
         }) {
             return Err(format!("missing or unsafe {} mount", kind.name()).into());
