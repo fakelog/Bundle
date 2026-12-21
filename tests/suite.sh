@@ -4,7 +4,7 @@ set -euo pipefail
 cargo build --locked
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
-for test in probe pack check erofs no-shell native signatures run hardening fail-closed lifecycle bus audio gui; do
+for test in probe pack check erofs no-shell native appimage signatures run hardening fail-closed lifecycle bus audio gui; do
     echo "== $test =="
     bash "tests/$test.sh"
 done

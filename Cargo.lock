@@ -27,6 +27,7 @@ dependencies = [
  "bundle-fs-erofs",
  "bundle-runtime",
  "bundle-xdg",
+ "libc",
  "serde_json",
  "tempfile",
  "toml",
