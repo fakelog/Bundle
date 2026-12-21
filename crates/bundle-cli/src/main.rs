@@ -1,4 +1,6 @@
 mod appdir;
+#[cfg(test)]
+mod appimage;
 use bundle_core::{Manifest, Permission, Result};
 use bundle_format::assemble;
 use bundle_fs::FilesystemBackend;
