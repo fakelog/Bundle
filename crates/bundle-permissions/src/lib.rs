@@ -125,7 +125,10 @@ impl Policy {
             let decided = format!("decided-{key}");
             if !self.marker(&decided)? {
                 self.write_marker(&decided, true)?;
-                self.write_marker(key, true)?;
+                if let Err(error) = self.write_marker(key, true) {
+                    self.write_marker(&decided, false)?;
+                    return Err(error);
+                }
             }
         }
         Ok(())
