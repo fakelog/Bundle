@@ -11,7 +11,7 @@ pub struct Policy {
     base: PathBuf,
     requested: Vec<Permission>,
     devices: Vec<String>,
-    required: Vec<Permission>,
+    required: Vec<String>,
     portal_id: String,
 }
 
@@ -70,6 +70,13 @@ impl Policy {
             required: manifest
                 .builtins()
                 .filter(|p| manifest.required(*p))
+                .map(|p| p.name().to_owned())
+                .chain(
+                    manifest
+                        .devices()
+                        .filter(|(_, _, required)| *required)
+                        .map(|(name, _, _)| format!("device={name}")),
+                )
                 .collect(),
             devices: manifest
                 .devices()
@@ -97,9 +104,28 @@ impl Policy {
     }
 
     pub fn check_required(&self) -> Result<()> {
-        for &p in &self.required {
-            if !self.allows(p)? {
-                return Err(format!("required permission not granted: {}", p.name()).into());
+        for key in &self.required {
+            if !self.marker(key)? {
+                return Err(format!("required permission not granted: {key}").into());
+            }
+        }
+        Ok(())
+    }
+
+    // Only the embedded launcher opts into manifest defaults. Serialize with
+    // explicit changes so a concurrent revoke always wins over a default.
+    pub fn grant_required_defaults(&self) -> Result<()> {
+        if self.required.is_empty() {
+            return Ok(());
+        }
+        let lock = fs::File::open(&self.base)?;
+        lock.lock()?;
+        for key in &self.required {
+            // Older CLI versions revoke by removing only the grant file.
+            let decided = format!("decided-{key}");
+            if !self.marker(&decided)? {
+                self.write_marker(&decided, true)?;
+                self.write_marker(key, true)?;
             }
         }
         Ok(())
@@ -115,7 +141,7 @@ impl Policy {
     pub fn change(&self, name: &str, grant: bool) -> Result<()> {
         let key = name.strip_prefix("--").unwrap_or(name);
         if self.devices.iter().any(|d| d == key) {
-            return self.write_marker(key, grant);
+            return self.record_choice(key, grant);
         }
         self.set(Permission::parse(name)?, grant)
     }
@@ -184,7 +210,17 @@ impl Policy {
         if grant && !self.requested.contains(&p) {
             return Err("permission not requested".into());
         }
-        self.write_marker(p.name(), grant)
+        self.record_choice(p.name(), grant)
+    }
+
+    fn record_choice(&self, key: &str, grant: bool) -> Result<()> {
+        if !self.required.iter().any(|name| name == key) {
+            return self.write_marker(key, grant);
+        }
+        let lock = fs::File::open(&self.base)?;
+        lock.lock()?;
+        self.write_marker(&format!("decided-{key}"), true)?;
+        self.write_marker(key, grant)
     }
 
     fn write_marker(&self, name: &str, grant: bool) -> Result<()> {

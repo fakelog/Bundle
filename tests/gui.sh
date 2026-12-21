@@ -84,6 +84,23 @@ echo "user data preserved"
 if "$bundle" run "$file" >"$HOME/denied.log" 2>&1; then exit 1; fi
 grep -c exposed "$HOME"/state/bundle/*/config/visible | grep -x 3
 echo "Wayland revocation OK"
+cat >"$HOME/required.toml" <<'TOML'
+version = 1
+id = "org.demo.Required"
+entrypoint = "AppRun"
+[permission.required]
+wayland = true
+[permission.optional]
+network = true
+notifications = true
+TOML
+required="$HOME/required.bundle"
+"$bundle" pack "$HOME/gui" --manifest "$HOME/required.toml" -o "$required" >/dev/null
+timeout 15 "$required"
+"$bundle" permissions "$required" | grep -Fx 'wayland: true (required)'
+"$bundle" permissions "$required" | grep -Fx 'network: false'
+"$bundle" permissions "$required" | grep -Fx 'notifications: false'
+echo "Standalone Wayland defaults OK"
 if [[ ${GPU_TEST:-0} == 1 ]]; then
     file="$HOME/org.window.bundle"
     "$bundle" pack "$HOME/gui" -o "$file" wayland --device=dri >/dev/null

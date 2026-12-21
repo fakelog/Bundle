@@ -41,6 +41,24 @@ desktop-file-validate "$desktop"
 grep -Fx 'Name=Native Example (Bundle)' "$desktop"
 grep -Fx 'Comment=Example from a manifest' "$desktop"
 "$cli" uninstall "$file"
+sed 's/"permissions":\["network"\]/"permission":{"required":{"network":true},"optional":{"audio":true}}/' \
+    "$d/spec.json" >"$d/required.json"
+auto=$d/required.bundle
+"$cli" pack "$d/root" --manifest "$d/required.json" -o "$auto"
+if "$cli" run "$auto" 'user argument'; then exit 1; fi
+"$auto" 'user argument' | grep -x granted
+"$cli" permissions "$auto" | grep -Fx 'audio: false'
+"$cli" permissions "$auto" | grep -Fx 'network: true (required)'
+# 0.3.0 clients only remove the grant marker when revoking.
+digest=$("$cli" permissions "$auto" | awk 'NR == 1 {print $2}')
+unlink "$XDG_STATE_HOME/bundle/$digest/network"
+if "$auto" 'user argument'; then exit 1; fi
+"$cli" grant "$auto" network
+"$cli" revoke "$auto" network
+if "$auto" 'user argument'; then exit 1; fi
+"$cli" grant "$auto" network
+"$auto" 'user argument' | grep -x granted
+echo 'Standalone required network and explicit revocation OK'
 python3 - "$d" "$cli" <<'PY'
 import hashlib, json, pathlib, struct, subprocess, sys
 d = pathlib.Path(sys.argv[1])
@@ -119,6 +137,11 @@ devices=$d/devices.bundle
 "$cli" pack "$d/root" --manifest "$d/devices.toml" -o "$devices"
 if "$cli" grant "$devices" --device=other; then exit 1; fi
 if "$cli" run "$devices" >"$d/log" 2>&1; then exit 1; fi
+grep -F 'required permission not granted: device=reader' "$d/log"
+if "$devices" >"$d/log" 2>&1; then exit 1; fi
+grep -F 'required device unavailable: device=reader' "$d/log"
+"$cli" revoke "$devices" --device=reader
+if "$devices" >"$d/log" 2>&1; then exit 1; fi
 grep -F 'required permission not granted: device=reader' "$d/log"
 "$cli" grant "$devices" --device=reader
 if "$cli" run "$devices" >"$d/log" 2>&1; then exit 1; fi
