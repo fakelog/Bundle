@@ -163,6 +163,7 @@ fn pack(root: &Path, manifest: Manifest, dest: &Path) -> Result<()> {
 const HELP: &str = "Bundle — Linux application containers
   bundle doctor
   bundle import-appimage INPUT ID -o OUTPUT
+  bundle import-appimage INPUT --manifest FILE -o OUTPUT
   bundle pack APPDIR -o OUTPUT [network] [wayland] [--device=dri] [audio] [documents] [notifications]
   bundle pack PAYLOAD --manifest FILE -o OUTPUT
   bundle pack PAYLOAD ID ENTRY OUTPUT [network] [wayland] [--device=dri] [audio] [documents] [notifications]
@@ -286,8 +287,18 @@ fn main() -> Result<()> {
                 }
             }
         }
+        [cmd, input, manifest_flag, manifest, flag, dest]
+            if cmd == "import-appimage" && manifest_flag == "--manifest" && flag == "-o" =>
+        {
+            let manifest = read_manifest(manifest.as_ref())?;
+            appimage::convert(
+                input.as_ref(),
+                appimage::Launch::Explicit(Box::new(manifest)),
+                dest.as_ref(),
+            )?
+        }
         [cmd, input, id, flag, dest] if cmd == "import-appimage" && flag == "-o" => {
-            appimage::convert(input.as_ref(), id, dest.as_ref())?
+            appimage::convert(input.as_ref(), appimage::Launch::Detect(id), dest.as_ref())?
         }
         [cmd, root, flag, file, out, dest]
             if cmd == "pack" && flag == "--manifest" && out == "-o" =>

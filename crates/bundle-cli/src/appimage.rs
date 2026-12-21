@@ -147,8 +147,16 @@ fn decoder() -> bundle_core::Result<PathBuf> {
     Err("install squashfs-tools (unsquashfs) to import AppImage".into())
 }
 
-pub fn convert(source: &Path, id: &str, output: &Path) -> bundle_core::Result<()> {
-    bundle_core::validate_id(id)?;
+pub enum Launch<'a> {
+    Detect(&'a str),
+    Explicit(Box<bundle_core::Manifest>),
+}
+
+pub fn convert(source: &Path, launch: Launch<'_>, output: &Path) -> bundle_core::Result<()> {
+    match &launch {
+        Launch::Detect(id) => bundle_core::validate_id(id)?,
+        Launch::Explicit(manifest) => manifest.validate()?,
+    }
     if output.symlink_metadata().is_ok() {
         return Err("output already exists".into());
     }
@@ -222,11 +230,24 @@ pub fn convert(source: &Path, id: &str, output: &Path) -> bundle_core::Result<()
     if !status.success() {
         return Err("isolated SquashFS extraction failed".into());
     }
-    let manifest = crate::appdir::import_appimage(&root, id)?;
-    eprintln!(
-        "AppImage entrypoint: {}; no publisher trust or permissions imported",
-        manifest.entrypoint
-    );
+    let manifest = match launch {
+        Launch::Detect(id) => {
+            let manifest = crate::appdir::import_appimage(&root, id)?;
+            eprintln!(
+                "AppImage entrypoint: {}; no publisher trust or permissions imported",
+                manifest.entrypoint
+            );
+            manifest
+        }
+        Launch::Explicit(mut manifest) => {
+            crate::appdir::require_appimage_elf(&root, &mut manifest)?;
+            eprintln!(
+                "AppImage entrypoint: {}; using the supplied Native Bundle manifest",
+                manifest.entrypoint
+            );
+            *manifest
+        }
+    };
     crate::pack(&root, manifest, output)
 }
 

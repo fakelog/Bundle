@@ -61,6 +61,29 @@ pub fn import(root: &Path, id: &str, permissions: Vec<Permission>) -> Result<Man
 /// as the entry point of a converted AppImage.
 pub fn import_appimage(root: &Path, id: &str) -> Result<Manifest> {
     let mut manifest = import(root, id, Vec::new())?;
+    require_appimage_elf(root, &mut manifest)?;
+    let root = root.canonicalize()?;
+    let mut desktop_files = fs::read_dir(&root)?
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    desktop_files.retain(|path| path.extension().is_some_and(|ext| ext == "desktop"));
+    if let [path] = desktop_files.as_slice() {
+        let mut input = Vec::new();
+        File::open(path)?.take(65_537).read_to_end(&mut input)?;
+        if input.len() <= 65_536
+            && let Ok(text) = std::str::from_utf8(&input)
+        {
+            manifest.desktop = desktop_metadata(text);
+        }
+    }
+    manifest.validate()?;
+    Ok(manifest)
+}
+
+/// The selected entry point must be a Native Bundle executable, not AppRun
+/// code that needs to be interpreted to discover how to start the program.
+pub fn require_appimage_elf(root: &Path, manifest: &mut Manifest) -> Result<()> {
+    manifest.validate()?;
     let root = root.canonicalize()?;
     let target = root.join(&manifest.entrypoint).canonicalize()?;
     let meta = target.metadata()?;
@@ -80,21 +103,7 @@ pub fn import_appimage(root: &Path, id: &str) -> Result<Manifest> {
         .to_str()
         .ok_or("non-UTF-8 AppImage entrypoint")?
         .into();
-    let mut desktop_files = fs::read_dir(&root)?
-        .map(|entry| entry.map(|e| e.path()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    desktop_files.retain(|path| path.extension().is_some_and(|ext| ext == "desktop"));
-    if let [path] = desktop_files.as_slice() {
-        let mut input = Vec::new();
-        File::open(path)?.take(65_537).read_to_end(&mut input)?;
-        if input.len() <= 65_536
-            && let Ok(text) = std::str::from_utf8(&input)
-        {
-            manifest.desktop = desktop_metadata(text);
-        }
-    }
-    manifest.validate()?;
-    Ok(manifest)
+    Ok(())
 }
 
 fn desktop_metadata(text: &str) -> Option<Desktop> {

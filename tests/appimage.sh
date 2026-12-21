@@ -66,6 +66,28 @@ make_image
 printf '#!/bin/sh\nprintf "source must never run"\nexec "$APPDIR/bin/demo" "$@"\n' >"$d/source/AppRun"
 make_image
 reject 'manual adaptation'
+cat > "$d/override.toml" <<'TOML'
+version = 1
+id = "org.example.Explicit"
+entrypoint = "bin/demo"
+argv = ["--declared"]
+[environment]
+APP_IMPORT_TEST = "explicit"
+TOML
+"$cli" import-appimage "$d/input.AppImage" --manifest "$d/override.toml" -o "$d/explicit.bundle"
+"$cli" inspect --manifest "$d/explicit.bundle" | python3 -c '
+import json, sys
+m = json.load(sys.stdin)
+assert m["entrypoint"] == "bin/demo" and m["argv"] == ["--declared"]
+assert m["environment"] == {"APP_IMPORT_TEST": "explicit"}
+assert "permissions" not in m and "permission" not in m
+'
+"$cli" run "$d/explicit.bundle"
+sed -i 's@entrypoint = "bin/demo"@entrypoint = "AppRun"@' "$d/override.toml"
+if "$cli" import-appimage "$d/input.AppImage" --manifest "$d/override.toml" -o "$d/invalid-explicit.bundle"; then
+    exit 1
+fi
+[[ ! -e $d/invalid-explicit.bundle ]]
 ln -s /bin/sh "$d/source/external"
 make_image
 reject 'archive symlink'
