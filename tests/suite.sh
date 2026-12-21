@@ -8,5 +8,6 @@ for test in probe pack check erofs no-shell native signatures run hardening fail
     echo "== $test =="
     bash "tests/$test.sh"
 done
+if [[ ${DEVICE_TEST:-0} == 1 ]]; then bash tests/devices.sh; fi
 if [[ ${GPU_TEST:-0} == 1 ]]; then bash tests/gpu.sh; fi
 python3 tests/shared.py
