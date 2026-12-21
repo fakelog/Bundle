@@ -12,7 +12,7 @@ stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 mkdir -p "$stage/$name/docs" dist
 install -m755 "$bin"/{bundle,bundle-runtime} "$stage/$name/"
-install -m644 README.md "$stage/$name/"
+install -m644 README.md LICENSE "$stage/$name/"
 install -m644 docs/format.md docs/erofs.md "$stage/$name/docs/"
 "$stage/$name/bundle" doctor
 mkdir "$stage/AppDir"
@@ -35,3 +35,13 @@ echo "embedded runtime started without system libraries"
 "$stage/demo.bundle"
 tar -C "$stage" -czf "dist/$name.tar.gz" "$name"
 (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+
+# Optional desktop distribution keeps the CLI-only archive independent of Qt.
+if [[ ${WITH_MANAGER:-0} == 1 ]]; then
+    make -C gui PROFILE="$target/release" all
+    desktop="bundle-desktop-$version-linux-x86_64"
+    mv "$stage/$name" "$stage/$desktop"
+    install -m755 "$bin/bundle-manager" "$stage/$desktop/"
+    tar -C "$stage" -czf "dist/$desktop.tar.gz" "$desktop"
+    (cd dist && sha256sum "$desktop.tar.gz" > "$desktop.tar.gz.sha256")
+fi
