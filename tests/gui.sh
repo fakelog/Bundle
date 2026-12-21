@@ -32,6 +32,7 @@ done
 grep wl_output "$HOME/protocols"
 head -4 "$HOME/protocols"
 bundle=$PWD/target/${PROFILE:-debug}/bundle
+if [[ ${BENCH:-0} != 1 ]]; then bash tests/first-launch.sh "$bundle"; fi
 mkdir "$HOME/gui"
 c++ -fPIC -std=c++17 tests/gui/main.cpp -o "$HOME/gui/AppRun" $(pkg-config --cflags --libs Qt6Widgets)
 file="$HOME/org.demo.bundle"

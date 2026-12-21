@@ -120,6 +120,14 @@ impl Policy {
         self.set(Permission::parse(name)?, grant)
     }
 
+    pub fn reviewed(&self) -> Result<bool> {
+        self.marker("reviewed")
+    }
+
+    pub fn mark_reviewed(&self) -> Result<()> {
+        self.write_marker("reviewed", true)
+    }
+
     fn marker(&self, name: &str) -> Result<bool> {
         match self.base.join(name).symlink_metadata() {
             Ok(m) => Ok(m.is_file() && m.len() == 0),

@@ -41,6 +41,19 @@ pub fn run_pinned(
     args: &[String],
     expected: Option<&str>,
 ) -> Result<i32> {
+    launch(file, args, expected, false)
+}
+
+pub fn run_embedded(file: &mut std::fs::File, args: &[String]) -> Result<i32> {
+    launch(file, args, None, true)
+}
+
+fn launch(
+    file: &mut std::fs::File,
+    args: &[String],
+    expected: Option<&str>,
+    embedded: bool,
+) -> Result<i32> {
     let shared = shared::acquire(file)?;
     let package = &shared.package;
     require_trust(package)?;
@@ -51,6 +64,18 @@ pub fn run_pinned(
         return Err("no runtime for filesystem".into());
     }
     let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
+    if embedded {
+        let manage = args == ["--bundle-permissions"];
+        if manage || (args.is_empty() && std::env::var_os("WAYLAND_DISPLAY").is_some()) {
+            if !dialog::review(package, &policy, manage)? {
+                return Ok(130);
+            }
+            if manage {
+                return Ok(0);
+            }
+            require_trust(package)?;
+        }
+    }
     policy.check_required()?;
     bundle_sandbox::launch(
         &bundle_fs_erofs::driver_path()?,
@@ -62,6 +87,7 @@ pub fn run_pinned(
     )
 }
 
+mod dialog;
 mod shared;
 mod snapshot;
 
