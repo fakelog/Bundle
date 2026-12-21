@@ -81,6 +81,11 @@ fn change_permissions(path: &str, expected: Option<&str>, name: &str, grant: boo
         bundle_runtime::require_trust(&package)?;
     }
     policy.change(name, grant)?;
+    if grant && name == "audio" {
+        eprintln!(
+            "Warning: shared PulseAudio access includes microphone and system audio capture."
+        );
+    }
     Ok(())
 }
 
@@ -156,9 +161,9 @@ fn pack(root: &Path, manifest: Manifest, dest: &Path) -> Result<()> {
 
 const HELP: &str = "Bundle — Linux application containers
   bundle doctor
-  bundle pack APPDIR -o OUTPUT [network] [wayland] [--device=dri] [playback] [record] [documents] [notifications]
+  bundle pack APPDIR -o OUTPUT [network] [wayland] [--device=dri] [audio] [documents] [notifications]
   bundle pack PAYLOAD --manifest FILE -o OUTPUT
-  bundle pack PAYLOAD ID ENTRY OUTPUT [network] [wayland] [--device=dri] [playback] [record] [documents] [notifications]
+  bundle pack PAYLOAD ID ENTRY OUTPUT [network] [wayland] [--device=dri] [audio] [documents] [notifications]
   bundle sign FILE PRIVATE.pem -o OUTPUT
   bundle trust ID PUBLIC.pem
   bundle untrust ID
@@ -169,6 +174,7 @@ const HELP: &str = "Bundle — Linux application containers
   bundle grant|revoke [--sha256 DIGEST] FILE PERMISSION
   bundle install|uninstall [--sha256 DIGEST] FILE
 
+audio grants shared PulseAudio access, including microphone and system audio capture.
 Use --device=dri for DRI, or grant/revoke --device=NAME declared in a JSON or TOML manifest.
 Only execute trusted builds directly. Use bundle run in a test VM.";
 
@@ -373,7 +379,7 @@ mod tests {
             device.compute.paths=["/dev/nvidia[0-9]*", "/dev/nvidiactl"]
             [permission.optional]
             device.dri=true
-            record=true
+            audio=true
             [permission.optional.device.scanner]
             subsystem="usb"
             vendor="046D"
@@ -384,7 +390,7 @@ mod tests {
         let bytes = serde_json::to_vec(&manifest).unwrap();
         let decoded = bundle_format::native_manifest(&bytes).unwrap();
         assert!(decoded.required(Permission::Network));
-        assert!(!decoded.required(Permission::Record));
+        assert!(!decoded.required(Permission::Audio));
         assert!(decoded.builtins().any(|p| p == Permission::DeviceDri));
         assert_eq!(
             decoded
@@ -398,7 +404,9 @@ mod tests {
     #[test]
     fn reject_ambiguous_or_invalid_requests() {
         for text in [
-            "permission.required.record=true",
+            "permission.required.audio=true",
+            "permission.optional.record=true",
+            "permission.optional.playback=true",
             "permission.optional.network=true\npermission.required.network=true",
             "permission.required.device.a.paths=['/dev/a']\npermission.optional.device.a.paths=['/dev/b']",
             "permission.optional.device.dri.paths=['/dev/test']",

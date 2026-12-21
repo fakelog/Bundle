@@ -79,6 +79,10 @@ int main(int argc, char **argv) try
     click("grant-device=scanner");
     require(rights().contains("device=scanner: true (optional)"), "Missing scanner grant");
     click("revoke-device=scanner");
+    click("grant-audio");
+    require(rights().contains("audio: true\n"), "Missing audio grant");
+    click("revoke-audio");
+    require(rights().contains("audio: false\n"), "Missing audio revocation");
     click("grant-device=dri");
     require(rights().contains("device=dri: true\n"), "CLI did not observe DRI grant");
     click("revoke-device=dri");

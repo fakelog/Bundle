@@ -64,11 +64,14 @@ pub fn launch(
     }
     let nodes = super::devices::collect(manifest, policy)?;
     super::devices::bind(&mut command, &nodes, true);
-    let mut audio = available(
-        super::audio::Audio::prepare(policy, &mut command),
-        optional(Permission::Playback),
-    )?
-    .flatten();
+    let audio = if policy.allows(Permission::Audio)? {
+        available(super::audio::socket(), true)?
+    } else {
+        None
+    };
+    if let Some(socket) = &audio {
+        command.arg("--ro-bind").arg(socket).arg("/pulse-native");
+    }
     let gpu = super::gpu::graphics(&nodes);
     super::gpu::bind_metadata(&mut command, &nodes);
     let display = if policy.allows(Permission::Wayland)? {
@@ -149,8 +152,16 @@ pub fn launch(
             &format!("{runtime}/doc"),
         ]);
     }
-    if let Some(audio) = &audio {
-        audio.expose(&mut command);
+    if audio.is_some() {
+        let socket = format!("{runtime}/pulse/native");
+        command.args([
+            "--ro-bind",
+            "/pulse-native",
+            &socket,
+            "--setenv",
+            "PULSE_SERVER",
+            &format!("unix:{socket}"),
+        ]);
     }
     for name in ["data", "config", "cache"] {
         command.args(["--bind", &format!("/{name}"), &format!("/home/app/{name}")]);
@@ -222,7 +233,7 @@ pub fn launch(
         .stdin(image);
     let signals = super::supervisor::Signals::install()?;
     let mut child = command.spawn()?;
-    let status = signals.wait(&mut child, audio.as_mut())?;
+    let status = signals.wait(&mut child)?;
     Ok(status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))

@@ -15,8 +15,7 @@ pub struct Group {
     pub device: BTreeMap<String, Device>,
     pub network: bool,
     pub wayland: bool,
-    pub playback: bool,
-    pub record: bool,
+    pub audio: bool,
     pub documents: bool,
     pub notifications: bool,
 }
@@ -45,8 +44,7 @@ impl Group {
                 DeviceDri,
                 matches!(self.device.get("dri"), Some(Device::Dri(true))),
             ),
-            (Playback, self.playback),
-            (Record, self.record),
+            (Audio, self.audio),
             (Documents, self.documents),
             (Notifications, self.notifications),
         ]
@@ -67,8 +65,8 @@ impl Requests {
             })
     }
     pub fn validate(&self) -> Result<()> {
-        if self.required.record || self.required.documents || self.required.notifications {
-            return Err("record, documents and notifications must be optional".into());
+        if self.required.audio || self.required.documents || self.required.notifications {
+            return Err("audio, documents and notifications must be optional".into());
         }
         for group in [&self.required, &self.optional] {
             if group.device.len() > 32 {

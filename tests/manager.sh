@@ -17,6 +17,7 @@ entrypoint = "notes"
 [permission.required]
 device.serial.paths = ["/dev/ttyUSB*"]
 [permission.optional]
+audio = true
 wayland = true
 device.dri = true
 network = true

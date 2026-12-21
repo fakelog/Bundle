@@ -29,22 +29,11 @@ impl Signals {
         Ok(handlers)
     }
 
-    pub fn wait(
-        &self,
-        child: &mut Child,
-        mut audio: Option<&mut super::audio::Audio>,
-    ) -> Result<ExitStatus> {
+    pub fn wait(&self, child: &mut Child) -> Result<ExitStatus> {
         let mut deadline = None;
         loop {
             if let Some(status) = child.try_wait()? {
                 return Ok(status);
-            }
-            if let Some(audio) = &mut audio
-                && let Err(e) = audio.service()
-            {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e.into());
             }
             let signal = PENDING.swap(0, Ordering::Relaxed);
             if signal != 0 {

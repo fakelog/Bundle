@@ -130,8 +130,7 @@ pub enum Permission {
     Wayland,
     #[serde(rename = "device=dri")]
     DeviceDri,
-    Playback,
-    Record,
+    Audio,
     Documents,
     Notifications,
 }
@@ -142,8 +141,7 @@ impl Permission {
             Self::Network => "network",
             Self::Wayland => "wayland",
             Self::DeviceDri => "device=dri",
-            Self::Playback => "playback",
-            Self::Record => "record",
+            Self::Audio => "audio",
             Self::Documents => "documents",
             Self::Notifications => "notifications",
         }
@@ -153,8 +151,7 @@ impl Permission {
             "network" => Ok(Self::Network),
             "wayland" => Ok(Self::Wayland),
             "--device=dri" | "device=dri" => Ok(Self::DeviceDri),
-            "playback" => Ok(Self::Playback),
-            "record" => Ok(Self::Record),
+            "audio" => Ok(Self::Audio),
             "documents" => Ok(Self::Documents),
             "notifications" => Ok(Self::Notifications),
             _ => Err("unknown permission".into()),

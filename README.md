@@ -26,8 +26,8 @@ ELF начинает выполняться до создания песочни
   [Поставка, лицензии и обновления драйвера EROFS](docs/erofs.md).
 * Интеграция с меню использует shared-mime-info и desktop-file-utils.
   Для уведомлений нужен xdg-dbus-proxy. Для показа окон нужны
-  действующий Wayland-сеанс и шрифты. Для аудио нужны сеанс PipeWire
-  с настроенной маршрутизацией и `/usr/bin/pw-cat` с поддержкой `--raw`.
+  действующий Wayland-сеанс и шрифты. Для звука нужен пользовательский сервер
+  PulseAudio или совместимый с ним `pipewire-pulse`.
   Для выбора файлов нужны Python 3 с dbus-python и PyGObject, сеансовая
   шина D-Bus, xdg-desktop-portal с Registry, Documents и бэкенд FileChooser.
 
@@ -231,8 +231,7 @@ bundle untrust org.example.Hello
 | --- | --- |
 | `wayland` | Выбранный сокет композитора из XDG_RUNTIME_DIR, без `device=dri` используется программная отрисовка |
 | `device=dri` | Все обнаруженные узлы `/dev/dri/renderD*` и команды DRM. Узлы `card*` не передаются |
-| `playback` | Отправка PCM в выход PipeWire по умолчанию |
-| `record` | Чтение PCM из источника PipeWire по умолчанию, в том числе микрофона |
+| `audio` | Общий доступ к PulseAudio, включая воспроизведение, микрофон и запись системного звука |
 | `network` | Сеть VM, включая локальные службы, DNS и системные сертификаты |
 | `documents` | Чтение файлов, которые пользователь выбрал в системном диалоге |
 | `notifications` | Четыре метода org.freedesktop.Notifications через xdg-dbus-proxy |
@@ -280,17 +279,16 @@ bundle revoke org.example.Reader.bundle documents
 Приложение читает файлы из `$BUNDLE_DOCUMENTS/<id документа>/<имя файла>`.
 Диалог вызывает доверенная CLI. [Как устроена идентификация и отзыв](docs/format.md#выбор-файлов-m18).
 
-Для аудио приложение должно поддерживать [PCM-каналы Bundle](docs/format.md#звук-через-pipewire-m17).
-Прямого подключения к PipeWire, PulseAudio или ALSA нет. Можно выдать только
-воспроизведение и добавить запись позже, если она нужна.
+Приложения с поддержкой PulseAudio работают через [обычный сокет сервера](docs/format.md#звук-через-pulseaudio).
+В TOML укажите `permission.optional.audio = true` или добавьте `audio` при упаковке.
+**Разрешение включает микрофон и запись системного звука.** Выдать только
+воспроизведение сейчас нельзя. Отзыв действует при следующем запуске.
 
 ```sh
-bundle pack ./AudioAppDir -o org.example.Audio.bundle playback record
-bundle grant org.example.Audio.bundle playback
+bundle pack ./AudioAppDir -o org.example.Audio.bundle audio
+bundle grant org.example.Audio.bundle audio
 bundle run org.example.Audio.bundle
-bundle grant org.example.Audio.bundle record
-bundle run org.example.Audio.bundle
-bundle revoke org.example.Audio.bundle record
+bundle revoke org.example.Audio.bundle audio
 ```
 
 `install` создаёт пользовательский ярлык, иконку и MIME-обработчик.
@@ -364,7 +362,8 @@ grep, fusermount3, GNU readelf из binutils, Clippy, Python 3 с dbus-python, p
 GIO, D-Bus с dbus-test-tool, xdg-desktop-portal и его KDE-бэкенд.
 Для управления тестовым диалогом KDE нужны PyGObject, AT-SPI с
 типами Atspi 2.0 и английские подписи элементов интерфейса.
-Для `tests/audio.sh` нужны PipeWire, WirePlumber, pw-cat, pw-loopback и pw-link.
+Для `tests/audio.sh` нужны PipeWire, WirePlumber, pipewire-pulse, pw-loopback,
+pactl, pacat и parec.
 Тест использует временный сеанс с виртуальными источником и выходом в VM
 без звуковых устройств.
 Графические тесты создают частный сеанс KWin и временный профиль пользователя.
