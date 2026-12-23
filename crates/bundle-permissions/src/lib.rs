@@ -340,6 +340,25 @@ impl Policy {
     /// Interactive host operation. Never wait on the chooser while holding
     /// the publisher lock. A concurrent revoke cancels this particular chooser.
     pub fn choose_writable_document(&self, publisher: Option<&[u8; 32]>) -> Result<()> {
+        let (id, _) = self.choose_writable(publisher, false)?;
+        println!("Document: {id}");
+        Ok(())
+    }
+
+    /// Explicitly select a currently absent filename. No file is created by Bundle.
+    pub fn reserve_writable_document(
+        &self,
+        publisher: Option<&[u8; 32]>,
+    ) -> Result<(String, String)> {
+        let (id, name) = self.choose_writable(publisher, true)?;
+        Ok((id, name.ok_or("missing confirmed reserved filename")?))
+    }
+
+    fn choose_writable(
+        &self,
+        publisher: Option<&[u8; 32]>,
+        reserve: bool,
+    ) -> Result<(String, Option<String>)> {
         let p = Permission::DocumentsWrite;
         if !self.requested.contains(&p) {
             return Err("documents-write was not requested".into());
@@ -358,17 +377,18 @@ impl Policy {
         }
         let result = (|| {
             let state_root = self.base.parent().ok_or("missing profile root")?.to_owned();
-            let selected = documents::select_writable(&self.app_id, state_root)?;
+            let selected = documents::select_writable(&self.app_id, state_root, reserve)?;
             with_publisher_policy(&self.app_id, publisher, || {
                 let _lock = self.document_lock(p)?;
                 if !checked_marker(&self.base, ACTIVE)? {
                     return Err("file selection superseded by revocation".into());
                 }
                 self.write_marker(ACTIVE, false)?;
-                documents::add_writable(!self.allows(p)?, &recipient, selected)?;
+                let entry = documents::add_writable(!self.allows(p)?, &recipient, selected)?;
                 self.set_marker(p, true).map_err(|e| format!(
                     "portal export succeeded but the local grant was not confirmed ({e}); inspect or revoke this build's writable grants"
-                ).into())
+                ))?;
+                Ok(entry)
             })
         })();
         // The picker lock prevents removing a later chooser's token. A stale
@@ -582,6 +602,17 @@ impl PermissionView {
     /// This is independent of the local marker (which controls the mount).
     pub fn document_ids(&self) -> Result<Vec<String>> {
         self.portal_item_ids(Permission::Documents)
+    }
+
+    /// Return only the basename of an exact read/write entry for this build.
+    /// A portal entry may persist even while the local scope is disabled.
+    pub fn writable_document_basename(&self, id: &str) -> Result<String> {
+        let p = Permission::DocumentsWrite;
+        if !self.requested.contains(&p) {
+            return Err("documents-write was not requested".into());
+        }
+        let (app, _) = portal_scope(&self.portal_id, p)?;
+        documents::writable_basename(&app, id)
     }
 
     pub fn portal_item_ids(&self, p: Permission) -> Result<Vec<String>> {

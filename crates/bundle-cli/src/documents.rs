@@ -8,7 +8,7 @@ pub(super) const HELP: &str = "  bundle documents list FILE [--json]
   bundle documents folders list FILE [--json]
   bundle documents folders revoke [--sha256 DIGEST] FILE FOLDER_ID
   bundle documents writable list FILE [--json]
-  bundle documents writable revoke [--sha256 DIGEST] FILE DOC_ID";
+  bundle documents writable revoke [--sha256 DIGEST] FILE DOC_ID\n  bundle documents writable reserve [--sha256 DIGEST] FILE [--json]\n  bundle documents writable path FILE DOC_ID [--json]";
 
 fn list(path: &Path, json: bool, permission: Permission) -> Result<()> {
     let (package, view) = bundle_runtime::inspect_permissions(&mut File::open(path)?)?;
@@ -69,6 +69,51 @@ fn revoke(path: &Path, expected: Option<&str>, id: &str, permission: Permission)
     Ok(())
 }
 
+fn receipt(app: &str, digest: &str, id: &str, name: &str, enabled: bool, json: bool) -> Result<()> {
+    // id and name are validated single components. No host path is included.
+    let uid = unsafe { libc::geteuid() };
+    let relative = format!("{id}/{name}");
+    let sandbox = format!("/run/user/{uid}/bundle-writable-documents/{relative}");
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "schema": 1, "id": app, "sha256": digest, "document_id": id,
+                "relative_path": relative, "sandbox_path": sandbox, "local_enabled": enabled,
+            }))?
+        );
+    } else {
+        println!("{sandbox}");
+        if !enabled {
+            eprintln!(
+                "The local documents-write grant is disabled; this path is not mounted on next launch."
+            );
+        }
+    }
+    Ok(())
+}
+
+fn reserve(path: &Path, expected: Option<&str>, json: bool) -> Result<()> {
+    let digest = expected.map(expected_digest).transpose()?;
+    let (package, policy) =
+        bundle_runtime::policy_pinned(&mut File::open(path)?, digest.as_deref())?;
+    let (id, name) = policy.reserve_writable_document(package.publisher.as_ref())?;
+    receipt(&package.manifest.id, &package.key(), &id, &name, true, json)
+}
+
+fn writable_path(path: &Path, id: &str, json: bool) -> Result<()> {
+    let (package, view) = bundle_runtime::inspect_permissions(&mut File::open(path)?)?;
+    let name = view.writable_document_basename(id)?;
+    receipt(
+        &package.manifest.id,
+        &package.key(),
+        id,
+        &name,
+        view.allows(Permission::DocumentsWrite)?,
+        json,
+    )
+}
+
 pub(super) fn command(args: &[OsString]) -> Result<()> {
     let (permission, args) = match args {
         [scope, rest @ ..] if scope == "writable" => (Permission::DocumentsWrite, rest),
@@ -78,6 +123,22 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
     match args {
         [] => println!("{HELP}"),
         [flag] if flag == "--help" || flag == "-h" => println!("{HELP}"),
+        [op, tail @ ..]
+            if permission == Permission::DocumentsWrite && (op == "reserve" || op == "path") =>
+        {
+            let (tail, json) = match tail {
+                [a @ .., flag] if flag == "--json" => (a, true),
+                _ => (tail, false),
+            };
+            match (op.to_str(), tail) {
+                (Some("reserve"), [file]) => reserve(file.as_ref(), None, json)?,
+                (Some("reserve"), [flag, digest, file]) if flag == "--sha256" => {
+                    reserve(file.as_ref(), Some(text(digest)?), json)?
+                }
+                (Some("path"), [file, id]) => writable_path(file.as_ref(), text(id)?, json)?,
+                _ => return Err(HELP.into()),
+            }
+        }
         [op, file] if op == "list" => list(file.as_ref(), false, permission)?,
         [op, file, flag] if op == "list" && flag == "--json" => {
             list(file.as_ref(), true, permission)?

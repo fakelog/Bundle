@@ -1,5 +1,7 @@
 #include "manager.h"
 
+#include <unistd.h>
+
 #include <QApplication>
 #include <QCloseEvent>
 #include <QFileDialog>
@@ -178,6 +180,8 @@ public:
         status->addWidget(progress, 1);
         root->addWidget(activity);
         root->addWidget(error);
+        root->addWidget(receiptLabel);
+        receiptLabel->hide();
         root->addLayout(content, 1);
         activity->hide();
         error->hide();
@@ -222,6 +226,9 @@ private:
     QWidget *activity = new QWidget;
     QLabel *message = label({});
     QLabel *error = valueLabel("error", {});
+    QLabel *receiptLabel = valueLabel("writableReservedPath", {});
+    QString reservedPath;
+    QString appId;
     QVBoxLayout *content = new QVBoxLayout;
     QWidget *details = nullptr;
     QScrollArea *permissions = nullptr;
@@ -247,7 +254,37 @@ private:
     bool choosingDocument() const
     {
         const auto args = cli.arguments();
-        return args.first() == "grant" && (args.last() == "documents" || args.last() == "document-folders" || args.last() == "documents-write");
+        return (args.value(0) == "grant" && (args.last() == "documents" || args.last() == "document-folders" || args.last() == "documents-write")) || reservingName();
+    }
+
+    bool reservingName() const
+    {
+        const auto args = cli.arguments();
+        return args == QStringList{"documents", "writable", "reserve", "--sha256", digest, path, "--json"};
+    }
+
+    QString validateReceipt(const QByteArray &bytes) const
+    {
+        if (bytes.size() > 16384)
+            return {};
+        const auto obj = QJsonDocument::fromJson(bytes).object();
+        const QString id = obj["document_id"].toString();
+        const QString relative = obj["relative_path"].toString();
+        const QStringList parts = relative.split('/');
+        static const QRegularExpression idPattern(R"(\A[A-Za-z0-9_.-]{1,255}\z)");
+        static const QRegularExpression unsafeName(R"([\p{Cc}\x{200b}-\x{200f}\x{2028}-\x{202e}\x{2060}-\x{206f}\x{feff}])");
+        if (obj["schema"].toInt() != 1 || obj["id"].toString() != appId
+            || obj["sha256"].toString() != digest || !obj["local_enabled"].toBool()
+            || !idPattern.match(id).hasMatch() || id == "." || id == ".."
+            || parts.size() != 2 || parts.first() != id || parts.last().trimmed().isEmpty()
+            || parts.last().startsWith('.') || parts.last().toUtf8().size() > 255
+            || unsafeName.match(parts.last()).hasMatch())
+            return {};
+        for (const auto codePoint : parts.last().toUcs4())
+            if (!QChar::isPrint(codePoint))
+                return {};
+        const QString expected = QString("/run/user/%1/bundle-writable-documents/%2").arg(geteuid()).arg(relative);
+        return obj["sandbox_path"].toString() == expected ? expected : QString{};
     }
 
     void clearDetails()
@@ -274,6 +311,8 @@ private:
 
     void run(const QStringList &args = {})
     {
+        receiptLabel->hide();
+        reservedPath.clear();
         error->clear();
         error->hide();
         open->setEnabled(false);
@@ -304,8 +343,15 @@ private:
     {
         if (mutating) {
             mutating = false;
-            if (!failure.isEmpty())
+            if (reservingName()) {
+                if (failure.isEmpty())
+                    reservedPath = validateReceipt(cli.readAllStandardOutput());
+                if (reservedPath.isEmpty())
+                    showError("Результат не подтверждён. Обновите список записей перед повтором." +
+                              (failure.isEmpty() ? QString{} : "\n" + failure));
+            } else if (!failure.isEmpty()) {
                 showError("Не удалось применить изменение: " + failure);
+            }
             readPackage();
             return;
         }
@@ -322,6 +368,10 @@ private:
         else {
             if (changed)
                 showError("Файл изменился. Показаны разрешения новой сборки.");
+            if (!reservedPath.isEmpty() && !changed && data["id"].toString() == appId && data["sha256"].toString() == digest) {
+                receiptLabel->setText("Путь внутри приложения (файл ещё не создан Bundle):\n" + reservedPath);
+                receiptLabel->show();
+            }
             showPackage(data);
             permissions->verticalScrollBar()->setValue(offset);
         }
@@ -340,13 +390,15 @@ private:
         auto *button = new QPushButton(caption);
         button->setObjectName(name.isEmpty() ? verb : verb + "-" + name);
         QStringList args{verb, "--sha256", digest, path};
+        if (verb == "reserve")
+            args = {"documents", "writable", "reserve", "--sha256", digest, path, "--json"};
         if (verb == "retry")
             args.prepend("permissions");
         if (!name.isEmpty()) {
             args.append(name);
             button->setAccessibleName(caption + ": " + (customDevice(name) ? name : scopes.value(name).title));
         }
-        if (!allowed && (verb == "grant" || verb == "install" || verb == "retry")) {
+        if (!allowed && (verb == "grant" || verb == "install" || verb == "retry" || verb == "reserve")) {
             button->setEnabled(false);
             button->setToolTip("Локальная политика блокирует запуск этой сборки.");
         }
@@ -357,6 +409,7 @@ private:
     void showPackage(const QJsonObject &data)
     {
         digest = data["sha256"].toString();
+        appId = data["id"].toString();
         allowed = data["allowed"].toBool();
         details = new QWidget;
         auto *panel = new QVBoxLayout(details);
@@ -486,6 +539,8 @@ private:
                                                        : (granted ? "Добавить файл…" : "Выбрать файл…"), name));
             else if (!granted)
                 actions->addWidget(action("grant", "Разрешить", name));
+            if (editable)
+                actions->addWidget(action("reserve", "Выбрать новое имя…"));
             if (allowed && decision == "denied")
                 actions->addWidget(action("retry", "Спросить при следующем открытии", name));
             if (decision == "pending")

@@ -20,14 +20,59 @@ use zbus::{Connection, Fd};
 pub(crate) struct WritableSelection {
     file: File,
     path: PathBuf,
+    // Present only for Save As: the FD pins the parent instead of an inode for the file.
+    new_name: Option<String>,
 }
 
 impl WritableSelection {
-    fn check(&self) -> Result<()> {
+    fn check(&self, require_absent: bool) -> Result<()> {
         let m = self.file.metadata()?;
         // SAFETY: geteuid has no preconditions.
         let uid = unsafe { libc::geteuid() };
         let current = fs::read_link(format!("/proc/self/fd/{}", self.file.as_raw_fd()))?;
+        if let Some(name) = &self.new_name {
+            if uid == 0
+                || !m.is_dir()
+                || m.uid() != uid
+                || m.nlink() == 0
+                || m.mode() & 0o022 != 0
+                || current.join(name).as_os_str() != self.path.as_os_str()
+            {
+                return Err("choose an unchanged private directory owned by your account".into());
+            }
+            // Check effective write/search rights on the pinned directory without touching it.
+            if unsafe {
+                libc::faccessat(
+                    self.file.as_raw_fd(),
+                    c".".as_ptr(),
+                    libc::W_OK | libc::X_OK,
+                    libc::AT_EACCESS,
+                )
+            } != 0
+            {
+                return Err("selected directory is not writable by this account".into());
+            }
+            if require_absent {
+                let name = std::ffi::CString::new(name.as_bytes())?;
+                let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+                // A dangling symlink is an existing entry too; only ENOENT is acceptable.
+                if unsafe {
+                    libc::fstatat(
+                        self.file.as_raw_fd(),
+                        name.as_ptr(),
+                        st.as_mut_ptr(),
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } == 0
+                {
+                    return Err("name already exists; choose a new filename".into());
+                }
+                if std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT) {
+                    return Err("cannot confirm that the selected filename is absent".into());
+                }
+            }
+            return Ok(());
+        }
         if uid == 0
             || !m.is_file()
             || m.uid() != uid
@@ -49,10 +94,18 @@ impl WritableSelection {
 pub(crate) fn select_writable(
     recipient_label: &str,
     state_root: PathBuf,
+    reserve: bool,
 ) -> Result<WritableSelection> {
     let path = bus::run(
         Duration::from_secs(300),
-        choose(recipient_label, Selection::WritableFile),
+        choose(
+            recipient_label,
+            if reserve {
+                Selection::WritableName
+            } else {
+                Selection::WritableFile
+            },
+        ),
     )?;
     bus::run(
         Duration::from_secs(60),
@@ -62,9 +115,15 @@ pub(crate) fn select_writable(
                 return Err("refusing a writable document grant as root".into());
             }
             let home = account_home(uid)?;
+            // The local state root exists by the time Policy opens a chooser.
+            let state_root = if reserve {
+                state_root.canonicalize()?
+            } else {
+                state_root
+            };
             let relative = path
                 .strip_prefix(&home)
-                .map_err(|_| "choose an existing file in your account home")?;
+                .map_err(|_| "choose a file location inside your account home")?;
             if relative.as_os_str().is_empty()
                 || relative.components().any(|part| match part {
                     std::path::Component::Normal(name) => name.as_bytes().starts_with(b"."),
@@ -76,13 +135,45 @@ pub(crate) fn select_writable(
                     "do not select hidden files, Bundle state or paths outside your home".into(),
                 );
             }
+            if reserve {
+                let name = safe_basename(&path)?.to_owned();
+                let parent = relative.parent().ok_or("missing parent")?;
+                let key = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+                let pin = open_beneath(
+                    &File::open(&home)?,
+                    key,
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+                )?;
+                let chosen = WritableSelection {
+                    file: pin,
+                    path,
+                    new_name: Some(name),
+                };
+                chosen.check(true)?;
+                let handle = format!("/proc/self/fd/{}", chosen.file.as_raw_fd());
+                return Ok(WritableSelection {
+                    file: File::options()
+                        .read(true)
+                        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+                        .open(handle)?,
+                    ..chosen
+                });
+            }
             let pin = open_beneath(
                 &File::open(&home)?,
                 relative,
                 libc::O_PATH | libc::O_NOFOLLOW,
             )?;
-            let chosen = WritableSelection { file: pin, path };
-            chosen.check()?;
+            let chosen = WritableSelection {
+                file: pin,
+                path,
+                new_name: None,
+            };
+            chosen.check(true)?;
             let handle = format!("/proc/self/fd/{}", chosen.file.as_raw_fd());
             // Access check on the pinned inode only; no O_CREAT, O_TRUNC or writes.
             File::options()
@@ -96,23 +187,38 @@ pub(crate) fn select_writable(
                     .read(true)
                     .custom_flags(libc::O_PATH)
                     .open(handle)?,
-                path: chosen.path,
+                ..chosen
             })
         }),
     )
 }
 
-pub(crate) fn add_writable(first: bool, app: &str, selected: WritableSelection) -> Result<()> {
+pub(crate) fn add_writable(
+    first: bool,
+    app: &str,
+    selected: WritableSelection,
+) -> Result<(String, Option<String>)> {
     // Bound the portal commit while publisher and scope are locked. Neither
     // lock is held for the user interaction.
     bus::run(Duration::from_secs(12), commit_writable(first, app, selected))
         .map_err(|e| format!("writable document export not confirmed ({e}); inspect or revoke this build's writable grants before retrying").into())
 }
 
-async fn commit_writable(first: bool, app: &str, selected: WritableSelection) -> Result<()> {
+async fn commit_writable(
+    first: bool,
+    app: &str,
+    selected: WritableSelection,
+) -> Result<(String, Option<String>)> {
     let conn = bus::connect().await?;
     let owner = activate(&conn, DOCUMENTS).await?;
-    needs_version(&conn, &owner, DOC_PATH, DOCUMENTS, 2).await?;
+    needs_version(
+        &conn,
+        &owner,
+        DOC_PATH,
+        DOCUMENTS,
+        if selected.new_name.is_some() { 3 } else { 2 },
+    )
+    .await?;
     let mount = verified_mount(&conn, &owner).await?;
     let mut previous = listed_ids(&conn, &owner, app).await?;
     if !previous.iter().all(|id| printable_id(id)) {
@@ -129,35 +235,48 @@ async fn commit_writable(first: bool, app: &str, selected: WritableSelection) ->
         }
     }
     let selected = filesystem(move || {
-        selected.check()?;
+        selected.check(true)?;
         Ok(selected)
     })
     .await?;
-    let args = (
-        vec![Fd::from(&selected.file)],
-        3u32,
-        app,
-        Selection::WritableFile.rights(),
-    );
-    let reply = bus::call(&conn, &owner, DOC_PATH, DOCUMENTS, "AddFull", &args).await?;
-    let (ids, _): (Vec<String>, Results) = reply.body().deserialize()?;
-    let [id] = ids.as_slice() else {
-        return Err("expected one portal entry".into());
+    let rights = Selection::WritableFile.rights();
+    let id = if let Some(name) = &selected.new_name {
+        let filename = std::ffi::CString::new(name.as_bytes())?.into_bytes_with_nul();
+        let args = (Fd::from(&selected.file), filename, 3u32, app, rights);
+        let reply = bus::call(&conn, &owner, DOC_PATH, DOCUMENTS, "AddNamedFull", &args).await?;
+        let (id, _): (String, Results) = reply.body().deserialize()?;
+        id
+    } else {
+        let args = (vec![Fd::from(&selected.file)], 3u32, app, rights);
+        let reply = bus::call(&conn, &owner, DOC_PATH, DOCUMENTS, "AddFull", &args).await?;
+        let (ids, _): (Vec<String>, Results) = reply.body().deserialize()?;
+        let [id]: [String; 1] = ids.try_into().map_err(|_| "expected one portal entry")?;
+        id
     };
-    if !printable_id(id) {
+    if !printable_id(&id) {
         return Err("invalid portal entry".into());
     }
-    if let Err(error) = confirm_export(&conn, &owner, app, id, &selected.path, mount).await {
+    let new_name = selected.new_name.clone();
+    let check = async {
+        confirm_export(&conn, &owner, app, &id, &selected.path, mount).await?;
+        // A name is not an inode reservation. Check the selected parent again
+        // without assuming nobody else has created the name since AddNamedFull.
+        if new_name.is_some() {
+            filesystem(move || selected.check(false)).await?;
+        }
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }
+    .await;
+    if let Err(error) = check {
         // AddFull(reuse_existing) can return an ID we already held. An
         // ambiguous confirmation of an additional selection must never
         // withdraw existing access. Roll back only a genuinely new grant.
-        if !previous.contains(id) {
-            revoke_rights(&conn, &owner, app, id, Selection::WritableFile).await?;
+        if !previous.contains(&id) {
+            revoke_rights(&conn, &owner, app, &id, Selection::WritableFile).await?;
         }
         return Err(error);
     }
-    println!("Document: {id}");
-    Ok(())
+    Ok((id, new_name))
 }
 
 async fn verified_mount(conn: &Connection, owner: &str) -> Result<PathBuf> {
@@ -176,14 +295,9 @@ async fn confirm_export(
     expected: &Path,
     mount: PathBuf,
 ) -> Result<()> {
-    // Never expose the host path or another recipient's permission map.
-    let info = bus::call(conn, owner, DOC_PATH, DOCUMENTS, "Info", &id).await?;
-    let (host, perms): (Vec<u8>, HashMap<String, Vec<String>>) = info.body().deserialize()?;
-    let allowed = perms.get(app).is_some_and(|v| {
-        v.len() == 2 && v.iter().any(|x| x == "read") && v.iter().any(|x| x == "write")
-    });
-    if !allowed || host.strip_suffix(&[0]) != Some(expected.as_os_str().as_bytes()) {
-        return Err("portal returned a different document or rights".into());
+    let host = host_for_build(conn, owner, app, id).await?;
+    if host.as_os_str() != expected.as_os_str() {
+        return Err("portal returned a different document".into());
     }
     let recipient = app.to_owned();
     filesystem(move || pin_writable_view(&mount, &recipient)).await?;
@@ -191,6 +305,63 @@ async fn confirm_export(
         return Err("documents portal changed".into());
     }
     Ok(())
+}
+
+// No host path or another recipient's permission map ever leaves this module.
+async fn host_for_build(conn: &Connection, owner: &str, app: &str, id: &str) -> Result<PathBuf> {
+    let info = bus::call(conn, owner, DOC_PATH, DOCUMENTS, "Info", &id).await?;
+    let (host, perms): (Vec<u8>, HashMap<String, Vec<String>>) = info.body().deserialize()?;
+    let allowed = perms.get(app).is_some_and(|v| {
+        v.len() == 2 && v.iter().any(|x| x == "read") && v.iter().any(|x| x == "write")
+    });
+    let bytes = host.strip_suffix(&[0]).ok_or("invalid portal filename")?;
+    if !allowed || !bytes.starts_with(b"/") || bytes.contains(&0) {
+        return Err("unexpected portal filename or writable rights".into());
+    }
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+}
+
+fn safe_basename(path: &Path) -> Result<&str> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("expected a printable UTF-8 filename")?;
+    let printable = |c: char| {
+        // escape_debug uses the standard library's Unicode printable table.
+        // Allow ordinary ASCII punctuation without its debug-string escaping.
+        c == ' ' || c.is_ascii_graphic() || c.escape_debug().eq(std::iter::once(c))
+    };
+    if name.trim().is_empty()
+        || name.starts_with('.')
+        || name.len() > 255
+        || !name.chars().all(printable)
+    {
+        return Err("expected a visible, printable UTF-8 filename of at most 255 bytes".into());
+    }
+    Ok(name)
+}
+
+pub(crate) fn writable_basename(app: &str, id: &str) -> Result<String> {
+    if !printable_id(id) {
+        return Err("invalid document ID".into());
+    }
+    bus::run(Duration::from_secs(12), async {
+        let conn = bus::connect().await?;
+        let owner = activate(&conn, DOCUMENTS).await?;
+        if !listed_ids(&conn, &owner, app)
+            .await?
+            .iter()
+            .any(|x| x == id)
+        {
+            return Err("no such writable entry for this build".into());
+        }
+        let path = host_for_build(&conn, &owner, app, id).await?;
+        let name = safe_basename(&path)?.to_owned();
+        if bus::owner(&conn, DOCUMENTS).await? != owner {
+            return Err("documents portal changed".into());
+        }
+        Ok(name)
+    })
 }
 
 fn open_beneath(dir: &File, path: &Path, flags: libc::c_int) -> Result<File> {

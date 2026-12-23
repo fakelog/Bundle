@@ -1,5 +1,5 @@
 mod writable;
-pub(super) use writable::{add_writable, select_writable, writable_view};
+pub(super) use writable::{add_writable, select_writable, writable_basename, writable_view};
 
 use super::bus;
 use bundle_core::Result;
@@ -140,11 +140,12 @@ pub(super) enum Selection {
     File,
     Folder,
     WritableFile,
+    WritableName,
 }
 
 impl Selection {
     fn rights(self) -> Vec<&'static str> {
-        if self == Self::WritableFile {
+        if matches!(self, Self::WritableFile | Self::WritableName) {
             vec!["read", "write"]
         } else {
             vec!["read"]
@@ -199,7 +200,11 @@ async fn choose(app: &str, selection: Selection) -> Result<PathBuf> {
             &doc_owner,
             DOC_PATH,
             DOCUMENTS,
-            if selection == Selection::Folder { 4 } else { 2 },
+            match selection {
+                Selection::Folder => 4,
+                Selection::WritableName => 3,
+                _ => 2,
+            },
         )
         .await?;
         (conn, owner)
@@ -233,12 +238,18 @@ async fn choose(app: &str, selection: Selection) -> Result<PathBuf> {
     if selection == Selection::WritableFile {
         options.insert("accept_label", Variant::from("Разрешить изменение файла"));
     }
+    if selection == Selection::WritableName {
+        options.insert("accept_label", Variant::from("Разрешить создание файла"));
+    }
     let title = match selection {
         Selection::Folder => {
             format!("Bundle: разрешить чтение выбранной папки и её содержимого ({app})")
         }
         Selection::WritableFile => format!(
             "Bundle: приложение сможет изменить, заменить или удалить выбранный существующий файл ({app})"
+        ),
+        Selection::WritableName => format!(
+            "Bundle: приложение сможет создать, изменить, заменить или удалить файл по выбранному новому имени ({app})"
         ),
         Selection::File => format!("Bundle {app}"),
     };
@@ -247,7 +258,7 @@ async fn choose(app: &str, selection: Selection) -> Result<PathBuf> {
         &owner,
         DESKTOP_PATH,
         "org.freedesktop.portal.FileChooser",
-        if selection == Selection::WritableFile {
+        if matches!(selection, Selection::WritableFile | Selection::WritableName) {
             "SaveFile"
         } else {
             "OpenFile"
@@ -473,7 +484,9 @@ async fn documents(
     selection: Selection,
     selected: Option<PathBuf>,
 ) -> Result<()> {
-    if selection == Selection::WritableFile && operation != "revoke" {
+    if selection == Selection::WritableName
+        || (selection == Selection::WritableFile && operation != "revoke")
+    {
         return Err("writable documents require the dedicated file chooser".into());
     }
     let selected = match selected {
@@ -481,7 +494,9 @@ async fn documents(
             filesystem(move || match selection {
                 Selection::File => export_fd(&path),
                 Selection::Folder => export_folder_fd(&path),
-                Selection::WritableFile => Err("invalid selection".into()),
+                Selection::WritableFile | Selection::WritableName => {
+                    Err("invalid selection".into())
+                }
             })
             .await?,
         ),
@@ -529,7 +544,7 @@ async fn documents(
 
 pub(super) fn portal(operation: &str, app: &str, selection: Selection) -> Result<()> {
     let file = if matches!(operation, "add" | "first") {
-        if selection == Selection::WritableFile {
+        if matches!(selection, Selection::WritableFile | Selection::WritableName) {
             return Err(
                 "writable documents require an explicit publisher-checked selection".into(),
             );
