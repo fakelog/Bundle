@@ -102,11 +102,12 @@ fn no_receipt_requires_original_unmodified_entry() {
             .is_err()
     );
     assert!(f.entry().exists());
-    f.db.uninstall(
-        f.ident(),
-        Some(f.db.legacy(&f.source, &f.m, &f.key).unwrap()),
-    )
-    .unwrap();
+    let mut current = f.db.legacy(&f.source, &f.m, &f.key).unwrap();
+    assert!(f.db.uninstall(f.ident(), Some(current)).is_err());
+    current = f.db.legacy(&f.source, &f.m, &f.key).unwrap();
+    current.entry = f.db.legacy_pinned_text(&f.key, &current).unwrap();
+    fs::write(f.entry(), &current.entry).unwrap();
+    f.db.uninstall(f.ident(), Some(current)).unwrap();
     assert!(!f.entry().exists());
 }
 #[test]
@@ -245,43 +246,88 @@ fn old_receipt_uninstall_removes_legacy_handler_but_preserves_edits() {
 
 #[test]
 fn pinned_reinstall_migrates_only_receipted_old_entries_and_handler() {
-    for old_command in ["run", "desktop-open"]{
-        let f=Fixture::new();
-        let name=f.ident().name().unwrap();
-        let old_handler=handler_entry(&quote(&f.db.exe).unwrap(),old_command);
-        let entry=format!("[Desktop Entry]\nType=Application\nName={} (Bundle)\nExec={} run-pinned {} {}\nIcon=os-medusa-bundle\nTerminal=false\nCategories=Utility;\n",f.m.id,quote(&f.db.exe).unwrap(),f.key,quote(&f.source).unwrap());
-        let prev=Receipt{version:1,phase:Phase::Ready,entry:entry.clone(),handler:Some(old_handler.clone()),package:Some(f.source.to_str().unwrap().into())};
-        {let _lock=f.db.lock().unwrap();f.db.save(&name,&prev).unwrap();}
-        ensure(&f.entry(),&entry).unwrap();
-        ensure(&f.db.entry("os-medusa-bundle"),&old_handler).unwrap();
+    for old_command in ["run", "desktop-open"] {
+        let f = Fixture::new();
+        let name = f.ident().name().unwrap();
+        let old_handler = handler_entry(&quote(&f.db.exe).unwrap(), old_command);
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName={} (Bundle)\nExec={} run-pinned {} {}\nIcon=os-medusa-bundle\nTerminal=false\nCategories=Utility;\n",
+            f.m.id,
+            quote(&f.db.exe).unwrap(),
+            f.key,
+            quote(&f.source).unwrap()
+        );
+        let prev = Receipt {
+            version: 1,
+            phase: Phase::Ready,
+            entry: entry.clone(),
+            handler: Some(old_handler.clone()),
+            package: Some(f.source.to_str().unwrap().into()),
+        };
+        {
+            let _lock = f.db.lock().unwrap();
+            f.db.save(&name, &prev).unwrap();
+        }
+        ensure(&f.entry(), &entry).unwrap();
+        ensure(&f.db.entry("os-medusa-bundle"), &old_handler).unwrap();
         f.install().unwrap();
-        let rec=f.db.get(&name,true).unwrap().unwrap();
-        let app=f.db.executable(&f.ident(),&rec).unwrap().unwrap();
+        let rec = f.db.get(&name, true).unwrap().unwrap();
+        let app = f.db.executable(&f.ident(), &rec).unwrap().unwrap();
         assert!(app.present().unwrap());
-        assert!(rec.entry.contains(&format!("Exec={}\n",quote(&app.path).unwrap())));
-        assert!(fs::read_to_string(&f.entry()).unwrap().contains("X-Bundle-Application-ID="));
-        assert!(fs::read_to_string(f.db.entry("os-medusa-bundle")).unwrap().contains("--internal-open-v1 %f"));
-        fs::write(&app.path,"custom").unwrap();
-        assert!(f.db.uninstall(f.ident(),None).is_err());
-        assert_eq!(fs::read(&app.path).unwrap(),b"custom");
+        assert!(
+            rec.entry
+                .contains(&format!("Exec={}\n", quote(&app.path).unwrap()))
+        );
+        assert!(
+            fs::read_to_string(f.entry())
+                .unwrap()
+                .contains("X-Bundle-Application-ID=")
+        );
+        assert!(
+            fs::read_to_string(f.db.entry("os-medusa-bundle"))
+                .unwrap()
+                .contains("--internal-open-v1 %f")
+        );
+        fs::write(&app.path, "custom").unwrap();
+        assert!(f.db.uninstall(f.ident(), None).is_err());
+        assert_eq!(fs::read(&app.path).unwrap(), b"custom");
         assert!(f.entry().is_file());
     }
 }
 
 #[test]
 fn pinned_application_entry_forwards_exact_opaque_args() {
-    use std::os::unix::ffi::{OsStrExt,OsStringExt};
-    let mut f=Fixture::new();
-    f.db.exe=f._tmp.path().join("trusted app's CLI");
-    fs::write(&f.db.exe,"#!/bin/sh\nprintf '%s\\0' \"$@\"\n").unwrap();
-    fs::set_permissions(&f.db.exe,fs::Permissions::from_mode(0o755)).unwrap();
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let mut f = Fixture::new();
+    f.db.exe = f._tmp.path().join("trusted app's CLI");
+    fs::write(&f.db.exe, "#!/bin/sh\nprintf '%s\\0' \"$@\"\n").unwrap();
+    fs::set_permissions(&f.db.exe, fs::Permissions::from_mode(0o755)).unwrap();
     f.install().unwrap();
-    let rec=f.db.get(&f.ident().name().unwrap(),true).unwrap().unwrap();
-    let app=f.db.executable(&f.ident(),&rec).unwrap().unwrap();
-    let opaque=std::ffi::OsString::from_vec(vec![0xff,0x61]);
-    let run=Command::new(&app.path).args([std::ffi::OsStr::new("--"),std::ffi::OsStr::new("arg with spaces"),opaque.as_os_str()]).output().unwrap();
+    let rec = f.db.get(&f.ident().name().unwrap(), true).unwrap().unwrap();
+    let app = f.db.executable(&f.ident(), &rec).unwrap().unwrap();
+    let opaque = std::ffi::OsString::from_vec(vec![0xff, 0x61]);
+    let run = Command::new(&app.path)
+        .args([
+            std::ffi::OsStr::new("--"),
+            std::ffi::OsStr::new("arg with spaces"),
+            opaque.as_os_str(),
+        ])
+        .output()
+        .unwrap();
     assert!(run.status.success());
-    let fields:Vec<_>=run.stdout.split(|b|*b==0).collect();
-    assert_eq!(fields,vec![b"--internal-pinned-v1".as_slice(),f.key.as_bytes(),f.source.as_os_str().as_bytes(),b"--",b"arg with spaces",opaque.as_bytes(),b""]);
-    f.db.uninstall(f.ident(),None).unwrap();assert!(!app.path.exists());
+    let fields: Vec<_> = run.stdout.split(|b| *b == 0).collect();
+    assert_eq!(
+        fields,
+        vec![
+            b"--internal-pinned-v1".as_slice(),
+            f.key.as_bytes(),
+            f.source.as_os_str().as_bytes(),
+            b"--",
+            b"arg with spaces",
+            opaque.as_bytes(),
+            b""
+        ]
+    );
+    f.db.uninstall(f.ident(), None).unwrap();
+    assert!(!app.path.exists());
 }

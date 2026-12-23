@@ -186,25 +186,29 @@ fn migration_backup(path: &Path) -> Result<PathBuf> {
 
 fn replace_owned(path: &Path, original: &str, text: &str) -> Result<()> {
     let backup = migration_backup(path)?;
-    let current=read_text(path)?;
-    let saved=read_text(&backup)?;
-    let dir=path.parent().ok_or("invalid desktop path")?;
-    if current.as_deref()==Some(text.as_bytes()){
-        if let Some(bytes)=saved {
-            if bytes!=original.as_bytes() {return Err("unexpected migration backup left in place".into())}
-            remove_owned(&backup,original)?;
+    let current = read_text(path)?;
+    let saved = read_text(&backup)?;
+    let dir = path.parent().ok_or("invalid desktop path")?;
+    if current.as_deref() == Some(text.as_bytes()) {
+        if let Some(bytes) = saved {
+            if bytes != original.as_bytes() {
+                return Err("unexpected migration backup left in place".into());
+            }
+            remove_owned(&backup, original)?;
         }
         return Ok(());
     }
-    if let Some(bytes)=saved {
-        if bytes!=original.as_bytes() || current.is_some(){return Err("ambiguous migration backup left in place".into())}
-        ensure(path,text)?;
-        remove_owned(&backup,original)?;
+    if let Some(bytes) = saved {
+        if bytes != original.as_bytes() || current.is_some() {
+            return Err("ambiguous migration backup left in place".into());
+        }
+        ensure(path, text)?;
+        remove_owned(&backup, original)?;
         File::open(dir)?.sync_all()?;
         return Ok(());
     }
-    if current.as_deref()!=Some(original.as_bytes()){
-        return Err("original desktop entry missing or changed; migration stopped".into())
+    if current.as_deref() != Some(original.as_bytes()) {
+        return Err("original desktop entry missing or changed; migration stopped".into());
     }
     retarget::move_noclobber(path, &backup)?;
     let parent = path.parent().ok_or("invalid desktop path")?;
@@ -282,15 +286,20 @@ fn handler_entry(cli: &str, command: &str) -> String {
 
 // Accept only the three exact generated versions tied to the same trusted CLI.
 fn handler_cli(handler: &str) -> Option<&Path> {
-    let exec = handler.strip_prefix(HANDLER_PREFIX)?.strip_suffix(HANDLER_SUFFIX)?;
+    let exec = handler
+        .strip_prefix(HANDLER_PREFIX)?
+        .strip_suffix(HANDLER_SUFFIX)?;
     let cli = [" --internal-open-v1 %f", " desktop-open %f", " run %f"]
-        .into_iter().find_map(|suffix| exec.strip_suffix(suffix))?;
+        .into_iter()
+        .find_map(|suffix| exec.strip_suffix(suffix))?;
     let path = Path::new(cli.strip_prefix('"')?.strip_suffix('"')?);
     (path.is_absolute() && quote(path).ok().as_deref() == Some(cli)).then_some(path)
 }
 
 fn same_generated_handler(bytes: &[u8], current: &str) -> bool {
-    let Some(cli) = handler_cli(current) else {return false};
+    let Some(cli) = handler_cli(current) else {
+        return false;
+    };
     std::str::from_utf8(bytes).ok().and_then(handler_cli) == Some(cli)
 }
 
@@ -367,7 +376,7 @@ impl Desktop {
         m.validate()?;
         let cli = quote(&self.exe)?;
         let full = path.canonicalize()?;
-        let wrapper = launcher::pinned(&self.root,&self.exe,&m.id,key,&full)?;
+        let wrapper = launcher::pinned(&self.root, &self.exe, &m.id, key, &full)?;
         let app = quote(&wrapper.path)?;
         let id = &m.id;
         let label = m.desktop.as_ref().map_or(&m.id, |d| &d.name);
@@ -436,98 +445,166 @@ impl Desktop {
         }
         Ok(receipt)
     }
-    fn executable(&self, ident:&Identity<'_>,rec:&Receipt)->Result<Option<launcher::AppEntry>> {
+    fn executable(
+        &self,
+        ident: &Identity<'_>,
+        rec: &Receipt,
+    ) -> Result<Option<launcher::AppEntry>> {
         match ident {
             Identity::Managed(id) => {
-                let cli=retarget::managed_path(&rec.entry,id,&self.root)?;
-                if retarget::is_managed_direct(&rec.entry) {Ok(Some(launcher::managed(&self.root,cli,id)?))} else {Ok(None)}
+                let cli = retarget::managed_path(&rec.entry, id, &self.root)?;
+                if retarget::is_managed_direct(&rec.entry) {
+                    Ok(Some(launcher::managed(&self.root, cli, id)?))
+                } else {
+                    Ok(None)
+                }
             }
             Identity::Legacy(key) => {
-                let Some(id)=rec.entry.lines().find_map(|s|s.strip_prefix("X-Bundle-Application-ID=")) else {return Ok(None)};
-                let cli=rec.handler.as_deref().and_then(handler_cli).ok_or("invalid portable handler receipt")?;
-                let file=Path::new(rec.package.as_deref().ok_or("missing package path")?);
-                let app=launcher::pinned(&self.root,cli,id,key,file)?;
-                let target=format!("Exec={}",quote(&app.path)?);
-                if !rec.entry.lines().any(|l|l==target) {return Err("invalid pinned launcher receipt".into());}
+                let Some(id) = rec
+                    .entry
+                    .lines()
+                    .find_map(|s| s.strip_prefix("X-Bundle-Application-ID="))
+                else {
+                    return Ok(None);
+                };
+                let cli = rec
+                    .handler
+                    .as_deref()
+                    .and_then(handler_cli)
+                    .ok_or("invalid portable handler receipt")?;
+                let file = Path::new(rec.package.as_deref().ok_or("missing package path")?);
+                let app = launcher::pinned(&self.root, cli, id, key, file)?;
+                let target = format!("Exec={}", quote(&app.path)?);
+                if !rec.entry.lines().any(|l| l == target) {
+                    return Err("invalid pinned launcher receipt".into());
+                }
                 Ok(Some(app))
             }
         }
     }
 
-    fn matches_legacy_pinned(&self,key:&str,old:&Receipt,wanted:&Receipt)->Result<bool>{
-        if old.package!=wanted.package || old.handler.as_deref().and_then(handler_cli)!=Some(&self.exe) {return Ok(false);}
-        let source=Path::new(wanted.package.as_deref().ok_or("missing package path")?);
-        let expected=format!("Exec={} run-pinned {key} {}",quote(&self.exe)?,quote(source)?);
-        let mut lines=Vec::new();
-        for line in wanted.entry.lines() {
-            if line.starts_with("X-Bundle-Application-ID="){continue;}
-            lines.push(if line.starts_with("Exec="){expected.as_str()}else{line});
+    fn matches_legacy_pinned(&self, key: &str, old: &Receipt, wanted: &Receipt) -> Result<bool> {
+        if old.package != wanted.package
+            || old.handler.as_deref().and_then(handler_cli) != Some(&self.exe)
+        {
+            return Ok(false);
         }
-        Ok(old.entry==format!("{}\n",lines.join("\n")))
+        Ok(old.entry == self.legacy_pinned_text(key, wanted)?)
+    }
+    fn legacy_pinned_text(&self, key: &str, wanted: &Receipt) -> Result<String> {
+        let source = Path::new(wanted.package.as_deref().ok_or("missing package path")?);
+        let expected = format!(
+            "Exec={} run-pinned {key} {}",
+            quote(&self.exe)?,
+            quote(source)?
+        );
+        let mut lines = Vec::new();
+        for line in wanted.entry.lines() {
+            if line.starts_with("X-Bundle-Application-ID=") {
+                continue;
+            }
+            lines.push(if line.starts_with("Exec=") {
+                expected.as_str()
+            } else {
+                line
+            });
+        }
+        Ok(format!("{}\n", lines.join("\n")))
     }
 
     fn install(&self, ident: Identity<'_>, mut wanted: Receipt) -> Result<()> {
-        let name=ident.name()?;
-        let _lock=self.lock()?;
-        let rec=self.owned_receipt(&name,&ident)?;
-        let mut upgrade=None;
-        if let Some(old)=&rec {
-            if old.phase==Phase::Removing {return Err("desktop removal is pending; repeat uninstall first".into())}
-            if old.entry!=wanted.entry || old.package!=wanted.package {
-                if let Identity::Legacy(key)=&ident
-                    && self.matches_legacy_pinned(key,old,&wanted)? && old.phase==Phase::Ready {
-                    upgrade=Some(old.entry.as_str());
+        let name = ident.name()?;
+        let _lock = self.lock()?;
+        let rec = self.owned_receipt(&name, &ident)?;
+        let mut upgrade = None;
+        if let Some(old) = &rec {
+            if old.phase == Phase::Removing {
+                return Err("desktop removal is pending; repeat uninstall first".into());
+            }
+            if old.entry != wanted.entry || old.package != wanted.package {
+                if let Identity::Legacy(key) = &ident
+                    && self.matches_legacy_pinned(key, old, &wanted)?
+                    && old.phase == Phase::Ready
+                {
+                    upgrade = Some(old.entry.as_str());
                 } else {
-                    return Err("shortcut already registered for different content or path; refresh or uninstall the registered shortcut first".into())
+                    return Err("shortcut already registered for different content or path; refresh or uninstall the registered shortcut first".into());
                 }
             }
         }
-        let path=self.entry(&name);
-        let actual=read_text(&path)?;
-        if rec.is_none() && actual.is_some(){return Err("untracked shortcut left in place; inspect before installing".into())}
-        if let Some(data)=&actual && data!=wanted.entry.as_bytes() && !upgrade.is_some_and(|old|data==old.as_bytes()){
-            return Err(format!("modified file left in place: {}",path.display()).into())
+        let path = self.entry(&name);
+        let actual = read_text(&path)?;
+        if rec.is_none() && actual.is_some() {
+            return Err("untracked shortcut left in place; inspect before installing".into());
+        }
+        if let Some(data) = &actual
+            && data != wanted.entry.as_bytes()
+            && !upgrade.is_some_and(|old| data == old.as_bytes())
+        {
+            return Err(format!("modified file left in place: {}", path.display()).into());
         }
         if upgrade.is_some() && actual.is_none() && !migration_backup(&path)?.try_exists()? {
-            return Err("previous desktop shortcut is missing; verify before migration".into())
+            return Err("previous desktop shortcut is missing; verify before migration".into());
         }
-        let shared=wanted.handler.as_ref().map(|h|self.shared(h));
-        let handler_path=self.entry("os-medusa-bundle");
-        let mut previous_handler=None;
-        if let Some(files)=&shared {
-            for (p,text) in files {
-                let existing=read_text(p)?;
-                if *p==handler_path && let Some(backup)=read_text(&migration_backup(p)?)? {
-                    if rec.is_none() || !same_generated_handler(&backup,text) {
-                        return Err("untracked or modified handler migration backup; left in place".into());
+        let shared = wanted.handler.as_ref().map(|h| self.shared(h));
+        let handler_path = self.entry("os-medusa-bundle");
+        let mut previous_handler = None;
+        if let Some(files) = &shared {
+            for (p, text) in files {
+                let existing = read_text(p)?;
+                if *p == handler_path
+                    && let Some(backup) = read_text(&migration_backup(p)?)?
+                {
+                    if rec.is_none() || !same_generated_handler(&backup, text) {
+                        return Err(
+                            "untracked or modified handler migration backup; left in place".into(),
+                        );
                     }
-                    previous_handler=Some(std::str::from_utf8(&backup)?.to_owned());
+                    previous_handler = Some(std::str::from_utf8(&backup)?.to_owned());
                 }
-                if let Some(data)=existing && data!=text.as_bytes() {
-                    if *p==handler_path && rec.is_some() && same_generated_handler(&data,text){
-                        previous_handler=Some(String::from_utf8(data)?);
-                    }else{return Err(format!("modified file left in place: {}",p.display()).into())}
+                if let Some(data) = existing
+                    && data != text.as_bytes()
+                {
+                    if *p == handler_path && rec.is_some() && same_generated_handler(&data, text) {
+                        previous_handler = Some(String::from_utf8(data)?);
+                    } else {
+                        return Err(format!("modified file left in place: {}", p.display()).into());
+                    }
                 }
             }
         }
-        let app=self.executable(&ident,&wanted)?.ok_or("missing direct executable information")?;
-        let exists=app.present()?;
-        if rec.is_none() && exists {return Err("untracked executable left in place".into())}
+        let app = self
+            .executable(&ident, &wanted)?
+            .ok_or("missing direct executable information")?;
+        let exists = app.present()?;
+        if rec.is_none() && exists {
+            return Err("untracked executable left in place".into());
+        }
         // Keep an old receipt until its known shortcut has actually been migrated.
-        if upgrade.is_none(){self.save(&name,&wanted)?;}
+        if upgrade.is_none() {
+            self.save(&name, &wanted)?;
+        }
         app.ensure()?;
-        if let Some(files)=shared{
-            for(p,text) in files{
-                if p==handler_path && let Some(old)=previous_handler.as_deref(){
-                    replace_owned(&p,old,text)?;
-                }else{ensure(&p,text)?;}
+        if let Some(files) = shared {
+            for (p, text) in files {
+                if p == handler_path
+                    && let Some(old) = previous_handler.as_deref()
+                {
+                    replace_owned(&p, old, text)?;
+                } else {
+                    ensure(&p, text)?;
+                }
             }
         }
-        if let Some(old)=upgrade{replace_owned(&path,old,&wanted.entry)?;}else{ensure(&path,&wanted.entry)?;}
-        self.save(&name,&wanted)?;
-        (self.sync_cache)(&self.root,ident.legacy())?;
-        wanted.phase=Phase::Ready;
-        self.save(&name,&wanted)
+        if let Some(old) = upgrade {
+            replace_owned(&path, old, &wanted.entry)?;
+        } else {
+            ensure(&path, &wanted.entry)?;
+        }
+        self.save(&name, &wanted)?;
+        (self.sync_cache)(&self.root, ident.legacy())?;
+        wanted.phase = Phase::Ready;
+        self.save(&name, &wanted)
     }
     fn uninstall(&self, ident: Identity<'_>, fallback: Option<Receipt>) -> Result<()> {
         let name = ident.name()?;
@@ -542,7 +619,7 @@ impl Desktop {
             Some(rec) => rec,
             None => match (read_text(&entry)?, fallback) {
                 (None, _) => return Ok(()),
-                (Some(bytes), Some(r)) if bytes == r.entry.as_bytes() => r,
+                (Some(bytes), Some(r)) if matches!(ident,Identity::Legacy(_)) && !r.entry.contains("\nX-Bundle-Application-ID=") && bytes == r.entry.as_bytes() => r,
                 _ => return Err(format!(
                     "no matching receipt for {}; use the original package path for pre-upgrade shortcuts or inspect the entry manually", entry.display()
                 ).into()),
@@ -553,22 +630,29 @@ impl Desktop {
         {
             return Err(format!("modified file left in place: {}", entry.display()).into());
         }
-        let app=self.executable(&ident,&rec)?;
-        if let Some(app)=&app {app.check()?;}
+        let app = self.executable(&ident, &rec)?;
+        if let Some(app) = &app {
+            app.check()?;
+        }
         rec.phase = Phase::Removing;
         self.save(&name, &rec)?;
         remove_owned(&entry, &rec.entry)?;
-        if let Some(app)=app {app.remove()?;}
+        if let Some(app) = app {
+            app.remove()?;
+        }
         if let Some(handler) = &rec.handler
             && !self.any_legacy_entry()?
         {
-
             let handler_path = self.entry("os-medusa-bundle");
             for (path, text) in self.shared(handler).into_iter().rev() {
                 if path == handler_path {
-                    if let Some(bytes)=read_text(&path)? {
-                        if !same_generated_handler(&bytes,text){return Err(format!("modified file left in place: {}",path.display()).into())}
-                        remove_owned(&path,std::str::from_utf8(&bytes)?)?;
+                    if let Some(bytes) = read_text(&path)? {
+                        if !same_generated_handler(&bytes, text) {
+                            return Err(
+                                format!("modified file left in place: {}", path.display()).into()
+                            );
+                        }
+                        remove_owned(&path, std::str::from_utf8(&bytes)?)?;
                     }
                 } else {
                     remove_owned(&path, text)?;
@@ -603,6 +687,15 @@ impl Desktop {
         {
             return Ok("modified");
         }
+        if rec.phase == Phase::Ready
+            && let Some(app) = self.executable(&Identity::Legacy(key), &rec)?
+        {
+            match app.present() {
+                Err(_) => return Ok("modified"),
+                Ok(false) => return Ok("entry_missing"),
+                Ok(true) => {}
+            }
+        }
         Ok(match rec.phase {
             Phase::Installing => "pending_install",
             Phase::Removing => "pending_remove",
@@ -627,10 +720,13 @@ pub fn integrate(path: &Path, manifest: &Manifest, key: &str, install: bool) -> 
         // Do not need the current package/CLI path to reproduce the old entry.
         return desktop.uninstall(id, None);
     }
-    let receipt = desktop.legacy(path, manifest, key)?;
+    let mut receipt = desktop.legacy(path, manifest, key)?;
     if install {
         desktop.install(id, receipt)
     } else {
+        // Before receipts existed, pin and source were encoded in the entry itself.
+        // New entries cannot be adopted or removed on that historical exception.
+        receipt.entry = desktop.legacy_pinned_text(key, &receipt)?;
         desktop.uninstall(id, Some(receipt))
     }
 }
