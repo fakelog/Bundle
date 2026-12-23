@@ -7,7 +7,7 @@ use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    os::unix::fs::{FileTypeExt, PermissionsExt},
+    os::unix::fs::FileTypeExt,
 };
 
 #[derive(Serialize)]
@@ -47,7 +47,9 @@ pub struct EntryPaths {
 #[derive(Serialize)]
 pub struct Host {
     pub filesystem_driver: bool,
+    // Legacy candidate flag, not an active check of the version or CLI flags.
     pub bwrap_executable: bool,
+    pub bwrap_metadata_status: &'static str,
     pub fuse_character_device: bool,
     pub graphical_session_cue: bool,
     pub consent_address_resolved: Option<bool>,
@@ -118,9 +120,8 @@ pub fn explain_permissions(file: &mut File) -> Result<LaunchExplanation> {
     if unsafe { libc::geteuid() } == 0 {
         blockers.insert("root_execution_refused");
     }
-    // The direct path reaches consent before checking optional resources,
-    // driver availability or the sandbox's root guard. Only trust and the
-    // mandatory decision state can establish that consent is eligible here.
+    // The direct path checks publisher trust and qualifies the host bwrap
+    // before consent. Explain checks only the passive part of qualification.
     let view = PermissionView::open(&package.digest, manifest).ok();
     let mut consent_state_readable = view.is_some();
     if view.is_none() {
@@ -230,6 +231,7 @@ pub fn explain_permissions(file: &mut File) -> Result<LaunchExplanation> {
     // Non-probed runtime conditions are not failures and are not evidence of
     // readiness. Keep them separate from unreadable policy and hard blockers.
     let mut runtime_unchecked = BTreeSet::from([
+        "bwrap_version_and_options",
         "driver_abi_and_mount",
         "namespace_setup",
         "application_startup",
@@ -271,10 +273,27 @@ pub fn explain_permissions(file: &mut File) -> Result<LaunchExplanation> {
         };
     }
 
+    let bwrap_metadata_status = match bundle_sandbox::passive_bwrap_metadata() {
+        Ok(()) => "ok",
+        Err(error) => match error.kind() {
+            "missing" => {
+                blockers.insert("bwrap_executable_unavailable");
+                "missing"
+            }
+            "unsupported" => {
+                blockers.insert("bwrap_metadata_unsupported");
+                "unsupported"
+            }
+            _ => {
+                unknowns.insert("bwrap_metadata_unverified");
+                "unknown"
+            }
+        },
+    };
     let mut host = Host {
         filesystem_driver: super::driver(package.filesystem).is_ok(),
-        bwrap_executable: fs::metadata(super::BWRAP)
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0),
+        bwrap_executable: bwrap_metadata_status == "ok",
+        bwrap_metadata_status,
         fuse_character_device: fs::metadata("/dev/fuse")
             .is_ok_and(|m| m.file_type().is_char_device()),
         graphical_session_cue: super::desktop_session(),
@@ -292,7 +311,6 @@ pub fn explain_permissions(file: &mut File) -> Result<LaunchExplanation> {
     }
     for (candidate, why) in [
         (host.filesystem_driver, "filesystem_driver_unavailable"),
-        (host.bwrap_executable, "bwrap_executable_unavailable"),
         (
             host.fuse_character_device,
             "fuse_character_device_unavailable",
@@ -309,6 +327,7 @@ pub fn explain_permissions(file: &mut File) -> Result<LaunchExplanation> {
         pinned.insert("required_pending_no_prompt");
         if !denied
             && consent_state_readable
+            && host.bwrap_executable
             && matches!(publisher_status, "trusted" | "unsigned_allowed")
         {
             if !host.graphical_session_cue {
@@ -342,6 +361,6 @@ pub fn explain_permissions(file: &mut File) -> Result<LaunchExplanation> {
         },
         permissions: rows,
         runtime_unchecked,
-        limitations: "Current runtime rules, not launch readiness. Desktop routing, managed registration/pin identity, historical embedded runtime, service responses, open handles, namespace creation, driver ABI, mount and application startup are not verified.",
+        limitations: "Current runtime rules, not launch readiness. Desktop routing, managed registration/pin identity, historical embedded runtime, bwrap version and advertised options, service responses, open handles, namespace creation, driver ABI, mount and application startup are not verified.",
     })
 }

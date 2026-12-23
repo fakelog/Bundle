@@ -48,7 +48,7 @@ SHA-256 извлечённого `AppRun` с результатом компил
 [BYO-пилот](pilot-bring-your-vm.md). Он не изменяет хост и не заменяет
 полный тест из исходников ниже.
 
-Используйте пустой одноразовый образ с KDE Plasma 6, без закрытых файлов и токенов. Запишите версию образа. В чистом checkout не должно быть `dist/`. Пользователь не root; доступны непривилегированные user namespaces, seccomp, FUSE и `/dev/fuse`, поддерживаемый bwrap с `--argv0` и erofsfuse с `--offset`. Не ослабляйте политики многопользовательской или рабочей машины ради теста.
+Используйте пустой одноразовый образ с KDE Plasma 6, без закрытых файлов и токенов. Запишите версию образа. В чистом checkout не должно быть `dist/`. Пользователь не root; доступны непривилегированные user namespaces, seccomp, FUSE и `/dev/fuse`, [поддерживаемый системный Bubblewrap ≥ 0.12.0](host-setup.md#bubblewrap) и erofsfuse с `--offset`. Не ослабляйте политики многопользовательской или рабочей машины ради теста.
 
 Администратор образа устанавливает Cargo/rustup с закреплёнными выше инструментами, GNU make, native C/C++ compiler, pkg-config, binutils, OpenSSL 3, erofs-utils, erofsfuse, fuse2/3 (включая `fusermount3`), bubblewrap, Qt 6 Widgets/Test и Qt Wayland, KF6 KService/CoreAddons/KService tools, KWin/Plasma, wayland-utils, shared-mime-info, desktop-file-utils, D-Bus и /usr/bin/xdg-dbus-proxy >= 0.1.9 для разрешений notifications/desktop-settings, xdg-desktop-portal с backend KDE, службу уведомлений с поддержкой кнопок, PipeWire/WirePlumber/PulseAudio-клиенты.
 

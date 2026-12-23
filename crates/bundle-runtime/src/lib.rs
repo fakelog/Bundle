@@ -17,7 +17,7 @@ pub use bundle_permissions::{
     with_existing_publisher_lock,
 };
 use bundle_sandbox::FuseKind;
-pub use bundle_sandbox::{BWRAP, PROXY_PATH, enter_if_helper, proxy_version};
+pub use bundle_sandbox::{BWRAP, CheckedBwrap, PROXY_PATH, enter_if_helper, proxy_version};
 pub use explain::{LaunchExplanation, explain_permissions};
 use std::io::{Read, Seek};
 
@@ -151,22 +151,28 @@ pub fn run_pinned(
     args: &[std::ffi::OsString],
     expected: Option<&str>,
 ) -> Result<i32> {
-    launch(file, Action::Run(args), expected)
+    launch(file, Action::Launch(Launch::Run(args)), expected)
 }
 
+// Only Launch variants can enter the sandbox. State-only actions remain
+// available even on a host that cannot run an application.
 enum Action<'a> {
+    Launch(Launch<'a>),
+    GrantRequired,
+    RevokeDocuments,
+}
+
+enum Launch<'a> {
     Run(&'a [std::ffi::OsString]),
     Desktop(&'a [std::ffi::OsString]),
-    GrantRequired,
     ChooseFile,
     OpenFile,
     OpenFiles,
     OpenFolder,
-    RevokeDocuments,
 }
 
 pub fn run_desktop(file: &mut std::fs::File) -> Result<i32> {
-    launch(file, Action::Desktop(&[]), None)
+    launch(file, Action::Launch(Launch::Desktop(&[])), None)
 }
 
 fn desktop_session() -> bool {
@@ -179,14 +185,14 @@ fn desktop_session() -> bool {
 // every argument belongs to the application, even if it is a control switch.
 fn embedded_action(args: &[std::ffi::OsString]) -> Action<'_> {
     match args {
-        [delimiter, rest @ ..] if delimiter == "--" => Action::Desktop(rest),
-        [arg] if arg == "--bundle-choose-file" => Action::ChooseFile,
-        [arg] if arg == "--bundle-open-file" => Action::OpenFile,
-        [arg] if arg == "--bundle-open-files" => Action::OpenFiles,
-        [arg] if arg == "--bundle-open-folder" => Action::OpenFolder,
+        [delimiter, rest @ ..] if delimiter == "--" => Action::Launch(Launch::Desktop(rest)),
+        [arg] if arg == "--bundle-choose-file" => Action::Launch(Launch::ChooseFile),
+        [arg] if arg == "--bundle-open-file" => Action::Launch(Launch::OpenFile),
+        [arg] if arg == "--bundle-open-files" => Action::Launch(Launch::OpenFiles),
+        [arg] if arg == "--bundle-open-folder" => Action::Launch(Launch::OpenFolder),
         [arg] if arg == "--bundle-revoke-documents" => Action::RevokeDocuments,
         [arg] if arg == "--bundle-grant-required" => Action::GrantRequired,
-        _ => Action::Desktop(args),
+        _ => Action::Launch(Launch::Desktop(args)),
     }
 }
 
@@ -203,6 +209,25 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
         return Err("desktop package changed".into());
     }
     let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
+    let action = match action {
+        Action::Launch(action) => action,
+        Action::GrantRequired => {
+            bundle_permissions::with_publisher_policy(
+                &package.manifest.id,
+                package.publisher.as_ref(),
+                || policy.grant_required_defaults(),
+            )?;
+            policy.check_required()?;
+            return Ok(0); // Explicit state-only action, never start the application.
+        }
+        Action::RevokeDocuments => {
+            policy.set(Permission::Documents, false)?;
+            return Ok(0);
+        }
+    };
+    // Keep this exact executable pinned across desktop interaction; never
+    // request permissions or open a picker for an unsupported sandbox.
+    let bwrap = CheckedBwrap::qualify()?;
     let desktop_consent = || -> Result<_> {
         if !desktop_session() {
             return Ok(None);
@@ -218,9 +243,9 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
     let mut selected = None;
     let mut folder = None;
     let (args, once) = match action {
-        Action::Run(args) => (args, None),
-        Action::Desktop(args) => (args, desktop_consent()?),
-        Action::OpenFile | Action::OpenFiles | Action::OpenFolder => {
+        Launch::Run(args) => (args, None),
+        Launch::Desktop(args) => (args, desktop_consent()?),
+        Launch::OpenFile | Launch::OpenFiles | Launch::OpenFolder => {
             // Required consent precedes every explicit Open picker.
             // A one-time grant remains private to the resulting single launch.
             let once = desktop_consent()?;
@@ -230,10 +255,10 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
             let manifest = &package.manifest;
             let digest = &package.digest;
             let publisher = package.publisher.as_ref();
-            if matches!(action, Action::OpenFolder) {
+            if matches!(action, Launch::OpenFolder) {
                 folder = Some(policy.choose_read_folder(manifest, digest, publisher)?);
             } else {
-                selected = Some(if matches!(action, Action::OpenFiles) {
+                selected = Some(if matches!(action, Launch::OpenFiles) {
                     policy.choose_read_documents(manifest, digest, publisher)?
                 } else {
                     policy
@@ -243,20 +268,7 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
             }
             (&[][..], once)
         }
-        Action::GrantRequired => {
-            bundle_permissions::with_publisher_policy(
-                &package.manifest.id,
-                package.publisher.as_ref(),
-                || policy.grant_required_defaults(),
-            )?;
-            policy.check_required()?;
-            return Ok(0); // Explicit state-only action, never start the application.
-        }
-        Action::RevokeDocuments => {
-            policy.set(Permission::Documents, false)?;
-            return Ok(0);
-        }
-        Action::ChooseFile => {
+        Launch::ChooseFile => {
             policy.set(Permission::Documents, true)?;
             require_trust(package)?;
             (&[][..], None)
@@ -280,6 +292,7 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
     };
     let (driver, kind) = driver(package.filesystem)?;
     bundle_sandbox::launch(
+        &bwrap,
         (&driver, kind),
         shared.image.try_clone()?,
         (&shared.profile, &shared.image),
@@ -295,20 +308,27 @@ mod tests {
 
     #[test]
     fn embedded_execution_preserves_application_arguments_and_control_switches() {
-        assert!(matches!(embedded_action(&[]), Action::Desktop([])));
+        assert!(matches!(
+            embedded_action(&[]),
+            Action::Launch(Launch::Desktop([]))
+        ));
         for flag in [
             "--bundle-grant-required",
             "--bundle-choose-file",
             "--bundle-revoke-documents",
         ] {
             let args = ["--".into(), flag.into()];
-            assert!(matches!(embedded_action(&args), Action::Desktop(a) if a == &args[1..]));
+            assert!(
+                matches!(embedded_action(&args), Action::Launch(Launch::Desktop(a)) if a == &args[1..])
+            );
         }
         let literal = vec!["--".into(), "--".into(), "".into()];
-        assert!(matches!(embedded_action(&literal), Action::Desktop(a) if a == &literal[1..]));
+        assert!(
+            matches!(embedded_action(&literal), Action::Launch(Launch::Desktop(a)) if a == &literal[1..])
+        );
         assert!(matches!(
             embedded_action(&["--".into()]),
-            Action::Desktop([])
+            Action::Launch(Launch::Desktop([]))
         ));
         assert!(matches!(
             embedded_action(&["--bundle-grant-required".into()]),

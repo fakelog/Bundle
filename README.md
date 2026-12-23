@@ -121,10 +121,12 @@ bundle permissions diff reader.bundle reader-new.bundle --json
 
 | Задача | Что потребуется |
 | --- | --- |
-| Запуск | Bubblewrap с `--argv0` и `--seccomp`, [erofsfuse](docs/erofs.md) с `--offset`, libfuse и доступ к `/dev/fuse` |
+| Запуск | системный [Bubblewrap ≥ 0.12.0 без setuid и файловых capabilities](docs/host-setup.md#bubblewrap), [erofsfuse](docs/erofs.md) с `--offset`, libfuse и доступ к `/dev/fuse` |
 | Упаковка | `mkfs.erofs` из erofs-utils |
 | Подписанные пакеты | OpenSSL 3 с Ed25519 в `/usr/bin/openssl` |
 | Меню приложений | shared-mime-info и desktop-file-utils |
+
+Для уже выпущенного автономного файла обновление CLI не заменяет встроенный загрузчик: перепакуйте приложение с новым `bundle-runtime`.
 
 Ядро должно поддерживать непривилегированные пространства имён пользователей,
 FUSE, seccomp, `close_range` и `openat2`. Используйте только доверенные

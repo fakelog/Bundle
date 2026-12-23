@@ -103,6 +103,7 @@ pub fn resource_optional(manifest: &Manifest, permission: Permission) -> bool {
 }
 
 pub fn launch(
+    bwrap: &super::CheckedBwrap,
     driver: (&Path, super::FuseKind),
     image: File,
     original: (&File, &File),
@@ -121,7 +122,15 @@ pub fn launch(
     let optional = |p| resource_optional(manifest, p);
     let network = access.allows(Permission::Network)?;
     let (path, kind) = driver;
-    let mut command = super::mount_command(path);
+    let mut command = super::mount_command(bwrap, path)?;
+    // This setup-only duplicate is consumed by Bubblewrap after it verifies
+    // the device/inode of the read-only mount. Keep the exec pin CLOEXEC.
+    let mount_fd = bwrap.mount_source()?;
+    command
+        .arg("--ro-bind-fd")
+        .arg(mount_fd.as_raw_fd().to_string())
+        .arg(super::mount::STAGED_BWRAP);
+    super::mount::inherit(&mut command, mount_fd);
     command.args(["--cap-add", "CAP_SETFCAP"]);
     let notifications = access.allows(Permission::Notifications)?;
     let settings = access.allows(Permission::DesktopSettings)?;
@@ -253,6 +262,7 @@ pub fn launch(
     }
     super::helper(&mut command, "run")?;
     command
+        .arg(bwrap.identity().encode())
         .arg(network.to_string())
         .arg(super::devices::identities(&nodes))
         .arg(kind.key())
@@ -431,8 +441,12 @@ pub fn launch(
         command.args(args);
     }
     command.stdin(image);
+    super::bwrap::seal_exec(&mut command)?;
     let signals = super::supervisor::Signals::install()?;
-    let mut child = access.start(|| Ok(command.spawn()?))?;
+    let mut child = access.start(|| {
+        bwrap.recheck()?;
+        Ok(command.spawn()?)
+    })?;
     // Release parent copies of setup descriptors, including sealed fonts.
     drop(command);
     // Keep supervising even if optional registration fails. Only a real

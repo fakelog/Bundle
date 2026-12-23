@@ -23,6 +23,10 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
         "{} · {} · {} · {}",
         report.id, report.sha256, report.filesystem, report.publisher_status
     );
+    println!(
+        "Bubblewrap: metadata {}; version and options unchecked (use bundle doctor --for run)",
+        report.host_candidates.bwrap_metadata_status
+    );
     for (name, route) in [
         ("Direct / generic MIME", &report.entry_paths.direct),
         ("Pinned / named", &report.entry_paths.pinned),

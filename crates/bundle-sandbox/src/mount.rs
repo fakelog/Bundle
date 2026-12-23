@@ -1,5 +1,9 @@
 //! Runs as the command inside the outer Bubblewrap namespace.
-use crate::{FuseKind, filter, limits};
+use crate::{
+    FuseKind,
+    bwrap::{BwrapIdentity, HelperBwrap},
+    filter, limits,
+};
 use bundle_core::Result;
 use std::{
     env,
@@ -14,6 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) const STAGED_BWRAP: &str = "/bundle-bwrap";
 pub(super) const HELPER: &str = "bundle-mount-init";
 
 pub fn enter_if_helper() -> Result<()> {
@@ -43,7 +48,21 @@ pub fn enter_if_helper() -> Result<()> {
             check_entry(control_text(entry)?, true)?;
             0
         }
-        [mode, network, devices, kind, offset, size, entry, rest @ ..] if mode == "run" => {
+        [
+            mode,
+            identity,
+            network,
+            devices,
+            kind,
+            offset,
+            size,
+            entry,
+            rest @ ..,
+        ] if mode == "run" => {
+            // This control field comes from the host supervisor, before the
+            // manifest entry or application arguments. Pin before mounting FUSE.
+            let identity = BwrapIdentity::decode(control_text(identity)?)?;
+            let bwrap = HelperBwrap::open(&identity)?;
             let network = control_text(network)?.parse::<bool>()?;
             let access = super::devices::verify_staged(
                 control_text(devices)?,
@@ -56,7 +75,7 @@ pub fn enter_if_helper() -> Result<()> {
                 false,
             )?;
             check_entry(control_text(entry)?, false)?;
-            run_inner(rest, network, access)?
+            run_inner(&bwrap, rest, network, access)?
         }
         _ => return Err("invalid mount helper arguments".into()),
     };
@@ -186,9 +205,14 @@ fn check_entry(entry: &str, probe: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_inner(args: &[OsString], network: bool, access: filter::DeviceAccess) -> Result<i32> {
+fn run_inner(
+    bwrap: &HelperBwrap,
+    args: &[OsString],
+    network: bool,
+    access: filter::DeviceAccess,
+) -> Result<i32> {
     let filter = filter::application(network, access)?;
-    let mut command = Command::new(super::BWRAP);
+    let mut command = bwrap.command()?;
     command
         .arg("--seccomp")
         .arg(filter.as_raw_fd().to_string())
@@ -196,6 +220,7 @@ fn run_inner(args: &[OsString], network: bool, access: filter::DeviceAccess) -> 
         .stdin(Stdio::null());
     limits::restrict(&mut command, limits::Target::Application);
     inherit(&mut command, filter);
+    super::bwrap::seal_exec(&mut command)?;
     let status = command.status()?;
     Ok(status
         .code()

@@ -1,6 +1,8 @@
 //! FUSE runs in a private namespace. Applications require a second sandbox.
 mod audio;
 mod bus;
+mod bwrap;
+pub use bwrap::{BwrapError, CheckedBwrap, passive_bwrap_metadata};
 mod proxy_binary;
 mod regional;
 pub use proxy_binary::{PROXY_PATH, proxy_version};
@@ -61,8 +63,8 @@ impl FuseKind {
 /// Host binary used by both sandbox stages and the readiness report.
 pub const BWRAP: &str = "/usr/bin/bwrap";
 
-fn mount_command(driver: &Path) -> Command {
-    let mut command = Command::new(BWRAP);
+fn mount_command(bwrap: &CheckedBwrap, driver: &Path) -> Result<Command> {
+    let mut command = bwrap.command()?;
     command
         .env_clear()
         .args([
@@ -108,13 +110,15 @@ fn mount_command(driver: &Path) -> Command {
         ])
         .arg(driver)
         .args(["/driver", "--cap-add", "CAP_SYS_ADMIN"]);
-    command
+    Ok(command)
 }
 
 // Re-exec the already running CLI or trusted embedded loader by descriptor.
 // No pathname lookup after a rename and no copying of the appended image.
 fn helper(command: &mut Command, mode: &str) -> Result<()> {
-    let executable = File::open("/proc/self/exe")?;
+    // Keep the helper fd clear of stdin redirection even if the calling
+    // desktop session did not supply all of fds 0..2.
+    let executable = bwrap::dup_setup(&File::open("/proc/self/exe")?)?;
     command
         .args(["--argv0", mount::HELPER])
         .arg(format!("/proc/self/fd/{}", executable.as_raw_fd()))
@@ -131,16 +135,19 @@ pub fn check_fuse(
     size: u64,
     entry: &str,
 ) -> Result<()> {
-    let mut command = mount_command(driver);
+    let bwrap = CheckedBwrap::qualify()?;
+    let mut command = mount_command(&bwrap, driver)?;
     helper(&mut command, "check")?;
-    let mut child = command
+    command
         .arg(kind.key())
         .arg(offset.to_string())
         .arg(size.to_string())
         .arg(entry)
         .stdin(image)
-        .stdout(Stdio::null())
-        .spawn()?;
+        .stdout(Stdio::null());
+    bwrap::seal_exec(&mut command)?;
+    bwrap.recheck()?;
+    let mut child = command.spawn()?;
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {

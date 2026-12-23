@@ -7,7 +7,6 @@ use std::{
     fs::File,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -125,58 +124,29 @@ fn in_path(name: &str) -> Result<PathBuf> {
         })
         .ok_or_else(|| format!("{name} not found in absolute PATH directories").into())
 }
-fn flag_support(help: &[u8]) -> bool {
-    let help = String::from_utf8_lossy(help);
-    ["--argv0", "--disable-userns", "--seccomp", "--perms"]
-        .iter()
-        .all(|flag| {
-            help.lines()
-                .any(|line| line.split_ascii_whitespace().next() == Some(*flag))
-        })
-}
 fn bwrap() -> Check {
-    let path = Path::new(bundle_runtime::BWRAP);
-    let next = "Install a compatible Bubblewrap at the runtime's fixed path.";
-    match Command::new(path).env("LC_ALL", "C").arg("--help").output() {
-        Ok(o) if o.status.success() => {
-            let mut help = o.stdout;
-            help.push(b'\n');
-            help.extend_from_slice(&o.stderr);
-            if flag_support(&help) {
-                Check::new(
-                    "bwrap",
-                    Status::Ok,
-                    true,
-                    path.display().to_string(),
-                    "Capabilities advertised; real namespace setup requires a test run.",
-                )
-            } else {
-                Check::new(
-                    "bwrap",
-                    Status::Unsupported,
-                    true,
-                    "required options not advertised (--argv0, --disable-userns, --seccomp, --perms)",
-                    next,
-                )
-            }
-        }
-        Ok(o) => Check::new(
+    match bundle_runtime::CheckedBwrap::qualify() {
+        Ok(tool) => Check::new(
             "bwrap",
-            Status::Unknown,
+            Status::Ok,
             true,
-            format!("{} --help: {}", path.display(), o.status),
-            next,
+            format!(
+                "{}: version {}; required options advertised",
+                bundle_runtime::BWRAP,
+                tool.version()
+            ),
+            "Binary qualified; namespace creation and mounting were not exercised.",
         ),
-        Err(e) => Check::new(
+        Err(error) => Check::new(
             "bwrap",
-            if e.kind() == std::io::ErrorKind::NotFound {
-                Status::Missing
-            } else {
-                Status::Unsupported
+            match error.kind() {
+                "missing" => Status::Missing,
+                "unsupported" => Status::Unsupported,
+                _ => Status::Unknown,
             },
             true,
-            e.to_string(),
-            next,
+            error.to_string(),
+            "Check the system package at /usr/bin/bwrap: Bundle requires stable Bubblewrap >= 0.12.0 without set-ID bits or file capabilities.",
         ),
     }
 }
@@ -235,7 +205,7 @@ fn checks(p: Profile) -> Vec<Check> {
             "sandbox-run",
             Status::Unknown,
             false,
-            "passive checks do not mount EROFS, create namespaces, test host ABI, or run a payload",
+            "host-tool checks do not mount EROFS, create namespaces, test host ABI, or run a payload",
             "Use bundle check FILE; then run a known test application in the target VM.",
         ));
         let proxy = match bundle_runtime::proxy_version() {
@@ -332,17 +302,4 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
         return Err(format!("unsatisfied Bundle {} prerequisites", profile.name()).into());
     }
     Ok(())
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn feature_names_must_be_whole_options() {
-        assert!(flag_support(
-            b" --seccomp X\n --argv0 VALUE\n --disable-userns\n --perms VAL"
-        ));
-        assert!(!flag_support(
-            b" --seccomp X\n --argv0-extra VALUE\n --disable-userns\n --perms VAL"
-        ));
-    }
 }
