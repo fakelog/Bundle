@@ -141,7 +141,7 @@ Record record(const QVariant &v, bool verify) {
         QString last;
         for (const auto &v : array(scopes, 7)) {
             auto s = str(v);
-            need(s > last && oneOf(s, {"audio","device=custom","device=dri","documents","network","notifications","wayland"}));
+            need(s > last && oneOf(s, {"audio","device=custom","device=dri","document-folders","documents","network","notifications","wayland"}));
             r.scopes->append(s); last = s;
         }
     }

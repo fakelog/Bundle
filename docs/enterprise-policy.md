@@ -79,7 +79,7 @@ bundle ops policy check --policy /path/to/policy.json --verify --json
   себе не подтверждает авторство и не закрепляет ключ.
 - `allowed_scopes` ограничивает **запрошенные** обязательные и опциональные
   scopes, а не фактически выданные разрешения. Допустимы `audio`,
-  `device=dri`, `documents`, `network`, `notifications`, `wayland`.
+  `device=dri`, `document-folders`, `documents`, `network`, `notifications`, `wayland`.
   Свои device-селекторы в схеме 1 всегда запрещены; в отчёте их наличие
   показано обобщённой меткой `device=custom`. Произвольный ярлык не может
   разрешить неизвестный класс оборудования. Ни проверка политики, ни

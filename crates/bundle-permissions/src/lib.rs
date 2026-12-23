@@ -44,6 +44,24 @@ fn document_portal_id(digest: &[u8; 32]) -> String {
     format!("os.medusa.Bundle.h{}", digest_key(digest))
 }
 
+// Never mix old per-file grants with folder exports. Existing runtimes and
+// their portal callers continue to use the unchanged "h<digest>" identity.
+fn portal_scope(file_id: &str, permission: Permission) -> Result<(String, documents::Selection)> {
+    match permission {
+        Permission::Documents => Ok((file_id.to_owned(), documents::Selection::File)),
+        Permission::DocumentFolders => {
+            let digest = file_id
+                .strip_prefix("os.medusa.Bundle.h")
+                .ok_or("invalid portal identity")?;
+            Ok((
+                format!("os.medusa.Bundle.f{digest}"),
+                documents::Selection::Folder,
+            ))
+        }
+        _ => Err("expected file or folder permission".into()),
+    }
+}
+
 impl Policy {
     fn state_home() -> Result<PathBuf> {
         env::var_os("XDG_STATE_HOME")
@@ -190,55 +208,69 @@ impl Policy {
         marker(&self.base, name)
     }
 
-    fn portal(&self, operation: &str) -> Result<()> {
-        documents::portal(operation, &self.portal_id)
+    fn portal(&self, operation: &str, p: Permission) -> Result<()> {
+        let (id, selection) = portal_scope(&self.portal_id, p)?;
+        documents::portal(operation, &id, selection)
     }
 
     pub fn documents(&self) -> Result<Option<PathBuf>> {
-        if !self.allows(Permission::Documents)? {
+        self.portal_view(Permission::Documents)
+    }
+
+    pub fn folder_view(&self) -> Result<Option<PathBuf>> {
+        self.portal_view(Permission::DocumentFolders)
+    }
+
+    fn portal_view(&self, p: Permission) -> Result<Option<PathBuf>> {
+        if !self.allows(p)? {
             return Ok(None);
         }
-        self.portal("mount")?;
+        self.portal("mount", p)?;
         let runtime = env::var_os("XDG_RUNTIME_DIR").ok_or("missing XDG_RUNTIME_DIR")?;
-        Ok(Some(
-            PathBuf::from(runtime)
-                .join("doc/by-app")
-                .join(&self.portal_id),
-        ))
+        let (id, _) = portal_scope(&self.portal_id, p)?;
+        Ok(Some(PathBuf::from(runtime).join("doc/by-app").join(id)))
     }
 
     pub fn set(&self, p: Permission, grant: bool) -> Result<()> {
-        if p != Permission::Documents {
+        if !matches!(p, Permission::Documents | Permission::DocumentFolders) {
             return self.set_marker(p, grant);
         }
         if !self.requested.contains(&p) {
-            return Err("permission not requested".into());
+            return Err("portal permission not requested".into());
         }
-        let _lock = self.document_lock()?;
+        let _lock = self.document_lock(p)?;
         if grant {
-            self.portal(if self.allows(p)? { "add" } else { "first" })?;
+            self.portal(if self.allows(p)? { "add" } else { "first" }, p)?;
             self.set_marker(p, true)
         } else {
             self.set_marker(p, false)?;
-            self.portal("revoke")
+            self.portal("revoke", p)
         }
     }
 
-    fn document_lock(&self) -> Result<fs::File> {
-        let lock = self.private_lock_file("documents.lock")?;
+    fn document_lock(&self, p: Permission) -> Result<fs::File> {
+        let lock = self.private_lock_file(match p {
+            Permission::Documents => "documents.lock",
+            Permission::DocumentFolders => "document-folders.lock",
+            _ => return Err("expected file or folder permission".into()),
+        })?;
         lock.try_lock()
             .map_err(|e| format!("cannot lock document permissions: {e}"))?;
         Ok(lock)
     }
 
-    /// Withdraw a single portal read grant. Do not change the aggregate
-    /// mount marker, even when this was the last document for this build.
+    /// Withdraw one portal read grant. Do not change the aggregate marker.
     pub fn revoke_document(&self, id: &str) -> Result<()> {
-        if !self.requested.contains(&Permission::Documents) {
-            return Err("documents permission not requested".into());
+        self.revoke_portal_item(Permission::Documents, id)
+    }
+
+    pub fn revoke_portal_item(&self, p: Permission, id: &str) -> Result<()> {
+        let (app, _) = portal_scope(&self.portal_id, p)?;
+        if !self.requested.contains(&p) {
+            return Err("portal permission not requested".into());
         }
-        let _lock = self.document_lock()?;
-        documents::revoke_one_for_build(&self.portal_id, id)
+        let _lock = self.document_lock(p)?;
+        documents::revoke_one_for_build(&app, id)
     }
 
     fn set_marker(&self, p: Permission, grant: bool) -> Result<()> {
@@ -361,10 +393,15 @@ impl PermissionView {
     /// Return the portal's recorded document IDs for this exact build.
     /// This is independent of the local marker (which controls the mount).
     pub fn document_ids(&self) -> Result<Vec<String>> {
-        if !self.requested.contains(&Permission::Documents) {
-            return Err("documents permission not requested".into());
+        self.portal_item_ids(Permission::Documents)
+    }
+
+    pub fn portal_item_ids(&self, p: Permission) -> Result<Vec<String>> {
+        let (app, _) = portal_scope(&self.portal_id, p)?;
+        if !self.requested.contains(&p) {
+            return Err("portal permission not requested".into());
         }
-        documents::list_for_build(&self.portal_id)
+        documents::list_for_build(&app)
     }
 
     pub fn allows(&self, p: Permission) -> Result<bool> {

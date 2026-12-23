@@ -64,6 +64,13 @@ pub fn launch(
     if let Some(dir) = &documents {
         command.arg("--ro-bind").arg(dir).arg("/documents");
     }
+    let folders = available(policy.folder_view(), optional(Permission::DocumentFolders))?.flatten();
+    if let Some(view) = &folders {
+        command
+            .arg("--ro-bind")
+            .arg(view)
+            .arg("/bundle-folder-view");
+    }
     let nodes = super::devices::collect(manifest, policy)?;
     super::devices::bind(&mut command, &nodes, true);
     let audio = if policy.allows(Permission::Audio)? {
@@ -157,6 +164,17 @@ pub fn launch(
             "--setenv",
             "BUNDLE_DOCUMENTS",
             &format!("{runtime}/doc"),
+        ]);
+    }
+    if folders.is_some() {
+        let target = format!("{runtime}/bundle-folders");
+        command.args([
+            "--ro-bind",
+            "/bundle-folder-view",
+            &target,
+            "--setenv",
+            "BUNDLE_DOCUMENT_FOLDERS",
+            &target,
         ]);
     }
     if audio.is_some() {

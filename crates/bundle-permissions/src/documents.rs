@@ -132,10 +132,62 @@ fn response(message: &Message, owner: &str, path: &str) -> Result<Option<PathBuf
     local_file(uri).map(Some)
 }
 
-async fn choose(app: &str) -> Result<PathBuf> {
-    let entry = desktop_entry(app)?;
-    let (conn, owner) = register(app).await?;
-    entry.close()?;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Selection {
+    File,
+    Folder,
+}
+
+async fn needs_version(
+    conn: &Connection,
+    owner: &str,
+    path: &str,
+    interface: &str,
+    min: u32,
+) -> Result<()> {
+    let reply = bus::call(
+        conn,
+        owner,
+        path,
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        &(interface, "version"),
+    )
+    .await?;
+    let value: OwnedVariant = reply.body().deserialize()?;
+    if u32::try_from(value)? < min {
+        return Err(format!("{interface} version {min} or later required for folders").into());
+    }
+    Ok(())
+}
+
+async fn choose(app: &str, selection: Selection) -> Result<PathBuf> {
+    let (conn, owner) = if selection == Selection::Folder {
+        // Ask as the host manager. Do not register the eventual recipient before
+        // validating the folder: the chooser must not grant to it implicitly.
+        // SAFETY: geteuid has no arguments or preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return Err("folder selection is per-user only".into());
+        }
+        let conn = bus::connect().await?;
+        let owner = activate(&conn, DESKTOP).await?;
+        needs_version(
+            &conn,
+            &owner,
+            DESKTOP_PATH,
+            "org.freedesktop.portal.FileChooser",
+            3,
+        )
+        .await?;
+        let doc_owner = activate(&conn, DOCUMENTS).await?;
+        needs_version(&conn, &doc_owner, DOC_PATH, DOCUMENTS, 4).await?;
+        (conn, owner)
+    } else {
+        let entry = desktop_entry(app)?;
+        let pair = register(app).await?;
+        entry.close()?;
+        pair
+    };
     let token = format!("bundle_{}", bus::token()?);
     let caller = conn.unique_name().ok_or("missing session bus identity")?;
     let sender = caller.as_str().trim_start_matches(':').replace('.', "_");
@@ -151,14 +203,24 @@ async fn choose(app: &str) -> Result<PathBuf> {
     if bus::owner(&conn, DESKTOP).await? != owner {
         return Err("desktop portal changed".into());
     }
-    let options = HashMap::from([("handle_token", Variant::from(token.as_str()))]);
+    let mut options = HashMap::from([("handle_token", Variant::from(token.as_str()))]);
+    if selection == Selection::Folder {
+        options.insert("directory", Variant::from(true));
+        options.insert("multiple", Variant::from(false));
+        options.insert("writable", Variant::from(false));
+    }
+    let title = if selection == Selection::Folder {
+        format!("Bundle: разрешить чтение выбранной папки и её содержимого ({app})")
+    } else {
+        format!("Bundle {app}")
+    };
     let reply = bus::call(
         &conn,
         &owner,
         DESKTOP_PATH,
         "org.freedesktop.portal.FileChooser",
         "OpenFile",
-        &("", format!("Bundle {app}"), options),
+        &("", title, options),
     )
     .await?;
     if reply.body().deserialize::<OwnedObjectPath>()?.as_str() != path {
@@ -188,6 +250,75 @@ fn export_fd(path: &Path) -> Result<File> {
         .read(true)
         .custom_flags(libc::O_PATH)
         .open(format!("/proc/self/fd/{}", pin.as_raw_fd()))?)
+}
+
+// The early directory feature deliberately covers only an owned subdirectory
+// of the effective OS account's home, not an arbitrary host path or HOME override.
+fn account_home(uid: libc::uid_t) -> Result<PathBuf> {
+    use std::ffi::{CStr, OsStr};
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buf = vec![0u8; 65536];
+    let mut found = std::ptr::null_mut();
+    // SAFETY: getpwuid_r initializes entry on success, with strings in buf.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            entry.as_mut_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut found,
+        )
+    };
+    if rc != 0 || found.is_null() {
+        return Err("cannot determine account home".into());
+    }
+    // SAFETY: success with non-null found as above; buf remains in scope.
+    let ptr = unsafe { entry.assume_init().pw_dir };
+    if ptr.is_null() {
+        return Err("account home unavailable".into());
+    }
+    let raw = unsafe { CStr::from_ptr(ptr) }.to_bytes();
+    let home = Path::new(OsStr::from_bytes(raw));
+    if !home.is_absolute() {
+        return Err("account home unavailable".into());
+    }
+    let home = home.canonicalize()?;
+    if home.parent().is_none() {
+        return Err("account home unsuitable for folder sharing".into());
+    }
+    Ok(home)
+}
+
+fn export_folder_fd(path: &Path) -> Result<File> {
+    let pin = File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let meta = pin.metadata()?;
+    if uid == 0 || !meta.is_dir() || meta.uid() != uid {
+        return Err("choose a directory owned by your unprivileged account".into());
+    }
+    let handle = format!("/proc/self/fd/{}", pin.as_raw_fd());
+    let resolved = fs::read_link(&handle)?;
+    let home = account_home(uid)?;
+    let home_meta = fs::metadata(&home)?;
+    if resolved == home
+        || !resolved.starts_with(&home)
+        || meta.nlink() == 0
+        || (home_meta.dev() == meta.dev() && home_meta.ino() == meta.ino())
+    {
+        return Err(
+            "choose a subdirectory of your account home, not the entire home or another host path"
+                .into(),
+        );
+    }
+    // Documents rejects O_NOFOLLOW; this reopens the same pinned directory.
+    Ok(File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+        .open(handle)?)
 }
 
 fn mount_point(bytes: &[u8]) -> Result<PathBuf> {
@@ -298,13 +429,27 @@ pub(super) fn revoke_one_for_build(app: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
-async fn documents(operation: &str, app: &str, selected: Option<PathBuf>) -> Result<()> {
+async fn documents(
+    operation: &str,
+    app: &str,
+    selection: Selection,
+    selected: Option<PathBuf>,
+) -> Result<()> {
     let selected = match selected {
-        Some(path) => Some(filesystem(move || export_fd(&path)).await?),
+        Some(path) => Some(
+            filesystem(move || match selection {
+                Selection::File => export_fd(&path),
+                Selection::Folder => export_folder_fd(&path),
+            })
+            .await?,
+        ),
         None => None,
     };
     let conn = bus::connect().await?;
     let owner = activate(&conn, DOCUMENTS).await?;
+    if selection == Selection::Folder {
+        needs_version(&conn, &owner, DOC_PATH, DOCUMENTS, 4).await?;
+    }
     if matches!(operation, "first" | "revoke") {
         for id in listed_ids(&conn, &owner, app).await? {
             revoke_read(&conn, &owner, app, &id).await?;
@@ -315,15 +460,11 @@ async fn documents(operation: &str, app: &str, selected: Option<PathBuf>) -> Res
         let bytes = reply.body().deserialize::<Vec<u8>>()?;
         let mount = filesystem(move || mount_point(&bytes)).await?;
         if let Some(file) = selected {
-            let reply = bus::call(
-                &conn,
-                &owner,
-                DOC_PATH,
-                DOCUMENTS,
-                "AddFull",
-                &export_args(&file, app),
-            )
-            .await?;
+            let mut args = export_args(&file, app);
+            if selection == Selection::Folder {
+                args.1 |= 8;
+            } // export-directory
+            let reply = bus::call(&conn, &owner, DOC_PATH, DOCUMENTS, "AddFull", &args).await?;
             let (ids, _): (Vec<String>, Results) = reply.body().deserialize()?;
             if ids.len() != 1 || ids[0].is_empty() {
                 return Err("invalid document export".into());
@@ -341,13 +482,16 @@ async fn documents(operation: &str, app: &str, selected: Option<PathBuf>) -> Res
     Ok(())
 }
 
-pub(super) fn portal(operation: &str, app: &str) -> Result<()> {
+pub(super) fn portal(operation: &str, app: &str, selection: Selection) -> Result<()> {
     let file = if matches!(operation, "add" | "first") {
-        Some(bus::run(Duration::from_secs(300), choose(app))?)
+        Some(bus::run(Duration::from_secs(300), choose(app, selection))?)
     } else {
         None
     };
-    bus::run(Duration::from_secs(60), documents(operation, app, file))
+    bus::run(
+        Duration::from_secs(60),
+        documents(operation, app, selection, file),
+    )
 }
 
 #[cfg(test)]

@@ -78,6 +78,9 @@ impl Manifest {
             return Err("unsupported manifest version".into());
         }
         validate_id(&self.id)?;
+        if self.permissions.contains(&Permission::DocumentFolders) {
+            return Err("document-folders must be declared in permission.optional".into());
+        }
         if let Some(r) = &self.permission {
             r.validate()?;
             if !self.permissions.is_empty() || r.optional.builtins().any(|p| self.required(p)) {
@@ -132,6 +135,8 @@ pub enum Permission {
     DeviceDri,
     Audio,
     Documents,
+    #[serde(rename = "document-folders")]
+    DocumentFolders,
     Notifications,
 }
 
@@ -143,6 +148,7 @@ impl Permission {
             Self::DeviceDri => "device=dri",
             Self::Audio => "audio",
             Self::Documents => "documents",
+            Self::DocumentFolders => "document-folders",
             Self::Notifications => "notifications",
         }
     }
@@ -153,6 +159,7 @@ impl Permission {
             "--device=dri" | "device=dri" => Ok(Self::DeviceDri),
             "audio" => Ok(Self::Audio),
             "documents" => Ok(Self::Documents),
+            "document-folders" => Ok(Self::DocumentFolders),
             "notifications" => Ok(Self::Notifications),
             _ => Err("unknown permission".into()),
         }

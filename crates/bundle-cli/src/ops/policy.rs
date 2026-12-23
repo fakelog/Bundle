@@ -17,6 +17,7 @@ const MAX_ALLOWLIST_ITEMS: usize = 128;
 const BUILTINS: &[&str] = &[
     "audio",
     "device=dri",
+    "document-folders",
     "documents",
     "network",
     "notifications",

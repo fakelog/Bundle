@@ -17,6 +17,8 @@ pub struct Group {
     pub wayland: bool,
     pub audio: bool,
     pub documents: bool,
+    #[serde(rename = "document-folders", skip_serializing_if = "is_false")]
+    pub document_folders: bool,
     pub notifications: bool,
 }
 
@@ -34,6 +36,10 @@ pub enum Device {
     },
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 impl Group {
     pub fn builtins(&self) -> impl Iterator<Item = Permission> {
         use Permission::*;
@@ -46,6 +52,7 @@ impl Group {
             ),
             (Audio, self.audio),
             (Documents, self.documents),
+            (DocumentFolders, self.document_folders),
             (Notifications, self.notifications),
         ]
         .into_iter()
@@ -65,6 +72,9 @@ impl Requests {
             })
     }
     pub fn validate(&self) -> Result<()> {
+        if self.required.document_folders {
+            return Err("document-folders must be optional".into());
+        }
         if self.required.documents {
             return Err("documents must be optional".into());
         }

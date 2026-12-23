@@ -34,7 +34,9 @@ impl Policy {
                 Permission::DeviceDri => "графика DRI (все узлы рендеринга)",
                 Permission::Audio => "звук, микрофон и запись системного звука",
                 Permission::Notifications => "показ и закрытие уведомлений",
-                Permission::Documents => return Err("documents require the file portal".into()),
+                Permission::Documents | Permission::DocumentFolders => {
+                    return Err("documents require the file portal".into());
+                }
             });
         }
         if !keys.is_empty() {

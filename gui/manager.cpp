@@ -50,6 +50,8 @@ const QMap<QString, Scope> scopes{
                  "Доступ к сети, локальным службам, DNS и системным сертификатам."}},
     {"documents", {"folder-documents", "Документы",
                    "Только чтение выбранных файлов. Отзыв касается всех файлов. После ошибки его можно повторить."}},
+    {"document-folders", {"folder-open", "Выбранные папки",
+                         "Чтение всего содержимого выбранных папок. Отдельно от разрешения на файлы."}},
     {"notifications", {"preferences-desktop-notification", "Уведомления",
                        "Показ и закрытие уведомлений через системную службу."}},
 };
@@ -232,7 +234,7 @@ private:
     bool choosingDocument() const
     {
         const auto args = cli.arguments();
-        return args.first() == "grant" && args.last() == "documents";
+        return args.first() == "grant" && (args.last() == "documents" || args.last() == "document-folders");
     }
 
     void clearDetails()
@@ -449,7 +451,8 @@ private:
                 scope.description.prepend(permission["required"].toBool()
                     ? "Обязательно для запуска. " : "Необязательно. ");
             const bool granted = permission["granted"].toBool();
-            const bool documents = name == "documents";
+            const bool folders = name == "document-folders";
+            const bool documents = name == "documents" || folders;
             grid->addWidget(symbol(scope.icon), row, 0);
             grid->addLayout(description(scope.title, scope.description), row, 1);
             const QString state = documents ? (granted ? "Включено" : "Отключено")
@@ -458,7 +461,8 @@ private:
             auto *actions = new QHBoxLayout;
             actions->addStretch();
             if (documents)
-                actions->addWidget(action("grant", granted ? "Добавить файл…" : "Выбрать файл…", name));
+                actions->addWidget(action("grant", folders ? (granted ? "Добавить папку…" : "Выбрать папку…")
+                                                       : (granted ? "Добавить файл…" : "Выбрать файл…"), name));
             else if (!granted)
                 actions->addWidget(action("grant", "Разрешить", name));
             if (granted || documents)
