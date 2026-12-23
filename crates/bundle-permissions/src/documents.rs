@@ -263,6 +263,19 @@ async fn choose_paths(
     count: &mut Option<usize>,
     epoch: &mut Option<std::sync::Arc<PortalEpoch>>,
 ) -> Result<Vec<PathBuf>> {
+    choose_paths_hint(app, selection, count, epoch, None).await
+}
+
+async fn choose_paths_hint(
+    app: &str,
+    selection: Selection,
+    count: &mut Option<usize>,
+    epoch: &mut Option<std::sync::Arc<PortalEpoch>>,
+    hint_parent: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
+    if hint_parent.is_some() && selection != Selection::ReadOnlyFileExplicit {
+        return Err("file chooser hint requires explicit single-file selection".into());
+    }
     let (conn, owner) = if selection != Selection::File {
         // Ask as the host manager. Do not register the eventual recipient before
         // validating the folder: the chooser must not grant to it implicitly.
@@ -300,10 +313,12 @@ async fn choose_paths(
             },
         )
         .await?;
-        if matches!(
-            selection,
-            Selection::MultipleRead | Selection::ReadOnlyFolderExplicit
-        ) {
+        if hint_parent.is_some()
+            || matches!(
+                selection,
+                Selection::MultipleRead | Selection::ReadOnlyFolderExplicit
+            )
+        {
             *epoch = Some(std::sync::Arc::new(PortalEpoch {
                 owner: doc_owner,
                 bus_id: bus_id(&conn).await?,
@@ -349,6 +364,16 @@ async fn choose_paths(
         );
         options.insert("accept_label", Variant::from("Разрешить постоянное чтение"));
     }
+    if let Some(parent) = hint_parent {
+        // OpenFile accepts current_folder (ay), not current_file. This is
+        // only a hint; the backend may ignore it. Never use it as consent.
+        let mut bytes = parent.as_os_str().as_bytes().to_vec();
+        if !parent.is_absolute() || bytes.contains(&0) || bytes.len() > 4096 {
+            return Err("invalid file chooser folder hint".into());
+        }
+        bytes.push(0);
+        options.insert("current_folder", Variant::from(bytes));
+    }
     if selection == Selection::WritableFile {
         options.insert("accept_label", Variant::from("Разрешить изменение файла"));
     }
@@ -372,6 +397,9 @@ async fn choose_paths(
         Selection::MultipleRead => {
             format!("Bundle: разрешить этой сборке постоянно читать до 16 выбранных файлов ({app})")
         }
+        Selection::ReadOnlyFileExplicit if hint_parent.is_some() => format!(
+            "Bundle: подтвердите постоянное чтение именно переданного файла; другой выбор будет отклонён ({app})"
+        ),
         Selection::ReadOnlyFileExplicit => {
             format!("Bundle: разрешить этой сборке постоянно читать выбранный файл ({app})")
         }
@@ -394,7 +422,18 @@ async fn choose_paths(
     }
     while let Some(message) = messages.next().await {
         let message = message?;
-        let response = if selection == Selection::MultipleRead {
+        let response = if hint_parent.is_some() {
+            response_uris(&message, &owner, &path, Some(64 * 1024)).and_then(|uris| {
+                uris.map(|uris| {
+                    *count = Some(uris.len());
+                    if uris.len() != 1 {
+                        return Err("expected exactly one selected local file".into());
+                    }
+                    read::decode_many(&uris)
+                })
+                .transpose()
+            })
+        } else if selection == Selection::MultipleRead {
             // 256 KiB of URIs plus 64 KiB for D-Bus containers and metadata.
             response_uris(&message, &owner, &path, Some(320 * 1024)).and_then(|uris| {
                 uris.map(|uris| {

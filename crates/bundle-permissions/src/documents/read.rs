@@ -64,6 +64,24 @@ fn normalized(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Lexical validation only, safe before prompting or acquiring any authority.
+/// Preserve argument bytes: do not canonicalize aliases or interpret a URI.
+pub fn validate_exact_read_path(path: &Path) -> Result<()> {
+    if path.as_os_str().as_bytes().len() > 4096 || path.as_os_str().as_bytes().contains(&0) {
+        return Err("expected a bounded absolute path to one visible file".into());
+    }
+    normalized(path)?;
+    // The exact-path mode has narrower UI-safe syntax than the ordinary
+    // picker. Reject hidden, non-UTF-8 and control/format components throughout.
+    for component in path.components().skip(1) {
+        let Component::Normal(name) = component else {
+            return Err("expected a normalized absolute path".into());
+        };
+        safe_basename(Path::new(name))?;
+    }
+    Ok(())
+}
+
 pub(super) fn local_uri(uri: &str) -> Result<PathBuf> {
     let encoded = uri
         .strip_prefix("file:")
@@ -92,6 +110,9 @@ pub(crate) struct Source {
     file: File, // O_PATH, no O_NOFOLLOW on the handle sent to AddFull
     path: PathBuf,
     picker_epoch: Option<std::sync::Arc<super::PortalEpoch>>,
+    // Only the argv-target mode also pins the initial mount identity. It
+    // must not follow a later bind mount of even the same file.
+    expected_mount: Option<u64>,
 }
 
 fn handle(file: &File) -> String {
@@ -118,19 +139,34 @@ fn same_file(a: &File, b: &File) -> Result<()> {
 }
 
 impl Source {
-    fn check(&self) -> Result<()> {
-        let name = handle(&self.file);
-        if fs::read_link(&name)?.as_os_str() != self.path.as_os_str() {
+    fn same_source(&self, other: &File) -> Result<()> {
+        same_file(&self.file, other)?;
+        if let Some(expected) = self.expected_mount {
+            if crate::protected_paths::mount(&self.file)? != expected
+                || crate::protected_paths::mount(other)? != expected
+            {
+                return Err("selected file mount changed".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn check_pin(&self) -> Result<()> {
+        if fs::read_link(handle(&self.file))?.as_os_str() != self.path.as_os_str() {
             return Err("selected file changed".into());
         }
-        same_file(&self.file, &pin_host(&self.path)?)?;
+        self.same_source(&pin_host(&self.path)?)
+    }
+
+    fn check(&self) -> Result<()> {
+        self.check_pin()?;
         // Check effective read access on the same already inspected inode.
         // No read syscall, O_CREAT, or O_TRUNC.
         let readable = File::options()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
-            .open(name)?;
-        same_file(&self.file, &readable)
+            .open(handle(&self.file))?;
+        self.same_source(&readable)
     }
 
     fn duplicate(&self) -> Result<Self> {
@@ -138,11 +174,12 @@ impl Source {
             file: self.file.try_clone()?,
             path: self.path.clone(),
             picker_epoch: self.picker_epoch.clone(),
+            expected_mount: self.expected_mount,
         })
     }
 }
 
-fn selected_source(path: PathBuf) -> Result<Source> {
+fn pinned_source(path: PathBuf, exact_mount: bool) -> Result<Source> {
     let pin = pin_host(&path)?;
     if !pin.metadata()?.is_file() {
         return Err("select a regular file".into());
@@ -153,13 +190,112 @@ fn selected_source(path: PathBuf) -> Result<Source> {
         .custom_flags(libc::O_PATH)
         .open(handle(&pin))?;
     same_file(&pin, &file)?;
-    let source = Source {
+    let expected_mount = if exact_mount {
+        let expected = crate::protected_paths::mount(&pin)?;
+        if crate::protected_paths::mount(&file)? != expected {
+            return Err("selected file mount changed".into());
+        }
+        Some(expected)
+    } else {
+        None
+    };
+    Ok(Source {
         file,
         path,
         picker_epoch: None,
-    };
+        expected_mount,
+    })
+}
+
+fn selected_source(path: PathBuf) -> Result<Source> {
+    let source = pinned_source(path, false)?;
     source.check()?;
     Ok(source)
+}
+
+// The untrusted proposed path may only nominate one inode for confirmation.
+// Keep its O_PATH pin (not an opened readable handle) through the host picker.
+// The selection and the subsequent portal commit are bound to that same pin.
+pub(crate) fn select_exact(
+    label: &str,
+    path: &Path,
+) -> std::result::Result<Source, crate::BatchFailure> {
+    use crate::BatchFailure;
+    let fail = |message| BatchFailure::new("failed", message, Some(1));
+    // SAFETY: identity queries have no preconditions. Keep the host-side
+    // selector per-user even if called outside the embedded runtime.
+    let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+    if uid == 0 || uid != euid {
+        return Err(fail(
+            "explicit file selection must run as the non-root user",
+        ));
+    }
+    validate_exact_read_path(path)
+        .map_err(|_| fail("invalid explicit file path; nothing exported"))?;
+    let path = path.to_owned();
+    let mut source = bus::run(
+        SHORT,
+        filesystem(move || {
+            let source = pinned_source(path, true)?;
+            source.check_pin()?;
+            Ok(source)
+        }),
+    )
+    .map_err(|_| {
+        fail("expected an unchanged, linked regular file without symlinks; nothing exported")
+    })?;
+
+    let parent = source
+        .path
+        .parent()
+        .ok_or_else(|| fail("missing explicit file parent"))?;
+    let mut count = None;
+    let mut epoch = None;
+    let paths = bus::run(
+        Duration::from_secs(300),
+        super::choose_paths_hint(
+            label,
+            Selection::ReadOnlyFileExplicit,
+            &mut count,
+            &mut epoch,
+            Some(parent),
+        ),
+    )
+    .map_err(|e| {
+        if e.is::<super::PickerCancelled>() {
+            BatchFailure::new(
+                "cancelled",
+                "file selection cancelled; nothing exported",
+                count,
+            )
+        } else {
+            BatchFailure::new(
+                "failed",
+                "file chooser unavailable or invalid selection; nothing exported",
+                count,
+            )
+        }
+    })?;
+    let [confirmed] = paths.as_slice() else {
+        return Err(fail("expected exactly one selected file; nothing exported"));
+    };
+    // Path equality is byte equality, not Path's normalized comparisons.
+    // Never open a different path supplied by a chooser in this mode.
+    if confirmed.as_os_str() != source.path.as_os_str() {
+        return Err(fail("choose exactly the requested file; nothing exported"));
+    }
+    source.picker_epoch =
+        Some(epoch.ok_or_else(|| fail("missing picker session; nothing exported"))?);
+    bus::run(
+        SHORT,
+        filesystem(move || {
+            source.check()?;
+            Ok(source)
+        }),
+    )
+    .map_err(|_| {
+        fail("requested file or its mount changed, or access is unavailable; nothing exported")
+    })
 }
 
 pub(crate) fn select(label: &str) -> Result<Source> {

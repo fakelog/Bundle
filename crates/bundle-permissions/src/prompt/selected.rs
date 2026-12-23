@@ -287,6 +287,29 @@ impl Policy {
         digest: &[u8; 32],
         publisher: Option<&[u8; 32]>,
     ) -> std::result::Result<ReadDocumentBatch<'p>, BatchFailure> {
+        self.choose_read_batch(manifest, digest, publisher, None)
+    }
+
+    /// The argument itself confers no rights: one authenticated picker must
+    /// confirm this exact, pinned file. Commit through the stricter verified
+    /// batch path, with an expected count of exactly one.
+    pub fn choose_read_document_path<'p>(
+        &'p self,
+        manifest: &'p Manifest,
+        digest: &[u8; 32],
+        publisher: Option<&[u8; 32]>,
+        path: &Path,
+    ) -> std::result::Result<ReadDocumentBatch<'p>, BatchFailure> {
+        self.choose_read_batch(manifest, digest, publisher, Some(path))
+    }
+
+    fn choose_read_batch<'p>(
+        &'p self,
+        manifest: &'p Manifest,
+        digest: &[u8; 32],
+        publisher: Option<&[u8; 32]>,
+        exact: Option<&Path>,
+    ) -> std::result::Result<ReadDocumentBatch<'p>, BatchFailure> {
         let marker = || checked_marker(&self.base, Permission::Documents.name()).ok();
         let observe = |mut e: BatchFailure| {
             e.local_enabled = marker();
@@ -301,7 +324,11 @@ impl Policy {
                     None,
                 ))
             })?;
-        let sources = read::select_many(&guard.label).map_err(observe)?;
+        let sources = match exact {
+            Some(path) => read::select_exact(&guard.label, path).map(|source| vec![source]),
+            None => read::select_many(&guard.label),
+        }
+        .map_err(observe)?;
         let n = Some(sources.len());
         drop(
             self.selection_publisher_guard(&guard.stamp, publisher)

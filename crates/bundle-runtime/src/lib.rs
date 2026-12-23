@@ -206,6 +206,7 @@ enum Launch<'a> {
     Desktop(&'a [std::ffi::OsString]),
     ChooseFile,
     OpenFile,
+    OpenFilePath(Option<&'a std::ffi::OsStr>),
     OpenFiles,
     OpenFolder,
     RequestOptional(Option<&'a str>),
@@ -228,13 +229,29 @@ fn embedded_action(args: &[std::ffi::OsString]) -> Action<'_> {
         [delimiter, rest @ ..] if delimiter == "--" => Action::Launch(Launch::Desktop(rest)),
         [arg] if arg == "--bundle-choose-file" => Action::Launch(Launch::ChooseFile),
         [arg] if arg == "--bundle-open-file" => Action::Launch(Launch::OpenFile),
+        [arg, rest @ ..]
+            if arg == "--bundle-open-file"
+                || arg.as_encoded_bytes().starts_with(b"--bundle-open-file=") =>
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let path = if rest.is_empty() {
+                arg.as_bytes()
+                    .strip_prefix(b"--bundle-open-file=")
+                    .map(std::ffi::OsStr::from_bytes)
+            } else {
+                None
+            };
+            Action::Launch(Launch::OpenFilePath(path))
+        }
         [arg] if arg == "--bundle-open-files" => Action::Launch(Launch::OpenFiles),
         [arg] if arg == "--bundle-open-folder" => Action::Launch(Launch::OpenFolder),
         [arg] if arg == "--bundle-revoke-documents" => Action::RevokeDocuments,
         [arg] if arg == "--bundle-grant-required" => Action::GrantRequired,
         [arg, rest @ ..]
             if arg == "--bundle-request-permission"
-                || arg.as_encoded_bytes().starts_with(b"--bundle-request-permission=") =>
+                || arg
+                    .as_encoded_bytes()
+                    .starts_with(b"--bundle-request-permission=") =>
         {
             let scope = if rest.is_empty() {
                 arg.to_str()
@@ -254,6 +271,17 @@ pub fn run_embedded(file: &mut std::fs::File, args: &[std::ffi::OsString]) -> Re
 }
 
 fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) -> Result<i32> {
+    // An argv pathname is a proposed selection, never proof of user consent.
+    // Reject malformed explicit modes before acquiring a profile or prompting.
+    if let Action::Launch(Launch::OpenFilePath(path)) = &action {
+        let path = path.ok_or("use exactly --bundle-open-file=/absolute/path")?;
+        bundle_permissions::validate_exact_read_path(std::path::Path::new(path))?;
+        // SAFETY: identity queries have no preconditions.
+        let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+        if uid == 0 || uid != euid || !desktop_session() {
+            return Err("explicit file open requires a non-root graphical session".into());
+        }
+    }
     let optional_key = match &action {
         Action::Launch(Launch::RequestOptional(scope)) => {
             let key = scope.ok_or("use exactly --bundle-request-permission=SCOPE")?;
@@ -280,6 +308,14 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
     let optional = optional_key
         .map(|key| bundle_permissions::validate_optional_scope(&package.manifest, key))
         .transpose()?;
+    if matches!(&action, Action::Launch(Launch::OpenFilePath(_)))
+        && !package
+            .manifest
+            .builtins()
+            .any(|p| p == Permission::Documents)
+    {
+        return Err("documents was not requested".into());
+    }
     let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
     let action = match action {
         Action::Launch(action) => action,
@@ -328,6 +364,22 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
                 scope,
             )?;
             (&[][..], Some(token))
+        }
+        Launch::OpenFilePath(path) => {
+            // This mode cannot be combined with another embedded switch or
+            // arbitrary application arguments. The portal's selected view
+            // will supply its sole positional path below.
+            let once = desktop_consent()?;
+            if once.is_none() {
+                policy.check_required()?;
+            }
+            selected = Some(policy.choose_read_document_path(
+                &package.manifest,
+                &package.digest,
+                package.publisher.as_ref(),
+                std::path::Path::new(path.ok_or("missing explicit file path")?),
+            )?);
+            (&[][..], once)
         }
         Launch::OpenFile | Launch::OpenFiles | Launch::OpenFolder => {
             // Required consent precedes every explicit Open picker.
