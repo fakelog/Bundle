@@ -11,6 +11,7 @@ const WAIT: Duration = Duration::from_secs(60);
 /// Only Allow and Deny may enter the persistent choice path.
 pub(super) enum Outcome {
     Allow,
+    AllowOnce,
     Deny,
     Unanswered(NoAnswer),
 }
@@ -38,11 +39,10 @@ impl std::error::Error for NoAnswer {}
 
 pub(super) fn notify(summary: &str, body: &str) -> Result<Outcome> {
     match bus::run(WAIT, ask(summary, body)) {
-        Ok(true) => Ok(Outcome::Allow),
-        Ok(false) => Ok(Outcome::Deny),
-        Err(e) if e.is::<bus::DeadlineExpired>() => {
-            Ok(Outcome::Unanswered(NoAnswer::Expired))
-        }
+        Ok(Decision::Always) => Ok(Outcome::Allow),
+        Ok(Decision::Once) => Ok(Outcome::AllowOnce),
+        Ok(Decision::Deny) => Ok(Outcome::Deny),
+        Err(e) if e.is::<bus::DeadlineExpired>() => Ok(Outcome::Unanswered(NoAnswer::Expired)),
         Err(e) => match e.downcast::<NoAnswer>() {
             Ok(reason) => Ok(Outcome::Unanswered(*reason)),
             Err(other) => Err(other),
@@ -58,14 +58,22 @@ fn escape(text: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Decision {
+    Always,
+    Once,
+    Deny,
+}
+
 struct Prompt {
     owner: String,
     allow: String,
+    once: String,
     deny: String,
 }
 
 impl Prompt {
-    fn decision(&self, message: &Message, id: u32) -> Result<Option<bool>> {
+    fn decision(&self, message: &Message, id: u32) -> Result<Option<Decision>> {
         let header = message.header();
         if !bus::authentic(message, Type::Signal, &self.owner)
             || header.path().is_none_or(|p| p.as_str() != PATH)
@@ -81,8 +89,9 @@ impl Prompt {
                 let (number, action): (u32, String) = message.body().deserialize()?;
                 if number == id {
                     return match action {
-                        a if a == self.allow => Ok(Some(true)),
-                        a if a == self.deny => Ok(Some(false)),
+                        a if a == self.allow => Ok(Some(Decision::Always)),
+                        a if a == self.once => Ok(Some(Decision::Once)),
+                        a if a == self.deny => Ok(Some(Decision::Deny)),
                         a if a == "default" => Err(NoAnswer::Body.into()),
                         a if a == "bundle-later" => Err(NoAnswer::Later.into()),
                         _ => Err("unexpected notification action".into()),
@@ -155,8 +164,11 @@ async fn prepare(conn: &zbus::Connection, summary: &str, body: &str) -> Result<(
     )).await?;
     let prompt = Prompt {
         owner: bus::owner(conn, SERVICE).await?,
-        allow: bus::token()?,
-        deny: bus::token()?,
+        // Domain separation makes the action IDs distinct even if independent
+        // random tokens collide.
+        allow: format!("always-{}", bus::token()?),
+        once: format!("once-{}", bus::token()?),
+        deny: format!("deny-{}", bus::token()?),
     };
     let owner = &prompt.owner;
     let caps = bus::call(conn, owner, PATH, SERVICE, "GetCapabilities", &()).await?;
@@ -174,7 +186,9 @@ async fn prepare(conn: &zbus::Connection, summary: &str, body: &str) -> Result<(
         escape(body),
         vec![
             &*prompt.allow,
-            "Разрешить",
+            "Разрешить для этой сборки",
+            &*prompt.once,
+            "Разрешить только сейчас",
             &*prompt.deny,
             "Запретить",
             "bundle-later",
@@ -187,7 +201,7 @@ async fn prepare(conn: &zbus::Connection, summary: &str, body: &str) -> Result<(
     Ok((prompt, reply))
 }
 
-async fn ask(summary: &str, body: &str) -> Result<bool> {
+async fn ask(summary: &str, body: &str) -> Result<Decision> {
     let conn = bus::connect().await?;
     let mut messages = MessageStream::from(&conn);
     let (prompt, reply) = watching(&mut messages, prepare(&conn, summary, body)).await?;

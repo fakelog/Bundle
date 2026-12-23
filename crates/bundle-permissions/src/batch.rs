@@ -23,7 +23,7 @@ pub enum ReviewedState {
 
 pub type ReviewedStates = BTreeMap<String, ReviewedState>;
 
-fn inspect(base: Option<&Path>, key: &str) -> Result<ReviewedState> {
+pub(super) fn inspect(base: Option<&Path>, key: &str) -> Result<ReviewedState> {
     let Some(base) = base else {
         return Ok(ReviewedState::Undecided);
     };

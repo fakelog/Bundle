@@ -23,8 +23,10 @@ mod documents;
 pub mod instances;
 mod notify;
 mod prompt;
+pub use prompt::{LaunchAccess, OnceConsent};
 
 pub struct Policy {
+    digest: [u8; 32],
     app_id: String,
     base: PathBuf,
     requested: Vec<Permission>,
@@ -198,6 +200,7 @@ impl Policy {
 
     fn from_profile(base: PathBuf, digest: &[u8; 32], manifest: &Manifest) -> Self {
         Self {
+            digest: *digest,
             app_id: manifest.id.clone(),
             base,
             requested: manifest.builtins().collect(),
@@ -784,6 +787,12 @@ fn current_publisher(id: &str) -> Result<Option<Vec<u8>>> {
 }
 
 fn pin(path: &Path) -> Result<Option<Vec<u8>>> {
+    Ok(open_pin(path)?.map(|(_, bytes)| bytes))
+}
+
+// Keep the checked descriptor alive when a consent transaction must detect
+// revocation followed by a fresh pin of the same key (inode reuse included).
+fn open_pin(path: &Path) -> Result<Option<(fs::File, Vec<u8>)>> {
     use std::io::Read;
     let file = match fs::File::options()
         .read(true)
@@ -799,11 +808,11 @@ fn pin(path: &Path) -> Result<Option<Vec<u8>>> {
         return Err("invalid publisher pin".into());
     }
     let mut bytes = Vec::new();
-    file.take(33).read_to_end(&mut bytes)?;
+    (&file).take(33).read_to_end(&mut bytes)?;
     if !matches!(bytes.len(), 0 | 32) {
         return Err("invalid publisher pin".into());
     }
-    Ok(Some(bytes))
+    Ok(Some((file, bytes)))
 }
 
 /// Independent local policy decision; it says nothing about package integrity.
@@ -927,6 +936,7 @@ mod decision_tests {
 
     fn policy(base: &Path) -> Policy {
         Policy {
+            digest: [0; 32],
             app_id: "org.example.Test".into(),
             base: base.to_path_buf(),
             requested: vec![Permission::Network, Permission::Audio],

@@ -183,18 +183,21 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
         return Err("desktop package changed".into());
     }
     let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
-    let args = match action {
-        Action::Run(args) => args,
+    let (args, once) = match action {
+        Action::Run(args) => (args, None),
         Action::Desktop(args) => {
-            if desktop_session() {
-                policy.request_required(
+            let once = if desktop_session() {
+                let once = policy.request_required(
                     &package.manifest,
                     &package.digest,
                     package.publisher.as_ref(),
                 )?;
                 require_trust(package)?;
-            }
-            args
+                once
+            } else {
+                None
+            };
+            (args, once)
         }
         Action::GrantRequired => {
             bundle_permissions::with_publisher_policy(
@@ -212,18 +215,22 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
         Action::ChooseFile => {
             policy.set(Permission::Documents, true)?;
             require_trust(package)?;
-            &[]
+            (&[][..], None)
         }
     };
-    policy.check_required()?;
+    let access = policy.launch_access(
+        &package.manifest,
+        &package.digest,
+        package.publisher.as_ref(),
+        once,
+    )?;
     let (driver, kind) = driver(package.filesystem)?;
     bundle_sandbox::launch(
         (&driver, kind),
         shared.image.try_clone()?,
         (&shared.profile, &shared.image),
         (package.offset, package.size),
-        &package.manifest,
-        &policy,
+        access,
         args,
     )
 }

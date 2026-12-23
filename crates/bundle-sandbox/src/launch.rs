@@ -1,5 +1,5 @@
 use bundle_core::{Manifest, Permission, Result};
-use bundle_permissions::{Directory, Policy};
+use bundle_permissions::{Directory, LaunchAccess};
 use std::{
     fs::File,
     os::fd::AsRawFd,
@@ -107,8 +107,7 @@ pub fn launch(
     image: File,
     original: (&File, &File),
     bounds: (u64, u64),
-    manifest: &Manifest,
-    policy: &Policy,
+    access: LaunchAccess<'_>,
     args: &[std::ffi::OsString],
 ) -> Result<i32> {
     // SAFETY: identity queries have no preconditions. Map these IDs in a
@@ -118,14 +117,14 @@ pub fn launch(
         return Err("refusing root execution".into());
     }
     let runtime = format!("/run/user/{uid}");
+    let manifest = access.manifest();
     let optional = |p| resource_optional(manifest, p);
-    let choices = policy.lock_required_for_launch()?;
-    let network = policy.allows(Permission::Network)?;
+    let network = access.allows(Permission::Network)?;
     let (path, kind) = driver;
     let mut command = super::mount_command(path);
     command.args(["--cap-add", "CAP_SETFCAP"]);
-    let notifications = policy.allows(Permission::Notifications)?;
-    let settings = policy.allows(Permission::DesktopSettings)?;
+    let notifications = access.allows(Permission::Notifications)?;
+    let settings = access.allows(Permission::DesktopSettings)?;
     let proxy = if notifications || settings {
         available(
             super::bus::Proxy::start(notifications, settings),
@@ -137,11 +136,11 @@ pub fn launch(
     if let Some(bus) = &proxy {
         command.arg("--ro-bind").arg(&bus.socket).arg("/bus");
     }
-    let documents = available(policy.documents(), optional(Permission::Documents))?.flatten();
+    let documents = available(access.documents(), optional(Permission::Documents))?.flatten();
     if let Some(dir) = &documents {
         command.arg("--ro-bind").arg(dir).arg("/documents");
     }
-    let folders = available(policy.folder_view(), optional(Permission::DocumentFolders))?.flatten();
+    let folders = available(access.folder_view(), optional(Permission::DocumentFolders))?.flatten();
     if let Some(view) = &folders {
         command
             .arg("--ro-bind")
@@ -149,7 +148,7 @@ pub fn launch(
             .arg("/bundle-folder-view");
     }
     let writable = available(
-        policy.writable_document_view(),
+        access.writable_document_view(),
         optional(Permission::DocumentsWrite),
     )?
     .flatten();
@@ -169,9 +168,9 @@ pub fn launch(
             });
         }
     }
-    let (nodes, device_pins) = super::devices::collect(manifest, policy)?;
+    let (nodes, device_pins) = super::devices::collect(&access)?;
     super::devices::bind(&mut command, &nodes, true);
-    let audio = if policy.allows(Permission::Audio)? {
+    let audio = if access.allows(Permission::Audio)? {
         available(super::audio::socket(), optional(Permission::Audio))?
     } else {
         None
@@ -181,7 +180,7 @@ pub fn launch(
     }
     let gpu = super::gpu::graphics(&nodes);
     super::gpu::bind_metadata(&mut command, &nodes);
-    let display = if policy.allows(Permission::Wayland)? {
+    let display = if access.allows(Permission::Wayland)? {
         available(
             wayland_socket().map_err(Into::into),
             optional(Permission::Wayland),
@@ -204,7 +203,7 @@ pub fn launch(
         (Directory::Data, "/data"),
         (Directory::Cache, "/cache"),
     ] {
-        command.arg("--bind").arg(policy.directory(name)?).arg(path);
+        command.arg("--bind").arg(access.directory(name)?).arg(path);
     }
     super::helper(&mut command, "run")?;
     command
@@ -312,7 +311,7 @@ pub fn launch(
     ] {
         command.args(["--setenv", key, value]);
     }
-    if policy.allows(Permission::RegionalSettings)? {
+    if access.allows(Permission::RegionalSettings)? {
         for (key, value) in super::regional::selected().environment() {
             command.args(["--setenv", key, value]);
         }
@@ -372,8 +371,7 @@ pub fn launch(
         .args(args)
         .stdin(image);
     let signals = super::supervisor::Signals::install()?;
-    let mut child = command.spawn()?;
-    drop(choices);
+    let mut child = access.start(|| Ok(command.spawn()?))?;
     // Keep supervising even if optional registration fails. Only a real
     // spawned child can have an instance record, never a consent dialog.
     let lease = match bundle_permissions::instances::SupervisorLease::register(original.0, original.1) {

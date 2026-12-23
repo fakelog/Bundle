@@ -4,6 +4,7 @@ fn prompt() -> Prompt {
     Prompt {
         owner: ":1.22".into(),
         allow: "allow-this-request".into(),
+        once: "allow-once-this-request".into(),
         deny: "deny-this-request".into(),
     }
 }
@@ -17,7 +18,7 @@ fn action(sender: &str, number: u32, key: &str) -> zbus::Result<Message> {
 #[test]
 fn only_matching_explicit_buttons_are_decisions() -> Result<()> {
     let p = prompt();
-    for (key, decision) in [(&p.allow, true), (&p.deny, false)] {
+    for (key, decision) in [(&p.allow, Decision::Always), (&p.deny, Decision::Deny)] {
         let msg = action(&p.owner, 42, key)?;
         assert_eq!(p.decision(&msg, 42)?, Some(decision));
         assert_eq!(p.decision(&msg, 43)?, None);

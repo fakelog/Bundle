@@ -1,7 +1,7 @@
 //! Resolve explicitly approved selectors on the host. Only bind individual
 //! character nodes, never a manifest-supplied directory or symlink.
-use bundle_core::{Device, Manifest, Permission, Result};
-use bundle_permissions::{DeviceGrantMode, Policy, valid_device_path};
+use bundle_core::{Device, Permission, Result};
+use bundle_permissions::{DeviceGrantMode, LaunchAccess, valid_device_path};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -366,10 +366,11 @@ fn pin_selected(nodes: &Nodes, held: &Pins) -> Result<Pins> {
     Ok(pins)
 }
 
-pub(super) fn collect(manifest: &Manifest, policy: &Policy) -> Result<(Nodes, Pins)> {
+pub(super) fn collect(access: &LaunchAccess<'_>) -> Result<(Nodes, Pins)> {
+    let manifest = access.manifest();
     let mut nodes = BTreeMap::new();
     let mut pins = Pins::new();
-    if policy.allows(Permission::DeviceDri)? {
+    if access.allows(Permission::DeviceDri)? {
         nodes = resolve_dri();
         if nodes.is_empty() && !super::launch::resource_optional(manifest, Permission::DeviceDri) {
             return Err("device=dri: no DRM render nodes available".into());
@@ -377,7 +378,7 @@ pub(super) fn collect(manifest: &Manifest, policy: &Policy) -> Result<(Nodes, Pi
     }
     for (name, selector, required) in manifest.devices() {
         let key = format!("device={name}");
-        let mode = match policy.device_mode(&key) {
+        let mode = match access.device_mode(&key) {
             Ok(mode) => mode,
             Err(_) if !required => continue,
             Err(error) => return Err(error),

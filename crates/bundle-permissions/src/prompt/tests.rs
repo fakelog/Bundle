@@ -42,7 +42,7 @@ fn grouped_access_then_one_decision_per_exact_selector() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let m = manifest();
     let p = Policy::from_profile(dir.path().into(), &[1; 32], &m);
-    let group = p.next_request(&m)?.unwrap();
+    let group = p.next_request(&m, &ReviewedStates::new())?.unwrap();
     assert_eq!(
         group.keys,
         ["network", "wayland", "device=dri", "audio", "notifications"]
@@ -51,21 +51,21 @@ fn grouped_access_then_one_decision_per_exact_selector() -> Result<()> {
         assert!(group.access.contains(text));
     }
     assert!(!p.allows(Permission::Network)?);
-    p.commit_request(&m, &group, true)?;
+    p.commit_request(&m, &group, &mut ReviewedStates::new(), Outcome::Allow)?;
     for (key, selector) in [
         ("device=camera", "USB 046D:0825"),
         ("device=compute", "PCI 10de:1EB8"),
         ("device=serial", "/dev/ttyUSB[0-9]*, /dev/ttyS0"),
     ] {
-        let device = p.next_request(&m)?.unwrap();
+        let device = p.next_request(&m, &ReviewedStates::new())?.unwrap();
         assert_eq!(device.keys, [key]);
         assert!(device.access.contains(selector));
         assert!(!p.allows_device(key)?);
-        p.commit_request(&m, &device, true)?;
+        p.commit_request(&m, &device, &mut ReviewedStates::new(), Outcome::Allow)?;
         assert!(p.allows_device(key)?);
     }
     let reopened = Policy::from_profile(dir.path().into(), &[1; 32], &m);
-    assert!(reopened.next_request(&m)?.is_none());
+    assert!(reopened.next_request(&m, &ReviewedStates::new())?.is_none());
     assert!(!reopened.allows(Permission::Documents)?);
     reopened.check_required()
 }
@@ -76,10 +76,10 @@ fn denial_is_final_without_revoking_existing_grants() -> Result<()> {
     let m = manifest();
     let p = Policy::from_profile(dir.path().into(), &[1; 32], &m);
     p.change("network", true)?;
-    let group = p.next_request(&m)?.unwrap();
+    let group = p.next_request(&m, &ReviewedStates::new())?.unwrap();
     assert!(!group.keys.contains(&"network"));
-    p.commit_request(&m, &group, false)?;
-    assert!(p.next_request(&m).is_err());
+    p.commit_request(&m, &group, &mut ReviewedStates::new(), Outcome::Deny)?;
+    assert!(p.next_request(&m, &ReviewedStates::new()).is_err());
     p.grant_required_defaults()?;
     assert!(p.allows(Permission::Network)?);
     assert!(!p.allows(Permission::Wayland)?);
@@ -92,9 +92,12 @@ fn revoke_while_prompt_is_open_rejects_the_entire_stale_answer() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let m = manifest();
     let p = Policy::from_profile(dir.path().into(), &[1; 32], &m);
-    let group = p.next_request(&m)?.unwrap();
+    let group = p.next_request(&m, &ReviewedStates::new())?.unwrap();
     p.change("audio", false)?;
-    assert!(p.commit_request(&m, &group, true).is_err());
+    assert!(
+        p.commit_request(&m, &group, &mut ReviewedStates::new(), Outcome::Allow)
+            .is_err()
+    );
     assert!(!p.allows(Permission::Audio)?);
     assert!(!p.allows(Permission::Network)?);
     assert!(!p.marker("decided-network")?);
@@ -109,7 +112,7 @@ fn existing_grants_bypass_prompt_and_launch_serializes_with_revocation() -> Resu
     p.grant_required_defaults()?;
     let prompt = p.private_lock_file("permission-prompt.lock")?;
     prompt.try_lock()?;
-    p.request_required(&m, &[1; 32], None)?;
+    let _ = p.request_required(&m, &[1; 32], None)?;
     let launch = p.lock_required_for_launch()?;
     let other = p.private_lock_file("permission-choices.lock")?;
     assert!(matches!(
