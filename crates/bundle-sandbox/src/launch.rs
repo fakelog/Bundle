@@ -1,6 +1,11 @@
 use bundle_core::{Manifest, Permission, Result};
 use bundle_permissions::{Directory, Policy};
-use std::{fs::File, os::unix::process::ExitStatusExt, path::Path};
+use std::{
+    fs::File,
+    os::fd::AsRawFd,
+    os::unix::process::{CommandExt, ExitStatusExt},
+    path::Path,
+};
 
 fn available<T>(result: Result<T>, optional: bool) -> Result<Option<T>> {
     match result {
@@ -84,6 +89,27 @@ pub fn launch(
             .arg("--ro-bind")
             .arg(view)
             .arg("/bundle-folder-view");
+    }
+    let writable = available(
+        policy.writable_document_view(),
+        optional(Permission::DocumentsWrite),
+    )?
+    .flatten();
+    if let Some(view) = &writable {
+        // bwrap verifies the mounted inode against the supplied descriptor.
+        // Pass only the exact recipient view. No path lookup fallback.
+        let fd = view.as_raw_fd();
+        command.args(["--bind-fd", &fd.to_string(), "/bundle-writable-view"]);
+        // SAFETY: only async-signal-safe fcntl in the child. The File remains
+        // live through spawn; bwrap consumes and closes this setup descriptor.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
     let nodes = super::devices::collect(manifest, policy)?;
     super::devices::bind(&mut command, &nodes, true);
@@ -188,6 +214,17 @@ pub fn launch(
             &target,
             "--setenv",
             "BUNDLE_DOCUMENT_FOLDERS",
+            &target,
+        ]);
+    }
+    if writable.is_some() {
+        let target = format!("{runtime}/bundle-writable-documents");
+        command.args([
+            "--bind",
+            "/bundle-writable-view",
+            &target,
+            "--setenv",
+            "BUNDLE_WRITABLE_DOCUMENTS",
             &target,
         ]);
     }

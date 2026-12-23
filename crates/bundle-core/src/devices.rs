@@ -19,6 +19,8 @@ pub struct Group {
     pub documents: bool,
     #[serde(rename = "document-folders", skip_serializing_if = "is_false")]
     pub document_folders: bool,
+    #[serde(rename = "documents-write", skip_serializing_if = "is_false")]
+    pub documents_write: bool,
     pub notifications: bool,
 }
 
@@ -52,6 +54,7 @@ impl Group {
             ),
             (Audio, self.audio),
             (Documents, self.documents),
+            (DocumentsWrite, self.documents_write),
             (DocumentFolders, self.document_folders),
             (Notifications, self.notifications),
         ]
@@ -72,6 +75,9 @@ impl Requests {
             })
     }
     pub fn validate(&self) -> Result<()> {
+        if self.required.documents_write {
+            return Err("documents-write must be optional".into());
+        }
         if self.required.document_folders {
             return Err("document-folders must be optional".into());
         }

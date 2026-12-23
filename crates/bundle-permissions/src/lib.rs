@@ -13,6 +13,7 @@ mod notify;
 mod prompt;
 
 pub struct Policy {
+    app_id: String,
     base: PathBuf,
     requested: Vec<Permission>,
     devices: Vec<String>,
@@ -106,14 +107,21 @@ fn document_portal_id(digest: &[u8; 32]) -> String {
 fn portal_scope(file_id: &str, permission: Permission) -> Result<(String, documents::Selection)> {
     match permission {
         Permission::Documents => Ok((file_id.to_owned(), documents::Selection::File)),
-        Permission::DocumentFolders => {
+        Permission::DocumentFolders | Permission::DocumentsWrite => {
             let digest = file_id
                 .strip_prefix("os.medusa.Bundle.h")
                 .ok_or("invalid portal identity")?;
-            Ok((
-                format!("os.medusa.Bundle.f{digest}"),
-                documents::Selection::Folder,
-            ))
+            Ok(if permission == Permission::DocumentsWrite {
+                (
+                    format!("os.medusa.Bundle.w{digest}"),
+                    documents::Selection::WritableFile,
+                )
+            } else {
+                (
+                    format!("os.medusa.Bundle.f{digest}"),
+                    documents::Selection::Folder,
+                )
+            })
         }
         _ => Err("expected file or folder permission".into()),
     }
@@ -175,6 +183,7 @@ impl Policy {
 
     fn from_profile(base: PathBuf, digest: &[u8; 32], manifest: &Manifest) -> Self {
         Self {
+            app_id: manifest.id.clone(),
             base,
             requested: manifest.builtins().collect(),
             required: required_keys(manifest),
@@ -207,8 +216,12 @@ impl Policy {
         for key in &self.required {
             let detail = match required_decision(&self.base, key)? {
                 RequiredDecision::Granted => continue,
-                RequiredDecision::Denied => "previously denied or revoked; grant explicitly or use bundle permissions retry",
-                RequiredDecision::Pending => "awaiting consent; open the package file from a graphical session with desktop notifications, or grant access explicitly",
+                RequiredDecision::Denied => {
+                    "previously denied or revoked; grant explicitly or use bundle permissions retry"
+                }
+                RequiredDecision::Pending => {
+                    "awaiting consent; open the package file from a graphical session with desktop notifications, or grant access explicitly"
+                }
             };
             return Err(format!("required permission not granted: {key} ({detail})").into());
         }
@@ -311,6 +324,56 @@ impl Policy {
         self.portal_view(Permission::DocumentFolders)
     }
 
+    /// A checked descriptor for the digest-specific writable portal view, never a host file path.
+    pub fn writable_document_view(&self) -> Result<Option<fs::File>> {
+        let p = Permission::DocumentsWrite;
+        if !self.allows(p)? {
+            return Ok(None);
+        }
+        let (app, _) = portal_scope(&self.portal_id, p)?;
+        documents::writable_view(&app).map(Some)
+    }
+
+    /// Interactive host operation. Never wait on the chooser while holding
+    /// the publisher lock. A concurrent revoke cancels this particular chooser.
+    pub fn choose_writable_document(&self, publisher: Option<&[u8; 32]>) -> Result<()> {
+        let p = Permission::DocumentsWrite;
+        if !self.requested.contains(&p) {
+            return Err("documents-write was not requested".into());
+        }
+        require_publisher(&self.app_id, publisher)?;
+        let (recipient, _) = portal_scope(&self.portal_id, p)?;
+        let picker = self.private_lock_file("documents-write-picker.lock")?;
+        picker
+            .try_lock()
+            .map_err(|_| "another writable document chooser is active")?;
+        const ACTIVE: &str = "documents-write-choosing";
+        {
+            let _lock = self.document_lock(p)?;
+            self.write_marker(ACTIVE, false)?;
+            self.write_marker(ACTIVE, true)?;
+        }
+        let result = (|| {
+            let state_root = self.base.parent().ok_or("missing profile root")?.to_owned();
+            let selected = documents::select_writable(&self.app_id, state_root)?;
+            with_publisher_policy(&self.app_id, publisher, || {
+                let _lock = self.document_lock(p)?;
+                if !checked_marker(&self.base, ACTIVE)? {
+                    return Err("file selection superseded by revocation".into());
+                }
+                self.write_marker(ACTIVE, false)?;
+                documents::add_writable(!self.allows(p)?, &recipient, selected)?;
+                self.set_marker(p, true).map_err(|e| format!(
+                    "portal export succeeded but the local grant was not confirmed ({e}); inspect or revoke this build's writable grants"
+                ).into())
+            })
+        })();
+        // The picker lock prevents removing a later chooser's token. A stale
+        // token cannot commit anything without a live chooser and its file fd.
+        self.write_marker(ACTIVE, false)?;
+        result
+    }
+
     fn portal_view(&self, p: Permission) -> Result<Option<PathBuf>> {
         if !self.allows(p)? {
             return Ok(None);
@@ -322,7 +385,13 @@ impl Policy {
     }
 
     pub fn set(&self, p: Permission, grant: bool) -> Result<()> {
-        if !matches!(p, Permission::Documents | Permission::DocumentFolders) {
+        if p == Permission::DocumentsWrite && grant {
+            return Err("use the publisher-checked writable file chooser".into());
+        }
+        if !matches!(
+            p,
+            Permission::Documents | Permission::DocumentFolders | Permission::DocumentsWrite
+        ) {
             return self.set_marker(p, grant);
         }
         if !self.requested.contains(&p) {
@@ -334,6 +403,9 @@ impl Policy {
             self.set_marker(p, true)
         } else {
             self.set_marker(p, false)?;
+            if p == Permission::DocumentsWrite {
+                self.write_marker("documents-write-choosing", false)?;
+            }
             self.portal("revoke", p)
         }
     }
@@ -342,6 +414,7 @@ impl Policy {
         let lock = self.private_lock_file(match p {
             Permission::Documents => "documents.lock",
             Permission::DocumentFolders => "document-folders.lock",
+            Permission::DocumentsWrite => "documents-write.lock",
             _ => return Err("expected file or folder permission".into()),
         })?;
         lock.try_lock()
@@ -355,12 +428,15 @@ impl Policy {
     }
 
     pub fn revoke_portal_item(&self, p: Permission, id: &str) -> Result<()> {
-        let (app, _) = portal_scope(&self.portal_id, p)?;
+        let (app, selection) = portal_scope(&self.portal_id, p)?;
         if !self.requested.contains(&p) {
             return Err("portal permission not requested".into());
         }
         let _lock = self.document_lock(p)?;
-        documents::revoke_one_for_build(&app, id)
+        if p == Permission::DocumentsWrite {
+            self.write_marker("documents-write-choosing", false)?;
+        }
+        documents::revoke_one_for_build(&app, id, selection)
     }
 
     fn set_marker(&self, p: Permission, grant: bool) -> Result<()> {
@@ -696,6 +772,7 @@ mod decision_tests {
 
     fn policy(base: &Path) -> Policy {
         Policy {
+            app_id: "org.example.Test".into(),
             base: base.to_path_buf(),
             requested: vec![Permission::Network, Permission::Audio],
             devices: vec!["device=reader".into()],

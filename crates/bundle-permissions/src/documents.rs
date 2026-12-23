@@ -1,3 +1,6 @@
+mod writable;
+pub(super) use writable::{add_writable, select_writable, writable_view};
+
 use super::bus;
 use bundle_core::Result;
 use futures_util::StreamExt;
@@ -136,6 +139,17 @@ fn response(message: &Message, owner: &str, path: &str) -> Result<Option<PathBuf
 pub(super) enum Selection {
     File,
     Folder,
+    WritableFile,
+}
+
+impl Selection {
+    fn rights(self) -> Vec<&'static str> {
+        if self == Self::WritableFile {
+            vec!["read", "write"]
+        } else {
+            vec!["read"]
+        }
+    }
 }
 
 async fn needs_version(
@@ -156,18 +170,18 @@ async fn needs_version(
     .await?;
     let value: OwnedVariant = reply.body().deserialize()?;
     if u32::try_from(value)? < min {
-        return Err(format!("{interface} version {min} or later required for folders").into());
+        return Err(format!("{interface} version {min} or later required").into());
     }
     Ok(())
 }
 
 async fn choose(app: &str, selection: Selection) -> Result<PathBuf> {
-    let (conn, owner) = if selection == Selection::Folder {
+    let (conn, owner) = if selection != Selection::File {
         // Ask as the host manager. Do not register the eventual recipient before
         // validating the folder: the chooser must not grant to it implicitly.
         // SAFETY: geteuid has no arguments or preconditions.
         if unsafe { libc::geteuid() } == 0 {
-            return Err("folder selection is per-user only".into());
+            return Err("selection is per-user only".into());
         }
         let conn = bus::connect().await?;
         let owner = activate(&conn, DESKTOP).await?;
@@ -180,7 +194,14 @@ async fn choose(app: &str, selection: Selection) -> Result<PathBuf> {
         )
         .await?;
         let doc_owner = activate(&conn, DOCUMENTS).await?;
-        needs_version(&conn, &doc_owner, DOC_PATH, DOCUMENTS, 4).await?;
+        needs_version(
+            &conn,
+            &doc_owner,
+            DOC_PATH,
+            DOCUMENTS,
+            if selection == Selection::Folder { 4 } else { 2 },
+        )
+        .await?;
         (conn, owner)
     } else {
         let entry = desktop_entry(app)?;
@@ -209,17 +230,28 @@ async fn choose(app: &str, selection: Selection) -> Result<PathBuf> {
         options.insert("multiple", Variant::from(false));
         options.insert("writable", Variant::from(false));
     }
-    let title = if selection == Selection::Folder {
-        format!("Bundle: разрешить чтение выбранной папки и её содержимого ({app})")
-    } else {
-        format!("Bundle {app}")
+    if selection == Selection::WritableFile {
+        options.insert("accept_label", Variant::from("Разрешить изменение файла"));
+    }
+    let title = match selection {
+        Selection::Folder => {
+            format!("Bundle: разрешить чтение выбранной папки и её содержимого ({app})")
+        }
+        Selection::WritableFile => format!(
+            "Bundle: приложение сможет изменить, заменить или удалить выбранный существующий файл ({app})"
+        ),
+        Selection::File => format!("Bundle {app}"),
     };
     let reply = bus::call(
         &conn,
         &owner,
         DESKTOP_PATH,
         "org.freedesktop.portal.FileChooser",
-        "OpenFile",
+        if selection == Selection::WritableFile {
+            "SaveFile"
+        } else {
+            "OpenFile"
+        },
         &("", title, options),
     )
     .await?;
@@ -368,14 +400,20 @@ async fn listed_ids(conn: &Connection, owner: &str, app: &str) -> Result<Vec<Str
     Ok(ids)
 }
 
-async fn revoke_read(conn: &Connection, owner: &str, app: &str, id: &str) -> Result<()> {
+async fn revoke_rights(
+    conn: &Connection,
+    owner: &str,
+    app: &str,
+    id: &str,
+    selection: Selection,
+) -> Result<()> {
     bus::call(
         conn,
         owner,
         DOC_PATH,
         DOCUMENTS,
         "RevokePermissions",
-        &(id, app, vec!["read"]),
+        &(id, app, selection.rights()),
     )
     .await?
     .body()
@@ -400,7 +438,7 @@ pub(super) fn list_for_build(app: &str) -> Result<Vec<String>> {
     .map_err(|_| "could not list this build's documents; check the Documents Portal session".into())
 }
 
-pub(super) fn revoke_one_for_build(app: &str, id: &str) -> Result<()> {
+pub(super) fn revoke_one_for_build(app: &str, id: &str, selection: Selection) -> Result<()> {
     if !printable_id(id) {
         return Err("invalid portal document ID; use an ID from documents list".into());
     }
@@ -416,7 +454,7 @@ pub(super) fn revoke_one_for_build(app: &str, id: &str) -> Result<()> {
         if !ids.iter().any(|entry| entry == id) {
             return Ok(false);
         }
-        revoke_read(&conn, &owner, app, id).await?;
+        revoke_rights(&conn, &owner, app, id, selection).await?;
         if bus::owner(&conn, DOCUMENTS).await? != owner {
             return Err("documents portal changed".into());
         }
@@ -435,11 +473,15 @@ async fn documents(
     selection: Selection,
     selected: Option<PathBuf>,
 ) -> Result<()> {
+    if selection == Selection::WritableFile && operation != "revoke" {
+        return Err("writable documents require the dedicated file chooser".into());
+    }
     let selected = match selected {
         Some(path) => Some(
             filesystem(move || match selection {
                 Selection::File => export_fd(&path),
                 Selection::Folder => export_folder_fd(&path),
+                Selection::WritableFile => Err("invalid selection".into()),
             })
             .await?,
         ),
@@ -450,9 +492,12 @@ async fn documents(
     if selection == Selection::Folder {
         needs_version(&conn, &owner, DOC_PATH, DOCUMENTS, 4).await?;
     }
+    if selection == Selection::WritableFile {
+        needs_version(&conn, &owner, DOC_PATH, DOCUMENTS, 2).await?;
+    }
     if matches!(operation, "first" | "revoke") {
         for id in listed_ids(&conn, &owner, app).await? {
-            revoke_read(&conn, &owner, app, &id).await?;
+            revoke_rights(&conn, &owner, app, &id, selection).await?;
         }
     }
     if operation != "revoke" {
@@ -466,7 +511,7 @@ async fn documents(
             } // export-directory
             let reply = bus::call(&conn, &owner, DOC_PATH, DOCUMENTS, "AddFull", &args).await?;
             let (ids, _): (Vec<String>, Results) = reply.body().deserialize()?;
-            if ids.len() != 1 || ids[0].is_empty() {
+            if ids.len() != 1 || !printable_id(&ids[0]) {
                 return Err("invalid document export".into());
             }
             println!("Document: {}", ids[0]);
@@ -484,6 +529,11 @@ async fn documents(
 
 pub(super) fn portal(operation: &str, app: &str, selection: Selection) -> Result<()> {
     let file = if matches!(operation, "add" | "first") {
+        if selection == Selection::WritableFile {
+            return Err(
+                "writable documents require an explicit publisher-checked selection".into(),
+            );
+        }
         Some(bus::run(Duration::from_secs(300), choose(app, selection))?)
     } else {
         None

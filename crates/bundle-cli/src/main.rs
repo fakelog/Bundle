@@ -94,6 +94,9 @@ fn change_permissions(path: &Path, expected: Option<&str>, name: &str, grant: bo
     let digest = expected.map(expected_digest).transpose()?;
     let (package, policy) =
         bundle_runtime::policy_pinned(&mut File::open(path)?, digest.as_deref())?;
+    if grant && name == "documents-write" {
+        return policy.choose_writable_document(package.publisher.as_ref());
+    }
     if grant {
         bundle_runtime::require_trust(&package)?;
     }

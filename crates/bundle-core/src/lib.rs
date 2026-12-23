@@ -78,6 +78,9 @@ impl Manifest {
             return Err("unsupported manifest version".into());
         }
         validate_id(&self.id)?;
+        if self.permissions.contains(&Permission::DocumentsWrite) {
+            return Err("documents-write must be declared in permission.optional".into());
+        }
         if self.permissions.contains(&Permission::DocumentFolders) {
             return Err("document-folders must be declared in permission.optional".into());
         }
@@ -137,6 +140,8 @@ pub enum Permission {
     Documents,
     #[serde(rename = "document-folders")]
     DocumentFolders,
+    #[serde(rename = "documents-write")]
+    DocumentsWrite,
     Notifications,
 }
 
@@ -148,6 +153,7 @@ impl Permission {
             Self::DeviceDri => "device=dri",
             Self::Audio => "audio",
             Self::Documents => "documents",
+            Self::DocumentsWrite => "documents-write",
             Self::DocumentFolders => "document-folders",
             Self::Notifications => "notifications",
         }
@@ -159,6 +165,7 @@ impl Permission {
             "--device=dri" | "device=dri" => Ok(Self::DeviceDri),
             "audio" => Ok(Self::Audio),
             "documents" => Ok(Self::Documents),
+            "documents-write" => Ok(Self::DocumentsWrite),
             "document-folders" => Ok(Self::DocumentFolders),
             "notifications" => Ok(Self::Notifications),
             _ => Err("unknown permission".into()),

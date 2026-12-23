@@ -50,6 +50,8 @@ const QMap<QString, Scope> scopes{
                  "Доступ к сети, локальным службам, DNS и системным сертификатам."}},
     {"documents", {"folder-documents", "Документы",
                    "Только чтение выбранных файлов. Отзыв касается всех файлов. После ошибки его можно повторить."}},
+    {"documents-write", {"document-edit", "Редактирование выбранных файлов",
+                         "Приложение сможет изменить, заменить или удалить каждый выбранный файл. Не выбирайте программы или настройки."}},
     {"document-folders", {"folder-open", "Выбранные папки",
                          "Чтение всего содержимого выбранных папок. Отдельно от разрешения на файлы."}},
     {"notifications", {"preferences-desktop-notification", "Уведомления",
@@ -243,7 +245,7 @@ private:
     bool choosingDocument() const
     {
         const auto args = cli.arguments();
-        return args.first() == "grant" && (args.last() == "documents" || args.last() == "document-folders");
+        return args.first() == "grant" && (args.last() == "documents" || args.last() == "document-folders" || args.last() == "documents-write");
     }
 
     void clearDetails()
@@ -463,7 +465,8 @@ private:
                     ? "Обязательно для запуска. " : "Необязательно. ");
             const bool granted = permission["granted"].toBool();
             const bool folders = name == "document-folders";
-            const bool documents = name == "documents" || folders;
+            const bool editable = name == "documents-write";
+            const bool documents = name == "documents" || folders || editable;
             grid->addWidget(symbol(scope.icon), row, 0);
             grid->addLayout(description(scope.title, scope.description), row, 1);
             const QString decision = permission["decision"].toString();
@@ -477,6 +480,7 @@ private:
             auto *actions = new QVBoxLayout;
             if (documents)
                 actions->addWidget(action("grant", folders ? (granted ? "Добавить папку…" : "Выбрать папку…")
+                                                       : editable ? "Выбрать файл для изменения…"
                                                        : (granted ? "Добавить файл…" : "Выбрать файл…"), name));
             else if (!granted)
                 actions->addWidget(action("grant", "Разрешить", name));

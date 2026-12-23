@@ -6,7 +6,9 @@ use std::{ffi::OsString, fs::File, path::Path};
 pub(super) const HELP: &str = "  bundle documents list FILE [--json]
   bundle documents revoke [--sha256 DIGEST] FILE DOC_ID
   bundle documents folders list FILE [--json]
-  bundle documents folders revoke [--sha256 DIGEST] FILE FOLDER_ID";
+  bundle documents folders revoke [--sha256 DIGEST] FILE FOLDER_ID
+  bundle documents writable list FILE [--json]
+  bundle documents writable revoke [--sha256 DIGEST] FILE DOC_ID";
 
 fn list(path: &Path, json: bool, permission: Permission) -> Result<()> {
     let (package, view) = bundle_runtime::inspect_permissions(&mut File::open(path)?)?;
@@ -21,10 +23,10 @@ fn list(path: &Path, json: bool, permission: Permission) -> Result<()> {
             "local_enabled": enabled,
             "portal_status": if ids.is_ok() { "ok" } else { "unavailable" },
         });
-        let key = if permission == Permission::DocumentFolders {
-            "folders"
-        } else {
-            "documents"
+        let key = match permission {
+            Permission::DocumentFolders => "folders",
+            Permission::DocumentsWrite => "writable_documents",
+            _ => "documents",
         };
         report[key] = serde_json::to_value(ids.as_ref().ok())?;
         println!("{}", serde_json::to_string(&report)?);
@@ -55,7 +57,12 @@ fn revoke(path: &Path, expected: Option<&str>, id: &str, permission: Permission)
     // Match permission cleanup semantics: revocation is allowed after untrust.
     policy.revoke_portal_item(permission, id)?;
     println!(
-        "Revoked read access: {id} (scope {}, build {})",
+        "Revoked {} access: {id} (scope {}, build {})",
+        if permission == Permission::DocumentsWrite {
+            "read/write"
+        } else {
+            "read"
+        },
         permission.name(),
         package.key()
     );
@@ -64,6 +71,7 @@ fn revoke(path: &Path, expected: Option<&str>, id: &str, permission: Permission)
 
 pub(super) fn command(args: &[OsString]) -> Result<()> {
     let (permission, args) = match args {
+        [scope, rest @ ..] if scope == "writable" => (Permission::DocumentsWrite, rest),
         [scope, rest @ ..] if scope == "folders" => (Permission::DocumentFolders, rest),
         _ => (Permission::Documents, args),
     };
