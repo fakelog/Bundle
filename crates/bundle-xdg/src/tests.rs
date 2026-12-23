@@ -170,3 +170,72 @@ fn ignores_unrelated_entries_but_never_removes_a_replacement_symlink() {
     assert!(f.db.uninstall(f.ident(), None).is_err());
     assert!(f.source.is_file() && f.entry().is_symlink());
 }
+#[test]
+fn legacy_handler_uses_desktop_open_for_exactly_one_package() {
+    let f = Fixture::new();
+    f.install().unwrap();
+    let handler = fs::read_to_string(f.db.entry("os-medusa-bundle")).unwrap();
+    assert_eq!(
+        handler,
+        "[Desktop Entry]\nType=Application\nName=Bundle\nExec=\"/opt/Bundle Tool/bundle\" desktop-open %f\nIcon=os-medusa-bundle\nNoDisplay=true\nMimeType=application/x-os-medusa-bundle;\n"
+    );
+}
+
+#[test]
+fn old_generated_handler_is_replaced_without_clobbering_user_edits() {
+    let f = Fixture::new();
+    f.install().unwrap();
+    let handler_path = f.db.entry("os-medusa-bundle");
+    let name = f.ident().name().unwrap();
+    let old = "[Desktop Entry]\nType=Application\nName=Bundle\nExec=\"/opt/Bundle Tool/bundle\" run %f\nIcon=os-medusa-bundle\nNoDisplay=true\nMimeType=application/x-os-medusa-bundle;\n";
+    let new = "[Desktop Entry]\nType=Application\nName=Bundle\nExec=\"/opt/Bundle Tool/bundle\" desktop-open %f\nIcon=os-medusa-bundle\nNoDisplay=true\nMimeType=application/x-os-medusa-bundle;\n";
+    let downgrade = || {
+        let mut rec = f.db.get(&name, true).unwrap().unwrap();
+        rec.handler = Some(old.to_owned());
+        f.db.save(&name, &rec).unwrap();
+        fs::write(&handler_path, old).unwrap();
+    };
+    downgrade();
+    f.install().unwrap();
+    assert_eq!(fs::read_to_string(&handler_path).unwrap(), new);
+    assert_eq!(
+        f.db.get(&name, true).unwrap().unwrap().handler,
+        Some(new.to_owned())
+    );
+    downgrade();
+    fs::write(&handler_path, "user content").unwrap();
+    assert!(f.install().is_err());
+    assert_eq!(fs::read_to_string(&handler_path).unwrap(), "user content");
+}
+
+#[test]
+fn old_receipt_uninstall_removes_legacy_handler_but_preserves_edits() {
+    let f = Fixture::new();
+    f.install().unwrap();
+    let old = "[Desktop Entry]\nType=Application\nName=Bundle\nExec=\"/opt/Bundle Tool/bundle\" run %f\nIcon=os-medusa-bundle\nNoDisplay=true\nMimeType=application/x-os-medusa-bundle;\n";
+    let handler_path = f.db.entry("os-medusa-bundle");
+    let name = f.ident().name().unwrap();
+    let mut rec = f.db.get(&name, true).unwrap().unwrap();
+    rec.handler = Some(old.to_owned());
+    f.db.save(&name, &rec).unwrap();
+    fs::write(&handler_path, old).unwrap();
+    f.db.uninstall(f.ident(), None).unwrap();
+    assert!(!handler_path.exists());
+    assert!(
+        !f.db
+            .root
+            .join("mime/packages/os-medusa-bundle.xml")
+            .exists()
+    );
+
+    let g = Fixture::new();
+    g.install().unwrap();
+    let name = g.ident().name().unwrap();
+    let handler_path = g.db.entry("os-medusa-bundle");
+    let mut rec = g.db.get(&name, true).unwrap().unwrap();
+    rec.handler = Some(old.to_owned());
+    g.db.save(&name, &rec).unwrap();
+    fs::write(&handler_path, "user content").unwrap();
+    assert!(g.db.uninstall(g.ident(), None).is_err());
+    assert_eq!(fs::read_to_string(&handler_path).unwrap(), "user content");
+}

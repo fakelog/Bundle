@@ -44,6 +44,7 @@ pub fn launch(
     }
     let runtime = format!("/run/user/{uid}");
     let optional = |p| manifest.permission.is_some() && !manifest.required(p);
+    let choices = policy.lock_required_for_launch()?;
     let network = policy.allows(Permission::Network)?;
     let (path, kind) = driver;
     let mut command = super::mount_command(path);
@@ -66,7 +67,10 @@ pub fn launch(
     let nodes = super::devices::collect(manifest, policy)?;
     super::devices::bind(&mut command, &nodes, true);
     let audio = if policy.allows(Permission::Audio)? {
-        available(super::audio::socket(), true)?
+        available(
+            super::audio::socket(),
+            !manifest.required(Permission::Audio),
+        )?
     } else {
         None
     };
@@ -236,6 +240,7 @@ pub fn launch(
         .stdin(image);
     let signals = super::supervisor::Signals::install()?;
     let mut child = command.spawn()?;
+    drop(choices);
     let status = signals.wait(&mut child)?;
     Ok(status
         .code()

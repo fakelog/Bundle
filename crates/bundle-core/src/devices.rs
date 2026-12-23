@@ -65,8 +65,8 @@ impl Requests {
             })
     }
     pub fn validate(&self) -> Result<()> {
-        if self.required.audio || self.required.documents || self.required.notifications {
-            return Err("audio, documents and notifications must be optional".into());
+        if self.required.documents {
+            return Err("documents must be optional".into());
         }
         for group in [&self.required, &self.optional] {
             if group.device.len() > 32 {

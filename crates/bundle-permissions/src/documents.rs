@@ -1,0 +1,345 @@
+use super::bus;
+use bundle_core::Result;
+use futures_util::StreamExt;
+use std::{
+    collections::HashMap,
+    env,
+    fs::{self, File},
+    io::Write,
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawFd,
+    },
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use zbus::{
+    Connection, Fd, Message, MessageStream, OwnedObjectPath, OwnedVariant, Variant, message::Type,
+};
+
+const DESKTOP: &str = "org.freedesktop.portal.Desktop";
+const DESKTOP_PATH: &str = "/org/freedesktop/portal/desktop";
+const REQUEST: &str = "org.freedesktop.portal.Request";
+const DOCUMENTS: &str = "org.freedesktop.portal.Documents";
+const DOC_PATH: &str = "/org/freedesktop/portal/documents";
+type Results = HashMap<String, OwnedVariant>;
+
+async fn activate(conn: &Connection, service: &str) -> Result<String> {
+    bus::call(
+        conn,
+        bus::DBUS,
+        bus::BUS_PATH,
+        bus::DBUS,
+        "StartServiceByName",
+        &(service, 0u32),
+    )
+    .await?
+    .body()
+    .deserialize::<u32>()?;
+    bus::owner(conn, service).await
+}
+
+async fn register(app: &str) -> Result<(Connection, String)> {
+    let control = bus::connect().await?;
+    let owner = activate(&control, DESKTOP).await?;
+    let options = HashMap::<&str, Variant<'_>>::new();
+    // Registry must be the first portal call on a fresh connection. A running
+    // portal may still have the old desktop database cached.
+    for attempt in 0..6 {
+        let conn = bus::connect().await?;
+        let result = conn
+            .call_method(
+                Some(owner.as_str()),
+                DESKTOP_PATH,
+                Some("org.freedesktop.host.portal.Registry"),
+                "Register",
+                &(app, &options),
+            )
+            .await;
+        match result {
+            Err(zbus::Error::MethodError(name, _, reply))
+                if attempt < 5
+                    && name.as_str() == "org.freedesktop.portal.Error.Failed"
+                    && bus::authentic(&reply, Type::Error, &owner) =>
+            {
+                tokio::time::sleep(Duration::from_millis((attempt + 1) * 100)).await;
+            }
+            result => {
+                let reply = result?;
+                if !bus::authentic(&reply, Type::MethodReturn, &owner) {
+                    return Err("unexpected portal registration reply".into());
+                }
+                reply.body().deserialize::<()>()?;
+                return Ok((conn, owner));
+            }
+        }
+    }
+    unreachable!()
+}
+
+fn desktop_entry(app: &str) -> Result<tempfile::TempPath> {
+    let data = env::var_os("XDG_DATA_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")))
+        .ok_or("missing home directory")?;
+    if !data.is_absolute() {
+        return Err("expected absolute data directory".into());
+    }
+    let dir = data.join("applications");
+    fs::create_dir_all(&dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+    writeln!(
+        file,
+        "[Desktop Entry]\nType=Application\nName=Bundle {app}\nNoDisplay=true\nExec=/usr/bin/false"
+    )?;
+    let path = dir.join(format!("{app}.desktop"));
+    file.persist_noclobber(&path)?;
+    Ok(tempfile::TempPath::try_from_path(path)?)
+}
+
+fn local_file(uri: &str) -> Result<PathBuf> {
+    let raw = uri.strip_prefix("file:").ok_or("expected a file URI")?;
+    let path = raw.strip_prefix("//").unwrap_or(raw);
+    if !path.starts_with('/') || path.contains(['?', '#']) {
+        return Err("expected one local file".into());
+    }
+    let bytes = percent_encoding::percent_decode_str(path).collect::<Vec<_>>();
+    if bytes.contains(&0) {
+        return Err("invalid file URI".into());
+    }
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
+}
+
+fn response(message: &Message, owner: &str, path: &str) -> Result<Option<PathBuf>> {
+    let header = message.header();
+    if !bus::authentic(message, Type::Signal, owner)
+        || header.path().is_none_or(|p| p.as_str() != path)
+        || header.interface().is_none_or(|i| i.as_str() != REQUEST)
+        || header.member().is_none_or(|m| m.as_str() != "Response")
+    {
+        return Ok(None);
+    }
+    let (code, mut results): (u32, Results) = message.body().deserialize()?;
+    if code != 0 {
+        return Err("file selection cancelled or failed".into());
+    }
+    let uris = Vec::<String>::try_from(results.remove("uris").ok_or("missing file URI")?)?;
+    let [uri] = uris.as_slice() else {
+        return Err("expected exactly one file".into());
+    };
+    local_file(uri).map(Some)
+}
+
+async fn choose(app: &str) -> Result<PathBuf> {
+    let entry = desktop_entry(app)?;
+    let (conn, owner) = register(app).await?;
+    entry.close()?;
+    let token = format!("bundle_{}", bus::token()?);
+    let caller = conn.unique_name().ok_or("missing session bus identity")?;
+    let sender = caller.as_str().trim_start_matches(':').replace('.', "_");
+    let path = format!("{DESKTOP_PATH}/request/{sender}/{token}");
+    let mut messages = MessageStream::from(&conn);
+    bus::subscribe(
+        &conn,
+        &format!(
+            "type='signal',sender='{owner}',interface='{REQUEST}',member='Response',path='{path}'"
+        ),
+    )
+    .await?;
+    if bus::owner(&conn, DESKTOP).await? != owner {
+        return Err("desktop portal changed".into());
+    }
+    let options = HashMap::from([("handle_token", Variant::from(token.as_str()))]);
+    let reply = bus::call(
+        &conn,
+        &owner,
+        DESKTOP_PATH,
+        "org.freedesktop.portal.FileChooser",
+        "OpenFile",
+        &("", format!("Bundle {app}"), options),
+    )
+    .await?;
+    if reply.body().deserialize::<OwnedObjectPath>()?.as_str() != path {
+        return Err("unexpected portal request handle".into());
+    }
+    while let Some(message) = messages.next().await {
+        if let Some(file) = response(&message?, &owner, &path)? {
+            if bus::owner(&conn, DESKTOP).await? != owner {
+                return Err("desktop portal changed".into());
+            }
+            return Ok(file);
+        }
+    }
+    Err("file chooser disconnected".into())
+}
+
+fn export_fd(path: &Path) -> Result<File> {
+    let pin = File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(path)?;
+    if !pin.metadata()?.is_file() {
+        return Err("expected a regular file".into());
+    }
+    // Documents rejects O_NOFOLLOW. Reopen the pinned inode, not the path.
+    Ok(File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(format!("/proc/self/fd/{}", pin.as_raw_fd()))?)
+}
+
+fn mount_point(bytes: &[u8]) -> Result<PathBuf> {
+    let runtime = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("missing runtime directory")?);
+    let mount = runtime.join("doc");
+    if !runtime.is_absolute() || bytes.strip_suffix(&[0]) != Some(mount.as_os_str().as_bytes()) {
+        return Err("unexpected document portal mount".into());
+    }
+    let meta = mount.symlink_metadata()?;
+    if !meta.is_dir() || meta.dev() == runtime.metadata()?.dev() {
+        return Err("document portal is not mounted".into());
+    }
+    Ok(mount)
+}
+
+fn export_args<'a>(file: &'a File, app: &'a str) -> (Vec<Fd<'a>>, u32, &'a str, Vec<&'static str>) {
+    (vec![Fd::from(file)], 3, app, vec!["read"])
+}
+
+async fn filesystem<T: Send + 'static>(
+    task: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    Ok(tokio::task::spawn_blocking(move || task().map_err(|e| e.to_string())).await??)
+}
+
+async fn documents(operation: &str, app: &str, selected: Option<PathBuf>) -> Result<()> {
+    let selected = match selected {
+        Some(path) => Some(filesystem(move || export_fd(&path)).await?),
+        None => None,
+    };
+    let conn = bus::connect().await?;
+    let owner = activate(&conn, DOCUMENTS).await?;
+    if matches!(operation, "first" | "revoke") {
+        let list = bus::call(&conn, &owner, DOC_PATH, DOCUMENTS, "List", &app).await?;
+        let grants: HashMap<String, Vec<u8>> = list.body().deserialize()?;
+        for id in grants.keys() {
+            bus::call(
+                &conn,
+                &owner,
+                DOC_PATH,
+                DOCUMENTS,
+                "RevokePermissions",
+                &(id, app, vec!["read"]),
+            )
+            .await?
+            .body()
+            .deserialize::<()>()?;
+        }
+    }
+    if operation != "revoke" {
+        let reply = bus::call(&conn, &owner, DOC_PATH, DOCUMENTS, "GetMountPoint", &()).await?;
+        let bytes = reply.body().deserialize::<Vec<u8>>()?;
+        let mount = filesystem(move || mount_point(&bytes)).await?;
+        if let Some(file) = selected {
+            let reply = bus::call(
+                &conn,
+                &owner,
+                DOC_PATH,
+                DOCUMENTS,
+                "AddFull",
+                &export_args(&file, app),
+            )
+            .await?;
+            let (ids, _): (Vec<String>, Results) = reply.body().deserialize()?;
+            if ids.len() != 1 || ids[0].is_empty() {
+                return Err("invalid document export".into());
+            }
+            println!("Document: {}", ids[0]);
+        }
+        let view = mount.join("by-app").join(app);
+        if !filesystem(move || Ok(view.is_dir())).await? {
+            return Err("per-application document view unavailable".into());
+        }
+    }
+    if bus::owner(&conn, DOCUMENTS).await? != owner {
+        return Err("documents portal changed".into());
+    }
+    Ok(())
+}
+
+pub(super) fn portal(operation: &str, app: &str) -> Result<()> {
+    let file = if matches!(operation, "add" | "first") {
+        Some(bus::run(Duration::from_secs(300), choose(app))?)
+    } else {
+        None
+    };
+    bus::run(Duration::from_secs(60), documents(operation, app, file))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn only_one_local_uri_from_the_expected_request() -> Result<()> {
+        let path = "/org/freedesktop/portal/desktop/request/1_20/bundle_abc";
+        let signal = |code: u32, uris: Vec<&str>| {
+            let results = HashMap::from([("uris", Variant::new(uris))]);
+            Message::signal(path, REQUEST, "Response")
+                .sender(":1.12")
+                .build(&(code, results))
+        };
+        let message = signal(0, vec!["file:///tmp/%D1%84%20%FF"])?;
+        assert!(response(&message, ":1.13", path)?.is_none());
+        assert!(response(&message, ":1.12", "/other")?.is_none());
+        let file = response(&message, ":1.12", path)?.unwrap();
+        assert_eq!(file.as_os_str().as_bytes(), b"/tmp/\xd1\x84 \xff");
+        for uris in [
+            vec![],
+            vec!["file:///tmp/a", "file:///tmp/b"],
+            vec!["file://remote/tmp/file"],
+            vec!["file:relative"],
+            vec!["https://example.invalid/path"],
+            vec!["file:///tmp/a?query"],
+            vec!["file:///tmp/b#fragment"],
+            vec!["file:///tmp/%00"],
+        ] {
+            assert!(response(&signal(0, uris)?, ":1.12", path).is_err());
+        }
+        assert!(response(&signal(1, vec!["file:///tmp/a"])?, ":1.12", path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn export_pins_regular_file_and_sends_a_read_only_portal_grant() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("original");
+        let link = dir.path().join("link");
+        fs::write(&path, b"first")?;
+        symlink(&path, &link)?;
+        assert!(export_fd(&link).is_err());
+        assert!(export_fd(dir.path()).is_err());
+        let fd = export_fd(&path)?;
+        fs::rename(&path, dir.path().join("moved"))?;
+        fs::write(&path, b"second")?;
+        assert_ne!(fd.metadata()?.ino(), path.metadata()?.ino());
+        let message = Message::method_call(DOC_PATH, "AddFull")
+            .interface(DOCUMENTS)
+            .build(&export_args(&fd, "org.example.test"))?;
+        assert_eq!(message.header().signature(), &zbus::signature!("(ahusas)"));
+        assert_eq!(message.data().fds().len(), 1);
+        let body = message.body();
+        let (fds, flags, app, rights): (Vec<Fd<'_>>, u32, &str, Vec<&str>) = body.deserialize()?;
+        let decoded = File::from(std::os::fd::OwnedFd::try_from(
+            fds.into_iter().next().unwrap(),
+        )?);
+        assert_eq!(decoded.metadata()?.dev(), fd.metadata()?.dev());
+        assert_eq!(decoded.metadata()?.ino(), fd.metadata()?.ino());
+        assert_eq!(flags, 3);
+        assert_eq!(app, "org.example.test");
+        assert_eq!(rights, ["read"]);
+        Ok(())
+    }
+}

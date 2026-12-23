@@ -64,7 +64,7 @@ fn owned_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn move_noclobber(from: &Path, to: &Path) -> io::Result<()> {
+pub(super) fn move_noclobber(from: &Path, to: &Path) -> io::Result<()> {
     let from = CString::new(from.as_os_str().as_bytes())?;
     let to = CString::new(to.as_os_str().as_bytes())?;
     // SAFETY: both names are live, NUL-terminated absolute paths for the syscall.

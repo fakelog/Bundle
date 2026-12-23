@@ -96,11 +96,12 @@ notifications = true
 TOML
 required="$HOME/required.bundle"
 "$bundle" pack "$HOME/gui" --manifest "$HOME/required.toml" -o "$required" >/dev/null
+"$required" --bundle-grant-required
 timeout 15 "$required"
 "$bundle" permissions "$required" | grep -Fx 'wayland: true (required)'
 "$bundle" permissions "$required" | grep -Fx 'network: false'
 "$bundle" permissions "$required" | grep -Fx 'notifications: false'
-echo "Standalone Wayland defaults OK"
+echo "Standalone Wayland with explicit consent OK"
 if [[ ${GPU_TEST:-0} == 1 ]]; then
     file="$HOME/org.window.bundle"
     "$bundle" pack "$HOME/gui" -o "$file" wayland --device=dri >/dev/null

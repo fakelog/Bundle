@@ -2,6 +2,7 @@
 # Trusted synthetic package only. The embedded grant command is state-only.
 # Nothing is mounted and no payload is launched by this check.
 set -euo pipefail
+unset DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY DISPLAY
 cli=$(realpath "${1:?expected path to the matched bundle CLI}")
 d=$(mktemp -d)
 trap 'rm -rf -- "$d"' EXIT
@@ -24,6 +25,8 @@ denied() {
     grep -F 'required permission not granted: network' "$d/out" >/dev/null
 }
 denied "$file"
+denied "$cli" desktop-open "$file"
+if "$cli" desktop-open "$file" --bundle-grant-required; then exit 1; fi
 denied "$cli" run "$file" --bundle-grant-required
 denied "$cli" app run org.example.Adaptation -- --bundle-grant-required
 denied "$file" --bundle-grant-required extra

@@ -7,7 +7,7 @@ use bundle_fs_squashfs::Squashfs;
 pub use bundle_permissions::{set_publisher, with_existing_publisher_lock};
 use bundle_sandbox::FuseKind;
 pub use bundle_sandbox::{BWRAP, enter_if_helper};
-use std::io::{Read, Seek};
+use std::io::{IsTerminal, Read, Seek};
 
 const BACKENDS: &[&dyn FilesystemBackend] = &[&Erofs, &Squashfs, &Dwarfs];
 
@@ -87,20 +87,35 @@ pub fn run_pinned(
 
 enum Action<'a> {
     Run(&'a [std::ffi::OsString]),
+    Desktop,
     GrantRequired,
     ChooseFile,
     RevokeDocuments,
 }
 
+pub fn run_desktop(file: &mut std::fs::File) -> Result<i32> {
+    launch(file, Action::Desktop, None)
+}
+
+fn desktop_session() -> bool {
+    let present = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    present("DBUS_SESSION_BUS_ADDRESS") && (present("WAYLAND_DISPLAY") || present("DISPLAY"))
+}
+
 // Only direct execution interprets these switches. CLI and desktop launches
 // must never turn forwarded application arguments into permission changes.
-pub fn run_embedded(file: &mut std::fs::File, args: &[std::ffi::OsString]) -> Result<i32> {
-    let action = match args {
+fn embedded_action(args: &[std::ffi::OsString], terminal: bool) -> Action<'_> {
+    match args {
+        [] if !terminal => Action::Desktop,
         [arg] if arg == "--bundle-choose-file" => Action::ChooseFile,
         [arg] if arg == "--bundle-revoke-documents" => Action::RevokeDocuments,
         [arg] if arg == "--bundle-grant-required" => Action::GrantRequired,
         _ => Action::Run(args),
-    };
+    }
+}
+
+pub fn run_embedded(file: &mut std::fs::File, args: &[std::ffi::OsString]) -> Result<i32> {
+    let action = embedded_action(args, std::io::stdin().is_terminal());
     launch(file, action, None)
 }
 
@@ -114,6 +129,17 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
     let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
     let args = match action {
         Action::Run(args) => args,
+        Action::Desktop => {
+            if desktop_session() {
+                policy.request_required(
+                    &package.manifest,
+                    &package.digest,
+                    package.publisher.as_ref(),
+                )?;
+                require_trust(package)?;
+            }
+            &[]
+        }
         Action::GrantRequired => {
             policy.grant_required_defaults()?;
             policy.check_required()?;
@@ -139,6 +165,29 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
         &policy,
         args,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_argument_free_nonterminal_execution_can_prompt() {
+        assert!(matches!(embedded_action(&[], false), Action::Desktop));
+        assert!(matches!(embedded_action(&[], true), Action::Run([])));
+        for flag in [
+            "--bundle-grant-required",
+            "--bundle-choose-file",
+            "--bundle-revoke-documents",
+        ] {
+            let args = ["--".into(), flag.into()];
+            assert!(matches!(embedded_action(&args, false), Action::Run(a) if a == args));
+        }
+        assert!(matches!(
+            embedded_action(&["--bundle-grant-required".into()], false),
+            Action::GrantRequired
+        ));
+    }
 }
 
 mod profile_backup;

@@ -178,9 +178,83 @@ fn ensure(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
+fn migration_backup(path: &Path) -> Result<PathBuf> {
+    let name = path.file_name().ok_or("invalid desktop path")?;
+    Ok(path.with_file_name(format!(".{}.migration-v1-backup", name.to_string_lossy())))
+}
+
+fn replace_owned(path: &Path, original: &str, text: &str) -> Result<()> {
+    if read_text(path)?.as_deref() == Some(text.as_bytes()) {
+        return Ok(());
+    }
+    let backup = migration_backup(path)?;
+    match retarget::move_noclobber(path, &backup) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => return ensure(path, text),
+        Err(err) => {
+            return Err(format!(
+                "cannot preserve old desktop handler {}; left in place: {err}",
+                path.display()
+            )
+            .into());
+        }
+    }
+    let parent = path.parent().ok_or("invalid desktop path")?;
+    File::open(parent)?.sync_all()?;
+    if read_text(&backup)?.as_deref() != Some(original.as_bytes()) {
+        return match retarget::move_noclobber(&backup, path) {
+            Ok(()) => {
+                File::open(parent)?.sync_all()?;
+                Err(format!(
+                    "desktop handler changed during migration; left in place: {}",
+                    path.display()
+                )
+                .into())
+            }
+            Err(err) => Err(format!(
+                "desktop handler changed during migration; displaced file retained at {}: {err}",
+                backup.display()
+            )
+            .into()),
+        };
+    }
+    match ensure(path, text) {
+        Ok(()) => {
+            fs::remove_file(&backup)?;
+            File::open(parent)?.sync_all()?;
+            Ok(())
+        }
+        Err(err) => {
+            if read_text(path)?.is_none() {
+                retarget::move_noclobber(&backup, path).map_err(|restore| {
+                    format!(
+                        "{err}; original desktop handler retained at {}; cannot restore: {restore}",
+                        backup.display()
+                    )
+                })?;
+                File::open(parent)?.sync_all()?;
+                Err(err)
+            } else {
+                Err(format!(
+                    "{err}; original desktop handler retained at {}",
+                    backup.display()
+                )
+                .into())
+            }
+        }
+    }
+}
+
 fn remove_owned(path: &Path, original: &str) -> Result<()> {
+    remove_owned_any(path, original, None)
+}
+
+fn remove_owned_any(path: &Path, original: &str, alternate: Option<&str>) -> Result<()> {
     match read_text(path)? {
-        Some(text) if text == original.as_bytes() => {
+        Some(data)
+            if data == original.as_bytes()
+                || alternate.is_some_and(|alt| data == alt.as_bytes()) =>
+        {
             fs::remove_file(path)?;
             File::open(path.parent().ok_or("invalid desktop path")?)?.sync_all()?;
             Ok(())
@@ -188,6 +262,32 @@ fn remove_owned(path: &Path, original: &str) -> Result<()> {
         None => Ok(()),
         _ => Err(format!("modified file left in place: {}", path.display()).into()),
     }
+}
+
+const HANDLER_PREFIX: &str = "[Desktop Entry]\nType=Application\nName=Bundle\nExec=";
+const HANDLER_SUFFIX: &str =
+    "\nIcon=os-medusa-bundle\nNoDisplay=true\nMimeType=application/x-os-medusa-bundle;\n";
+
+fn handler_entry(cli: &str, command: &str) -> String {
+    format!("{HANDLER_PREFIX}{cli} {command} %f{HANDLER_SUFFIX}")
+}
+
+fn alternate_generated_handler(handler: &str) -> Option<String> {
+    let exec = handler
+        .strip_prefix(HANDLER_PREFIX)?
+        .strip_suffix(HANDLER_SUFFIX)?;
+    let (cli, command) = exec
+        .strip_suffix(" desktop-open %f")
+        .map(|cli| (cli, "run"))
+        .or_else(|| {
+            exec.strip_suffix(" run %f")
+                .map(|cli| (cli, "desktop-open"))
+        })?;
+    let path = Path::new(cli.strip_prefix('"')?.strip_suffix('"')?);
+    if !path.is_absolute() || quote(path).ok().as_deref() != Some(cli) {
+        return None;
+    }
+    Some(handler_entry(cli, command))
 }
 
 impl Desktop {
@@ -277,9 +377,7 @@ impl Desktop {
             entry: format!(
                 "[Desktop Entry]\nType=Application\nName={label} (Bundle)\n{comment}Exec={cli} run-pinned {key} {path}\nIcon=os-medusa-bundle\nTerminal=false\nCategories=Utility;\n"
             ),
-            handler: Some(format!(
-                "[Desktop Entry]\nType=Application\nName=Bundle\nExec={cli} run %f\nIcon=os-medusa-bundle\nNoDisplay=true\nMimeType=application/x-os-medusa-bundle;\n"
-            )),
+            handler: Some(handler_entry(&cli, "desktop-open")),
             package: Some(full.to_str().ok_or("desktop paths must be UTF-8")?.into()),
         })
     }
@@ -347,6 +445,11 @@ impl Desktop {
         // First reject conflicts, so an unrelated file never becomes our receipt.
         let shared = wanted.handler.as_ref().map(|h| self.shared(h));
         let entry_path = self.entry(&name);
+        let handler_path = self.entry("os-medusa-bundle");
+        let previous_handler = wanted
+            .handler
+            .as_deref()
+            .and_then(alternate_generated_handler);
         let files = shared
             .as_ref()
             .into_iter()
@@ -359,6 +462,10 @@ impl Desktop {
         for (path, text) in files {
             if let Some(data) = read_text(path)?
                 && data != text.as_bytes()
+                && !(path == handler_path.as_path()
+                    && previous_handler
+                        .as_deref()
+                        .is_some_and(|old| data == old.as_bytes()))
             {
                 return Err(format!("modified file left in place: {}", path.display()).into());
             }
@@ -366,7 +473,13 @@ impl Desktop {
         self.save(&name, &wanted)?;
         if let Some(files) = shared {
             for (path, text) in files {
-                ensure(&path, text)?;
+                if path == handler_path
+                    && let Some(old) = previous_handler.as_deref()
+                {
+                    replace_owned(&path, old, text)?;
+                } else {
+                    ensure(&path, text)?;
+                }
             }
         }
         ensure(&entry_path, &wanted.entry)?;
@@ -404,8 +517,14 @@ impl Desktop {
         if let Some(handler) = &rec.handler
             && !self.any_legacy_entry()?
         {
+            let alternate = alternate_generated_handler(handler);
+            let handler_path = self.entry("os-medusa-bundle");
             for (path, text) in self.shared(handler).into_iter().rev() {
-                remove_owned(&path, text)?;
+                if path == handler_path {
+                    remove_owned_any(&path, text, alternate.as_deref())?;
+                } else {
+                    remove_owned(&path, text)?;
+                }
             }
         }
         (self.sync_cache)(&self.root, ident.legacy())?;

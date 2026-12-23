@@ -7,6 +7,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod bus;
+mod documents;
+mod notify;
+mod prompt;
+
 pub struct Policy {
     base: PathBuf,
     requested: Vec<Permission>,
@@ -82,8 +87,16 @@ impl Policy {
     }
 
     pub fn open(digest: &[u8; 32], manifest: &Manifest) -> Result<Self> {
-        Ok(Self {
-            base: Self::profile_dir(digest)?,
+        Ok(Self::from_profile(
+            Self::profile_dir(digest)?,
+            digest,
+            manifest,
+        ))
+    }
+
+    fn from_profile(base: PathBuf, digest: &[u8; 32], manifest: &Manifest) -> Self {
+        Self {
+            base,
             requested: manifest.builtins().collect(),
             required: manifest
                 .builtins()
@@ -101,7 +114,7 @@ impl Policy {
                 .map(|(name, _, _)| format!("device={name}"))
                 .collect(),
             portal_id: format!("os.medusa.Bundle.h{}", digest_key(digest)),
-        })
+        }
     }
 
     pub fn directory(&self, name: Directory) -> Result<PathBuf> {
@@ -128,6 +141,15 @@ impl Policy {
             }
         }
         Ok(())
+    }
+
+    pub fn lock_required_for_launch(&self) -> Result<Option<fs::File>> {
+        if self.required.is_empty() {
+            return Ok(None);
+        }
+        let lock = self.choices_lock()?;
+        self.check_required()?;
+        Ok(Some(lock))
     }
 
     // Only the embedded launcher opts into manifest defaults. Serialize with
@@ -165,19 +187,7 @@ impl Policy {
     }
 
     fn portal(&self, operation: &str) -> Result<()> {
-        let status = std::process::Command::new("/usr/bin/python3")
-            .args([
-                "-I",
-                "-c",
-                include_str!("documents.py"),
-                operation,
-                &self.portal_id,
-            ])
-            .status()?;
-        if !status.success() {
-            return Err(format!("document portal {operation} failed ({status})").into());
-        }
-        Ok(())
+        documents::portal(operation, &self.portal_id)
     }
 
     pub fn documents(&self) -> Result<Option<PathBuf>> {
@@ -234,6 +244,12 @@ impl Policy {
     // Never open and close the digest-directory inode to lock choices: even
     // an unrelated close by this process would drop its POSIX snapshot lease.
     fn choices_lock(&self) -> Result<fs::File> {
+        let file = self.private_lock_file("permission-choices.lock")?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    fn private_lock_file(&self, name: &str) -> Result<fs::File> {
         let file = fs::File::options()
             .read(true)
             .write(true)
@@ -241,7 +257,7 @@ impl Policy {
             .truncate(false)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.base.join("permission-choices.lock"))?;
+            .open(self.base.join(name))?;
         let meta = file.metadata()?;
         // SAFETY: geteuid has no arguments and no preconditions.
         if !meta.is_file()
@@ -251,7 +267,6 @@ impl Policy {
         {
             return Err("expected private permission choice lock".into());
         }
-        file.lock()?;
         Ok(file)
     }
 

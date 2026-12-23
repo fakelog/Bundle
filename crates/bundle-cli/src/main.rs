@@ -348,6 +348,9 @@ fn main() -> Result<()> {
             &[],
             Some(text(key)?),
         )?),
+        [cmd, path] if cmd == "desktop-open" => {
+            std::process::exit(bundle_runtime::run_desktop(&mut File::open(path)?)?)
+        }
         [cmd, flag, digest] if cmd == "uninstall" && flag == "--digest" => {
             bundle_xdg::uninstall_registered(&expected_digest(text(digest)?)?)?
         }
@@ -568,10 +571,13 @@ mod tests {
             r#"
             [permission.required]
             network=true
+            wayland=true
+            audio=true
+            notifications=true
+            device.dri=true
             device.compute.paths=["/dev/nvidia[0-9]*", "/dev/nvidiactl"]
             [permission.optional]
-            device.dri=true
-            audio=true
+            documents=true
             [permission.optional.device.scanner]
             subsystem="usb"
             vendor="046D"
@@ -581,9 +587,17 @@ mod tests {
         .unwrap();
         let bytes = serde_json::to_vec(&manifest).unwrap();
         let decoded = bundle_format::native_manifest(&bytes).unwrap();
-        assert!(decoded.required(Permission::Network));
-        assert!(!decoded.required(Permission::Audio));
-        assert!(decoded.builtins().any(|p| p == Permission::DeviceDri));
+        for p in [
+            Permission::Network,
+            Permission::Wayland,
+            Permission::DeviceDri,
+            Permission::Audio,
+            Permission::Notifications,
+        ] {
+            assert!(decoded.required(p), "{p:?}");
+        }
+        assert!(!decoded.required(Permission::Documents));
+        assert!(decoded.builtins().any(|p| p == Permission::Documents));
         assert_eq!(
             decoded
                 .devices()
@@ -591,15 +605,31 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("compute", true), ("scanner", false)]
         );
+        let optional = parse(
+            r#"
+            [permission.optional]
+            audio=true
+            notifications=true
+        "#,
+        )
+        .unwrap();
+        for p in [Permission::Audio, Permission::Notifications] {
+            assert!(!optional.required(p), "{p:?}");
+            assert!(optional.builtins().any(|item| item == p));
+        }
     }
 
     #[test]
     fn reject_ambiguous_or_invalid_requests() {
         for text in [
-            "permission.required.audio=true",
+            "permission.required.documents=true",
             "permission.optional.record=true",
             "permission.optional.playback=true",
             "permission.optional.network=true\npermission.required.network=true",
+            "permission.required.wayland=true\npermission.optional.wayland=true",
+            "permission.required.device.dri=true\npermission.optional.device.dri=true",
+            "permission.required.audio=true\npermission.optional.audio=true",
+            "permission.required.notifications=true\npermission.optional.notifications=true",
             "permission.required.device.a.paths=['/dev/a']\npermission.optional.device.a.paths=['/dev/b']",
             "permission.optional.device.dri.paths=['/dev/test']",
             "permission.optional.device.fake=true",
