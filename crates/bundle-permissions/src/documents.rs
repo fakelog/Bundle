@@ -2,6 +2,7 @@ mod writable;
 pub(super) use writable::{add_writable, select_writable, writable_basename, writable_view};
 
 use super::bus;
+use crate::account_home;
 use bundle_core::Result;
 use futures_util::StreamExt;
 use std::{
@@ -293,43 +294,6 @@ fn export_fd(path: &Path) -> Result<File> {
         .read(true)
         .custom_flags(libc::O_PATH)
         .open(format!("/proc/self/fd/{}", pin.as_raw_fd()))?)
-}
-
-// The early directory feature deliberately covers only an owned subdirectory
-// of the effective OS account's home, not an arbitrary host path or HOME override.
-pub fn account_home(uid: libc::uid_t) -> Result<PathBuf> {
-    use std::ffi::{CStr, OsStr};
-    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
-    let mut buf = vec![0u8; 65536];
-    let mut found = std::ptr::null_mut();
-    // SAFETY: getpwuid_r initializes entry on success, with strings in buf.
-    let rc = unsafe {
-        libc::getpwuid_r(
-            uid,
-            entry.as_mut_ptr(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            &mut found,
-        )
-    };
-    if rc != 0 || found.is_null() {
-        return Err("cannot determine account home".into());
-    }
-    // SAFETY: success with non-null found as above; buf remains in scope.
-    let ptr = unsafe { entry.assume_init().pw_dir };
-    if ptr.is_null() {
-        return Err("account home unavailable".into());
-    }
-    let raw = unsafe { CStr::from_ptr(ptr) }.to_bytes();
-    let home = Path::new(OsStr::from_bytes(raw));
-    if !home.is_absolute() {
-        return Err("account home unavailable".into());
-    }
-    let home = home.canonicalize()?;
-    if home.parent().is_none() {
-        return Err("account home unsuitable for folder sharing".into());
-    }
-    Ok(home)
 }
 
 fn export_folder_fd(path: &Path) -> Result<File> {

@@ -263,6 +263,9 @@ mod tests {
     }
 }
 
+mod profile_lock;
+pub mod data_exchange;
+pub use bundle_permissions::managed_data_home;
 mod profile_backup;
 pub use profile_backup::{backup_profile, restore_profile, restore_profile_to};
 

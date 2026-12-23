@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
+    fs,
     fs::{File, OpenOptions},
     io::{self, Read, Seek, Write},
     os::{
@@ -109,18 +109,8 @@ fn check_private(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
-pub(super) fn data_home() -> Result<PathBuf> {
-    env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .map(|p| p.join(".local/share"))
-        })
-        .ok_or_else(|| "missing XDG data home".into())
-}
+pub(super) use bundle_runtime::managed_data_home as data_home;
+
 fn plain_read(path: &Path) -> io::Result<File> {
     let f = OpenOptions::new()
         .read(true)

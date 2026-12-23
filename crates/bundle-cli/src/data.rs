@@ -1,4 +1,4 @@
-//! Profile recovery, usage and cache management addressed by verified files.
+//! Profile recovery, scoped data exchange, usage and cache management for verified files.
 use super::{expected_digest, text};
 use bundle_core::Result;
 use bundle_format::Package;
@@ -11,6 +11,8 @@ use std::{
 
 const HELP: &str = "Usage:
   bundle data usage FILE [--json]
+  bundle data import --sha256 DIGEST FILE HOST_SOURCE DATA_RELATIVE_NEW [--allow-unsigned]
+  bundle data export --sha256 DIGEST FILE DATA_RELATIVE_SOURCE NEW_HOST_DEST [--allow-unsigned]
   bundle data cache reset [--sha256 DIGEST] FILE
   bundle data cache restore [--sha256 DIGEST] FILE HOLD_ID
   bundle data cache purge --sha256 DIGEST FILE HOLD_ID --confirm
@@ -19,10 +21,13 @@ const HELP: &str = "Usage:
   bundle data migrate [--from-sha256 OLD_SHA --to-sha256 NEW_SHA] OLD.bundle NEW.bundle
   bundle data restore-to [--from-sha256 OLD_SHA --to-sha256 NEW_SHA] OLD.bundle BACKUP_DIRECTORY NEW.bundle
 
-DIGEST is the verified Bundle digest, not the whole-file checksum. Use ./ for paths
-beginning with '-'. Cross-build operations require distinct signed builds of the
-same app and its current pinned publisher. Close writers before copying a profile.
-Only data/config are copied. An existing destination is never merged or replaced.
+DIGEST is the verified Bundle digest, not the whole-file checksum. Use ./ for package
+paths beginning with '-'. Import/export copy one file or directory between an absolute,
+non-hidden path under your account home and a relative name in this build's existing
+/home/app/data. Hidden entries inside a selected directory are included. Close writers.
+Backup, restore, migrate and restore-to copy data/config only. Cross-build operations
+require distinct signed builds of the same app and its current pinned publisher.
+An existing copy destination is never merged or replaced.
 Cache reset keeps the old cache under a hold ID; it does not reclaim disk space.
 Cache restore never merges directories. Cache purge permanently removes one hold.";
 
@@ -97,6 +102,35 @@ fn cache_command(args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
+fn exchange(verb: &OsStr, args: &[OsString]) -> Result<()> {
+    let [flag, digest, file, source, target, options @ ..] = args else {
+        return Err(HELP.into());
+    };
+    if flag != "--sha256" {
+        return Err("data import/export require --sha256 DIGEST before FILE".into());
+    }
+    let allow_unsigned = match options {
+        [] => false,
+        [flag] if flag == "--allow-unsigned" => true,
+        _ => return Err(HELP.into()),
+    };
+    let digest = expected_digest(text(digest)?)?;
+    let pkg = package(path(file)?, Some(&digest))?;
+    // Fixed positional operands; preserve native path bytes, including names
+    // starting with '-'. The runtime checks the raw spelling before traversal.
+    let source = Path::new(source);
+    let target = Path::new(target);
+    if verb == "import" {
+        bundle_runtime::data_exchange::import(&pkg, &digest, source, target, allow_unsigned)?;
+        let sandbox_target = Path::new("/home/app/data").join(target);
+        println!("{} {}: imported into {sandbox_target:?} (sandbox)", pkg.manifest.id, pkg.key());
+    } else {
+        bundle_runtime::data_exchange::export(&pkg, &digest, source, target, allow_unsigned)?;
+        println!("{} {}: exported to {target:?} (host)", pkg.manifest.id, pkg.key());
+    }
+    Ok(())
+}
+
 pub fn command(args: &[OsString]) -> Result<()> {
     if args.is_empty() || matches!(args, [flag] if flag == "--help" || flag == "-h") {
         println!("{HELP}");
@@ -107,6 +141,9 @@ pub fn command(args: &[OsString]) -> Result<()> {
         return Err("run data operations as the target user, not root".into());
     }
     let (verb, args) = args.split_first().ok_or(HELP)?;
+    if verb == "import" || verb == "export" {
+        return exchange(verb, args);
+    }
     if verb == "usage" {
         let (file, json) = match args {
             [file] => (path(file)?, false),

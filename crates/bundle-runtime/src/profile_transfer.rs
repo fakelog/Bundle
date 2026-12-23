@@ -130,7 +130,8 @@ pub(super) fn pin_child(dir: &File, name: &OsStr) -> io::Result<File> {
     // SAFETY: unused fields in the extensible Linux open_how ABI must be zero.
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
     how.flags = (libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW) as _;
-    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_XDEV | libc::RESOLVE_NO_SYMLINKS;
+    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_XDEV | libc::RESOLVE_NO_SYMLINKS
+        | libc::RESOLVE_NO_MAGICLINKS;
     // SAFETY: the directory descriptor and both pointers are live for this syscall.
     let fd = unsafe {
         libc::syscall(

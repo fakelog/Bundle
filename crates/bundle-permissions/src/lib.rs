@@ -21,7 +21,8 @@ mod bus;
 pub use bus::consent_address_available;
 mod documents;
 /// Canonical home directory of an OS account, independent of the process environment.
-pub use documents::account_home;
+mod account;
+pub use account::{account_home, account_home_path, managed_data_home};
 pub mod instances;
 mod notify;
 mod prompt;
