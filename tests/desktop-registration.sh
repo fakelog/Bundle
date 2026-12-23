@@ -74,7 +74,9 @@ echo next > "$d/payload/version"
 managed=$(find "$XDG_DATA_HOME/applications" -name 'os-medusa-app-*.desktop' -type f)
 [[ -n $managed && ! -e $XDG_DATA_HOME/applications/os-medusa-bundle.desktop ]]
 desktop-file-validate "$managed"
-grep -F 'app run' "$managed" | grep -F "$id"
+app_entry=$("$cli" app launcher-path "$id")
+[[ -x $app_entry ]]
+grep -Fx "Exec=\"$app_entry\"" "$managed"
 cp "$managed" "$d/managed-original"
 rm "$a"
 "$cli" app update "$id" "$b" --allow-unsigned

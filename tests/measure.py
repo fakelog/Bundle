@@ -1,4 +1,4 @@
-"""Measure from launching the CLI to the first readiness line, excluding teardown."""
+"""Measure from executing the trusted fixture to the first readiness line, excluding teardown."""
 import os
 import statistics
 import subprocess
@@ -9,7 +9,7 @@ cli, path, name = sys.argv[1:]
 samples = []
 for _ in range(6):
     start = time.monotonic_ns()
-    with subprocess.Popen([cli, "run", path], stdout=subprocess.PIPE) as child:
+    with subprocess.Popen([os.path.abspath(path)], stdout=subprocess.PIPE) as child:
         line = child.stdout.readline()
         elapsed = (time.monotonic_ns() - start) / 1e6
         assert line == b"READY\n" and child.wait(timeout=15) == 0

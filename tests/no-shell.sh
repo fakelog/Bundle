@@ -37,7 +37,8 @@ root=(bwrap --unshare-all --die-with-parent --clearenv --setenv PATH /usr/bin
       --ro-bind "$(command -v erofsfuse)" /usr/bin/erofsfuse
       --ro-bind "$cli" /bundle --ro-bind "$dir/org.native.bundle" /demo.bundle)
 "${root[@]}" /bundle check /demo.bundle
-"${root[@]}" /bundle run /demo.bundle 'a $HOME; *'
+pin=$("$cli" inspect "$dir/org.native.bundle" | sed -n 's/^sha256=//p')
+"${root[@]}" /bundle --internal-pinned-v1 "$pin" /demo.bundle 'a $HOME; *'
 "${root[@]}" /demo.bundle 'a $HOME; *'
 # A distributor can provide a dedicated driver. Test priority and fail closed
 # even if the fallback in PATH is valid.

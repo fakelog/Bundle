@@ -35,12 +35,12 @@ for case in magic shift blocks metadata devices directory; do
     if [[ $case == directory ]]; then
         "$cli" verify "$dir/$case"
     elif "$cli" verify "$dir/$case"; then exit 1; fi
-    for action in check run; do
+    for action in check --internal-open-v1; do
         if "$cli" "$action" "$dir/$case"; then exit 1; fi
     done
     [[ -z $(find "$dir" -name marker) ]]
 done
 "$cli" grant "$dir/org.test.bundle" network
-"$cli" run "$dir/org.test.bundle"
+"$dir/org.test.bundle"
 [[ -n $(find "$dir" -name marker) ]]
 echo 'damaged EROFS rejected and rootless launch OK'

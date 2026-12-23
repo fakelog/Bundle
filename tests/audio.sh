@@ -36,7 +36,7 @@ exit 1
 APP
 chmod +x "$d/app/AppRun"
 "$bundle" pack "$d/app" -o "$file" audio >/dev/null
-"$bundle" run "$file" denied
+"$file" denied
 "$bundle" grant "$file" audio
 "$file" denied 2>"$d/missing"
 grep 'PulseAudio socket unavailable' "$d/missing"
@@ -58,7 +58,7 @@ for i in {1..150}; do
     sleep .1
 done
 grep BundleSource "$HOME/sources" || { cat "$HOME"/*.log >&2; exit 1; }
-"$bundle" run "$file" both
+"$file" both
 "$bundle" revoke "$file" audio
 "$file" denied
 echo "audio permissions OK"

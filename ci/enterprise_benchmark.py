@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 
-PROTOCOL = "bundle-enterprise-benchmark/v1"
+PROTOCOL = "bundle-enterprise-benchmark/v2"
 STATUS = {"PASS", "FAIL", "NOT_RUN", "N/A"}
 SHA256 = re.compile(r"[a-f0-9]{64}\Z")
 ID = re.compile(r"[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+){2,}\Z")
@@ -279,7 +279,12 @@ def portable(spec, row, home, env):
         row["artifacts"]["runtime"] = artifact(runtime)
         row["versions"]["engine"] = version([cli, "--version"], env)
         row["verify_before_launch_ms"] = command([cli, "verify", path], env)[0]
-        run = [cli, "run", path]
+        # This portable trial executes the embedded prefix, not an installed dispatcher.
+        with runtime.open("rb") as approved, path.open("rb") as package:
+            while chunk := approved.read(1 << 20):
+                need(package.read(len(chunk)) == chunk, "embedded runtime differs from approved build")
+        need(os.access(path, os.X_OK), "operator-built Bundle fixture must be executable")
+        run = [path]
     start = time.monotonic()
     before = blocks(home)
     network_before = interface_bytes(row)
@@ -319,14 +324,25 @@ def bundle_offline(spec, row, home, env, media, sizes, apps):
         command([*deploy, "apply", media[label], "--policy", policy, "--plan", plan_path], env)
         return plan_path
 
+    app_entries = {}
+
+    def install_a():
+        apply("A")
+        for app in apps:
+            app_id = app["id"]
+            command([cli, "app", "shortcut", app_id], env)
+            raw = command([cli, "app", "launcher-path", app_id, "--null"], env)[1]
+            need(raw.count(b"\0") == 1 and raw.endswith(b"\0"), "bad managed entry path")
+            app_entries[app_id] = os.fsdecode(raw[:-1])
+
     def confirm(label, field):
         expected = {item["id"]: item[field] for item in apps}
         need(proof_states(cli, env) == expected, f"{label}: wrong registry content")
-        return [useful([cli, "app", "run", app["id"]], app["stdout_" + field], env)
+        return [useful([app_entries[app["id"]]], app["stdout_" + field], env)
                 for app in apps]
 
     phase(row, "install", sizes["A"], home,
-          lambda: apply("A"), lambda: confirm("install", "a"))
+          install_a, lambda: confirm("install", "a"))
     approved = []
     phase(row, "update", sizes["B"], home, lambda: approved.append(apply("B")),
           lambda: confirm("update", "b"))

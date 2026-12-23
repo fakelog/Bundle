@@ -37,7 +37,7 @@ p=$d/example.bundle
 "$cli" verify "$p"
 "$cli" check "$p"
 touch "$d/host-marker"
-"$cli" run "$p" fixture-arg "$d/host-marker" | grep -Fx fixture-ok
+"$p" fixture-arg "$d/host-marker" | grep -Fx fixture-ok
 "$p" fixture-arg "$d/host-marker" | grep -Fx fixture-ok
 cp "$p" "$d/damaged.bundle"
 python3 - "$d/damaged.bundle" <<'PY'

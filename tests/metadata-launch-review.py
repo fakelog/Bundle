@@ -79,9 +79,16 @@ def run(cli, validators, work):
         require(not any(line.startswith(("TryExec=", "Actions=", "[Desktop Action ")) for line in lines),
                 "unexpected extra launch entry")
 
-    inspect(f"os-medusa-bundle-{key}.desktop", f'"{cli}" run-pinned {key} "{package}"', "os-medusa-bundle")
+    root = Path(env["XDG_DATA_HOME"]) / "bundle-desktop/launchers-v1" / hashlib.sha256(os.fsencode(cli)).hexdigest()
+    pinned = root / "pinned" / key / ID
+    managed_raw = bundle("app", "launcher-path", ID, "--null")
+    require(managed_raw.count(b"\0") == 1 and managed_raw.endswith(b"\0"), "invalid launcher path")
+    managed = Path(os.fsdecode(managed_raw[:-1]))
+    for exe in (pinned, managed):
+        require(exe.is_file() and not exe.is_symlink() and os.access(exe, os.X_OK), "missing executable entry")
+    inspect(f"os-medusa-bundle-{key}.desktop", f'"{pinned}"', "os-medusa-bundle")
     id_hash = hashlib.sha256(ID.encode("ascii")).hexdigest()
-    inspect(f"os-medusa-app-{id_hash}.desktop", f'"{cli}" app run {ID}', "application-x-executable")
+    inspect(f"os-medusa-app-{id_hash}.desktop", f'"{managed}"', "application-x-executable")
     return {"scope": "authored_unsigned_package_shortcut_registration_only",
             "app_id": ID, "metadata": checked["status"], "review": review,
             "desktop_file_validate": checked["desktop_file_validate"]["status"],

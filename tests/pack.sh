@@ -28,7 +28,7 @@ cmp -n "${offset%% *}" "$runtime" "$file"
 "$bundle" inspect "$dir/org.demo.bundle" | grep -F '"entrypoint":"AppRun"'
 # Only the locally built test fixture is executed.
 export XDG_STATE_HOME="$dir/state"
-"$bundle" run "$file"
+"$bundle" --internal-open-v1 "$file"
 "$file"
 echo "runtime launch OK"
 for m in "$dir"/mnt*; do

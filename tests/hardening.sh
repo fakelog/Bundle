@@ -10,7 +10,7 @@ cli=target/${PROFILE:-debug}/bundle
 file="$dir/org.hardening.bundle"
 cc -Wall -Wextra -Werror tests/hardening.c -o "$dir/root/AppRun"
 "$cli" pack "$dir/root" -o "$file" network >/dev/null
-"$cli" run "$file" application
+"$file" application
 (ulimit -Sn 64; ulimit -Hn 128; "$file" strict)
 driver=$dir/tools/erofsfuse
 cat > "$driver" <<EOF_DRIVER
@@ -27,5 +27,5 @@ chmod 755 "$driver"
 PATH="$dir/tools:$PATH" "$cli" doctor | grep -Fx "erofsfuse: $driver"
 PATH="$dir/tools:$PATH" "$cli" check "$file"
 "$cli" grant "$file" network
-PATH="$dir/tools:$PATH" "$cli" run "$file" network
+PATH="$dir/tools:$PATH" "$file" network
 echo 'driver filter and resource limits OK'

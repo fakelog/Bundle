@@ -63,7 +63,7 @@ for name in first second; do
     echo "$name" >"$HOME/reader/build"
     file="$HOME/$name/org.demo.Reader.bundle"
     "$bundle" pack "$HOME/reader" -o "$file" documents >/dev/null
-    "$bundle" run "$file" denied
+    "$file" denied
     digest=$("$bundle" permissions "$file" | awk 'NR == 1 {print $2}')
     if [[ $name == first ]]; then
         choose=("$bundle" grant "$file" documents)
@@ -83,7 +83,7 @@ for name in first second; do
     python3 tests/portal-ui.py "$digest" "$HOME/$name.txt"
     wait "$pid"
     if [[ $name == second ]]; then
-        "$bundle" run "$file" --bundle-revoke-documents | grep -x forwarded
+        "$file" -- --bundle-revoke-documents | grep -x forwarded
         grep -x 'documents OK second' "$HOME/selected"
     fi
     check_grants "$digest" 1
@@ -91,7 +91,7 @@ for name in first second; do
 done
 for name in first second; do
     file="$HOME/$name/org.demo.Reader.bundle"
-    "$bundle" run "$file" "$name" watch >"$HOME/watch-$name" &
+    "$file" "$name" watch >"$HOME/watch-$name" &
     pid=$!
     for i in {1..100}; do
         if grep -q 'documents OK' "$HOME/watch-$name"; then break; fi

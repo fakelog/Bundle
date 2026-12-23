@@ -18,7 +18,7 @@ cp /usr/bin/true "$stage/AppDir/AppRun"
 export XDG_STATE_HOME="$stage/state"
 "$cli" pack "$stage/AppDir" -o "$stage/demo.bundle"
 "$cli" verify "$stage/demo.bundle"
-"$cli" run "$stage/demo.bundle"
+"$stage/demo.bundle"
 bash tests/static-elf.sh "$stage/demo.bundle"
 # A fresh root has no dynamic loader or libraries. The embedded runtime
 # must get through verification and stop at the missing external driver.

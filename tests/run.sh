@@ -55,14 +55,14 @@ expect37(){
     "$@" "$dir/secret" 'foo $HOME; bar' || rc=$?
     [[ $rc == 37 ]] || { echo "expected 37, got $rc"; exit 1; }
 }
-expect37 "$bundle" run "$file" new
+expect37 "$file" new
 expect37 "$file" denied
 "$bundle" grant "$file" network
 "$bundle" permissions "$file" | grep -x 'network: true'
-expect37 "$bundle" run "$file" allowed
+expect37 "$file" allowed
 echo other > "$dir/root/extra-content"
 "$bundle" pack "$dir/root" org.demo AppRun "$dir/other.bundle" network >/dev/null
-expect37 "$bundle" run "$dir/other.bundle" new
+expect37 "$dir/other.bundle" new
 "$bundle" revoke "$file" network
 "$bundle" permissions "$file" | grep -x 'network: false'
 expect37 "$file" denied

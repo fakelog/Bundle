@@ -19,13 +19,16 @@ MANIFEST
     "$cli" pack "$work/payload" --manifest "$work/$rev.toml" -o "$work/$rev.bundle"
 done
 "$cli" app install "$work/A.bundle"
+"$cli" app shortcut "$id"
+entry=$("$cli" app launcher-path "$id")
+[[ -x $entry ]]
 rm "$work/A.bundle"
-[[ $("$cli" app run "$id" -- hello) == A:hello ]]
+[[ $("$entry" hello) == A:hello ]]
 "$cli" app update "$id" "$work/B.bundle" --allow-unsigned
 rm "$work/B.bundle"
-[[ $("$cli" app run "$id" -- hello) == B:hello ]]
+[[ $("$entry" hello) == B:hello ]]
 "$cli" app rollback "$id"
-[[ $("$cli" app run "$id" -- hello) == A:hello ]]
+[[ $("$entry" hello) == A:hello ]]
 "$cli" app remove "$id"
 [[ $("$cli" app list --json) == '[]' ]]
 echo "PASS managed install, data-independent launch, update, rollback and remove"

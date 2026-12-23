@@ -42,28 +42,18 @@ Wayland. Изоляция пока не проходила независимы�
 [`--launch-review` к проверке метаданных](docs/publisher-metadata.md#launch-review).
 Даже при `PASS` оба типа ярлыков Bundle используют `Terminal=false`.
 Для консольного приложения укажите пользователям запуск из уже открытого
-терминала: `bundle run ./reader.bundle` или, после управляемой установки,
-`bundle app run org.example.Reader`. Проверка сама ничего не запускает.
+терминала: для собственного или проверенного файла — `./reader.bundle`, для управляемого — исполняемый вход приложения (см. ниже). Проверка метаданных ничего не запускает.
 
 ## Запуск пакета
 
-Для готового файла `reader.bundle` выполните команды от обычного пользователя.
+**Приложение запускается само**, отдельной команды запуска Bundle нет. Для собственного, доверенного и исполняемого файла:
 
 ```sh
-bundle inspect reader.bundle
-bundle verify reader.bundle
-bundle permissions reader.bundle
-bundle run reader.bundle
+./reader.bundle
+./reader.bundle -- "имя документа"
 ```
 
-> **Для скачанных пакетов используйте доверенный `bundle run`.** При прямом
-> запуске через `./reader.bundle` встроенный загрузчик выполняется до создания
-> песочницы. Если `verify` выводит `unsigned`, авторство пакета не подтверждено.
-> Для подписанного пакета сначала [проверьте ключ издателя](#подписи-издателей).
->
-> Эта сборка не выдаёт обязательные права без вашего согласия.
-> Старый встроенный загрузчик останется старым, даже если обновить CLI.
-> На управляемом рабочем месте запускайте файл через доверенный CLI.
+Встроенный ELF выполняется **до** создания песочницы. Не запускайте неизвестный скачанный файл напрямую. Сначала осмотрите его установленным доверенным инструментом: `bundle inspect reader.bundle`, `bundle verify reader.bundle`, `bundle permissions reader.bundle`. Для подписанного файла отдельно подтвердите ключ издателя; `unsigned` не подтверждает происхождение. Проверка и последующий запуск по пути не являются одной атомарной операцией. На управляемой рабочей станции устанавливайте проверенный файл и открывайте **ярлык самого приложения**: он использует установленный доверенный код, проверяет выбранную сборку и не исполняет её встроенный ELF. Простой просмотр файла или выбор пункта «Открыть с помощью» не подтверждает доверие к издателю.
 
 Чтобы добавить переносимый файл в меню без копирования, выполните
 `bundle install reader.bundle`. Ярлык привязан к пути и хешу. Его можно
@@ -79,7 +69,7 @@ bundle run reader.bundle
 bundle app install reader.bundle
 bundle app list
 bundle app shortcut org.example.Reader
-bundle app run org.example.Reader
+entry=$(bundle app launcher-path org.example.Reader) && "$entry"
 bundle app update org.example.Reader reader-new.bundle
 bundle app rollback org.example.Reader
 bundle app remove org.example.Reader
@@ -165,7 +155,7 @@ bundle-manager reader.bundle
 Нужны графический сеанс, локальная сеансовая шина D-Bus и служба
 `org.freedesktop.Notifications` с поддержкой текста и кнопок. Bundle доверяет
 этой службе и сеансовой шине. Запрос загрузчика не даёт приложению права
-на отправку уведомлений. `bundle run`, `bundle app run`, ярлыки приложений
+на отправку уведомлений. Ярлыки конкретных приложений
 и запуск с аргументами приложения используют только сохранённые права.
 
 Просмотрите `bundle permissions --json reader.bundle` и выдайте нужные права
@@ -174,7 +164,7 @@ bundle-manager reader.bundle
 `./reader.bundle --bundle-grant-required` явно разрешает ещё не решённые обязательные
 права (включая запрошенные устройства) **без запуска приложения**. Команда не отменяет
 предыдущий отзыв: в таком случае завершится ошибкой; другие до этого не решённые
-права всё же могут быть выданы. В режиме `bundle run` это обычный аргумент приложения.
+права всё же могут быть выданы. Для передачи этого имени самому приложению используйте `./reader.bundle -- --bundle-grant-required`. У ярлыка приложения аргументы всегда передаются буквально.
 
 Все режимы используют сохранённые решения для *того же* хеша.
 В старых профилях нельзя отличить явную выдачу от автоматической предыдущим
@@ -186,7 +176,7 @@ bundle-manager reader.bundle
 
 ```sh
 bundle grant reader.bundle wayland
-bundle run reader.bundle
+./reader.bundle
 bundle revoke reader.bundle wayland
 ```
 
@@ -265,7 +255,7 @@ mkdir AppDir
 printf '#!/bin/bash\necho "Hello from Bundle"\n' > AppDir/AppRun
 chmod +x AppDir/AppRun
 bundle pack AppDir -o org.example.Hello.bundle
-bundle run org.example.Hello.bundle
+./org.example.Hello.bundle
 ```
 
 Для другой структуры каталогов укажите ID и точку входа явно.
@@ -326,7 +316,7 @@ product = "c534"
 bundle pack payload --manifest app.toml -o serial-reader.bundle
 bundle permissions serial-reader.bundle
 bundle grant serial-reader.bundle --device=serial
-bundle run serial-reader.bundle
+./serial-reader.bundle
 ```
 
 Разрешение охватывает все совпадения при каждом запуске. Для одного порта

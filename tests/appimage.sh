@@ -35,7 +35,7 @@ make_image
 "$cli" import-appimage "$d/input.AppImage" org.example.Import -o "$d/imported.bundle"
 "$cli" verify "$d/imported.bundle"
 "$cli" check "$d/imported.bundle"
-"$cli" run "$d/imported.bundle"
+"$d/imported.bundle"
 "$cli" inspect --manifest "$d/imported.bundle" | python3 -c '
 import json, sys
 manifest = json.load(sys.stdin)
@@ -62,7 +62,7 @@ cp /usr/bin/true "$d/source/AppRun"
 make_image
 "$cli" import-appimage "$d/input.AppImage" org.example.Elf -o "$d/elf.bundle"
 "$cli" inspect --manifest "$d/elf.bundle" | grep -F '"entrypoint":"AppRun"'
-"$cli" run "$d/elf.bundle"
+"$d/elf.bundle"
 printf '#!/bin/sh\nprintf "source must never run"\nexec "$APPDIR/bin/demo" "$@"\n' >"$d/source/AppRun"
 make_image
 reject 'manual adaptation'
@@ -82,7 +82,7 @@ assert m["entrypoint"] == "bin/demo" and m["argv"] == ["--declared"]
 assert m["environment"] == {"APP_IMPORT_TEST": "explicit"}
 assert "permissions" not in m and "permission" not in m
 '
-"$cli" run "$d/explicit.bundle"
+"$d/explicit.bundle"
 sed -i 's@entrypoint = "bin/demo"@entrypoint = "AppRun"@' "$d/override.toml"
 if "$cli" import-appimage "$d/input.AppImage" --manifest "$d/override.toml" -o "$d/invalid-explicit.bundle"; then
     exit 1

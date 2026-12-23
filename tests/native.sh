@@ -30,7 +30,7 @@ JSON
 file=$d/demo.bundle
 "$cli" pack "$d/root" --manifest "$d/spec.json" -o "$file"
 "$cli" check "$file"
-"$cli" run "$file" 'user argument' | grep -x denied
+"$file" 'user argument' | grep -x denied
 "$cli" grant "$file" network
 "$file" 'user argument' | grep -x granted
 "$cli" revoke "$file" network
@@ -45,7 +45,7 @@ sed 's/"permissions":\["network"\]/"permission":{"required":{"network":true},"op
     "$d/spec.json" >"$d/required.json"
 auto=$d/required.bundle
 "$cli" pack "$d/root" --manifest "$d/required.json" -o "$auto"
-if "$cli" run "$auto" 'user argument'; then exit 1; fi
+if "$cli" --internal-open-v1 "$auto"; then exit 1; fi
 if "$auto" 'user argument'; then exit 1; fi
 "$auto" --bundle-grant-required
 "$auto" 'user argument' | grep -x granted
@@ -80,7 +80,7 @@ for patch in [{'version':2}, {'version':0}, {'entrypoint':'../escape'},
     body = source[:-64-length] + data + trailer
     (d / 'bad.bundle').write_bytes(body + hashlib.sha256(body).digest())
     for args in [['pack', d/'root', '--manifest', d/'bad.json', '-o', d/'out'],
-                 ['verify', d/'bad.bundle'], ['run', d/'bad.bundle']]:
+                 ['verify', d/'bad.bundle'], ['--internal-open-v1', d/'bad.bundle']]:
         proc = subprocess.run([cli,*args],capture_output=True,timeout=10)
         assert proc.returncode and proc.stderr and not (d/'out').exists(), patch
 PY
@@ -94,7 +94,7 @@ check_adapter() {
     "$cli" inspect --manifest "$out" | grep -F "\"entrypoint\":\"$2\""
     [[ ! -e $d/executed ]]
     "$cli" check "$out"
-    "$cli" run "$out" hello | grep -Fx "$3"
+    "$out" hello | grep -Fx "$3"
 }
 check_adapter Link bin/test 'adapter hello'
 unlink "$app/AppRun"
@@ -115,10 +115,11 @@ check_adapter Complex AppRun 'complex hello'
 if [[ -n ${LEGACY_CLI:-} ]]; then
     "$LEGACY_CLI" pack "$app" -o "$d/org.legacy.bundle" network
     "$cli" check "$d/org.legacy.bundle"
-    "$cli" run "$d/org.legacy.bundle" old | grep -Fx 'complex old'
+    legacy_key=$("$cli" inspect "$d/org.legacy.bundle" | sed -n 's/^sha256=//p')
+    "$cli" --internal-pinned-v1 "$legacy_key" "$d/org.legacy.bundle" old | grep -Fx 'complex old'
     "$cli" inspect --manifest "$d/org.legacy.bundle" >"$d/migrate.json"
     "$cli" pack "$app" --manifest "$d/migrate.json" -o "$d/migrated.bundle"
-    "$cli" run "$d/migrated.bundle" migrated | grep -Fx 'complex migrated'
+    "$d/migrated.bundle" migrated | grep -Fx 'complex migrated'
     echo '0.1.0 migration OK'
 fi
 unlink "$app/AppRun"
@@ -138,7 +139,7 @@ TOML
 devices=$d/devices.bundle
 "$cli" pack "$d/root" --manifest "$d/devices.toml" -o "$devices"
 if "$cli" grant "$devices" --device=other; then exit 1; fi
-if "$cli" run "$devices" >"$d/log" 2>&1; then exit 1; fi
+if "$cli" --internal-open-v1 "$devices" >"$d/log" 2>&1; then exit 1; fi
 grep -F 'required permission not granted: device=reader' "$d/log"
 if "$devices" >"$d/log" 2>&1; then exit 1; fi
 grep -F "required permission not granted" "$d/log"
@@ -149,11 +150,11 @@ grep -F 'required device unavailable: device=reader' "$d/log"
 if "$devices" >"$d/log" 2>&1; then exit 1; fi
 grep -F 'required permission not granted: device=reader' "$d/log"
 "$cli" grant "$devices" --device=reader
-if "$cli" run "$devices" >"$d/log" 2>&1; then exit 1; fi
+if "$devices" >"$d/log" 2>&1; then exit 1; fi
 grep -F 'required device unavailable: device=reader' "$d/log"
 cp /usr/bin/true "$d/root/demo"
 sed -e '/^\[permission.required\]/,+1d' -e 's@sub/main@demo@' "$d/devices.toml" >"$d/optional.toml"
 "$cli" pack "$d/root" --manifest "$d/optional.toml" -o "$d/optional.bundle"
 "$cli" grant "$d/optional.bundle" --device=extra
-"$cli" run "$d/optional.bundle"
+"$d/optional.bundle"
 echo "Required and optional devices OK"

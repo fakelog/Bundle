@@ -43,7 +43,7 @@ if [[ ${BENCH:-0} == 1 ]]; then
     python3 tests/measure.py "$bundle" "$file" GUI
     exit 0
 fi
-"$bundle" run "$file" || { tail -40 "$HOME/kwin.log"; exit 1; }
+"$bundle" --internal-open-v1 "$file" || { tail -40 "$HOME/kwin.log"; exit 1; }
 "$file" || { tail -40 "$HOME/kwin.log"; exit 1; }
 grep -c exposed "$HOME"/state/bundle/*/config/visible | grep -x 2
 echo "GUI exposed twice"
@@ -52,7 +52,7 @@ desktop=$(find "$XDG_DATA_HOME/applications" -name 'os-medusa-bundle-*.desktop')
 desktop-file-validate "$desktop"
 [[ -s $XDG_DATA_HOME/icons/hicolor/scalable/apps/os-medusa-bundle.svg ]]
 grep -q '^Icon=os-medusa-bundle$' "$desktop"
-grep -q 'run-pinned' "$desktop"
+grep -F '/pinned/' "$desktop" | grep -F '/org.demo"'
 desktop-file-validate "$XDG_DATA_HOME/applications/os-medusa-bundle.desktop"
 printf '# v2 git bundle\n' > "$HOME/git.bundle"
 kmimetypefinder "$file" | grep -x application/x-os-medusa-bundle
@@ -81,7 +81,7 @@ if ! grep -c exposed "$HOME"/state/bundle/*/config/visible | grep -qx 3; then ta
 grep -c exposed "$HOME"/state/bundle/*/config/visible | grep -x 3
 echo "user data preserved"
 "$bundle" revoke "$file" wayland
-if "$bundle" run "$file" >"$HOME/denied.log" 2>&1; then exit 1; fi
+if "$file" >"$HOME/denied.log" 2>&1; then exit 1; fi
 grep -c exposed "$HOME"/state/bundle/*/config/visible | grep -x 3
 echo "Wayland revocation OK"
 cat >"$HOME/required.toml" <<'TOML'
@@ -106,11 +106,11 @@ if [[ ${GPU_TEST:-0} == 1 ]]; then
     file="$HOME/org.window.bundle"
     "$bundle" pack "$HOME/gui" -o "$file" wayland --device=dri >/dev/null
     "$bundle" grant "$file" wayland
-    "$bundle" run "$file" software
+    "$file" software
     "$bundle" grant "$file" --device=dri
     "$file" gpu
     "$bundle" revoke "$file" --device=dri
-    "$bundle" run "$file" software
+    "$file" software
     echo "Wayland GPU grant and revocation OK"
 fi
 make -C gui PROFILE="${PROFILE:-debug}" all manager-test

@@ -9,7 +9,8 @@
 bundle app install ./reader-A.bundle
 bundle app list --json
 bundle app info org.example.Reader --json
-bundle app run org.example.Reader -- document-name
+bundle app shortcut org.example.Reader
+entry=$(bundle app launcher-path org.example.Reader) && "$entry" document-name
 bundle app update org.example.Reader ./reader-B.bundle
 bundle app rollback org.example.Reader
 bundle app remove org.example.Reader

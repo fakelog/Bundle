@@ -25,10 +25,13 @@ denied() {
     grep -F 'required permission not granted: network' "$d/out" >/dev/null
 }
 denied "$file"
-denied "$cli" desktop-open "$file"
-if "$cli" desktop-open "$file" --bundle-grant-required; then exit 1; fi
-denied "$cli" run "$file" --bundle-grant-required
-denied "$cli" app run org.example.Adaptation -- --bundle-grant-required
+denied "$cli" --internal-open-v1 "$file"
+if "$cli" --internal-open-v1 "$file" --bundle-grant-required; then exit 1; fi
+denied "$file" -- --bundle-grant-required
+# Generated application entry must not interpret embedded-runtime controls.
+"$cli" app shortcut org.example.Adaptation
+entry=$("$cli" app launcher-path org.example.Adaptation)
+denied "$entry" --bundle-grant-required
 denied "$file" --bundle-grant-required extra
 "$cli" permissions "$file" | grep -Fx 'network: false (required)'
 "$file" --bundle-grant-required

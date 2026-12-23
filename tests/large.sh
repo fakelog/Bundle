@@ -17,7 +17,7 @@ echo "package bytes=$size"
 (( size >= 10 * 1024 ** 3 ))
 "$bundle" verify "$file"
 "$bundle" check "$file"
-XDG_STATE_HOME="$dir/state" "$bundle" run "$file"
+XDG_STATE_HOME="$dir/state" "$file"
 # Flip one byte beyond the 32-bit boundary, leaving the footer intact.
 flip_byte() {
     python3 - "$file" <<'PY'

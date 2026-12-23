@@ -68,7 +68,7 @@ file="$d/devices.bundle"
 "$cli" check "$file"
 "$cli" grant "$file" network
 # Keep stdout a pipe even when invoked from a terminal.
-probe() { "$cli" run "$file" "$@" | cat; }
+probe() { "$file" "$@" | cat; }
 probe base
 "$cli" grant "$file" device=controller
 probe base  # PCI xHCI must not expose USB children.

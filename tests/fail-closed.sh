@@ -34,11 +34,11 @@ buf=(Ins*len(ops))(*(Ins(*i) for i in ops))
 lib=c.CDLL(None)
 if lib.prctl(38,1,0,0,0) or lib.prctl(22,2,c.byref(Program(len(ops),buf)),0,0):
     sys.exit(99)
-os.execv(sys.argv[2],[sys.argv[2],'run',sys.argv[3]])
+os.execv(sys.argv[3], [sys.argv[3]])
 PY
     [[ "$rc" != 0 && "$rc" != 99 ]]
     [[ -z "$(find "$dir" -name started)" ]]
     echo "$failure failure prevented launch"
 done
-"$cli" run "$file"
+"$file"
 [[ -n "$(find "$dir" -name started)" ]]

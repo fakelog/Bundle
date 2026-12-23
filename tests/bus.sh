@@ -28,12 +28,12 @@ chmod +x "$dir/app/AppRun"
 cli=$PWD/target/debug/bundle
 file=$dir/demo.bundle
 "$cli" pack "$dir/app" -o "$file" notifications >/dev/null
-"$cli" run "$file" closed
+"$file" closed
 "$cli" grant "$file" notifications
-"$cli" run "$file" filtered
+"$file" filtered
 ln -s /usr/bin/false "$dir/xdg-dbus-proxy"
-if PATH="$dir:$PATH" "$cli" run "$file" filtered; then exit 1; fi
+if PATH="$dir:$PATH" "$file" filtered; then exit 1; fi
 echo "proxy failure rejected"
 "$cli" revoke "$file" notifications
-"$cli" run "$file" closed
+"$file" closed
 SESSION

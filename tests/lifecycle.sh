@@ -20,7 +20,7 @@ chmod +x "$dir/app/AppRun"
 bundle=target/debug/bundle
 file="$dir/demo.bundle"
 "$bundle" pack "$dir/app" -o "$file" >/dev/null
-"$bundle" run "$file" wait >"$dir/result" &
+"$file" wait >"$dir/result" &
 owner=$!
 "$file" wait >"$dir/second" &
 second=$!
@@ -39,9 +39,9 @@ wait "$second" || status=$?
 [[ $status == 41 ]]
 echo "TERM delivered to both instances"
 status=0
-"$bundle" run "$file" crash || status=$?
+"$file" crash || status=$?
 [[ $status == 137 ]]
-"$bundle" run "$file" normal | grep -x started
+"$file" normal | grep -x started
 # A valid executable prefix that would create a marker if external run used it.
 cat > "$dir/prefix.c" <<'C'
 #include <stdio.h>
@@ -57,8 +57,9 @@ body=(d/'prefix').read_bytes()+data[-64-image-manifest:-32]
 (d/'foreign.bundle').write_bytes(body+hashlib.sha256(body).digest())
 PY
 cli=$PWD/$bundle
-(cd "$dir"; "$cli" run foreign.bundle normal | grep -x started; [[ ! -e side-effect ]])
+foreign_key=$("$cli" inspect "$dir/foreign.bundle" | sed -n 's/^sha256=//p')
+(cd "$dir"; "$cli" --internal-pinned-v1 "$foreign_key" "$dir/foreign.bundle" normal | grep -x started; [[ ! -e side-effect ]])
 key=$("$cli" inspect "$file" | sed -n 's/^sha256=//p')
 [[ ${#key} == 64 ]]
-if "$cli" run-pinned "$key" "$dir/foreign.bundle"; then exit 1; fi
+if "$cli" --internal-pinned-v1 "$key" "$dir/foreign.bundle"; then exit 1; fi
 echo "crash recovery, pinned shortcut and foreign ELF OK"

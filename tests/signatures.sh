@@ -78,7 +78,7 @@ done
 check_json alice.bundle "$id" "$(file_digest alice.bundle)" null "$fingerprint" false false false
 reject "$cli" sign alice.bundle bob.key -o nested.bundle
 reject "$cli" trust ../invalid alice.pem
-reject "$cli" run alice.bundle write
+reject "$cli" --internal-pinned-v1 "$(file_digest alice.bundle)" "$d/alice.bundle" write
 reject "$cli" grant alice.bundle network
 reject "$cli" install alice.bundle
 "$cli" trust org.other.Reader alice.pem
@@ -89,7 +89,7 @@ reject "$cli" trust "$id" bob.pem
 "$cli" verify alice.bundle | grep "$fingerprint"
 "$cli" check alice.bundle
 "$cli" grant alice.bundle network
-"$cli" run alice.bundle write
+"$cli" --internal-pinned-v1 "$(file_digest alice.bundle)" "$d/alice.bundle" write
 ./alice.bundle write
 "$cli" install alice.bundle
 check_json alice.bundle "$id" "$(file_digest alice.bundle)" null "$fingerprint" true true true
@@ -97,9 +97,9 @@ key=$("$cli" inspect alice.bundle | sed -n 's/^sha256=//p')
 [[ $key == "$(file_digest alice.bundle)" ]]
 check_json "$id.bundle" "$id" "$(file_digest "$id.bundle")" null null false false false
 reject "$cli" verify "$id.bundle"
-reject "$cli" run "$id.bundle" fresh
+reject "$cli" --internal-pinned-v1 "$(file_digest "$id.bundle")" "$d/$id.bundle" fresh
 reject "$cli" verify bob.bundle
-reject "$cli" run bob.bundle fresh
+reject "$cli" --internal-pinned-v1 "$(file_digest bob.bundle)" "$d/bob.bundle" fresh
 openssl pkey -pubin -in alice.pem -outform DER -out alice.der
 python3 - <<'PY'
 import hashlib, pathlib, struct
@@ -123,14 +123,14 @@ openssl pkeyutl -verify -pubin -inkey alice.pem -rawin -in message -sigfile sign
 for case in elf image manifest public sig; do
     reject "$cli" inspect "$case"
     grep 'invalid publisher signature' log
-    reject "$cli" run "$case" fresh
+    reject "$cli" --internal-pinned-v1 "$(file_digest "$case")" "$d/$case" fresh
 done
 echo updated >app/version
 "$cli" pack app "$id" AppRun updated.bundle network
 "$cli" sign updated.bundle alice.key -o next.bundle
 "$cli" permissions next.bundle | grep -x 'network: false'
 next_key=$(file_digest next.bundle)
-"$cli" run next.bundle fresh
+"$cli" --internal-pinned-v1 "$(file_digest next.bundle)" "$d/next.bundle" fresh
 stale=$key
 reject "$cli" grant --sha256 "$stale" next.bundle network
 reject "$cli" install --sha256 "$stale" next.bundle
@@ -144,11 +144,11 @@ reject "$cli" uninstall --sha256 "$stale" next.bundle
 [[ -f $XDG_DATA_HOME/applications/os-medusa-bundle-$next_key.desktop ]]
 "$cli" untrust "$id"
 check_json next.bundle "$id" "$next_key" null "$fingerprint" false true true
-for cmd in verify check run install; do
+for cmd in verify check --internal-open-v1 install; do
     reject "$cli" "$cmd" alice.bundle
     grep 'trust revoked' log
 done
-reject "$cli" run-pinned "$key" alice.bundle
+reject "$cli" --internal-pinned-v1 "$key" alice.bundle
 reject ./alice.bundle write
 reject "$cli" verify "$id.bundle"
 reject "$cli" grant alice.bundle network
@@ -169,7 +169,7 @@ check_json bob.bundle "$id" "$bob_key" null "$bob_fingerprint" true false false
 reject "$cli" verify alice.bundle
 "$cli" verify bob.bundle
 "$cli" permissions bob.bundle | grep -x 'network: false'
-"$cli" run bob.bundle fresh
+"$cli" --internal-pinned-v1 "$(file_digest bob.bundle)" "$d/bob.bundle" fresh
 "$cli" revoke alice.bundle network
 check_json alice.bundle "$id" "$key" null "$fingerprint" false false false
 reject "$cli" grant --sha256 "$key" alice.bundle network

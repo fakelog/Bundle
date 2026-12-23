@@ -86,7 +86,7 @@ archive(){
     "$cli" pack "$stage/app" -o "$stage/org.example.Rc.bundle"
     "$cli" verify "$stage/org.example.Rc.bundle"
     "$cli" check "$stage/org.example.Rc.bundle"
-    "$cli" run "$stage/org.example.Rc.bundle"
+    "$cli" --internal-open-v1 "$stage/org.example.Rc.bundle"
     "$stage/org.example.Rc.bundle"
     # Run functional smoke against the DELIVERY binaries, not target/debug.
     bash tests/argv.sh "$cli"

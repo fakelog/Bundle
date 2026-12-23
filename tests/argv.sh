@@ -29,10 +29,13 @@ def check(prefix):
     if got != expected:
         raise SystemExit("different application argument bytes")
 
-check([cli, b'run', b'--', package])
+check([package, b'--'])
 check([package])
 app_id = b'org.example.Argv'
 subprocess.run([cli, b'app', b'install', package], check=True, stdout=subprocess.DEVNULL)
 os.unlink(package)
-check([cli, b'app', b'run', app_id, b'--'])
+subprocess.run([cli, b'app', b'shortcut', app_id], check=True)
+entry = subprocess.check_output([cli, b'app', b'launcher-path', app_id, b'--null'])
+assert entry.endswith(b'\0') and entry.count(b'\0') == 1
+check([entry[:-1]])
 PY

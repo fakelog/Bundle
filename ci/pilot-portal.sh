@@ -48,15 +48,17 @@ m=json.load(sys.stdin)
 sys.exit(0 if m.get("id")=="org.example.PilotPortal" and m.get("entrypoint")=="AppRun" else 1)'
 hash=$("$cli" permissions "$file" | awk 'NR==1 {print $2}')
 [[ $hash =~ ^[a-f0-9]{64}$ ]]
-"$cli" run "$file" denied
+# Exercise the installed trusted path; the fixture remains data, not a host executable.
+launch=("$cli" --internal-pinned-v1 "$hash" "$file")
+"${launch[@]}" denied
 printf '%s\n' bundle-local-pilot-document >"$HOME/pilot-selected.txt"
 timeout 30 "$cli" grant "$file" documents &
 grant=$!
 python3 "$repo/tests/portal-ui.py" "$hash" "$HOME/pilot-selected.txt"
 wait "$grant"; grant=
-[[ $("$cli" run "$file" allowed) == bundle-pilot-document-read ]]
+[[ $("${launch[@]}" allowed) == bundle-pilot-document-read ]]
 "$cli" revoke "$file" documents
-"$cli" run "$file" denied
+"${launch[@]}" denied
 SESSION
 trap - EXIT
 cleanup

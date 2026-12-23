@@ -261,7 +261,7 @@ def check(cli, path, report, mode, expected_manifest, repo):
         if mode != "headless" and stages["verify"] == stages["inspect"] == "PASS":
             stages["mount"] = run_gate(f"{kind}/mount", [cli, "check", bundle])
             if stages["mount"] == "PASS":
-                stages["execute"] = run_gate(f"{kind}/execute", [cli, "run", bundle],
+                stages["execute"] = run_gate(f"{kind}/execute", [cli, "--internal-open-v1", bundle],
                                               lambda data: fixture_output(data, expected))
     if mode == "desktop":
         require(version == 2, "legacy fixtures did not include a Wayland window probe")

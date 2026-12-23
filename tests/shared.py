@@ -80,13 +80,13 @@ def exercise(root, mib):
     try:
         free_before = available()
         before = shmem()
-        first = start(cli, "run", file)
+        first = start(cli, "--internal-open-v1", file)
         ready(first)
         free_one = available()
         one = shmem()
         inode = snapshot(first, size)
         second = start(file)
-        third = start(cli, "run", alias)
+        third = start(cli, "--internal-open-v1", alias)
         ready(second)
         ready(third)
         free_three = available()
@@ -102,14 +102,14 @@ def exercise(root, mib):
 
         first.kill()
         assert first.wait(timeout=5) == -signal.SIGKILL
-        replacement = start(cli, "run", alias)
+        replacement = start(cli, "--internal-open-v1", alias)
         ready(replacement)
         assert snapshot(replacement, size) == inode
         # A forged footer must not let damaged content join a running image.
         with alias.open("r+b") as damaged:
             damaged.seek(size // 2)
             damaged.write(b"x")
-        bad = sp.run([cli, "run", alias], timeout=5, capture_output=True)
+        bad = sp.run([cli, "--internal-open-v1", alias], timeout=5, capture_output=True)
         assert bad.returncode and b"SHA-256 mismatch" in bad.stderr
         # Replace the same pathname with another valid package with the same ID.
         alias.unlink()
@@ -117,7 +117,7 @@ def exercise(root, mib):
             payload.write(b"new content")
         sp.run([cli, "pack", app, "org.shared", "AppRun", alias],
                check=True, stdout=sp.DEVNULL)
-        changed = start(cli, "run", alias)
+        changed = start(cli, "--internal-open-v1", alias)
         ready(changed)
         assert snapshot(changed, alias.stat().st_size) != inode
         assert snapshot(second, size) == inode
@@ -133,7 +133,7 @@ def exercise(root, mib):
         print(f"released after SIGKILL, Shmem={shmem()} KiB", flush=True)
 
         # Race three independent launches with no previous owner.
-        batch = [start(cli, "run", file) for _ in range(3)]
+        batch = [start(cli, "--internal-open-v1", file) for _ in range(3)]
         for proc in batch:
             ready(proc)
         assert len({snapshot(p, size) for p in batch}) == 1
