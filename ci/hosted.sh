@@ -24,6 +24,7 @@ case "${1:-}" in
             { echo 'headless gate requires the default target directory' >&2; exit 2; }
         make -C gui all manager-test operations-test
         bash ci/headless.sh "$PWD/target/debug"
+        bash tests/adaptation-headless.sh "$PWD/target/debug/bundle"
         python3 tests/migration-interoperability-headless.py "$PWD/target/debug/bundle"
         bash tests/desktop-registration.sh
         bash tests/manager.sh "$PWD/target/debug/bundle" --offscreen
