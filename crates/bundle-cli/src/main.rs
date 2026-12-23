@@ -7,6 +7,7 @@ mod documents;
 mod instances;
 mod ops;
 mod permission_diff;
+mod permission_explain;
 mod sdk;
 use bundle_core::{Manifest, Permission, Result};
 use bundle_format::assemble;
@@ -313,6 +314,7 @@ const HELP: &str = "Bundle — Linux application containers
   bundle documents --help
   bundle permissions [--json] FILE
   bundle permissions diff OLD NEW [--json]
+  bundle permissions explain FILE [--json]
   bundle permissions retry [--sha256 DIGEST] FILE SCOPE
   bundle instances [--json] FILE | --digest DIGEST
   bundle stop [--sha256 DIGEST] FILE | --digest DIGEST
@@ -392,6 +394,9 @@ fn main() -> Result<()> {
         [cmd, args @ ..] if cmd == "data" => data::command(args)?,
         [cmd, args @ ..] if cmd == "documents" => documents::command(args)?,
         [cmd, args @ ..] if cmd == "instances" || cmd == "stop" => instances::command(cmd == "stop", args)?,
+        [cmd, verb, args @ ..] if cmd == "permissions" && verb == "explain" => {
+            permission_explain::command(args)?
+        }
         [cmd, verb, args @ ..] if cmd == "permissions" && verb == "diff" && !args.is_empty() => {
             permission_diff::command(args)?
         }

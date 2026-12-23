@@ -1,3 +1,5 @@
+mod explain;
+pub use explain::{LaunchExplanation, explain_permissions};
 use bundle_core::{Permission, Result};
 use bundle_format::Package;
 use bundle_fs::FilesystemBackend;

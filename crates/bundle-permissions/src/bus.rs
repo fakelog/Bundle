@@ -36,13 +36,21 @@ pub(super) fn run<T>(limit: Duration, future: impl Future<Output = Result<T>>) -
     result
 }
 
-pub(super) async fn connect() -> Result<Connection> {
-    let address = match std::env::var("DBUS_SESSION_BUS_ADDRESS") {
+fn consent_address() -> Result<zbus::Address> {
+    Ok(match std::env::var("DBUS_SESSION_BUS_ADDRESS") {
         Ok(address) if address.starts_with("unix:") && !address.contains(';') => address.parse()?,
         Err(std::env::VarError::NotPresent) => zbus::Address::session()?,
         _ => return Err("a single local D-Bus address is required".into()),
-    };
-    Ok(zbus::connection::Builder::address(address)
+    })
+}
+
+/// Resolve the same address as the actual consent transport, without connecting.
+pub fn consent_address_available() -> bool {
+    consent_address().is_ok()
+}
+
+pub(super) async fn connect() -> Result<Connection> {
+    Ok(zbus::connection::Builder::address(consent_address()?)
         .method_timeout(Duration::from_secs(25))
         .build()
         .await?)

@@ -19,7 +19,7 @@ pub struct Proxy {
     _dir: tempfile::TempDir,
 }
 
-fn session_address() -> Result<String> {
+pub(super) fn session_address() -> Result<String> {
     match std::env::var("DBUS_SESSION_BUS_ADDRESS") {
         Ok(address) if address.starts_with("unix:") && !address.contains(';') => Ok(address),
         Err(std::env::VarError::NotPresent) => {

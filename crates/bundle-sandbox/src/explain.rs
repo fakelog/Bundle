@@ -1,0 +1,148 @@
+//! Passive observations only. Callers supply the effective grants read once
+//! for the verified build. Never bind, open device nodes, connect or run helpers.
+use super::{bus, devices, launch, proxy_binary::ProxyBinary};
+use bundle_core::{Manifest, Permission};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub use launch::resource_optional;
+
+#[derive(Clone, Copy)]
+pub enum Evidence {
+    Candidate,
+    Unavailable,
+    Dynamic,
+}
+
+#[derive(Clone, Copy)]
+pub struct Observation {
+    pub evidence: Evidence,
+    pub code: &'static str,
+    pub detail: &'static str,
+    pub count: Option<usize>,
+}
+
+impl Observation {
+    fn new(evidence: Evidence, code: &'static str, detail: &'static str) -> Self {
+        Self {
+            evidence,
+            code,
+            detail,
+            count: None,
+        }
+    }
+
+    fn nodes(n: usize) -> Self {
+        let mut o = if n == 0 {
+            Self::new(
+                Evidence::Unavailable,
+                "device_no_matches",
+                "No eligible character nodes matched.",
+            )
+        } else {
+            Self::new(
+                Evidence::Candidate,
+                "device_candidates",
+                "Matching nodes were inspected by metadata only.",
+            )
+        };
+        o.count = Some(n);
+        o
+    }
+}
+
+#[derive(Default)]
+pub struct Resources {
+    pub scopes: BTreeMap<String, Observation>,
+    pub selection_blocker: Option<&'static str>,
+}
+
+fn filtered_bus() -> Observation {
+    if bus::session_address().is_err() {
+        Observation::new(
+            Evidence::Unavailable,
+            "proxy_address_unavailable",
+            "No session bus address accepted by the proxy setup.",
+        )
+    } else if ProxyBinary::open().is_err() {
+        Observation::new(
+            Evidence::Unavailable,
+            "proxy_candidate_unavailable",
+            "No acceptable system proxy executable.",
+        )
+    } else {
+        Observation::new(
+            Evidence::Candidate,
+            "proxy_candidate_present",
+            "Proxy candidate only; minimum version, startup, filters and desktop service responses unchecked.",
+        )
+    }
+}
+
+pub fn observe(manifest: &Manifest, granted: &BTreeSet<String>) -> Resources {
+    use Evidence::*;
+    use Permission::*;
+    let mut out = Resources::default();
+    let mut nodes = devices::Nodes::new();
+    let mut proxy = None;
+    for p in manifest.builtins() {
+        if !granted.contains(p.name()) || out.scopes.contains_key(p.name()) {
+            continue;
+        }
+        let o = match p {
+            Wayland => match launch::wayland_socket() {
+                Ok(_) => Observation::new(
+                    Candidate,
+                    "wayland_socket_candidate",
+                    "Current user's Wayland socket found; not connected.",
+                ),
+                Err(e) => {
+                    let (code, detail) = e.diagnostic();
+                    Observation::new(Unavailable, code, detail)
+                }
+            },
+            Audio => match super::audio::socket() {
+                Ok(_) => Observation::new(
+                    Candidate,
+                    "audio_socket_candidate",
+                    "Current user's Pulse-compatible socket found; not connected.",
+                ),
+                Err(_) => Observation::new(
+                    Unavailable,
+                    "audio_socket_unavailable",
+                    "No Pulse-compatible socket passed the launcher's checks.",
+                ),
+            },
+            DeviceDri => {
+                nodes = devices::resolve_dri();
+                Observation::nodes(nodes.len())
+            }
+            Network => Observation::new(
+                Candidate,
+                "host_network_namespace",
+                "Launch would share the host network namespace; no destination contacted.",
+            ),
+            Documents | DocumentFolders | DocumentsWrite => Observation::new(
+                Dynamic,
+                "portal_runtime_unchecked",
+                "The portal and actual recipient view are only resolved at runtime; items not queried.",
+            ),
+            Notifications | DesktopSettings => *proxy.get_or_insert_with(filtered_bus),
+        };
+        out.scopes.insert(p.name().into(), o);
+    }
+    for (name, selector, _) in manifest.devices() {
+        let key = format!("device={name}");
+        if !granted.contains(&key) {
+            continue;
+        }
+        let found = devices::resolve(selector);
+        out.scopes.insert(key, Observation::nodes(found.len()));
+        if devices::merge(&mut nodes, found).is_err() {
+            out.selection_blocker = Some("device_identity_changed");
+        }
+    }
+    if out.selection_blocker.is_none() && !devices::within_limit(&nodes) {
+        out.selection_blocker = Some("device_selection_over_limit");
+    }
+    out
+}

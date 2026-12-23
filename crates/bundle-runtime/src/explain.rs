@@ -1,0 +1,322 @@
+//! Describe the current CLI runtime's launch contract. An observation is not
+//! an authorization token: the launcher still checks everything independently.
+use bundle_core::{Permission, Result};
+use bundle_permissions::PermissionView;
+use bundle_sandbox::explain::{self, Evidence};
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    os::unix::fs::{FileTypeExt, PermissionsExt},
+};
+
+#[derive(Serialize)]
+pub struct Row {
+    pub scope: String,
+    pub required_declared: bool,
+    pub legacy: bool,
+    pub decision: &'static str,
+    pub granted: Option<bool>,
+    pub resource_requirement: &'static str,
+    pub fact: &'static str,
+    pub effect: &'static str,
+    pub reason_code: &'static str,
+    pub detail: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_count: Option<usize>,
+}
+
+#[derive(Serialize)]
+pub struct Entry {
+    pub status: &'static str,
+    pub blockers: BTreeSet<&'static str>,
+    pub unknowns: BTreeSet<&'static str>,
+    pub consent: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+pub struct EntryPaths {
+    pub direct: Entry,
+    pub pinned: Entry,
+}
+
+#[derive(Serialize)]
+pub struct Host {
+    pub filesystem_driver: bool,
+    pub bwrap_executable: bool,
+    pub fuse_character_device: bool,
+    pub graphical_session_cue: bool,
+    pub consent_address_resolved: Option<bool>,
+    pub proxy_version_and_startup: &'static str,
+}
+
+#[derive(Serialize)]
+pub struct LaunchExplanation {
+    pub schema: u8,
+    pub scope: &'static str,
+    pub id: String,
+    pub sha256: String,
+    pub filesystem: &'static str,
+    pub publisher_status: &'static str,
+    pub host_candidates: Host,
+    pub entry_paths: EntryPaths,
+    pub permissions: Vec<Row>,
+    pub runtime_unchecked: BTreeSet<&'static str>,
+    pub limitations: &'static str,
+}
+
+fn finish(
+    blockers: BTreeSet<&'static str>,
+    unknowns: &BTreeSet<&'static str>,
+    consent: Option<&'static str>,
+) -> Entry {
+    let status = if !blockers.is_empty() {
+        "blocked"
+    } else if !unknowns.is_empty() {
+        "unknown"
+    } else if consent.is_some() {
+        "needs_consent"
+    } else {
+        "no_known_blockers"
+    };
+    Entry {
+        status,
+        blockers,
+        unknowns: unknowns.clone(),
+        consent,
+    }
+}
+
+pub fn explain_permissions(file: &mut File) -> Result<LaunchExplanation> {
+    let package = super::verify_snapshot(file).map_err(|_| "cannot verify package snapshot")?;
+    let manifest = &package.manifest;
+    let legacy = manifest.permission.is_none();
+    let mut blockers = BTreeSet::new();
+    let mut unknowns = BTreeSet::new();
+
+    let publisher_status = super::publisher_status(&package).unwrap_or("state_error");
+    match publisher_status {
+        "trusted" | "unsigned_allowed" => {}
+        "revoked" => {
+            blockers.insert("publisher_revoked");
+        }
+        "signature_required" => {
+            blockers.insert("signature_required");
+        }
+        "untrusted" => {
+            blockers.insert("publisher_untrusted");
+        }
+        _ => {
+            unknowns.insert("publisher_state_unreadable");
+        }
+    }
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        blockers.insert("root_execution_refused");
+    }
+    // The direct path reaches consent before checking optional resources,
+    // driver availability or the sandbox's root guard. Only trust and the
+    // mandatory decision state can establish that consent is eligible here.
+    let view = PermissionView::open(&package.digest, manifest).ok();
+    let mut consent_state_readable = view.is_some();
+    if view.is_none() {
+        unknowns.insert("profile_state_unreadable");
+    }
+    // Grouped and legacy builtins can share an iteration API. Deduplicate
+    // before reading, so decision and effective access have the same source.
+    let mut declarations = BTreeMap::new();
+    for p in manifest.builtins() {
+        declarations.insert(p.name().to_owned(), (manifest.required(p), Some(p)));
+    }
+    for (name, _, required) in manifest.devices() {
+        declarations.insert(format!("device={name}"), (required, None));
+    }
+    let mut rows = Vec::new();
+    let mut granted = BTreeSet::new();
+    let mut pending = false;
+    let mut denied = false;
+    for (scope, (required, builtin)) in declarations {
+        let state = view.as_ref().and_then(|v| v.scope_status(&scope).ok());
+        let (decision, access) = match state {
+            Some((g, Some(d))) => (d.as_str(), Some(g)),
+            Some((true, None)) => ("granted", Some(true)),
+            Some((false, None)) => ("not_granted", Some(false)),
+            None => ("state_error", None),
+        };
+        if access == Some(true) {
+            granted.insert(scope.clone());
+        }
+        consent_state_readable &= !required || decision != "state_error";
+        pending |= decision == "pending";
+        denied |= decision == "denied";
+        let optional = builtin.map_or(!required, |p| explain::resource_optional(manifest, p));
+        let requirement = match builtin {
+            Some(Permission::Network) => "namespace_if_granted",
+            _ if optional => "optional_if_granted",
+            _ => "required_if_granted",
+        };
+        let (fact, effect, reason_code, detail) = match decision {
+            "state_error" => {
+                unknowns.insert("scope_state_unreadable");
+                (
+                    "state_error",
+                    "unverified",
+                    "scope_state_unreadable",
+                    "Local permission state was not readable; resource not inspected.",
+                )
+            }
+            "denied" => (
+                "not_exposed",
+                "known_blocker",
+                "required_explicitly_denied",
+                "Required access was explicitly denied or revoked; retry only reopens consent.",
+            ),
+            "pending" => (
+                "not_exposed",
+                "not_exposed",
+                "required_pending",
+                "No decision authorizes this scope; retry is not a grant.",
+            ),
+            _ => (
+                "not_exposed",
+                "not_exposed",
+                "scope_not_granted",
+                "No effective grant; resource not inspected.",
+            ),
+        };
+        rows.push(Row {
+            scope,
+            required_declared: required,
+            legacy,
+            decision,
+            granted: access,
+            resource_requirement: requirement,
+            fact,
+            effect,
+            reason_code,
+            detail,
+            candidate_count: None,
+        });
+    }
+    if denied {
+        blockers.insert("required_explicitly_denied");
+    }
+
+    // Non-probed runtime conditions are not failures and are not evidence of
+    // readiness. Keep them separate from unreadable policy and hard blockers.
+    let mut runtime_unchecked = BTreeSet::from([
+        "driver_abi_and_mount",
+        "namespace_setup",
+        "application_startup",
+        "file_manager_routing",
+        "embedded_runtime_version",
+        "managed_registration_and_pin",
+    ]);
+    let resources = explain::observe(manifest, &granted);
+    if let Some(code) = resources.selection_blocker {
+        blockers.insert(code);
+    }
+    let proxy_required = granted.contains(Permission::Notifications.name())
+        && !explain::resource_optional(manifest, Permission::Notifications);
+    for row in &mut rows {
+        let Some(resource) = resources.scopes.get(&row.scope) else {
+            continue;
+        };
+        row.reason_code = resource.code;
+        row.detail = resource.detail;
+        row.candidate_count = resource.count;
+        // Proxy setup is one operation for both filters. Its failure is fatal
+        // when notifications are both granted and required by the launcher.
+        if row.scope == Permission::DesktopSettings.name() && proxy_required {
+            row.resource_requirement = "required_by_shared_proxy";
+        }
+        (row.fact, row.effect) = match resource.evidence {
+            Evidence::Candidate => ("candidate_present", "candidate_if_launch_reaches"),
+            Evidence::Dynamic => {
+                runtime_unchecked.insert(resource.code);
+                ("dynamic_unchecked", "unverified")
+            }
+            Evidence::Unavailable if row.resource_requirement == "optional_if_granted" => {
+                ("unavailable", "optional_omitted")
+            }
+            Evidence::Unavailable => {
+                blockers.insert(resource.code);
+                ("unavailable", "known_blocker")
+            }
+        };
+    }
+
+    let mut host = Host {
+        filesystem_driver: super::driver(package.filesystem).is_ok(),
+        bwrap_executable: fs::metadata(super::BWRAP)
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0),
+        fuse_character_device: fs::metadata("/dev/fuse")
+            .is_ok_and(|m| m.file_type().is_char_device()),
+        graphical_session_cue: super::desktop_session(),
+        consent_address_resolved: None,
+        proxy_version_and_startup: if granted.contains(Permission::Notifications.name())
+            || granted.contains(Permission::DesktopSettings.name())
+        {
+            "unchecked"
+        } else {
+            "not_requested_by_grants"
+        },
+    };
+    if host.proxy_version_and_startup == "unchecked" {
+        runtime_unchecked.insert("proxy_version_startup_services");
+    }
+    for (candidate, why) in [
+        (host.filesystem_driver, "filesystem_driver_unavailable"),
+        (host.bwrap_executable, "bwrap_executable_unavailable"),
+        (
+            host.fuse_character_device,
+            "fuse_character_device_unavailable",
+        ),
+    ] {
+        if !candidate {
+            blockers.insert(why);
+        }
+    }
+    let mut direct = blockers.clone();
+    let mut pinned = blockers;
+    let mut consent = None;
+    if pending {
+        pinned.insert("required_pending_no_prompt");
+        if !denied
+            && consent_state_readable
+            && matches!(publisher_status, "trusted" | "unsigned_allowed")
+        {
+            if !host.graphical_session_cue {
+                direct.insert("required_pending_no_graphical_session");
+            } else {
+                let address = bundle_permissions::consent_address_available();
+                host.consent_address_resolved = Some(address);
+                if !address {
+                    direct.insert("required_pending_consent_address_unavailable");
+                } else {
+                    // A possible prompt is distinct from permission to start.
+                    // Even a later deterministic blocker need not prevent
+                    // the notification from being attempted first.
+                    consent = Some("required_pending_desktop_consent");
+                    runtime_unchecked.insert("consent_delivery_and_response");
+                }
+            }
+        }
+    }
+    Ok(LaunchExplanation {
+        schema: 1,
+        scope: "launch_eligibility",
+        sha256: package.key(),
+        id: package.manifest.id,
+        filesystem: package.filesystem,
+        publisher_status,
+        host_candidates: host,
+        entry_paths: EntryPaths {
+            direct: finish(direct, &unknowns, consent),
+            pinned: finish(pinned, &unknowns, None),
+        },
+        permissions: rows,
+        runtime_unchecked,
+        limitations: "Current runtime rules, not launch readiness. Desktop routing, managed registration/pin identity, historical embedded runtime, service responses, open handles, namespace creation, driver ABI, mount and application startup are not verified.",
+    })
+}

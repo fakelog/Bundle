@@ -17,34 +17,89 @@ fn available<T>(result: Result<T>, optional: bool) -> Result<Option<T>> {
     }
 }
 
-fn wayland_socket_path(dir: &Path, display: Option<&Path>) -> Result<std::path::PathBuf> {
-    const INVALID: &str = "expected a Wayland socket name in XDG_RUNTIME_DIR";
+#[derive(Debug, Clone, Copy)]
+pub(super) enum WaylandError {
+    RuntimeMissing,
+    NameInvalid,
+    Missing,
+    Metadata,
+    NotSocket,
+    OwnerMismatch,
+}
+
+impl WaylandError {
+    pub(super) fn diagnostic(self) -> (&'static str, &'static str) {
+        match self {
+            Self::RuntimeMissing => ("xdg_runtime_missing", "XDG_RUNTIME_DIR missing"),
+            Self::NameInvalid => (
+                "wayland_name_invalid",
+                "expected a Wayland socket name in XDG_RUNTIME_DIR",
+            ),
+            Self::Missing => ("wayland_socket_missing", "Wayland socket not found"),
+            Self::Metadata => (
+                "wayland_metadata_unavailable",
+                "cannot inspect Wayland socket metadata",
+            ),
+            Self::NotSocket => ("wayland_not_socket", "Wayland candidate is not a socket"),
+            Self::OwnerMismatch => (
+                "wayland_owner_mismatch",
+                "Wayland socket must belong to the current user",
+            ),
+        }
+    }
+}
+impl std::fmt::Display for WaylandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.diagnostic().1)
+    }
+}
+impl std::error::Error for WaylandError {}
+
+fn wayland_socket_path(
+    dir: &Path,
+    display: Option<&Path>,
+) -> std::result::Result<std::path::PathBuf, WaylandError> {
     let display = display.unwrap_or(Path::new("wayland-0"));
     let name = display
         .file_name()
         .filter(|name| name.to_str().is_some_and(|s| s.starts_with("wayland-")))
-        .ok_or(INVALID)?;
+        .ok_or(WaylandError::NameInvalid)?;
     let socket = dir.join(name);
     // Compare the original spelling; Path equality normalizes some components.
     if !dir.is_absolute()
         || (display.as_os_str() != name && display.as_os_str() != socket.as_os_str())
     {
-        return Err(INVALID.into());
+        return Err(WaylandError::NameInvalid);
     }
     Ok(socket)
 }
 
-fn wayland_socket() -> Result<std::path::PathBuf> {
+pub(super) fn wayland_socket() -> std::result::Result<std::path::PathBuf, WaylandError> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR missing")?;
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").ok_or(WaylandError::RuntimeMissing)?;
     let display = std::env::var_os("WAYLAND_DISPLAY");
     let socket = wayland_socket_path(Path::new(&dir), display.as_deref().map(Path::new))?;
-    let metadata = socket.symlink_metadata()?;
+    let metadata = socket
+        .symlink_metadata()
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => WaylandError::Missing,
+            _ => WaylandError::Metadata,
+        })?;
+    if !metadata.file_type().is_socket() {
+        return Err(WaylandError::NotSocket);
+    }
     // SAFETY: geteuid has no arguments or preconditions.
-    if !metadata.file_type().is_socket() || metadata.uid() != unsafe { libc::geteuid() } {
-        return Err("Wayland socket must belong to the current user".into());
+    if metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(WaylandError::OwnerMismatch);
     }
     Ok(socket)
+}
+
+/// Is an unavailable *granted* resource omitted rather than fatal? Legacy
+/// declarations do not request mandatory consent, but only audio is best effort.
+pub fn resource_optional(manifest: &Manifest, permission: Permission) -> bool {
+    (permission == Permission::Audio || manifest.permission.is_some())
+        && !manifest.required(permission)
 }
 
 pub fn launch(
@@ -63,7 +118,7 @@ pub fn launch(
         return Err("refusing root execution".into());
     }
     let runtime = format!("/run/user/{uid}");
-    let optional = |p| manifest.permission.is_some() && !manifest.required(p);
+    let optional = |p| resource_optional(manifest, p);
     let choices = policy.lock_required_for_launch()?;
     let network = policy.allows(Permission::Network)?;
     let (path, kind) = driver;
@@ -117,10 +172,7 @@ pub fn launch(
     let nodes = super::devices::collect(manifest, policy)?;
     super::devices::bind(&mut command, &nodes, true);
     let audio = if policy.allows(Permission::Audio)? {
-        available(
-            super::audio::socket(),
-            !manifest.required(Permission::Audio),
-        )?
+        available(super::audio::socket(), optional(Permission::Audio))?
     } else {
         None
     };
@@ -130,7 +182,10 @@ pub fn launch(
     let gpu = super::gpu::graphics(&nodes);
     super::gpu::bind_metadata(&mut command, &nodes);
     let display = if policy.allows(Permission::Wayland)? {
-        available(wayland_socket(), optional(Permission::Wayland))?
+        available(
+            wayland_socket().map_err(Into::into),
+            optional(Permission::Wayland),
+        )?
     } else {
         None
     };

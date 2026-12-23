@@ -20,7 +20,7 @@ const REQUIRED: &str = "xdg-dbus-proxy 0.1.9 or newer required for filtered sess
 pub(super) struct ProxyBinary(File);
 
 impl ProxyBinary {
-    fn open() -> Result<Self> {
+    pub(super) fn open() -> Result<Self> {
         let file = File::options()
             .read(true)
             .custom_flags(libc::O_PATH)

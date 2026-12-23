@@ -99,6 +99,11 @@ bundle permissions diff reader.bundle reader-new.bundle --json
 Сравниваются проверенные пакеты с одним ID. Это не выдача прав и не
 подтверждение доверия к издателю. [Описание отчёта](docs/permissions-diff.md).
 
+Если приложение не открывается, выполните в том же сеансе
+`bundle permissions explain Calculator.bundle`. [Отчёт о запуске](docs/permissions-explain.md)
+отделяет явный запрет от ожидающего решения, а отсутствие сокета Wayland от
+отсутствия разрешения. Команда не запускает приложение и не показывает запрос.
+
 ## Установка Bundle
 
 Для `0.4.0-rc2` соберите CLI и runtime вместе из **одного checkout** (инструкция ниже).

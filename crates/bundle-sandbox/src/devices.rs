@@ -135,7 +135,7 @@ fn hardware_nodes(sys: &Path, subsystem: &str, vendor: &str, product: &str) -> N
     nodes
 }
 
-fn resolve(selector: &Device) -> Nodes {
+pub(super) fn resolve(selector: &Device) -> Nodes {
     let mut nodes = BTreeMap::new();
     match selector {
         Device::Paths { paths } => {
@@ -179,16 +179,34 @@ fn resolve(selector: &Device) -> Nodes {
     nodes
 }
 
+pub(super) fn resolve_dri() -> Nodes {
+    let mut nodes = resolve(&Device::Paths {
+        paths: vec!["/dev/dri/renderD[0-9]*".into()],
+    });
+    nodes.retain(|path, meta| super::gpu::render_node(path, meta.rdev()));
+    nodes
+}
+
+pub(super) fn merge(nodes: &mut Nodes, found: Nodes) -> Result<()> {
+    for (path, meta) in found {
+        if let Some(prev) = nodes.insert(path, meta.clone())
+            && identity(&prev) != identity(&meta)
+        {
+            return Err("device changed during selection".into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn within_limit(nodes: &Nodes) -> bool {
+    nodes.len() <= 256
+}
+
 pub(super) fn collect(manifest: &Manifest, policy: &Policy) -> Result<Nodes> {
     let mut nodes = BTreeMap::new();
     if policy.allows(Permission::DeviceDri)? {
-        nodes = resolve(&Device::Paths {
-            paths: vec!["/dev/dri/renderD[0-9]*".into()],
-        });
-        nodes.retain(|path, meta| super::gpu::render_node(path, meta.rdev()));
-        if nodes.is_empty()
-            && (manifest.permission.is_none() || manifest.required(Permission::DeviceDri))
-        {
+        nodes = resolve_dri();
+        if nodes.is_empty() && !super::launch::resource_optional(manifest, Permission::DeviceDri) {
             return Err("device=dri: no DRM render nodes available".into());
         }
     }
@@ -204,15 +222,9 @@ pub(super) fn collect(manifest: &Manifest, policy: &Policy) -> Result<Nodes> {
         if required && found.is_empty() {
             return Err(format!("required device unavailable: {key}").into());
         }
-        for (path, meta) in found {
-            if let Some(prev) = nodes.insert(path, meta.clone())
-                && identity(&prev) != identity(&meta)
-            {
-                return Err("device changed during selection".into());
-            }
-        }
+        merge(&mut nodes, found)?;
     }
-    if nodes.len() > 256 {
+    if !within_limit(&nodes) {
         return Err("too many matching devices".into());
     }
     Ok(nodes)

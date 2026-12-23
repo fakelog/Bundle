@@ -11,6 +11,7 @@ mod batch;
 pub use batch::{BatchOutcome, ReviewedState, ReviewedStates, batch_scope_allowed};
 
 mod bus;
+pub use bus::consent_address_available;
 mod documents;
 pub mod instances;
 mod notify;

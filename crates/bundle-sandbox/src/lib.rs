@@ -4,6 +4,7 @@ mod bus;
 mod proxy_binary;
 pub use proxy_binary::{PROXY_PATH, proxy_version};
 mod devices;
+pub mod explain;
 mod filter;
 mod gpu;
 mod launch;
