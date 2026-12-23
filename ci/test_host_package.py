@@ -11,6 +11,14 @@ HOST = {"id": "debian", "version": "13", "system": "Linux", "architecture": "x86
 
 
 class HostTests(unittest.TestCase):
+    def test_release_version_maps_to_reversible_debian_coordinates(self):
+        commit = "abcd" * 10
+        self.assertEqual(package.debian_version("0.3.0", commit), "0.3.0+gitabcdabcdabcd-1")
+        version = package.debian_version("0.4.0-rc1", commit)
+        self.assertEqual(version, "0.4.0~rc1+gitabcdabcdabcd-1")
+        name = f"fakelog-bundle_{version}_amd64.deb"
+        self.assertEqual(package.evidence.path_parts("proof/" + name), ["proof", name])
+
     def test_fuse_and_lib64_independent_from_pack(self):
         with patch.object(hp, "doctor", side_effect=[(True, {}), (False, {"fuse": "missing"})]):
             found = hp.preflight("/local/cli", host_info=HOST,

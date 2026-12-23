@@ -251,7 +251,7 @@ def inventory(args):
             deb, deb_rec, _, _ = gate.verify_deb(proof, request["proofs"], work, subject,
                                                 desc_rec["sha256"], build, ar["sha256"], profile)
             control, _ = gate.read_deb_tar(deb, "ctrl")
-            ver = build["version"] + "+git" + subject["source"]["commit"][:12] + "-1"
+            ver = gate.debian_version(build["version"], subject["source"]["commit"])
             fields = deb_fields(control["control"][1], ver)
             CHECK(file_record(deb) == deb_rec, "Debian bytes changed")
             archive = work / "release.tar.gz"

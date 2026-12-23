@@ -31,6 +31,9 @@ echo "$error"
 [[ $error == *"erofsfuse missing"* ]]
 echo "embedded runtime started without system libraries"
 "$stage/demo.bundle"
+# Require native end-to-end results for both optional formats against the
+# staged distribution, not an unrelated debug build, before copying to dist.
+BUNDLE_CLI="$cli" bash tests/backend-matrix.sh --require-all
 # Publish to the existing test contract only after the runtime gates pass.
 mkdir -p dist
 cp -- "$stage/release/artifacts/"* dist/

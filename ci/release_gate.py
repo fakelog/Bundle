@@ -17,7 +17,7 @@ import tempfile
 from types import SimpleNamespace
 import zlib
 
-from host_package import no_replace
+from host_package import debian_version, no_replace
 import operations_evidence as ops
 import pilot_host as pilot
 import portability_evidence as portable
@@ -269,7 +269,7 @@ def verify_deb(kit, proofs, work, selected, descriptor, build, archive, profile)
     shape(doc, {"schema", "package", "sha256", "size_bytes", "origin", "scope",
                 "cli_version", "preflight", "build_host_image", "tools", "gates",
                 "not_run", "fixture_sha256"}, "host_package_report_shape_invalid")
-    version = f'{build["version"]}+git{selected["source"]["commit"][:12]}-1'
+    version = debian_version(build["version"], selected["source"]["commit"])
     name = f"fakelog-bundle_{version}_amd64.deb"
     origin = {"schema": 1, "subject": selected, "descriptor_sha256": descriptor,
               "archive_sha256": archive, "classification": "rc", "version": build["version"],

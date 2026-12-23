@@ -153,6 +153,15 @@ def fixed_times(root, epoch):
         os.utime(path, (epoch, epoch), follow_symlinks=False)
 
 
+def debian_version(source_version, commit):
+    # Debian sorts "~" before an empty suffix. A SemVer hyphen would
+    # incorrectly keep the prerelease installed ahead of its final release.
+    upstream, separator, metadata = source_version.partition("+")
+    version = upstream.replace("-", "~", 1) + separator + metadata + "+git" + commit[:12] + "-1"
+    require(re.fullmatch(r"[0-9][A-Za-z0-9.+~-]{1,100}", version), "invalid Debian version")
+    return version
+
+
 def write_stage(stage, upstream, origin):
     control = stage / "DEBIAN"
     binary = stage / "usr/bin"
@@ -160,8 +169,7 @@ def write_stage(stage, upstream, origin):
     docs = stage / "usr/share/doc/fakelog-bundle"
     for directory in (control, binary, private, docs):
         directory.mkdir(parents=True)
-    version = f'{origin["version"]}+git{origin["subject"]["source"]["commit"][:12]}-1'
-    require(re.fullmatch(r"[0-9][A-Za-z0-9.+~-]{1,100}", version), "invalid Debian version")
+    version = debian_version(origin["version"], origin["subject"]["source"]["commit"])
     (control / "control").write_text((DEBIAN / "control.in").read_text().replace("@VERSION@", version))
     for name in APP_FILES:
         shutil.copyfile(upstream / name, private / name)

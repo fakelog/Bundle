@@ -19,7 +19,7 @@ import sbom
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 GIT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 TOKEN = re.compile(r"[a-z0-9][a-z0-9_-]{1,64}\Z")
-PATH_SEGMENT = re.compile(r"[A-Za-z0-9._+-]{1,160}\Z")
+PATH_SEGMENT = re.compile(r"[A-Za-z0-9._+~-]{1,160}\Z")
 SEMVER = re.compile(r"[0-9][A-Za-z0-9.+-]{0,63}\Z")
 OCTAL = re.compile(r"0[0-7]{3}\Z")
 TARGET = "x86_64-unknown-linux-musl"
