@@ -1,9 +1,12 @@
 //! Document management is a host operation. Never launch or mount the package.
+mod choose_many;
+
 use super::{expected_digest, text};
 use bundle_core::{Permission, Result};
 use std::{ffi::OsString, fs::File, path::Path};
 
 pub(super) const HELP: &str = "  bundle documents choose [--sha256 DIGEST] FILE [--json]
+  bundle documents choose-many [--sha256 DIGEST] FILE [--json]
   bundle documents path FILE DOC_ID [--json]
   bundle documents list FILE [--json]
   bundle documents revoke [--sha256 DIGEST] FILE DOC_ID
@@ -163,6 +166,9 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
     match args {
         [] => println!("{HELP}"),
         [flag] if flag == "--help" || flag == "-h" => println!("{HELP}"),
+        [op, tail @ ..] if permission == Permission::Documents && op == "choose-many" => {
+            choose_many::command(tail)?
+        }
         [op, tail @ ..]
             if permission == Permission::Documents && (op == "choose" || op == "path") =>
         {

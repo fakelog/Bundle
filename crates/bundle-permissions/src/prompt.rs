@@ -9,7 +9,7 @@ use std::{fs::File, os::unix::fs::MetadataExt};
 mod access;
 mod selected;
 pub use access::LaunchAccess;
-pub use selected::{ReadDocumentPath, SelectedDocument};
+pub use selected::{BatchFailure, ReadDocumentBatch, ReadDocumentPath, SelectedDocument};
 
 #[cfg(test)]
 mod tests;

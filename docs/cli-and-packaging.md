@@ -103,14 +103,17 @@ bundle verify "$work/org.example.Hello.bundle"
 ### Открыть документ в приложении
 
 ```sh
-./reader.bundle --bundle-open-file                   # выбрать и открыть
+./reader.bundle --bundle-open-file                    # выбрать и открыть один файл
+./reader.bundle --bundle-open-files                   # открыть до 16 в одном процессе
+bundle documents choose-many --sha256 DIGEST reader.bundle --json  # выбрать несколько без запуска
 bundle documents choose --sha256 DIGEST reader.bundle --json   # выбрать без запуска
 bundle documents path reader.bundle DOC_ID --json               # только посмотреть путь
 ```
 
 Замените `DIGEST` на хеш сборки из `bundle permissions --json reader.bundle`
 и `DOC_ID` на `document_id` из квитанции. Без `--json` команды `choose` и
-`path` печатают путь внутри песочницы, а не путь хоста. `--sha256 DIGEST`
+`path` печатают путь внутри песочницы, а не путь хоста. `choose-many` печатает
+по одному такому пути на строку только при подтверждении всего выбора. `--sha256 DIGEST`
 необязателен; если указан и не совпадает, выбор не начинается.
 [Границы доступа и примеры](open-document.md).
 

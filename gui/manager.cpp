@@ -52,7 +52,7 @@ const QMap<QString, Scope> scopes{
     {"network", {"network-wired", "Сеть",
                  "Доступ к сети, локальным службам, DNS и системным сертификатам."}},
     {"documents", {"folder-documents", "Документы",
-                   "Только чтение выбранных файлов. Отзыв касается всех файлов. После ошибки его можно повторить."}},
+                   "Только чтение выбранных файлов. Можно выбрать до 16 файлов за один раз, не запуская приложение. Кнопка «Отозвать всё» касается всех файлов этой сборки."}},
     {"documents-write", {"document-edit", "Редактирование выбранных файлов",
                          "Приложение сможет изменить, заменить или удалить каждый выбранный файл. Не выбирайте программы или настройки."}},
     {"document-folders", {"folder-open", "Выбранные папки",
@@ -276,6 +276,7 @@ private:
     QLabel *error = valueLabel("error", {});
     QLabel *receiptLabel = valueLabel("writableReservedPath", {});
     QString reservedPath;
+    int confirmedReadCount = 0;
     QString appId;
     QVBoxLayout *content = new QVBoxLayout;
     QWidget *details = nullptr;
@@ -302,7 +303,12 @@ private:
     bool choosingDocument() const
     {
         const auto args = cli.arguments();
-        return (args.value(0) == "grant" && (args.last() == "documents" || args.last() == "document-folders" || args.last() == "documents-write")) || reservingName();
+        return (args.value(0) == "grant" && (args.last() == "documents" || args.last() == "document-folders" || args.last() == "documents-write")) || reservingName() || choosingReadBatch();
+    }
+
+    bool choosingReadBatch() const
+    {
+        return cli.arguments() == QStringList{"documents", "choose-many", "--sha256", digest, path, "--json"};
     }
 
     bool reservingName() const
@@ -316,14 +322,20 @@ private:
         if (bytes.size() > 16384)
             return {};
         const auto obj = QJsonDocument::fromJson(bytes).object();
+        if (obj["schema"].toInt() != 1 || obj["id"].toString() != appId
+            || obj["sha256"].toString() != digest || !obj["local_enabled"].toBool())
+            return {};
+        return checkedDocumentPath(obj, "bundle-writable-documents");
+    }
+
+    static QString checkedDocumentPath(const QJsonObject &obj, const QString &mount)
+    {
         const QString id = obj["document_id"].toString();
         const QString relative = obj["relative_path"].toString();
         const QStringList parts = relative.split('/');
         static const QRegularExpression idPattern(R"(\A[A-Za-z0-9_.-]{1,255}\z)");
         static const QRegularExpression unsafeName(R"([\p{Cc}\x{200b}-\x{200f}\x{2028}-\x{202e}\x{2060}-\x{206f}\x{feff}])");
-        if (obj["schema"].toInt() != 1 || obj["id"].toString() != appId
-            || obj["sha256"].toString() != digest || !obj["local_enabled"].toBool()
-            || !idPattern.match(id).hasMatch() || id == "." || id == ".."
+        if (!idPattern.match(id).hasMatch() || id == "." || id == ".."
             || parts.size() != 2 || parts.first() != id || parts.last().trimmed().isEmpty()
             || parts.last().startsWith('.') || parts.last().toUtf8().size() > 255
             || unsafeName.match(parts.last()).hasMatch())
@@ -331,8 +343,31 @@ private:
         for (const auto codePoint : parts.last().toUcs4())
             if (!QChar::isPrint(codePoint))
                 return {};
-        const QString expected = QString("/run/user/%1/bundle-writable-documents/%2").arg(geteuid()).arg(relative);
+        const QString expected = QString("/run/user/%1/").arg(geteuid()) + mount + '/' + relative;
         return obj["sandbox_path"].toString() == expected ? expected : QString{};
+    }
+
+    // The GUI only reports a count. Never display arbitrary CLI output as a
+    // receipt or infer a partial grant after a non-zero or malformed response.
+    int batchCount(const QJsonObject &obj) const
+    {
+        if (obj["schema"].toInt() != 1 || obj["scope"].toString() != "read_documents_batch"
+            || obj["status"].toString() != "confirmed" || obj["id"].toString() != appId
+            || obj["sha256"].toString() != digest || !obj["local_enabled"].toBool()
+            || !obj["documents"].isArray())
+            return 0;
+        const auto documents = obj["documents"].toArray();
+        if (documents.isEmpty() || documents.size() > 16)
+            return 0;
+        QSet<QString> ids;
+        for (const auto &entry : documents) {
+            const auto document = entry.toObject();
+            const auto id = document["document_id"].toString();
+            if (ids.contains(id) || checkedDocumentPath(document, "doc").isEmpty())
+                return 0;
+            ids.insert(id);
+        }
+        return static_cast<int>(documents.size());
     }
 
     void clearDetails()
@@ -361,6 +396,7 @@ private:
     {
         receiptLabel->hide();
         reservedPath.clear();
+        confirmedReadCount = 0;
         error->clear();
         error->hide();
         open->setEnabled(false);
@@ -374,7 +410,9 @@ private:
         }
         mutating = true;
         cli.setArguments(args);
-        if (choosingDocument())
+        if (choosingReadBatch())
+            message->setText("Выберите от 1 до 16 файлов для чтения…");
+        else if (choosingDocument())
             message->setText("Выберите файл в системном диалоге…");
         else
             message->setText("Применение изменений…");
@@ -391,7 +429,20 @@ private:
     {
         if (mutating) {
             mutating = false;
-            if (reservingName()) {
+            if (choosingReadBatch()) {
+                const auto bytes = cli.readAllStandardOutput();
+                const auto obj = bytes.size() <= 65536 ? QJsonDocument::fromJson(bytes).object() : QJsonObject{};
+                if (failure.isEmpty())
+                    confirmedReadCount = batchCount(obj);
+                if (confirmedReadCount == 0) {
+                    const bool cancelled = !failure.isEmpty() && obj["schema"].toInt() == 1
+                        && obj["scope"].toString() == "read_documents_batch"
+                        && obj["status"].toString() == "cancelled" && obj["id"].toString() == appId
+                        && obj["sha256"].toString() == digest;
+                    showError(cancelled ? "Выбор файлов отменён."
+                                        : "Выдача прав на весь выбор не подтверждена. Перед повтором проверьте записи командой bundle documents list.");
+                }
+            } else if (reservingName()) {
                 if (failure.isEmpty())
                     reservedPath = validateReceipt(cli.readAllStandardOutput());
                 if (reservedPath.isEmpty())
@@ -420,6 +471,10 @@ private:
                 receiptLabel->setText("Путь внутри приложения (файл ещё не создан Bundle):\n" + reservedPath);
                 receiptLabel->show();
             }
+            if (confirmedReadCount > 0 && !changed && data["id"].toString() == appId && data["sha256"].toString() == digest) {
+                receiptLabel->setText(QString("Выдано чтение для выбранных файлов: %1. Приложение не запускалось.").arg(confirmedReadCount));
+                receiptLabel->show();
+            }
             showPackage(data);
             permissions->verticalScrollBar()->setValue(offset);
         }
@@ -438,6 +493,8 @@ private:
         auto *button = new QPushButton(caption);
         button->setObjectName(name.isEmpty() ? verb : verb + "-" + name);
         QStringList args{verb, "--sha256", digest, path};
+        if (verb == "choose-many")
+            args = {"documents", "choose-many", "--sha256", digest, path, "--json"};
         if (verb == "reserve")
             args = {"documents", "writable", "reserve", "--sha256", digest, path, "--json"};
         if (verb == "retry")
@@ -446,7 +503,7 @@ private:
             args.append(name);
             button->setAccessibleName(caption + ": " + (customDevice(name) ? name : scopes.value(name).title));
         }
-        if (!allowed && (verb == "grant" || verb == "install" || verb == "retry" || verb == "reserve")) {
+        if (!allowed && (verb == "grant" || verb == "install" || verb == "retry" || verb == "reserve" || verb == "choose-many")) {
             button->setEnabled(false);
             button->setToolTip("Локальная политика блокирует запуск этой сборки.");
         }
@@ -624,6 +681,8 @@ private:
                 actions->addWidget(action("grant", "Разрешить все совпадения…", name));
             else if (!named && !granted)
                 actions->addWidget(action("grant", "Разрешить", name));
+            if (name == "documents")
+                actions->addWidget(action("choose-many", "Выбрать несколько файлов…"));
             if (editable)
                 actions->addWidget(action("reserve", "Выбрать новое имя…"));
             if (allowed && decision == "denied")

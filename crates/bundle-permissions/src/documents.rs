@@ -117,6 +117,7 @@ fn local_file(uri: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
 }
 
+#[cfg(test)]
 fn response(message: &Message, owner: &str, path: &str) -> Result<Option<PathBuf>> {
     response_with(message, owner, path, local_file)
 }
@@ -127,6 +128,32 @@ fn response_with(
     path: &str,
     decode: fn(&str) -> Result<PathBuf>,
 ) -> Result<Option<PathBuf>> {
+    let Some(uris) = response_uris(message, owner, path, None)? else {
+        return Ok(None);
+    };
+    let [uri] = uris.as_slice() else {
+        return Err("expected exactly one file".into());
+    };
+    decode(uri).map(Some)
+}
+
+#[derive(Debug)]
+struct PickerCancelled;
+
+impl std::fmt::Display for PickerCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("file selection cancelled")
+    }
+}
+
+impl std::error::Error for PickerCancelled {}
+
+fn response_uris(
+    message: &Message,
+    owner: &str,
+    path: &str,
+    max_body: Option<usize>,
+) -> Result<Option<Vec<String>>> {
     let header = message.header();
     if !bus::authentic(message, Type::Signal, owner)
         || header.path().is_none_or(|p| p.as_str() != path)
@@ -135,27 +162,38 @@ fn response_with(
     {
         return Ok(None);
     }
-    let (code, mut results): (u32, Results) = message.body().deserialize()?;
-    if code != 0 {
-        return Err("file selection cancelled or failed".into());
+    let body = message.body();
+    // This bounds our decoding of the authenticated response, not the wire
+    // allocation already performed by the D-Bus transport. Legacy selection
+    // modes keep their previous behavior.
+    if max_body.is_some_and(|limit| body.len() > limit) {
+        return Err("file chooser response exceeds the decoding limit".into());
     }
-    let uris = Vec::<String>::try_from(results.remove("uris").ok_or("missing file URI")?)?;
-    let [uri] = uris.as_slice() else {
-        return Err("expected exactly one file".into());
-    };
-    decode(uri).map(Some)
+    let (code, mut results): (u32, Results) = body.deserialize()?;
+    match code {
+        0 => Ok(Some(Vec::<String>::try_from(
+            results.remove("uris").ok_or("missing file URI")?,
+        )?)),
+        1 => Err(PickerCancelled.into()),
+        _ => Err("file selection failed".into()),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Selection {
     File,
     ReadOnlyFileExplicit,
+    MultipleRead,
     Folder,
     WritableFile,
     WritableName,
 }
 
 impl Selection {
+    fn explicit_read(self) -> bool {
+        matches!(self, Self::ReadOnlyFileExplicit | Self::MultipleRead)
+    }
+
     fn rights(self) -> Vec<&'static str> {
         if matches!(self, Self::WritableFile | Self::WritableName) {
             vec!["read", "write"]
@@ -188,7 +226,35 @@ async fn needs_version(
     Ok(())
 }
 
+struct PortalEpoch {
+    owner: String,
+    bus_id: String,
+}
+
+async fn bus_id(conn: &Connection) -> Result<String> {
+    Ok(
+        bus::call(conn, bus::DBUS, bus::BUS_PATH, bus::DBUS, "GetId", &())
+            .await?
+            .body()
+            .deserialize::<String>()?,
+    )
+}
+
 async fn choose(app: &str, selection: Selection) -> Result<PathBuf> {
+    if selection == Selection::MultipleRead {
+        return Err("multiple selection requires a batch consumer".into());
+    }
+    let paths = choose_paths(app, selection, &mut None, &mut None).await?;
+    let [path]: [PathBuf; 1] = paths.try_into().map_err(|_| "expected one file")?;
+    Ok(path)
+}
+
+async fn choose_paths(
+    app: &str,
+    selection: Selection,
+    count: &mut Option<usize>,
+    epoch: &mut Option<std::sync::Arc<PortalEpoch>>,
+) -> Result<Vec<PathBuf>> {
     let (conn, owner) = if selection != Selection::File {
         // Ask as the host manager. Do not register the eventual recipient before
         // validating the folder: the chooser must not grant to it implicitly.
@@ -203,11 +269,7 @@ async fn choose(app: &str, selection: Selection) -> Result<PathBuf> {
             &owner,
             DESKTOP_PATH,
             "org.freedesktop.portal.FileChooser",
-            if selection == Selection::ReadOnlyFileExplicit {
-                1
-            } else {
-                3
-            },
+            if selection.explicit_read() { 1 } else { 3 },
         )
         .await?;
         let doc_owner = activate(&conn, DOCUMENTS).await?;
@@ -223,6 +285,12 @@ async fn choose(app: &str, selection: Selection) -> Result<PathBuf> {
             },
         )
         .await?;
+        if selection == Selection::MultipleRead {
+            *epoch = Some(std::sync::Arc::new(PortalEpoch {
+                owner: doc_owner,
+                bus_id: bus_id(&conn).await?,
+            }));
+        }
         (conn, owner)
     } else {
         let entry = desktop_entry(app)?;
@@ -251,10 +319,13 @@ async fn choose(app: &str, selection: Selection) -> Result<PathBuf> {
         options.insert("multiple", Variant::from(false));
         options.insert("writable", Variant::from(false));
     }
-    if selection == Selection::ReadOnlyFileExplicit {
+    if selection.explicit_read() {
         // FileChooser v1 defaults to a file rather than a directory;
         // directory selection itself was introduced by v3.
-        options.insert("multiple", Variant::from(false));
+        options.insert(
+            "multiple",
+            Variant::from(selection == Selection::MultipleRead),
+        );
         options.insert("accept_label", Variant::from("Разрешить постоянное чтение"));
     }
     if selection == Selection::WritableFile {
@@ -274,6 +345,9 @@ async fn choose(app: &str, selection: Selection) -> Result<PathBuf> {
             "Bundle: приложение сможет создать, изменить, заменить или удалить файл по выбранному новому имени ({app})"
         ),
         Selection::File => format!("Bundle {app}"),
+        Selection::MultipleRead => {
+            format!("Bundle: разрешить этой сборке постоянно читать до 16 выбранных файлов ({app})")
+        }
         Selection::ReadOnlyFileExplicit => {
             format!("Bundle: разрешить этой сборке постоянно читать выбранный файл ({app})")
         }
@@ -296,16 +370,33 @@ async fn choose(app: &str, selection: Selection) -> Result<PathBuf> {
     }
     while let Some(message) = messages.next().await {
         let message = message?;
-        let file = if selection == Selection::ReadOnlyFileExplicit {
-            response_with(&message, &owner, &path, read::local_uri)?
+        let response = if selection == Selection::MultipleRead {
+            // 256 KiB of URIs plus 64 KiB for D-Bus containers and metadata.
+            response_uris(&message, &owner, &path, Some(320 * 1024)).and_then(|uris| {
+                uris.map(|uris| {
+                    *count = Some(uris.len());
+                    read::decode_many(&uris)
+                })
+                .transpose()
+            })
         } else {
-            response(&message, &owner, &path)?
+            let decode = if selection.explicit_read() {
+                read::local_uri
+            } else {
+                local_file
+            };
+            response_with(&message, &owner, &path, decode).map(|path| path.map(|p| vec![p]))
         };
-        if let Some(file) = file {
+        if !matches!(response, Ok(None)) {
             if bus::owner(&conn, DESKTOP).await? != owner {
                 return Err("desktop portal changed".into());
             }
-            return Ok(file);
+            if let Some(epoch) = epoch.as_ref() {
+                if bus::owner(&conn, DOCUMENTS).await? != epoch.owner {
+                    return Err("documents portal changed during selection".into());
+                }
+            }
+            return response?.ok_or_else(|| "missing picker result".into());
         }
     }
     Err("file chooser disconnected".into())
@@ -372,10 +463,17 @@ fn mount_point(bytes: &[u8]) -> Result<PathBuf> {
 }
 
 fn export_args<'a>(file: &'a File, app: &'a str) -> (Vec<Fd<'a>>, u32, &'a str, Vec<&'static str>) {
-    (vec![Fd::from(file)], 3, app, vec!["read"])
+    export_args_many(std::iter::once(file), app)
 }
 
-async fn filesystem<T: Send + 'static>(
+fn export_args_many<'a>(
+    files: impl Iterator<Item = &'a File>,
+    app: &'a str,
+) -> (Vec<Fd<'a>>, u32, &'a str, Vec<&'static str>) {
+    (files.map(Fd::from).collect(), 3, app, vec!["read"])
+}
+
+pub(crate) async fn filesystem<T: Send + 'static>(
     task: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
     Ok(tokio::task::spawn_blocking(move || task().map_err(|e| e.to_string())).await??)
@@ -478,7 +576,7 @@ async fn documents(
     selection: Selection,
     selected: Option<PathBuf>,
 ) -> Result<()> {
-    if selection == Selection::ReadOnlyFileExplicit {
+    if selection.explicit_read() {
         return Err("explicit read documents require a verified host selection".into());
     }
     if selection == Selection::WritableName
@@ -492,6 +590,7 @@ async fn documents(
                 Selection::File => export_fd(&path),
                 Selection::Folder => export_folder_fd(&path),
                 Selection::ReadOnlyFileExplicit
+                | Selection::MultipleRead
                 | Selection::WritableFile
                 | Selection::WritableName => Err("invalid selection".into()),
             })
@@ -540,7 +639,7 @@ async fn documents(
 }
 
 pub(super) fn portal(operation: &str, app: &str, selection: Selection) -> Result<()> {
-    if selection == Selection::ReadOnlyFileExplicit {
+    if selection.explicit_read() {
         return Err("explicit read documents require a verified host selection".into());
     }
     let file = if matches!(operation, "add" | "first") {

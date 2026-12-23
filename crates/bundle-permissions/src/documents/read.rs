@@ -1,6 +1,10 @@
 //! Explicit host selection. The package receives neither the host path nor
 //! the source FD. The only path exported to callers is relative to its own
 //! read-only Documents Portal view.
+mod batch;
+pub(super) use batch::decode_many;
+pub(crate) use batch::{commit_many, launch_views, rollback_many, select_many};
+
 use super::{
     DOC_PATH, DOCUMENTS, Results, Selection, activate, bus, choose, export_args, filesystem,
     needs_version, printable_id,
@@ -86,6 +90,7 @@ pub(super) fn local_uri(uri: &str) -> Result<PathBuf> {
 pub(crate) struct Source {
     file: File, // O_PATH, no O_NOFOLLOW on the handle sent to AddFull
     path: PathBuf,
+    picker_epoch: Option<std::sync::Arc<super::PortalEpoch>>,
 }
 
 fn handle(file: &File) -> String {
@@ -131,8 +136,29 @@ impl Source {
         Ok(Self {
             file: self.file.try_clone()?,
             path: self.path.clone(),
+            picker_epoch: self.picker_epoch.clone(),
         })
     }
+}
+
+fn selected_source(path: PathBuf) -> Result<Source> {
+    let pin = pin_host(&path)?;
+    if !pin.metadata()?.is_file() {
+        return Err("select a regular file".into());
+    }
+    // Portal APIs reject O_NOFOLLOW FDs. Never reopen the user's path for export.
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(handle(&pin))?;
+    same_file(&pin, &file)?;
+    let source = Source {
+        file,
+        path,
+        picker_epoch: None,
+    };
+    source.check()?;
+    Ok(source)
 }
 
 pub(crate) fn select(label: &str) -> Result<Source> {
@@ -141,25 +167,9 @@ pub(crate) fn select(label: &str) -> Result<Source> {
         choose(label, Selection::ReadOnlyFileExplicit),
     )
     .map_err(|_| "file selection cancelled, invalid or unavailable; nothing was exported")?;
-    bus::run(
-        SHORT,
-        filesystem(move || {
-            let pin = pin_host(&path)?;
-            if !pin.metadata()?.is_file() {
-                return Err("select a regular file".into());
-            }
-            // Portal APIs reject O_NOFOLLOW FDs. Never reopen the user's path for export.
-            let file = File::options()
-                .read(true)
-                .custom_flags(libc::O_PATH)
-                .open(handle(&pin))?;
-            same_file(&pin, &file)?;
-            let source = Source { file, path };
-            source.check()?;
-            Ok(source)
-        }),
-    )
-    .map_err(|_| "selection is not an unchanged, readable regular file with a safe filename".into())
+    bus::run(SHORT, filesystem(move || selected_source(path))).map_err(|_| {
+        "selection is not an unchanged, readable regular file with a safe filename".into()
+    })
 }
 
 struct Session {
@@ -172,10 +182,7 @@ struct Session {
 impl Session {
     async fn open() -> Result<Self> {
         let conn = bus::connect().await?;
-        let bus_id = bus::call(&conn, bus::DBUS, bus::BUS_PATH, bus::DBUS, "GetId", &())
-            .await?
-            .body()
-            .deserialize::<String>()?;
+        let bus_id = super::bus_id(&conn).await?;
         let owner = activate(&conn, DOCUMENTS).await?;
         needs_version(&conn, &owner, DOC_PATH, DOCUMENTS, 2).await?;
         Ok(Self {
@@ -228,13 +235,49 @@ impl Session {
         Ok(())
     }
 
-    async fn lookup(
+    async fn prepare(
+        &self,
+        app: &str,
+        first: bool,
+        cleanup_pending: &mut bool,
+    ) -> Result<HashMap<String, Vec<u8>>> {
+        let mount = verified_mount(&self.conn, &self.owner).await?;
+        filesystem(move || pin_portal_root(&mount)).await?;
+        // Keep the progress flag outside the enclosing timed future. Even a
+        // lost RevokePermissions response may have changed the inventory;
+        // only an authenticated empty List on the same owner ends cleanup.
+        *cleanup_pending = first;
+        let mut before = self.list(app).await?;
+        for (id, value) in &before {
+            let (_, rights) = self.info(app, id, value).await?;
+            if first {
+                // An old/failed grant must not become effective on re-enable.
+                // Purge *all* recorded rights of this exact file recipient only.
+                if rights.is_empty() {
+                    return Err("stale recipient inventory cannot be confirmed".into());
+                }
+                self.current().await?;
+                self.revoke(app, id, &rights).await?;
+            } else {
+                // Never change an existing grant's write/grant/delete rights to repair it.
+                read_only(&rights)?;
+            }
+        }
+        if first {
+            before = self.list(app).await?;
+            if !before.is_empty() {
+                return Err("stale read recipient did not clear".into());
+            }
+        }
+        Ok(before)
+    }
+
+    async fn read_location(
         &self,
         app: &str,
         id: &str,
-        selected: Option<Source>,
-    ) -> Result<(PathBuf, File, File)> {
-        let listed = self.list(app).await?;
+        listed: &HashMap<String, Vec<u8>>,
+    ) -> Result<(PathBuf, PathBuf)> {
         let value = listed
             .get(id)
             .ok_or("document not in recipient inventory")?;
@@ -242,40 +285,41 @@ impl Session {
         read_only(&rights)?;
         normalized(&host)?;
         let relative = Path::new(id).join(safe_basename(&host)?);
+        Ok((host, relative))
+    }
+
+    async fn lookup(&self, app: &str, id: &str) -> Result<PathBuf> {
+        let (_, relative) = self.read_location(app, id, &self.list(app).await?).await?;
         let mount = verified_mount(&self.conn, &self.owner).await?;
         let recipient = app.to_owned();
         let checked = filesystem(move || {
-            if let Some(source) = &selected {
-                if source.path.as_os_str() != host.as_os_str() {
-                    return Err("portal returned a different host file".into());
-                }
-                source.check()?;
-            }
             let view = pin_recipient_view(&mount, &recipient)?;
-            // Check the actual virtual entry, not just a plausible path from Info.
-            let pin = open_beneath(&view, &relative, libc::O_PATH | libc::O_NOFOLLOW)?;
-            if !pin.metadata()?.is_file() {
-                return Err("portal entry is not a regular file".into());
-            }
-            let file = File::options()
-                .read(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(handle(&pin))?;
-            same_file(&pin, &file)?;
-            // Reconfirm that the returned name still denotes the pinned FUSE file.
-            same_file(
-                &file,
-                &open_beneath(&view, &relative, libc::O_PATH | libc::O_NOFOLLOW)?,
-            )?;
-            if let Some(source) = &selected {
-                source.check()?;
-            }
-            Ok((relative, view, file))
+            pin_entry(&view, &relative)?;
+            Ok(relative)
         })
         .await?;
         self.current().await?;
         Ok(checked)
     }
+}
+
+fn pin_entry(view: &File, relative: &Path) -> Result<File> {
+    // Check the actual virtual entry, not just a plausible path from Info.
+    let pin = open_beneath(view, relative, libc::O_PATH | libc::O_NOFOLLOW)?;
+    if !pin.metadata()?.is_file() {
+        return Err("portal entry is not a regular file".into());
+    }
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(handle(&pin))?;
+    same_file(&pin, &file)?;
+    // Reconfirm that the returned name still denotes the pinned FUSE file.
+    same_file(
+        &file,
+        &open_beneath(view, relative, libc::O_PATH | libc::O_NOFOLLOW)?,
+    )?;
+    Ok(file)
 }
 
 fn read_only(rights: &[String]) -> Result<()> {
@@ -295,6 +339,8 @@ pub(crate) struct Export {
     owner: String,
     bus_id: String,
     new: bool,
+    // A batch also keeps the originally verified FUSE identities until launch.
+    virtual_pins: Option<(std::sync::Arc<File>, File)>,
 }
 
 impl Export {
@@ -314,19 +360,9 @@ impl Export {
     }
 
     pub(crate) fn launch_view(&self) -> Result<(File, File)> {
-        bus::run(SHORT, async {
-            let session = self.session().await?;
-            let (relative, view, file) = session
-                .lookup(&self.app, &self.id, Some(self.source.duplicate()?))
-                .await?;
-            if relative.as_os_str() != self.relative.as_os_str() {
-                return Err("portal path changed".into());
-            }
-            Ok((view, file))
-        })
-        .map_err(|_| {
-            "selected document is no longer confirmed readable in this build's portal view".into()
-        })
+        let (view, files) = launch_views(std::slice::from_ref(self))?;
+        let [file]: [File; 1] = files.try_into().map_err(|_| "expected a single file")?;
+        Ok((view, file))
     }
 
     pub(crate) fn rollback(&self) -> Result<()> {
@@ -372,30 +408,9 @@ pub(crate) fn commit(
     let name = safe_basename(&source.path)?.to_owned();
     let (id, new, owner, bus_id) = bus::run(SHORT, async {
         let session = Session::open().await?;
-        let mount = verified_mount(&session.conn, &session.owner).await?;
-        filesystem(move || pin_portal_root(&mount)).await?;
-        let mut before = session.list(app).await?;
-        for (id, value) in &before {
-            let (_, rights) = session.info(app, id, value).await?;
-            if first {
-                // An old/failed grant must not become effective on re-enable.
-                // Purge *all* recorded rights of this exact file recipient only.
-                if rights.is_empty() {
-                    return Err("stale recipient inventory cannot be confirmed".into());
-                }
-                session.current().await?;
-                session.revoke(app, id, &rights).await?;
-            } else {
-                // Never change an existing grant's write/grant/delete rights to repair it.
-                read_only(&rights)?;
-            }
-        }
-        if first {
-            before = session.list(app).await?;
-            if !before.is_empty() {
-                return Err("stale read recipient did not clear".into());
-            }
-        }
+        // The original single-file API deliberately keeps its prior error
+        // reporting. Batch callers consume the structured cleanup progress.
+        let before = session.prepare(app, first, &mut false).await?;
         let check = source.duplicate()?;
         filesystem(move || check.check()).await?;
         session.current().await?;
@@ -435,6 +450,7 @@ pub(crate) fn commit(
         owner,
         bus_id,
         new,
+        virtual_pins: None,
     };
     if export.launch_view().is_err() {
         // An acknowledged AddFull yields a known ID; ambiguous/timeout replies above do not.
@@ -454,7 +470,7 @@ pub(crate) fn path(app: &str, id: &str) -> Result<PathBuf> {
     }
     bus::run(SHORT, async {
         let session = Session::open().await?;
-        Ok(session.lookup(app, id, None).await?.0)
+        session.lookup(app, id).await
     })
     .map_err(|_| {
         "document path not confirmed for this build; check its file grants and Documents Portal"

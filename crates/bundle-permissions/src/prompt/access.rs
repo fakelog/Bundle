@@ -1,8 +1,12 @@
-use super::{OnceConsent, Policy, SelectedDocument};
-use crate::{DeviceGrantMode, Directory, checked_marker, device_grants, try_with_publisher_policy};
+use super::{OnceConsent, Policy, ReadDocumentBatch, SelectedDocument};
+use crate::{
+    DeviceGrantMode, Directory, checked_marker, device_grants, documents::read,
+    try_with_publisher_policy,
+};
 use bundle_core::{Manifest, Permission, Result};
 use std::{
     fs::File,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -17,9 +21,9 @@ pub struct LaunchAccess<'p> {
 }
 
 struct StagedSelection<'p> {
-    document: SelectedDocument<'p>,
+    documents: ReadDocumentBatch<'p>,
     view: File,
-    _virtual_file: File,
+    virtual_files: Vec<File>,
     _documents: File,
 }
 
@@ -41,6 +45,23 @@ impl Policy {
         publisher: Option<&[u8; 32]>,
         once: Option<OnceConsent<'p>>,
         selected: Option<SelectedDocument<'p>>,
+    ) -> Result<LaunchAccess<'p>> {
+        self.launch_access_with_documents(
+            manifest,
+            digest,
+            publisher,
+            once,
+            selected.map(Into::into),
+        )
+    }
+
+    pub fn launch_access_with_documents<'p>(
+        &'p self,
+        manifest: &'p Manifest,
+        digest: &[u8; 32],
+        publisher: Option<&[u8; 32]>,
+        once: Option<OnceConsent<'p>>,
+        selected: Option<ReadDocumentBatch<'p>>,
     ) -> Result<LaunchAccess<'p>> {
         if self.app_id != manifest.id || &self.digest != digest {
             return Err("permission policy does not match verified package".into());
@@ -78,16 +99,20 @@ impl Policy {
             selected: None,
         };
         access.check_required()?;
-        if let Some(document) = selected {
+        if let Some(documents) = selected {
             // choices -> documents (try). Never wait behind an active picker.
             // A read receipt cannot resurrect a revoked grant on its own.
             let lock = self.document_lock(Permission::Documents)?;
             access.check_documents_marker()?;
-            let (view, file) = document.export.launch_view()?;
+            documents.check_receipts()?;
+            let (view, files) = read::launch_views(&documents.exports)?;
+            if files.len() != documents.documents().len() {
+                return Err("incomplete staged document set".into());
+            }
             access.selected = Some(StagedSelection {
-                document,
+                documents,
                 view,
-                _virtual_file: file,
+                virtual_files: files,
                 _documents: lock,
             });
         }
@@ -121,9 +146,24 @@ impl LaunchAccess<'_> {
     /// Only the validated recipient view and its sandbox path leave the
     /// permissions crate; neither the host name nor source descriptor does.
     pub fn selected_document(&self) -> Option<(&File, &Path)> {
-        self.selected
-            .as_ref()
-            .map(|s| (&s.view, Path::new(&s.document.info().sandbox_path)))
+        let selected = self.selected.as_ref()?;
+        let [info] = selected.documents.documents() else {
+            return None;
+        };
+        Some((&selected.view, Path::new(&info.sandbox_path)))
+    }
+
+    pub fn selected_document_view(&self) -> Option<&File> {
+        self.selected.as_ref().map(|s| &s.view)
+    }
+
+    pub fn selected_document_paths(&self) -> impl Iterator<Item = &str> {
+        self.selected.iter().flat_map(|s| {
+            s.documents
+                .documents()
+                .iter()
+                .map(|info| info.sandbox_path.as_str())
+        })
     }
 
     fn once_covers(&self, key: &str) -> bool {
@@ -167,6 +207,13 @@ impl LaunchAccess<'_> {
 
     /// Keep choices and prompt guards through spawn, never through supervision.
     pub fn start<T>(self, spawn: impl FnOnce() -> Result<T>) -> Result<T> {
+        if let Some(selection) = &self.selected {
+            // Resource staging can take time. Confirm every original source,
+            // read grant and virtual file again, not just the first receipt.
+            // Never hold the publisher lock across a portal/FUSE exchange.
+            self.check_documents_marker()?;
+            selection.revalidate()?;
+        }
         let publisher = self
             .once
             .as_ref()
@@ -174,7 +221,7 @@ impl LaunchAccess<'_> {
             .or_else(|| {
                 self.selected
                     .as_ref()
-                    .map(|s| s.document.publisher.as_ref())
+                    .map(|s| s.documents.publisher.as_ref())
             });
         if let Some(key) = publisher {
             // Reverse of management's normal order: one nonblocking lock for
@@ -185,7 +232,7 @@ impl LaunchAccess<'_> {
                     t.stamp.validate(&self.manifest.id, key)?;
                 }
                 if let Some(s) = &self.selected {
-                    s.document.stamp.validate(&self.manifest.id, key)?;
+                    s.documents.stamp.validate(&self.manifest.id, key)?;
                     self.check_documents_marker()?;
                 }
                 spawn()
@@ -193,5 +240,40 @@ impl LaunchAccess<'_> {
         } else {
             spawn()
         }
+    }
+}
+
+impl StagedSelection<'_> {
+    fn revalidate(&self) -> Result<()> {
+        self.documents.check_receipts()?;
+        let (view, files) = read::launch_views(&self.documents.exports)?;
+        // Compare the original mount passed to bubblewrap, not just names in
+        // a freshly resolved by-app view after a portal restart or remount.
+        let original_view = self.view.try_clone()?;
+        let originals = self
+            .virtual_files
+            .iter()
+            .map(File::try_clone)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        crate::bus::run(
+            std::time::Duration::from_secs(12),
+            crate::documents::filesystem(move || {
+                let same = |a: &File, b: &File| -> Result<bool> {
+                    let a = a.metadata()?;
+                    let b = b.metadata()?;
+                    Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+                };
+                if files.len() != originals.len() || !same(&original_view, &view)? {
+                    return Err("staged document view changed".into());
+                }
+                for (original, current) in originals.iter().zip(&files) {
+                    if !same(original, current)? {
+                        return Err("staged document changed".into());
+                    }
+                }
+                Ok(())
+            }),
+        )
+        .map_err(|_| "staged read-only documents no longer confirmed; reopen the package".into())
     }
 }

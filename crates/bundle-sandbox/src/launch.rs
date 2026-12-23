@@ -136,11 +136,10 @@ pub fn launch(
     if let Some(bus) = &proxy {
         command.arg("--ro-bind").arg(&bus.socket).arg("/bus");
     }
-    let selected = access.selected_document();
-    let documents = if let Some((view, _)) = selected {
-        // This mode must stage the exact verified FUSE recipient view, even
-        // for an optional manifest scope. Never rediscover a path or fall back
-        // to launching without the chosen file.
+    let selected = access.selected_document_view();
+    let documents = if let Some(view) = selected {
+        // Bind the single verified FUSE view for the entire selection. Explicit
+        // open must not fall through to optional best-effort document staging.
         if !args.is_empty() {
             return Err("selected-file launch does not take extra application arguments".into());
         }
@@ -399,8 +398,14 @@ pub fn launch(
         .arg("--")
         .arg(format!("/app/{}", manifest.entrypoint))
         .args(&manifest.argv);
-    if let Some((_, sandbox_path)) = selected {
-        command.arg(sandbox_path);
+    if selected.is_some() {
+        // One argv element per portal path, after fixed manifest arguments.
+        // No shell parsing, host path, or separate launch for individual files.
+        let mut paths = access.selected_document_paths().peekable();
+        if paths.peek().is_none() {
+            return Err("document selection has no confirmed paths".into());
+        }
+        command.args(paths);
     } else {
         command.args(args);
     }

@@ -13,7 +13,7 @@ use bundle_fs_dwarfs::Dwarfs;
 use bundle_fs_erofs::Erofs;
 use bundle_fs_squashfs::Squashfs;
 pub use bundle_permissions::{
-    BatchOutcome, ReviewedState, ReviewedStates, batch_scope_allowed, set_publisher,
+    BatchFailure, BatchOutcome, ReviewedState, ReviewedStates, batch_scope_allowed, set_publisher,
     with_existing_publisher_lock,
 };
 use bundle_sandbox::FuseKind;
@@ -160,6 +160,7 @@ enum Action<'a> {
     GrantRequired,
     ChooseFile,
     OpenFile,
+    OpenFiles,
     RevokeDocuments,
 }
 
@@ -180,6 +181,7 @@ fn embedded_action(args: &[std::ffi::OsString]) -> Action<'_> {
         [delimiter, rest @ ..] if delimiter == "--" => Action::Desktop(rest),
         [arg] if arg == "--bundle-choose-file" => Action::ChooseFile,
         [arg] if arg == "--bundle-open-file" => Action::OpenFile,
+        [arg] if arg == "--bundle-open-files" => Action::OpenFiles,
         [arg] if arg == "--bundle-revoke-documents" => Action::RevokeDocuments,
         [arg] if arg == "--bundle-grant-required" => Action::GrantRequired,
         _ => Action::Desktop(args),
@@ -215,18 +217,21 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
     let (args, once) = match action {
         Action::Run(args) => (args, None),
         Action::Desktop(args) => (args, desktop_consent()?),
-        Action::OpenFile => {
-            // Never export a file while the application is still awaiting
-            // required consent. A one-time grant remains private to this launch.
+        Action::OpenFile | Action::OpenFiles => {
+            // Consent for required scopes comes before either file picker.
+            // A one-time grant remains private to the resulting single launch.
             let once = desktop_consent()?;
             if once.is_none() {
                 policy.check_required()?;
             }
-            selected = Some(policy.choose_read_document(
-                &package.manifest,
-                &package.digest,
-                package.publisher.as_ref(),
-            )?);
+            let manifest = &package.manifest;
+            let digest = &package.digest;
+            let publisher = package.publisher.as_ref();
+            selected = Some(if matches!(action, Action::OpenFiles) {
+                policy.choose_read_documents(manifest, digest, publisher)?
+            } else {
+                policy.choose_read_document(manifest, digest, publisher)?.into()
+            });
             (&[][..], once)
         }
         Action::GrantRequired => {
@@ -248,7 +253,7 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
             (&[][..], None)
         }
     };
-    let access = policy.launch_access_with_document(
+    let access = policy.launch_access_with_documents(
         &package.manifest,
         &package.digest,
         package.publisher.as_ref(),

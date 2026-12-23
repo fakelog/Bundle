@@ -7,7 +7,7 @@ use crate::{
     with_publisher_policy,
 };
 use bundle_core::{Manifest, Permission, Result};
-use std::path::Path;
+use std::{fmt, fs::File, path::Path};
 
 #[derive(Clone, serde::Serialize)]
 pub struct ReadDocumentPath {
@@ -54,28 +54,109 @@ impl ReadDocumentPath {
     }
 }
 
-pub struct SelectedDocument<'p> {
+/// A printable failure contains no host paths or partial successful receipts.
+/// A transport failure can leave a grant of unknown identity at the portal.
+#[derive(Debug, serde::Serialize)]
+pub struct BatchFailure {
+    pub status: &'static str,
+    pub requested_count: Option<usize>,
+    pub rolled_back: Vec<String>,
+    pub unconfirmed: Vec<String>,
+    pub unknown_count: Option<usize>,
+    pub local_enabled: Option<bool>,
+    pub message: &'static str,
+}
+
+impl BatchFailure {
+    pub fn new(
+        status: &'static str,
+        message: &'static str,
+        requested_count: Option<usize>,
+    ) -> Self {
+        Self {
+            status,
+            message,
+            requested_count,
+            rolled_back: Vec::new(),
+            unconfirmed: Vec::new(),
+            unknown_count: Some(0),
+            local_enabled: None,
+        }
+    }
+}
+
+impl fmt::Display for BatchFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message)
+    }
+}
+
+impl std::error::Error for BatchFailure {}
+
+/// Ordered non-serializable proof for the entire host selection. A printed
+/// receipt alone is never sufficient to construct this value or start a child.
+pub struct ReadDocumentBatch<'p> {
     pub(super) policy: &'p Policy,
     pub(super) manifest: &'p Manifest,
     pub(super) publisher: Option<[u8; 32]>,
     pub(super) stamp: PublisherStamp,
-    pub(super) export: read::Export,
-    info: ReadDocumentPath,
+    pub(super) exports: Vec<read::Export>,
+    info: Vec<ReadDocumentPath>,
 }
 
-impl SelectedDocument<'_> {
-    pub fn info(&self) -> &ReadDocumentPath {
+impl ReadDocumentBatch<'_> {
+    pub fn documents(&self) -> &[ReadDocumentPath] {
         &self.info
+    }
+
+    pub(super) fn check_receipts(&self) -> Result<()> {
+        if self.info.is_empty() || self.info.len() != self.exports.len() {
+            return Err("incomplete document selection".into());
+        }
+        let sha = digest_key(&self.policy.digest);
+        for (info, export) in self.info.iter().zip(&self.exports) {
+            if info.id != self.policy.app_id
+                || info.sha256 != sha
+                || !info.local_enabled
+                || info.document_id != export.id()
+                || Path::new(&info.relative_path) != export.relative_path()
+            {
+                return Err("document receipt does not match the selected export".into());
+            }
+        }
+        Ok(())
     }
 }
 
+pub struct SelectedDocument<'p>(ReadDocumentBatch<'p>);
+
+impl SelectedDocument<'_> {
+    pub fn info(&self) -> &ReadDocumentPath {
+        // Constructible only by the confirmed one-file picker below.
+        &self.0.info[0]
+    }
+}
+
+impl<'p> From<SelectedDocument<'p>> for ReadDocumentBatch<'p> {
+    fn from(single: SelectedDocument<'p>) -> Self {
+        single.0
+    }
+}
+
+struct SelectionGuard {
+    _documents: File,
+    first: bool,
+    stamp: PublisherStamp,
+    label: String,
+}
+
 impl Policy {
-    pub fn choose_read_document<'p>(
-        &'p self,
-        manifest: &'p Manifest,
+    fn prepare_read_selection(
+        &self,
+        manifest: &Manifest,
         digest: &[u8; 32],
         publisher: Option<&[u8; 32]>,
-    ) -> Result<SelectedDocument<'p>> {
+    ) -> Result<SelectionGuard> {
         let p = Permission::Documents;
         if self.app_id != manifest.id || &self.digest != digest {
             return Err("permission policy does not match verified package".into());
@@ -84,9 +165,8 @@ impl Policy {
             return Err("documents was not requested".into());
         }
         // Publisher -> nonblocking per-build documents lock. Drop publisher
-        // before the dialog, retaining the actual pin fd and the documents
-        // guard. Revocation on this build reports busy, never races AddFull.
-        let (_documents, stamp) = with_publisher_policy(&self.app_id, publisher, || {
+        // before the dialog; retain documents.lock across selection and commit.
+        let (documents, stamp) = with_publisher_policy(&self.app_id, publisher, || {
             Ok((
                 self.document_lock(p)?,
                 PublisherStamp::read(&self.app_id, publisher)?,
@@ -97,34 +177,76 @@ impl Policy {
             Some(_) => "Доверенный издатель",
             None => "Без подписи",
         };
-        let label = format!(
-            "{} · {identity} · SHA-256: {}",
-            self.app_id,
-            digest_key(digest)
-        );
-        let source = read::select(&label)?;
-        // Check after the picker, again at the one bounded AddFull call,
-        // and once on local commit. No global lock across FUSE or inventory.
-        let validate = || stamp.validate(&self.app_id, publisher);
-        try_with_publisher_policy(&self.app_id, publisher, validate)?;
-        let export = read::commit(&self.portal_id, first, source, || {
-            let guard = crate::try_publisher_guard(&self.app_id, publisher)?;
-            validate()?;
-            Ok(guard)
+        Ok(SelectionGuard {
+            _documents: documents,
+            first,
+            stamp,
+            label: format!(
+                "{} · {identity} · SHA-256: {}",
+                self.app_id,
+                digest_key(digest)
+            ),
+        })
+    }
+
+    fn selection_publisher_guard(
+        &self,
+        stamp: &PublisherStamp,
+        publisher: Option<&[u8; 32]>,
+    ) -> Result<File> {
+        let guard = crate::try_publisher_guard(&self.app_id, publisher)?;
+        stamp.validate(&self.app_id, publisher)?;
+        Ok(guard)
+    }
+
+    fn confirm_read_marker(
+        &self,
+        guard: &SelectionGuard,
+        publisher: Option<&[u8; 32]>,
+    ) -> Result<()> {
+        let p = Permission::Documents;
+        try_with_publisher_policy(&self.app_id, publisher, || {
+            guard.stamp.validate(&self.app_id, publisher)?;
+            // Never recreate or remove a pre-existing marker to repair the selection.
+            if checked_marker(&self.base, p.name())? == guard.first {
+                return Err("document permissions changed during selection".into());
+            }
+            // Under documents.lock, enabling this optional scope finishes with
+            // a single create_new of its marker. Do not insert a fallible step
+            // after publication, or delete a marker to repair a previous grant.
+            if guard.first {
+                self.set_marker(p, true)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    fn read_receipt(&self, export: &read::Export) -> Result<ReadDocumentPath> {
+        ReadDocumentPath::new(
+            &self.app_id,
+            &self.digest,
+            export.id(),
+            export.relative_path(),
+            true,
+        )
+    }
+
+    pub fn choose_read_document<'p>(
+        &'p self,
+        manifest: &'p Manifest,
+        digest: &[u8; 32],
+        publisher: Option<&[u8; 32]>,
+    ) -> Result<SelectedDocument<'p>> {
+        let guard = self.prepare_read_selection(manifest, digest, publisher)?;
+        let source = read::select(&guard.label)?;
+        drop(self.selection_publisher_guard(&guard.stamp, publisher)?);
+        let export = read::commit(&self.portal_id, guard.first, source, || {
+            self.selection_publisher_guard(&guard.stamp, publisher)
         })?;
         let commit = || -> Result<ReadDocumentPath> {
-            let info = ReadDocumentPath::new(
-                &self.app_id,
-                digest,
-                export.id(),
-                export.relative_path(),
-                true,
-            )?;
-            try_with_publisher_policy(&self.app_id, publisher, || {
-                validate()?;
-                // documents is optional and guarded by documents.lock.
-                self.set_marker(p, true)
-            })?;
+            let info = self.read_receipt(&export)?;
+            self.confirm_read_marker(&guard, publisher)?;
             Ok(info)
         };
         let info = match commit() {
@@ -138,12 +260,83 @@ impl Policy {
                 return Err(e);
             }
         };
-        Ok(SelectedDocument {
+        Ok(SelectedDocument(ReadDocumentBatch {
             policy: self,
             manifest,
             publisher: publisher.copied(),
-            stamp,
-            export,
+            stamp: guard.stamp,
+            exports: vec![export],
+            info: vec![info],
+        }))
+    }
+
+    pub fn choose_read_documents<'p>(
+        &'p self,
+        manifest: &'p Manifest,
+        digest: &[u8; 32],
+        publisher: Option<&[u8; 32]>,
+    ) -> std::result::Result<ReadDocumentBatch<'p>, BatchFailure> {
+        let marker = || checked_marker(&self.base, Permission::Documents.name()).ok();
+        let observe = |mut e: BatchFailure| {
+            e.local_enabled = marker();
+            e
+        };
+        let guard = self
+            .prepare_read_selection(manifest, digest, publisher)
+            .map_err(|_| {
+                observe(BatchFailure::new(
+                    "failed",
+                    "package, publisher or documents permission not ready for selection",
+                    None,
+                ))
+            })?;
+        let sources = read::select_many(&guard.label).map_err(observe)?;
+        let n = Some(sources.len());
+        drop(
+            self.selection_publisher_guard(&guard.stamp, publisher)
+                .map_err(|_| {
+                    observe(BatchFailure::new(
+                        "failed",
+                        "publisher policy changed or busy; nothing was exported",
+                        n,
+                    ))
+                })?,
+        );
+        let exports = read::commit_many(&self.portal_id, guard.first, sources, || {
+            self.selection_publisher_guard(&guard.stamp, publisher)
+        })
+        .map_err(observe)?;
+        // There must be no failure point after a committed marker and before
+        // returning all receipts. Assemble every printable path first.
+        let commit = || -> Result<Vec<ReadDocumentPath>> {
+            if Some(exports.len()) != n || exports.is_empty() {
+                return Err("incomplete document export".into());
+            }
+            let info = exports
+                .iter()
+                .map(|item| self.read_receipt(item))
+                .collect::<Result<Vec<_>>>()?;
+            self.confirm_read_marker(&guard, publisher)?;
+            Ok(info)
+        };
+        let info = match commit() {
+            Ok(info) => info,
+            Err(_) => {
+                let mut failure = read::rollback_many(&exports);
+                failure.local_enabled = marker();
+                if failure.local_enabled != Some(!guard.first) {
+                    failure.status = "unconfirmed";
+                    failure.message = "local document permission state not confirmed; inspect this build's grants before retrying";
+                }
+                return Err(failure);
+            }
+        };
+        Ok(ReadDocumentBatch {
+            policy: self,
+            manifest,
+            publisher: publisher.copied(),
+            stamp: guard.stamp,
+            exports,
             info,
         })
     }

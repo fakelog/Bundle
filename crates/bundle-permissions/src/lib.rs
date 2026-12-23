@@ -30,7 +30,9 @@ pub use account::{account_home, account_home_path, managed_data_home};
 pub mod instances;
 mod notify;
 mod prompt;
-pub use prompt::{LaunchAccess, OnceConsent, ReadDocumentPath, SelectedDocument};
+pub use prompt::{
+    BatchFailure, LaunchAccess, OnceConsent, ReadDocumentBatch, ReadDocumentPath, SelectedDocument,
+};
 
 pub struct Policy {
     digest: [u8; 32],
