@@ -25,6 +25,7 @@ case "${1:-}" in
         make -C gui all manager-test operations-test
         bash ci/headless.sh "$PWD/target/debug"
         bash tests/adaptation-headless.sh "$PWD/target/debug/bundle"
+        bash tests/direct-entry.sh "$PWD/target/debug/bundle"
         python3 tests/migration-interoperability-headless.py "$PWD/target/debug/bundle"
         bash tests/desktop-registration.sh
         bash tests/manager.sh "$PWD/target/debug/bundle" --offscreen
