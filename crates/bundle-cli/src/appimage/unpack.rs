@@ -188,17 +188,26 @@ pub(super) fn unpack(
             continue;
         }
 
-        let short_name = text(&header[..100])?;
-        let prefix = if posix { text(&header[345..500])? } else { "" };
-        let name = long_name.take().unwrap_or_else(|| {
-            if prefix.is_empty() {
-                short_name.to_owned()
-            } else {
-                format!("{prefix}/{short_name}")
+        // GNU may truncate its redundant 100-byte placeholder in the middle
+        // of a UTF-8 code point. Decode only the field that names the entry.
+        let name = match long_name.take() {
+            Some(name) => name,
+            None => {
+                let short = text(&header[..100])?;
+                let prefix = if posix { text(&header[345..500])? } else { "" };
+                if prefix.is_empty() {
+                    short.to_owned()
+                } else {
+                    format!("{prefix}/{short}")
+                }
             }
-        });
+        };
         let path = relative(&name)?;
-        let link = long_link.take().unwrap_or(text(&header[157..257])?.into());
+        let link = match long_link.take() {
+            Some(target) if matches!(kind, b'1' | b'2') => target,
+            Some(_) => return Err(invalid("long link target on non-link archive entry")),
+            None => text(&header[157..257])?.to_owned(),
+        };
         if path.as_os_str().is_empty() {
             if kind != b'5' || size != 0 || saw_root {
                 return Err(invalid("invalid archive root entry"));
@@ -295,6 +304,42 @@ mod tests {
         run(&mut tar, root.path(), 16, 8).unwrap();
         assert_eq!(fs::read(root.path().join("AppRun")).unwrap(), b"safe");
         assert_eq!(fs::read(root.path().join("bin/alias")).unwrap(), b"safe");
+    }
+
+    #[test]
+    fn stages_gnu_long_utf8_name_and_link_target() {
+        let source = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        // GNU names start with "./": byte 100 splits the first Cyrillic
+        // letter, both for the stored file name and for the symlink target.
+        let name = format!("{}пример.txt", "a".repeat(97));
+        let target = format!("./{name}");
+        let file = source.path().join(&name);
+        fs::write(&file, b"example").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o751)).unwrap();
+        symlink(&target, source.path().join("alias")).unwrap();
+        // Use the same tar binary and format as the importer, on passive data.
+        let archive = std::process::Command::new("/usr/bin/tar")
+            .args(["--format=gnu", "--sort=name", "-cf", "-", "."])
+            .current_dir(source.path())
+            .output()
+            .unwrap();
+        assert!(
+            archive.status.success(),
+            "{}",
+            String::from_utf8_lossy(&archive.stderr)
+        );
+        unpack(&archive.stdout[..], dest.path(), 64, 16).unwrap();
+        let staged = dest.path().join(&name);
+        assert_eq!(fs::read(&staged).unwrap(), b"example");
+        assert_eq!(
+            fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+            0o751
+        );
+        assert_eq!(
+            fs::read_link(dest.path().join("alias")).unwrap(),
+            Path::new(&target)
+        );
     }
 
     #[test]
