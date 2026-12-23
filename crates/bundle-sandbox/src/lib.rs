@@ -5,6 +5,7 @@ mod proxy_binary;
 mod regional;
 pub use proxy_binary::{PROXY_PATH, proxy_version};
 mod devices;
+pub use devices::{device_candidates, validate_device_paths};
 pub mod explain;
 mod filter;
 mod gpu;

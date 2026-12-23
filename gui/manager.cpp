@@ -17,6 +17,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMap>
+#include <QMessageBox>
 #include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
@@ -70,6 +71,43 @@ bool customDevice(const QString &name)
     return name != "device=dri" && pattern.match(name).hasMatch();
 }
 
+// An older CLI may omit both fields. Its grant bit alone cannot describe
+// a narrowed record, so do not claim that it represents all matching nodes.
+bool validDeviceAccess(const QJsonObject &permission)
+{
+    const bool hasMode = permission.contains("device_access");
+    const bool hasPaths = permission.contains("selected_paths");
+    if (!hasMode && !hasPaths)
+        return true;
+    if (!hasMode || !hasPaths || !permission["device_access"].isString()
+        || !permission["selected_paths"].isArray())
+        return false;
+
+    const QString mode = permission["device_access"].toString();
+    const auto paths = permission["selected_paths"].toArray();
+    const bool granted = permission["granted"].toBool();
+    if (mode == "none" || mode == "all_matching")
+        return paths.isEmpty() && (granted == (mode == "all_matching"));
+    if (mode != "selected_paths" || !granted || paths.isEmpty() || paths.size() > 256)
+        return false;
+
+    static const QRegularExpression exactPath(R"(\A/dev/[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*\z)");
+    QString previous;
+    qsizetype bytes = QByteArray("BUNDLE-DEVICE-PATHS-v1\n").size();
+    for (const auto &item : paths) {
+        if (!item.isString())
+            return false;
+        const auto path = item.toString();
+        if (!exactPath.match(path).hasMatch() || (!previous.isEmpty() && previous >= path))
+            return false;
+        bytes += path.toUtf8().size() + 1;
+        if (bytes > 65536)
+            return false;
+        previous = path;
+    }
+    return true;
+}
+
 bool validPackage(const QJsonObject &data)
 {
     static const QRegularExpression digest("\\A[0-9a-fA-F]{64}\\z");
@@ -94,6 +132,12 @@ bool validPackage(const QJsonObject &data)
         if (seen.contains(name) || !permission["granted"].isBool()
             || (permission.contains("required") && !permission["required"].isBool()))
             return false;
+        if (customDevice(name)) {
+            if (!validDeviceAccess(permission))
+                return false;
+        } else if (permission.contains("device_access") || permission.contains("selected_paths")) {
+            return false;
+        }
         // Older CLIs do not report a decision. Never infer a denial from
         // granted:false: a pending first request has the same grant bit.
         if (permission.contains("decision")) {
@@ -404,7 +448,24 @@ private:
             button->setEnabled(false);
             button->setToolTip("Локальная политика блокирует запуск этой сборки.");
         }
-        connect(button, &QPushButton::clicked, this, [this, args] { run(args); });
+        connect(button, &QPushButton::clicked, this, [this, args, verb, name] {
+            if (verb == "grant" && customDevice(name)) {
+                QMessageBox confirm(QMessageBox::Warning, "Разрешить все совпадающие устройства?",
+                    "Это выдаст приложению широкий доступ по запросу " + name
+                    + ". Будут доступны все подходящие узлы при каждом следующем запуске, "
+                      "включая новые совпадения. Если ранее были выбраны только отдельные пути, "
+                      "это заменит ограничение. Доступ к устройствам может затрагивать несколько функций.",
+                    QMessageBox::Yes | QMessageBox::Cancel, this);
+                confirm.setTextFormat(Qt::PlainText);
+                confirm.setDefaultButton(QMessageBox::Cancel);
+                confirm.setEscapeButton(QMessageBox::Cancel);
+                if (confirm.exec() != QMessageBox::Yes) {
+                    run();
+                    return;
+                }
+            }
+            run(args);
+        });
         return button;
     }
 
@@ -512,10 +573,20 @@ private:
             const QJsonObject permission = item.toObject();
             const QString name = permission["name"].toString();
             Scope scope = scopes.value(name);
-            if (customDevice(name)) {
+            const bool named = customDevice(name);
+            const QString deviceMode = permission["device_access"].toString();
+            if (named) {
                 const auto selector = QJsonDocument(permission["selector"].toObject());
                 scope = {"preferences-devices", name,
                          "Устройства вне DRM разрешают почти все команды ioctl для всех дескрипторов приложения. " + QString::fromUtf8(selector.toJson(QJsonDocument::Compact))};
+                if (deviceMode == "selected_paths") {
+                    QStringList paths;
+                    for (const auto &item : permission["selected_paths"].toArray())
+                        paths.append(item.toString());
+                    scope.description += "\nСохранённые пути (доступность проверяется при запуске): "
+                        + paths.join(", ");
+                }
+                scope.description += "\nВыбор отдельных путей: bundle devices grant-paths.";
             }
             if (permission.contains("required"))
                 scope.description.prepend(permission["required"].toBool()
@@ -529,6 +600,14 @@ private:
             const QString decision = permission["decision"].toString();
             QString state = documents ? (granted ? "Включено" : "Отключено")
                                       : (granted ? "Доступ есть" : "Нет доступа");
+            if (named) {
+                if (deviceMode == "all_matching")
+                    state = "Все совпадающие";
+                else if (deviceMode == "selected_paths")
+                    state = QString("Выбрано путей: %1").arg(permission["selected_paths"].toArray().size());
+                else if (deviceMode.isEmpty())
+                    state = "Объём не сообщён";
+            }
             if (decision == "denied")
                 state = "Запрещено";
             else if (decision == "pending")
@@ -539,7 +618,9 @@ private:
                 actions->addWidget(action("grant", folders ? (granted ? "Добавить папку…" : "Выбрать папку…")
                                                        : editable ? "Выбрать файл для изменения…"
                                                        : (granted ? "Добавить файл…" : "Выбрать файл…"), name));
-            else if (!granted)
+            else if (named && deviceMode != "all_matching")
+                actions->addWidget(action("grant", "Разрешить все совпадения…", name));
+            else if (!named && !granted)
                 actions->addWidget(action("grant", "Разрешить", name));
             if (editable)
                 actions->addWidget(action("reserve", "Выбрать новое имя…"));
@@ -547,7 +628,7 @@ private:
                 actions->addWidget(action("retry", "Спросить при следующем открытии", name));
             if (decision == "pending")
                 actions->addWidget(action("revoke", "Запретить", name));
-            else if (granted || documents)
+            else if (granted || documents || (named && deviceMode.isEmpty()))
                 actions->addWidget(action("revoke", documents ? "Отозвать всё" : "Отозвать", name));
             grid->addLayout(actions, row++, 3);
         }

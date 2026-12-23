@@ -1,11 +1,11 @@
 //! Resolve explicitly approved selectors on the host. Only bind individual
 //! character nodes, never a manifest-supplied directory or symlink.
 use bundle_core::{Device, Manifest, Permission, Result};
-use bundle_permissions::Policy;
+use bundle_permissions::{DeviceGrantMode, Policy, valid_device_path};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
-    os::unix::fs::{FileTypeExt, MetadataExt},
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -35,14 +35,11 @@ fn trusted_dir(dir: &Path) -> bool {
 pub(super) type Nodes = BTreeMap<PathBuf, fs::Metadata>;
 
 fn valid_node(path: &Path) -> Option<fs::Metadata> {
-    let name = path.strip_prefix("/dev").ok()?.to_str()?;
-    if !name.split('/').all(|s| {
-        !s.is_empty()
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-    }) {
+    let raw = path.to_str()?;
+    if !valid_device_path(raw) {
         return None;
     }
+    let name = raw.strip_prefix("/dev/")?;
     if !trusted_dir(path.parent()?) {
         return None;
     }
@@ -79,12 +76,22 @@ fn id_matches(dir: &Path, attr: &str, id: &str) -> bool {
 }
 
 fn hardware_matches(dir: &Path, subsystem: &str, vendor: &str, product: &str) -> bool {
+    hardware_matches_within(dir, Path::new("/"), subsystem, vendor, product)
+}
+
+fn hardware_matches_within(
+    dir: &Path,
+    root: &Path,
+    subsystem: &str,
+    vendor: &str,
+    product: &str,
+) -> bool {
     let (v, p) = if subsystem == "usb" {
         ("idVendor", "idProduct")
     } else {
         ("vendor", "device")
     };
-    for ancestor in dir.ancestors() {
+    for ancestor in dir.ancestors().take_while(|path| path.starts_with(root)) {
         let Ok(link) = fs::read_link(ancestor.join("subsystem")) else {
             continue;
         };
@@ -135,7 +142,10 @@ fn hardware_nodes(sys: &Path, subsystem: &str, vendor: &str, product: &str) -> N
     nodes
 }
 
-pub(super) fn resolve(selector: &Device) -> Nodes {
+// Inventory may show eligible members of a selector with incomplete coverage;
+// broad launch requires full coverage. Restricted selection below does not
+// enumerate other nodes, even when another node could cover a pattern.
+fn resolve_matching(selector: &Device, complete: bool) -> Nodes {
     let mut nodes = BTreeMap::new();
     match selector {
         Device::Paths { paths } => {
@@ -147,10 +157,16 @@ pub(super) fn resolve(selector: &Device) -> Nodes {
                     return BTreeMap::new();
                 };
                 if !trusted_dir(dir) {
-                    return BTreeMap::new();
+                    if complete {
+                        return BTreeMap::new();
+                    }
+                    continue;
                 }
                 let Ok(entries) = fs::read_dir(dir) else {
-                    return BTreeMap::new();
+                    if complete {
+                        return BTreeMap::new();
+                    }
+                    continue;
                 };
                 let mut matched = false;
                 for entry in entries.flatten() {
@@ -164,7 +180,7 @@ pub(super) fn resolve(selector: &Device) -> Nodes {
                         nodes.insert(entry.path(), meta);
                     }
                 }
-                if !matched {
+                if complete && !matched {
                     return BTreeMap::new();
                 }
             }
@@ -173,10 +189,124 @@ pub(super) fn resolve(selector: &Device) -> Nodes {
             subsystem,
             vendor,
             product,
-        } => return hardware_nodes(Path::new("/sys/dev/char"), subsystem, vendor, product),
+        } => {
+            nodes = hardware_nodes(Path::new("/sys/dev/char"), subsystem, vendor, product);
+        }
         Device::Dri(_) => {}
     }
     nodes
+}
+
+pub(super) fn resolve(selector: &Device) -> Nodes {
+    resolve_matching(selector, true)
+}
+
+fn matches_pattern(pattern: &str, path: &Path) -> bool {
+    let pattern = Path::new(pattern);
+    pattern.parent() == path.parent()
+        && match (
+            pattern.file_name().and_then(|n| n.to_str()),
+            path.file_name().and_then(|n| n.to_str()),
+        ) {
+            (Some(pattern), Some(name)) => matches_leaf(pattern, name),
+            _ => false,
+        }
+}
+
+fn selected_hardware_matches(
+    path: &Path,
+    meta: &fs::Metadata,
+    subsystem: &str,
+    vendor: &str,
+    product: &str,
+) -> Option<()> {
+    // Look up only this checked character node's own sysfs entry. The
+    // kernel-provided DEVNAME must match the precise selected path: an alias
+    // with the same device number does not satisfy a hardware selector.
+    let id = meta.rdev();
+    let link = Path::new("/sys/dev/char").join(format!("{}:{}", libc::major(id), libc::minor(id)));
+    let dir = link.canonicalize().ok()?;
+    if !dir.starts_with("/sys/devices") {
+        return None;
+    }
+    let info = fs::read_to_string(dir.join("uevent")).ok()?;
+    let name = info
+        .lines()
+        .find_map(|line| line.strip_prefix("DEVNAME="))?;
+    if path.to_str()?.strip_prefix("/dev/")? != name
+        || !hardware_matches_within(&dir, Path::new("/sys/devices"), subsystem, vendor, product)
+        || link.canonicalize().ok()? != dir
+    {
+        return None;
+    }
+    // An observation is still not a physical-device identity guarantee.
+    // Check the node again after inspecting its hardware metadata.
+    (identity(&valid_node(path)?) == identity(meta)).then_some(())
+}
+
+pub(super) fn resolve_restricted(selector: &Device, paths: &BTreeSet<String>) -> Option<Nodes> {
+    if !(1..=256).contains(&paths.len()) || !paths.iter().all(|path| valid_device_path(path)) {
+        return None;
+    }
+
+    let mut nodes = Nodes::new();
+    match selector {
+        Device::Paths { paths: patterns } => {
+            let mut covered = vec![false; patterns.len()];
+            for selected in paths {
+                let path = Path::new(selected);
+                let mut matches = false;
+                for (i, pattern) in patterns.iter().enumerate() {
+                    if matches_pattern(pattern, path) {
+                        matches = true;
+                        covered[i] = true;
+                    }
+                }
+                if !matches {
+                    return None;
+                }
+                nodes.insert(path.to_owned(), valid_node(path)?);
+            }
+            if !covered.into_iter().all(|matched| matched) {
+                return None;
+            }
+        }
+        Device::Hardware {
+            subsystem,
+            vendor,
+            product,
+        } => {
+            for selected in paths {
+                let path = Path::new(selected);
+                let meta = valid_node(path)?;
+                selected_hardware_matches(path, &meta, subsystem, vendor, product)?;
+                nodes.insert(path.to_owned(), meta);
+            }
+        }
+        Device::Dri(_) => return None,
+    }
+    // No partial grant, wildcard replacement or fallback to the broad mode.
+    (nodes.len() == paths.len()).then_some(nodes)
+}
+
+/// Exact eligible host node paths, sorted and deduplicated. No device IO and
+/// no identity tokens; inventory alone does not prove selector coverage.
+pub fn device_candidates(selector: &Device) -> Vec<String> {
+    let mut paths: Vec<String> = resolve_matching(selector, false)
+        .into_keys()
+        .filter_map(|path| path.into_os_string().into_string().ok())
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// Validate the complete requested subset using the same host resolver as
+/// launch. Only validated exact device paths and their required selector
+/// metadata are inspected; no caller-supplied arbitrary path or device IO.
+pub fn validate_device_paths(selector: &Device, paths: &BTreeSet<String>) -> Result<()> {
+    resolve_restricted(selector, paths)
+        .map(|_| ())
+        .ok_or("selected device paths must all be eligible and cover every declared pattern".into())
 }
 
 pub(super) fn resolve_dri() -> Nodes {
@@ -202,8 +332,43 @@ pub(super) fn within_limit(nodes: &Nodes) -> bool {
     nodes.len() <= 256
 }
 
-pub(super) fn collect(manifest: &Manifest, policy: &Policy) -> Result<Nodes> {
+/// Keep selected node inodes alive until the staged mounts have been checked.
+/// O_PATH never opens the device for IO (including on inaccessible devices),
+/// and CLOEXEC means the descriptors are not inherited by bwrap or the app.
+/// The existing staged identity check remains authoritative.
+pub(super) type Pins = BTreeMap<PathBuf, fs::File>;
+
+fn pin_selected(nodes: &Nodes, held: &Pins) -> Result<Pins> {
+    let mut pins = Pins::new();
+    for (path, expected) in nodes {
+        if let Some(pin) = held.get(path) {
+            let actual = pin
+                .metadata()
+                .map_err(|_| "cannot inspect selected device pin")?;
+            if !actual.file_type().is_char_device() || identity(&actual) != identity(expected) {
+                return Err("selected device changed during launch selection".into());
+            }
+            continue;
+        }
+        let pin = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|_| "cannot pin selected device node")?;
+        let actual = pin
+            .metadata()
+            .map_err(|_| "cannot inspect selected device pin")?;
+        if !actual.file_type().is_char_device() || identity(&actual) != identity(expected) {
+            return Err("selected device changed during launch selection".into());
+        }
+        pins.insert(path.clone(), pin);
+    }
+    Ok(pins)
+}
+
+pub(super) fn collect(manifest: &Manifest, policy: &Policy) -> Result<(Nodes, Pins)> {
     let mut nodes = BTreeMap::new();
+    let mut pins = Pins::new();
     if policy.allows(Permission::DeviceDri)? {
         nodes = resolve_dri();
         if nodes.is_empty() && !super::launch::resource_optional(manifest, Permission::DeviceDri) {
@@ -212,22 +377,46 @@ pub(super) fn collect(manifest: &Manifest, policy: &Policy) -> Result<Nodes> {
     }
     for (name, selector, required) in manifest.devices() {
         let key = format!("device={name}");
-        if !policy.allows_device(&key)? {
-            if required {
-                return Err(format!("required permission not granted: {key}").into());
+        let mode = match policy.device_mode(&key) {
+            Ok(mode) => mode,
+            Err(_) if !required => continue,
+            Err(error) => return Err(error),
+        };
+        let (found, selected) = match mode {
+            DeviceGrantMode::None => {
+                if required {
+                    return Err(format!("required permission not granted: {key}").into());
+                }
+                continue;
             }
-            continue;
-        }
-        let found = resolve(selector);
+            DeviceGrantMode::AllMatching => (resolve(selector), false),
+            DeviceGrantMode::SelectedPaths(paths) => match resolve_restricted(selector, &paths) {
+                Some(found) => (found, true),
+                None if !required => continue,
+                None => {
+                    return Err(format!("required selected device paths unavailable: {key}").into());
+                }
+            },
+        };
         if required && found.is_empty() {
             return Err(format!("required device unavailable: {key}").into());
         }
+        if selected {
+            match pin_selected(&found, &pins) {
+                Ok(found_pins) => pins.extend(found_pins),
+                Err(_) if !required => continue,
+                Err(error) => return Err(format!("{key}: {error}").into()),
+            }
+        }
         merge(&mut nodes, found)?;
+        if !within_limit(&nodes) {
+            return Err("too many matching devices".into());
+        }
     }
     if !within_limit(&nodes) {
         return Err("too many matching devices".into());
     }
-    Ok(nodes)
+    Ok((nodes, pins))
 }
 
 fn identity(meta: &fs::Metadata) -> String {

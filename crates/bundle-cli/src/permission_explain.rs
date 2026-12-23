@@ -1,9 +1,5 @@
 use bundle_core::Result;
-use std::{
-    ffi::OsString,
-    fs::File,
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
-};
+use std::ffi::OsString;
 
 const USAGE: &str = "bundle permissions explain FILE [--json]";
 
@@ -17,18 +13,7 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
         [path, flag] if flag == "--json" => (path, true),
         _ => return Err(USAGE.into()),
     };
-    // Inspect the inode without opening FIFO or device input for I/O.
-    // Reopen the same pinned regular inode, not the possibly replaced pathname.
-    let pin = File::options()
-        .read(true)
-        .custom_flags(libc::O_PATH)
-        .open(path)
-        .map_err(|_| "cannot open bundle input")?;
-    if !pin.metadata().is_ok_and(|meta| meta.is_file()) {
-        return Err("expected a regular bundle file".into());
-    }
-    let mut file = File::open(format!("/proc/self/fd/{}", pin.as_raw_fd()))
-        .map_err(|_| "cannot read bundle input")?;
+    let mut file = super::open_regular_bundle(path.as_ref())?;
     let report = bundle_runtime::explain_permissions(&mut file)?;
     if json {
         println!("{}", serde_json::to_string(&report)?);
@@ -55,6 +40,13 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
             "{} [{}]: {} ({}). {}",
             row.scope, row.decision, row.effect, row.reason_code, row.detail
         );
+        if let Some(mode) = row.device_access {
+            if let Some(count) = row.selected_path_count {
+                println!("  Device access: {mode} ({count} stored)");
+            } else {
+                println!("  Device access: {mode}");
+            }
+        }
         if let Some(count) = row.candidate_count {
             println!("  Matching node candidates: {count}");
         }

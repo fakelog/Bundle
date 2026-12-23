@@ -2,6 +2,7 @@ mod app;
 mod appdir;
 mod appimage;
 mod data;
+mod devices;
 mod doctor;
 mod documents;
 mod instances;
@@ -93,8 +94,30 @@ fn integrate(path: &Path, expected: Option<&str>, install: bool) -> Result<()> {
     Ok(())
 }
 
+// Pin and check the inode before opening a user-supplied bundle for I/O.
+fn open_regular_bundle(path: &Path) -> Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let pin = File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(path)
+        .map_err(|_| "cannot open bundle input")?;
+    if !pin.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err("expected a regular bundle file".into());
+    }
+    File::open(format!("/proc/self/fd/{}", pin.as_raw_fd()))
+        .map_err(|_| "cannot read bundle input".into())
+}
+
 fn change_permissions(path: &Path, expected: Option<&str>, name: &str, grant: bool) -> Result<()> {
     let digest = expected.map(expected_digest).transpose()?;
+    if let Some(name) = name.strip_prefix("--").unwrap_or(name).strip_prefix("device=")
+        && name != "dri"
+    {
+        return bundle_runtime::change_named_device(
+            &mut open_regular_bundle(path)?, digest.as_deref(), name, grant,
+        );
+    }
     let (package, policy) =
         bundle_runtime::policy_pinned(&mut File::open(path)?, digest.as_deref())?;
     if grant && name == "documents-write" {
@@ -164,6 +187,12 @@ fn report_permissions(path: &Path) -> Result<()> {
         let mut row = scope_row(&key)?;
         row["required"] = required.into();
         row["selector"] = serde_json::to_value(selector)?;
+        let mode = policy.device_mode(&key)?;
+        row["device_access"] = mode.as_str().into();
+        row["selected_paths"] = match &mode {
+            bundle_runtime::DeviceGrantMode::SelectedPaths(paths) => serde_json::to_value(paths)?,
+            _ => serde_json::json!([]),
+        };
         permissions.push(row);
     }
     let report = serde_json::json!({
@@ -312,6 +341,8 @@ const HELP: &str = "Bundle — Linux application containers
   bundle verify|check FILE
   bundle data --help
   bundle documents --help
+  bundle devices list FILE NAME [--json]
+  bundle devices grant-paths [--sha256 DIGEST] FILE NAME -- /dev/node [...]
   bundle permissions [--json] FILE
   bundle permissions diff OLD NEW [--json]
   bundle permissions explain FILE [--json]
@@ -391,6 +422,7 @@ fn main() -> Result<()> {
         {
             integrate(path.as_ref(), Some(text(digest)?), cmd == "install")?
         }
+        [cmd, args @ ..] if cmd == "devices" => devices::command(args)?,
         [cmd, args @ ..] if cmd == "data" => data::command(args)?,
         [cmd, args @ ..] if cmd == "documents" => documents::command(args)?,
         [cmd, args @ ..] if cmd == "instances" || cmd == "stop" => instances::command(cmd == "stop", args)?,
@@ -425,8 +457,9 @@ fn main() -> Result<()> {
                 let (granted, decision) = policy.scope_status(&key)?;
                 let suffix = decision.map_or(String::new(), |d| format!(" [{}]", d.as_str()));
                 println!(
-                    "{key}: {granted} ({}) {}{suffix}",
+                    "{key}: {granted} ({}, {}) {}{suffix}",
                     if required { "required" } else { "optional" },
+                    policy.device_mode(&key)?.as_str(),
                     serde_json::to_string(selector)?
                 );
             }

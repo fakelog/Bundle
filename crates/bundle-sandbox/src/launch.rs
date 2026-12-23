@@ -169,7 +169,7 @@ pub fn launch(
             });
         }
     }
-    let nodes = super::devices::collect(manifest, policy)?;
+    let (nodes, device_pins) = super::devices::collect(manifest, policy)?;
     super::devices::bind(&mut command, &nodes, true);
     let audio = if policy.allows(Permission::Audio)? {
         available(super::audio::socket(), optional(Permission::Audio))?
@@ -384,6 +384,10 @@ pub fn launch(
         }
     };
     let status = signals.wait(&mut child, lease)?;
+    // The outer helper checks the staged mount identities before starting
+    // the application. Keep the host pins through supervision (there is no
+    // separate staged-ready acknowledgement); they have never been inherited.
+    drop(device_pins);
     Ok(status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))

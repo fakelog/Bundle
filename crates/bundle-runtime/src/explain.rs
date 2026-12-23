@@ -24,6 +24,10 @@ pub struct Row {
     pub detail: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub candidate_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_access: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_path_count: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -133,10 +137,29 @@ pub fn explain_permissions(file: &mut File) -> Result<LaunchExplanation> {
     }
     let mut rows = Vec::new();
     let mut granted = BTreeSet::new();
+    let mut device_modes = BTreeMap::new();
     let mut pending = false;
     let mut denied = false;
     for (scope, (required, builtin)) in declarations {
-        let state = view.as_ref().and_then(|v| v.scope_status(&scope).ok());
+        // The view snapshots each named grant once, including its path set.
+        // Missing or malformed policy must never be mapped to all_matching.
+        let mode = if builtin.is_none() {
+            view.as_ref().and_then(|v| v.device_mode(&scope).ok())
+        } else {
+            None
+        };
+        let state = view
+            .as_ref()
+            .and_then(|v| v.scope_status(&scope).ok())
+            .filter(|_| builtin.is_some() || mode.is_some());
+        let device_access = mode.as_ref().map(|m| m.as_str());
+        let selected_path_count = match &mode {
+            Some(bundle_permissions::DeviceGrantMode::SelectedPaths(paths)) => Some(paths.len()),
+            _ => None,
+        };
+        if let Some(mode) = mode {
+            device_modes.insert(scope.clone(), mode);
+        }
         let (decision, access) = match state {
             Some((g, Some(d))) => (d.as_str(), Some(g)),
             Some((true, None)) => ("granted", Some(true)),
@@ -196,6 +219,8 @@ pub fn explain_permissions(file: &mut File) -> Result<LaunchExplanation> {
             reason_code,
             detail,
             candidate_count: None,
+            device_access,
+            selected_path_count,
         });
     }
     if denied {
@@ -212,7 +237,7 @@ pub fn explain_permissions(file: &mut File) -> Result<LaunchExplanation> {
         "embedded_runtime_version",
         "managed_registration_and_pin",
     ]);
-    let resources = explain::observe(manifest, &granted);
+    let resources = explain::observe(manifest, &granted, &device_modes);
     if let Some(code) = resources.selection_blocker {
         blockers.insert(code);
     }

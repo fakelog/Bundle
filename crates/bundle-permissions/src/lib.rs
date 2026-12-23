@@ -1,14 +1,21 @@
 //! Per-content grants and separate publisher pins for validated application IDs.
 use bundle_core::{Manifest, Permission, Result};
 use std::{
+    collections::BTreeMap,
     env, fs,
     io::ErrorKind,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
 };
 
 mod batch;
 pub use batch::{BatchOutcome, ReviewedState, ReviewedStates, batch_scope_allowed};
+
+mod device_grants;
+pub use device_grants::{DeviceGrantMode, valid_device_path};
 
 mod bus;
 pub use bus::consent_address_available;
@@ -66,6 +73,9 @@ fn required_keys(manifest: &Manifest) -> Vec<String> {
 /// Call only with an exact validated manifest key; never construct a profile
 /// path from an unchecked CLI argument.
 fn required_decision(base: &Path, key: &str) -> Result<RequiredDecision> {
+    if device_grants::named(key) {
+        return Ok(device_grants::observe(Some(base), key)?.decision());
+    }
     let grant = checked_marker(base, key)?;
     // Tombstones survive re-arming; observing retry first also keeps a
     // lock-free report from seeing a spurious orphan during a concurrent edit.
@@ -234,7 +244,7 @@ impl Policy {
     }
 
     pub fn lock_required_for_launch(&self) -> Result<Option<fs::File>> {
-        if self.required.is_empty() {
+        if self.required.is_empty() && self.devices.is_empty() {
             return Ok(None);
         }
         let lock = self.choices_lock()?;
@@ -250,6 +260,15 @@ impl Policy {
         }
         let _lock = self.choices_lock()?;
         for key in &self.required {
+            if device_grants::named(key) {
+                // Validate the complete mode even for a decided scope; old
+                // defaults must never manufacture a broad grant from a path list.
+                let observation = device_grants::observe(Some(&self.base), key)?;
+                if !observation.decided {
+                    self.store_required(key, true)?;
+                }
+                continue;
+            }
             // A pending retry must never re-enable bulk/default grants. Old
             // runtimes see the preserved tombstone; reject orphan retry state.
             let decided = checked_marker(&self.base, &format!("decided-{key}"))?;
@@ -265,16 +284,13 @@ impl Policy {
     }
 
     pub fn allows_device(&self, key: &str) -> Result<bool> {
-        if !self.devices.iter().any(|d| d == key) {
-            return Err("device not requested".into());
-        }
-        self.marker(key)
+        Ok(self.device_mode(key)?.granted())
     }
 
     pub fn change(&self, name: &str, grant: bool) -> Result<()> {
         let key = name.strip_prefix("--").unwrap_or(name);
         if self.devices.iter().any(|d| d == key) {
-            return self.record_choice(key, grant);
+            return self.change_device(key, grant);
         }
         self.set(Permission::parse(name)?, grant)
     }
@@ -520,6 +536,11 @@ impl Policy {
             // A new explicit choice supersedes eligibility to ask again. Do
             // not grant if the decision files are malformed.
             required_decision(&self.base, key)?;
+            if device_grants::named(key)
+                && matches!(self.device_mode(key)?, DeviceGrantMode::SelectedPaths(_))
+            {
+                return Err("explicit all-matching grant required to widen device access".into());
+            }
             self.write_marker(&retry, false)?;
             let existing = self.marker(key)?;
             self.write_marker(key, true)?;
@@ -582,21 +603,82 @@ pub struct PermissionView {
     portal_id: String,
     base: Option<PathBuf>,
     requested: Vec<Permission>,
-    devices: Vec<String>,
+    devices: BTreeMap<String, std::result::Result<device_grants::Observation, String>>,
     required: Vec<String>,
+}
+
+// A view must not create a lock or a profile. If the first observation has
+// no lock yet, recheck after reading: a concurrent modern writer may have
+// created it in the meantime. Older optional-marker writers are not locked.
+fn existing_choices_lock(base: &Path) -> Result<Option<fs::File>> {
+    let pin = match fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(base.join("permission-choices.lock"))
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let private_lock = |meta: &fs::Metadata| {
+        // SAFETY: geteuid takes no arguments and has no preconditions.
+        meta.is_file()
+            && meta.uid() == unsafe { libc::geteuid() }
+            && meta.mode() & 0o077 == 0
+            && meta.nlink() == 1
+    };
+    let initial = pin.metadata()?;
+    if !private_lock(&initial) {
+        return Err("expected private permission choice lock".into());
+    }
+    let lock = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(format!("/proc/self/fd/{}", pin.as_raw_fd()))?;
+    let meta = lock.metadata()?;
+    if !private_lock(&meta) || initial.dev() != meta.dev() || initial.ino() != meta.ino() {
+        return Err("invalid or changed permission choice lock".into());
+    }
+    lock.lock_shared()?;
+    Ok(Some(lock))
 }
 
 impl PermissionView {
     pub fn open(digest: &[u8; 32], manifest: &Manifest) -> Result<Self> {
+        let base = Policy::existing_profile(digest)?;
+        let capture = |base: Option<&Path>| {
+            manifest
+                .devices()
+                .map(|(name, _, _)| {
+                    let key = format!("device={name}");
+                    let state = device_grants::observe(base, &key).map_err(|e| e.to_string());
+                    (key, state)
+                })
+                .collect()
+        };
+        let devices = if manifest.devices().next().is_none() {
+            BTreeMap::new()
+        } else if let Some(base) = base.as_deref() {
+            let lock = existing_choices_lock(base)?;
+            let initial = capture(Some(base));
+            if lock.is_none() {
+                if let Some(_lock) = existing_choices_lock(base)? {
+                    capture(Some(base))
+                } else {
+                    initial
+                }
+            } else {
+                initial
+            }
+        } else {
+            capture(None)
+        };
         Ok(Self {
             portal_id: document_portal_id(digest),
-            base: Policy::existing_profile(digest)?,
+            base,
             requested: manifest.builtins().collect(),
             required: required_keys(manifest),
-            devices: manifest
-                .devices()
-                .map(|(name, _, _)| format!("device={name}"))
-                .collect(),
+            devices,
         })
     }
 
@@ -633,15 +715,34 @@ impl PermissionView {
     }
 
     pub fn allows_device(&self, key: &str) -> Result<bool> {
-        if !self.devices.iter().any(|d| d == key) {
-            return Err("device not requested".into());
-        }
-        self.marker(key)
+        Ok(self.device_mode(key)?.granted())
+    }
+
+    fn device_observation(&self, key: &str) -> Result<&device_grants::Observation> {
+        self.devices
+            .get(key)
+            .ok_or("device not requested")?
+            .as_ref()
+            .map_err(|e| e.clone().into())
+    }
+
+    pub fn device_mode(&self, key: &str) -> Result<DeviceGrantMode> {
+        Ok(self.device_observation(key)?.mode.clone())
     }
 
     /// Read effective access and (only for required scopes) consent state from
     /// the same grant observation. Reading a missing profile never creates it.
     pub fn scope_status(&self, name: &str) -> Result<(bool, Option<RequiredDecision>)> {
+        if self.devices.contains_key(name) {
+            let state = self.device_observation(name)?;
+            return Ok((
+                state.mode.granted(),
+                self.required
+                    .iter()
+                    .any(|key| key == name)
+                    .then(|| state.decision()),
+            ));
+        }
         if let Some(key) = self.required.iter().find(|k| k.as_str() == name) {
             let decision = match &self.base {
                 Some(base) => required_decision(base, key)?,
@@ -649,9 +750,7 @@ impl PermissionView {
             };
             return Ok((decision.granted(), Some(decision)));
         }
-        if !self.requested.iter().any(|p| p.name() == name)
-            && !self.devices.iter().any(|k| k == name)
-        {
+        if !self.requested.iter().any(|p| p.name() == name) {
             return Err("permission not requested".into());
         }
         Ok((self.marker(name)?, None))

@@ -1,6 +1,6 @@
 //! Explicit, reviewed required grants. Input scope names are never used as paths:
 //! derive keys from the verified manifest and compare the whole state vector.
-use super::{PermissionView, Policy, checked_marker};
+use super::{PermissionView, Policy, checked_marker, device_grants};
 use bundle_core::Result;
 use serde::Serialize;
 use std::{collections::BTreeMap, path::Path};
@@ -27,6 +27,9 @@ fn inspect(base: Option<&Path>, key: &str) -> Result<ReviewedState> {
     let Some(base) = base else {
         return Ok(ReviewedState::Undecided);
     };
+    if device_grants::named(key) {
+        return Ok(device_state(&device_grants::observe(Some(base), key)?));
+    }
     let grant = checked_marker(base, key)?;
     let retry = checked_marker(base, &format!("retry-{key}"))?;
     let decided = checked_marker(base, &format!("decided-{key}"))?;
@@ -46,6 +49,18 @@ fn inspect(base: Option<&Path>, key: &str) -> Result<ReviewedState> {
     })
 }
 
+fn device_state(state: &device_grants::Observation) -> ReviewedState {
+    if state.mode.granted() {
+        ReviewedState::Granted
+    } else if state.retry {
+        ReviewedState::RetryPending
+    } else if state.decided {
+        ReviewedState::Denied
+    } else {
+        ReviewedState::Undecided
+    }
+}
+
 fn states(base: Option<&Path>, keys: &[String]) -> Result<ReviewedStates> {
     keys.iter()
         .map(|key| Ok((key.clone(), inspect(base, key)?)))
@@ -56,7 +71,17 @@ impl PermissionView {
     /// Observational only. A concurrent edit can stale this snapshot; the writer
     /// is required to compare the entire vector again under the choices lock.
     pub fn reviewed_required(&self) -> Result<ReviewedStates> {
-        states(self.base.as_deref(), &self.required)
+        self.required
+            .iter()
+            .map(|key| {
+                let state = if device_grants::named(key) {
+                    device_state(self.device_observation(key)?)
+                } else {
+                    inspect(self.base.as_deref(), key)?
+                };
+                Ok((key.clone(), state))
+            })
+            .collect()
     }
 }
 

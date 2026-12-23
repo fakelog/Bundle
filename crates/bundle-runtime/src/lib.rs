@@ -1,3 +1,8 @@
+mod device_access;
+pub use device_access::{
+    DeviceCandidate, DeviceInventory, change_named_device, device_inventory, grant_device_paths,
+};
+pub use bundle_permissions::DeviceGrantMode;
 mod explain;
 pub use explain::{LaunchExplanation, explain_permissions};
 use bundle_core::{Permission, Result};
@@ -192,7 +197,11 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
             args
         }
         Action::GrantRequired => {
-            policy.grant_required_defaults()?;
+            bundle_permissions::with_publisher_policy(
+                &package.manifest.id,
+                package.publisher.as_ref(),
+                || policy.grant_required_defaults(),
+            )?;
             policy.check_required()?;
             return Ok(0); // Explicit state-only action, never start the application.
         }

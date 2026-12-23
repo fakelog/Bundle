@@ -2,6 +2,7 @@
 //! for the verified build. Never bind, open device nodes, connect or run helpers.
 use super::{bus, devices, launch, proxy_binary::ProxyBinary};
 use bundle_core::{Manifest, Permission};
+use bundle_permissions::DeviceGrantMode;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use launch::resource_optional;
@@ -78,7 +79,11 @@ fn filtered_bus() -> Observation {
     }
 }
 
-pub fn observe(manifest: &Manifest, granted: &BTreeSet<String>) -> Resources {
+pub fn observe(
+    manifest: &Manifest,
+    granted: &BTreeSet<String>,
+    device_modes: &BTreeMap<String, DeviceGrantMode>,
+) -> Resources {
     use Evidence::*;
     use Permission::*;
     let mut out = Resources::default();
@@ -140,8 +145,44 @@ pub fn observe(manifest: &Manifest, granted: &BTreeSet<String>) -> Resources {
         if !granted.contains(&key) {
             continue;
         }
-        let found = devices::resolve(selector);
-        out.scopes.insert(key, Observation::nodes(found.len()));
+        let (found, observation) = match device_modes.get(&key) {
+            Some(DeviceGrantMode::AllMatching) => {
+                let found = devices::resolve(selector);
+                let observation = Observation::nodes(found.len());
+                (found, observation)
+            }
+            Some(DeviceGrantMode::SelectedPaths(paths)) => {
+                match devices::resolve_restricted(selector, paths) {
+                    Some(found) => {
+                        let mut o = Observation::new(
+                            Candidate,
+                            "selected_device_candidates",
+                            "Only the complete selected subset matched, by metadata inspection.",
+                        );
+                        o.count = Some(found.len());
+                        (found, o)
+                    }
+                    None => {
+                        let mut o = Observation::new(
+                            Unavailable,
+                            "selected_device_paths_unavailable",
+                            "At least one selected path or declared pattern is no longer eligible; no nodes selected.",
+                        );
+                        o.count = Some(0);
+                        (devices::Nodes::new(), o)
+                    }
+                }
+            }
+            _ => {
+                let o = Observation::new(
+                    Unavailable,
+                    "device_grant_mode_unavailable",
+                    "Named device authorization could not be resolved.",
+                );
+                (devices::Nodes::new(), o)
+            }
+        };
+        out.scopes.insert(key, observation);
         if devices::merge(&mut nodes, found).is_err() {
             out.selection_blocker = Some("device_identity_changed");
         }
