@@ -73,10 +73,6 @@ pub fn policy_pinned(
     Ok((package, policy))
 }
 
-pub fn run(file: &mut std::fs::File, args: &[std::ffi::OsString]) -> Result<i32> {
-    run_pinned(file, args, None)
-}
-
 pub fn run_pinned(
     file: &mut std::fs::File,
     args: &[std::ffi::OsString],

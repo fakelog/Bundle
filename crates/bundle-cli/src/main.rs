@@ -286,7 +286,6 @@ const HELP: &str = "Bundle — Linux application containers
   bundle untrust ID
   bundle inspect [--manifest] FILE
   bundle verify|check FILE
-  bundle run [--] FILE [ARGS...]
   bundle permissions [--json] FILE
   bundle grant|revoke [--sha256 DIGEST] FILE PERMISSION
   bundle install|uninstall [--sha256 DIGEST] FILE
@@ -294,7 +293,8 @@ const HELP: &str = "Bundle — Linux application containers
 
 audio grants shared PulseAudio access, including microphone and system audio capture.
 Use --device=dri for DRI, or grant/revoke --device=NAME declared in a JSON or TOML manifest.
-Only execute trusted builds directly. Use bundle run in a test VM.";
+Open an application via its own executable or registered application entry.
+Only directly execute a portable .bundle from a source you trust.";
 
 fn main() -> Result<()> {
     bundle_runtime::enter_if_helper()?;
@@ -302,16 +302,6 @@ fn main() -> Result<()> {
     if args.first().is_some_and(|command| command == "app") {
         return app::command(&args[1..]);
     }
-    // A delimiter before the package path is consumed; arguments after the path
-    // are forwarded verbatim, including a literal "--" or a leading hyphen.
-    let args = match args.as_slice() {
-        [cmd, delimiter, _, ..] if cmd == "run" && delimiter == "--" => {
-            let mut args = args;
-            args.remove(1);
-            args
-        }
-        _ => args,
-    };
     match args.as_slice() {
         [] => println!("{HELP}"),
         [flag] if flag == "--help" || flag == "-h" => println!("{HELP}"),
@@ -340,16 +330,24 @@ fn main() -> Result<()> {
             };
             println!("OK (isolated {label} read)");
         }
-        [cmd, path, rest @ ..] if cmd == "run" => {
-            std::process::exit(bundle_runtime::run(&mut File::open(path)?, rest)?)
-        }
-        [cmd, key, path] if cmd == "run-pinned" => std::process::exit(bundle_runtime::run_pinned(
-            &mut File::open(path)?,
-            &[],
-            Some(text(key)?),
-        )?),
-        [cmd, path] if cmd == "desktop-open" => {
+        // Internal desktop ABI. These are generated entrypoints, not user launch
+        // commands. Opaque application arguments are never parsed as policy options.
+        [cmd, path] if cmd == "--internal-open-v1" => {
             std::process::exit(bundle_runtime::run_desktop(&mut File::open(path)?)?)
+        }
+        [cmd, key, path, rest @ ..] if cmd == "--internal-pinned-v1" => {
+            let digest = expected_digest(text(key)?)?;
+            std::process::exit(bundle_runtime::run_pinned(
+                &mut File::open(path)?,
+                rest,
+                Some(&digest),
+            )?)
+        }
+        [cmd, id, rest @ ..] if cmd == "--internal-managed-v1" => {
+            std::process::exit(app::open_entry(id, rest)?)
+        }
+        [cmd, ..] if cmd == "run" || cmd == "run-pinned" || cmd == "desktop-open" => {
+            return Err("obsolete launch command; open the application's executable or a registered entry; refresh existing Bundle shortcuts".into());
         }
         [cmd, flag, digest] if cmd == "uninstall" && flag == "--digest" => {
             bundle_xdg::uninstall_registered(&expected_digest(text(digest)?)?)?
