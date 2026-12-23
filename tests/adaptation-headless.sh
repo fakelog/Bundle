@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Trusted synthetic package only. The embedded grant command is state-only.
+# Nothing is mounted and no payload is launched by this check.
+set -euo pipefail
+cli=$(realpath "${1:?expected path to the matched bundle CLI}")
+d=$(mktemp -d)
+trap 'rm -rf -- "$d"' EXIT
+export HOME="$d/home" XDG_STATE_HOME="$d/state" XDG_DATA_HOME="$d/data" XDG_CACHE_HOME="$d/cache"
+mkdir -m700 "$HOME" "$d/app"
+cp /usr/bin/true "$d/app/AppRun"
+cat >"$d/spec.toml" <<'TOML'
+version=1
+id="org.example.Adaptation"
+entrypoint="AppRun"
+permission.required.network=true
+permission.optional.audio=true
+TOML
+file="$d/test.bundle"
+"$cli" pack "$d/app" --manifest "$d/spec.toml" --filesystem erofs -o "$file"
+"$cli" verify "$file"
+"$cli" app install "$file"
+denied() {
+    if "$@" >"$d/out" 2>&1; then echo 'Unexpected launch' >&2; exit 1; fi
+    grep -F 'required permission not granted: network' "$d/out" >/dev/null
+}
+denied "$file"
+denied "$cli" run "$file" --bundle-grant-required
+denied "$cli" app run org.example.Adaptation -- --bundle-grant-required
+denied "$file" --bundle-grant-required extra
+"$cli" permissions "$file" | grep -Fx 'network: false (required)'
+"$file" --bundle-grant-required
+"$cli" permissions "$file" | grep -Fx 'network: true (required)'
+"$cli" permissions "$file" | grep -Fx 'audio: false'
+"$cli" revoke "$file" network
+denied "$file" --bundle-grant-required
+denied "$file"
+for fs in squashfs dwarfs; do
+    if "$cli" pack "$d/app" --manifest "$d/spec.toml" --filesystem "$fs" \
+        --reproducible --source-date-epoch 0 --mkfs-sha256 "$(printf '%064d' 0)" -o "$d/no" \
+        >"$d/out" 2>&1; then exit 1; fi
+    grep -F 'reproducible packing requires EROFS' "$d/out" >/dev/null
+    [[ ! -e $d/no ]]
+done
+printf '%s\n' 'PASS: separate consent, managed launches do not grant, optional rights unchanged, explicit revocation retained, mixed backend reproducibility rejected; no payload launch.'

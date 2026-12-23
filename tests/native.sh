@@ -46,6 +46,8 @@ sed 's/"permissions":\["network"\]/"permission":{"required":{"network":true},"op
 auto=$d/required.bundle
 "$cli" pack "$d/root" --manifest "$d/required.json" -o "$auto"
 if "$cli" run "$auto" 'user argument'; then exit 1; fi
+if "$auto" 'user argument'; then exit 1; fi
+"$auto" --bundle-grant-required
 "$auto" 'user argument' | grep -x granted
 "$cli" permissions "$auto" | grep -Fx 'audio: false'
 "$cli" permissions "$auto" | grep -Fx 'network: true (required)'
@@ -138,6 +140,9 @@ devices=$d/devices.bundle
 if "$cli" grant "$devices" --device=other; then exit 1; fi
 if "$cli" run "$devices" >"$d/log" 2>&1; then exit 1; fi
 grep -F 'required permission not granted: device=reader' "$d/log"
+if "$devices" >"$d/log" 2>&1; then exit 1; fi
+grep -F "required permission not granted" "$d/log"
+"$devices" --bundle-grant-required
 if "$devices" >"$d/log" 2>&1; then exit 1; fi
 grep -F 'required device unavailable: device=reader' "$d/log"
 "$cli" revoke "$devices" --device=reader

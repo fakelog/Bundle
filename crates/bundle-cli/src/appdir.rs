@@ -234,3 +234,25 @@ fn desktop_metadata(text: &str) -> Option<Desktop> {
         comment,
     })
 }
+
+#[cfg(test)]
+mod adaptation_tests {
+    use super::*;
+    #[test]
+    fn appimage_labels_are_optional_without_weakening_local_lint() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::copy("/usr/bin/true", dir.path().join("AppRun")).unwrap();
+        let entry = dir.path().join("sample.desktop");
+        std::fs::write(&entry, b"[Desktop Entry]\nName=Image label\n").unwrap();
+        assert!(import(dir.path(), "org.example.App", vec![]).is_err());
+        let image = import_appimage(dir.path(), "org.example.App").unwrap();
+        assert_eq!(image.desktop.unwrap().name, "Image label");
+        std::fs::write(dir.path().join("other.desktop"), b"").unwrap();
+        assert!(
+            import_appimage(dir.path(), "org.example.App")
+                .unwrap()
+                .desktop
+                .is_none()
+        );
+    }
+}

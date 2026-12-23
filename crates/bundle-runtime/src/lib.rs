@@ -87,7 +87,7 @@ pub fn run_pinned(
 
 enum Action<'a> {
     Run(&'a [std::ffi::OsString]),
-    Embedded(&'a [std::ffi::OsString]),
+    GrantRequired,
     ChooseFile,
     RevokeDocuments,
 }
@@ -98,7 +98,8 @@ pub fn run_embedded(file: &mut std::fs::File, args: &[std::ffi::OsString]) -> Re
     let action = match args {
         [arg] if arg == "--bundle-choose-file" => Action::ChooseFile,
         [arg] if arg == "--bundle-revoke-documents" => Action::RevokeDocuments,
-        _ => Action::Embedded(args),
+        [arg] if arg == "--bundle-grant-required" => Action::GrantRequired,
+        _ => Action::Run(args),
     };
     launch(file, action, None)
 }
@@ -113,9 +114,10 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
     let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
     let args = match action {
         Action::Run(args) => args,
-        Action::Embedded(args) => {
+        Action::GrantRequired => {
             policy.grant_required_defaults()?;
-            args
+            policy.check_required()?;
+            return Ok(0); // Explicit state-only action, never start the application.
         }
         Action::RevokeDocuments => {
             policy.set(Permission::Documents, false)?;
@@ -124,7 +126,6 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
         Action::ChooseFile => {
             policy.set(Permission::Documents, true)?;
             require_trust(package)?;
-            policy.grant_required_defaults()?;
             &[]
         }
     };

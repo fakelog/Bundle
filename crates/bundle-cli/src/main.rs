@@ -533,6 +533,9 @@ mod tests {
             "-o dest --source-date-epoch 4294967296",
             "-o dest --mkfs-sha256 123",
             "-o dest --unknown",
+            "-o dest --filesystem",
+            "-o dest --filesystem unknown",
+            "-o dest --filesystem erofs --filesystem squashfs",
             "-o dest --reproducible --reproducible",
         ] {
             assert!(authored_pack_options(&opts(s)).is_err(), "{s}");
