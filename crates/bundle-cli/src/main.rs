@@ -106,6 +106,13 @@ fn change_permissions(path: &Path, expected: Option<&str>, name: &str, grant: bo
     Ok(())
 }
 
+fn retry_permission(path: &Path, expected: Option<&str>, scope: &str) -> Result<()> {
+    let digest = expected.map(expected_digest).transpose()?;
+    bundle_runtime::retry_permission(&mut File::open(path)?, digest.as_deref(), scope)?;
+    println!("{scope}: pending; no access granted");
+    Ok(())
+}
+
 fn report_permissions(path: &Path) -> Result<()> {
     let (package, policy) = bundle_runtime::inspect_permissions(&mut File::open(path)?)?;
     let allowed = bundle_runtime::require_trust(&package).is_ok();
@@ -125,6 +132,14 @@ fn report_permissions(path: &Path) -> Result<()> {
             (false, "unknown")
         }
     };
+    let scope_row = |key: &str| -> Result<serde_json::Value> {
+        let (granted, decision) = policy.scope_status(key)?;
+        let mut row = serde_json::json!({"name": key, "granted": granted});
+        if let Some(decision) = decision {
+            row["decision"] = decision.as_str().into();
+        }
+        Ok(row)
+    };
     let mut permissions: Vec<serde_json::Value> = Vec::new();
     let mut seen = Vec::new();
     for p in package.manifest.builtins() {
@@ -132,8 +147,7 @@ fn report_permissions(path: &Path) -> Result<()> {
             continue;
         }
         seen.push(p);
-        let granted = policy.allows(p)?;
-        let mut row = serde_json::json!({"name": p.name(),"granted": granted});
+        let mut row = scope_row(p.name())?;
         if package.manifest.permission.is_some() {
             row["required"] = package.manifest.required(p).into();
         }
@@ -141,8 +155,10 @@ fn report_permissions(path: &Path) -> Result<()> {
     }
     for (name, selector, required) in package.manifest.devices() {
         let key = format!("device={name}");
-        let granted = policy.allows_device(&key)?;
-        permissions.push(serde_json::json!({"name":key,"required":required,"granted":granted,"selector":selector}));
+        let mut row = scope_row(&key)?;
+        row["required"] = required.into();
+        row["selector"] = serde_json::to_value(selector)?;
+        permissions.push(row);
     }
     let report = serde_json::json!({
         "id": &package.manifest.id,
@@ -291,6 +307,7 @@ const HELP: &str = "Bundle — Linux application containers
   bundle documents --help
   bundle permissions [--json] FILE
   bundle permissions diff OLD NEW [--json]
+  bundle permissions retry [--sha256 DIGEST] FILE SCOPE
   bundle grant|revoke [--sha256 DIGEST] FILE PERMISSION
   bundle install|uninstall [--sha256 DIGEST] FILE
   bundle uninstall --digest DIGEST
@@ -368,22 +385,32 @@ fn main() -> Result<()> {
         [cmd, verb, args @ ..] if cmd == "permissions" && verb == "diff" && !args.is_empty() => {
             permission_diff::command(args)?
         }
+        [cmd, verb, path, scope] if cmd == "permissions" && verb == "retry" => {
+            retry_permission(path.as_ref(), None, text(scope)?)?
+        }
+        [cmd, verb, flag, digest, path, scope]
+            if cmd == "permissions" && verb == "retry" && flag == "--sha256" =>
+        {
+            retry_permission(path.as_ref(), Some(text(digest)?), text(scope)?)?
+        }
         [cmd, path] if cmd == "permissions" => {
             let (package, policy) = bundle_runtime::inspect_permissions(&mut File::open(path)?)?;
             println!("{} {}", package.manifest.id, package.key());
             for p in package.manifest.builtins() {
-                let suffix = if package.manifest.required(p) {
-                    " (required)"
+                let key = p.name();
+                let (granted, decision) = policy.scope_status(key)?;
+                if let Some(decision) = decision {
+                    println!("{key}: {granted} (required) [{}]", decision.as_str());
                 } else {
-                    ""
-                };
-                println!("{}: {}{suffix}", p.name(), policy.allows(p)?);
+                    println!("{key}: {granted}");
+                }
             }
             for (name, selector, required) in package.manifest.devices() {
                 let key = format!("device={name}");
+                let (granted, decision) = policy.scope_status(&key)?;
+                let suffix = decision.map_or(String::new(), |d| format!(" [{}]", d.as_str()));
                 println!(
-                    "{key}: {} ({}) {}",
-                    policy.allows_device(&key)?,
+                    "{key}: {granted} ({}) {}{suffix}",
                     if required { "required" } else { "optional" },
                     serde_json::to_string(selector)?
                 );

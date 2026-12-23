@@ -78,6 +78,20 @@ pub fn policy_pinned(
     Ok((package, policy))
 }
 
+/// Authorize a future interactive re-prompt, not execution or access.
+pub fn retry_permission(
+    file: &mut std::fs::File,
+    expected: Option<&str>,
+    scope: &str,
+) -> Result<()> {
+    let (package, policy) = policy_pinned(file, expected)?;
+    bundle_permissions::with_publisher_policy(
+        &package.manifest.id,
+        package.publisher.as_ref(),
+        || policy.retry_required(scope),
+    )
+}
+
 pub fn run_pinned(
     file: &mut std::fs::File,
     args: &[std::ffi::OsString],

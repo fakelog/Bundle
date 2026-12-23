@@ -86,6 +86,15 @@ bool validPackage(const QJsonObject &data)
         if (seen.contains(name) || !permission["granted"].isBool()
             || (permission.contains("required") && !permission["required"].isBool()))
             return false;
+        // Older CLIs do not report a decision. Never infer a denial from
+        // granted:false: a pending first request has the same grant bit.
+        if (permission.contains("decision")) {
+            const QString decision = permission["decision"].toString();
+            if (!permission["required"].toBool()
+                || (decision != "granted" && decision != "denied" && decision != "pending")
+                || (permission["granted"].toBool() != (decision == "granted")))
+                return false;
+        }
         seen.insert(name);
     }
     return true;
@@ -327,11 +336,13 @@ private:
         auto *button = new QPushButton(caption);
         button->setObjectName(name.isEmpty() ? verb : verb + "-" + name);
         QStringList args{verb, "--sha256", digest, path};
+        if (verb == "retry")
+            args.prepend("permissions");
         if (!name.isEmpty()) {
             args.append(name);
             button->setAccessibleName(caption + ": " + (customDevice(name) ? name : scopes.value(name).title));
         }
-        if (!allowed && (verb == "grant" || verb == "install")) {
+        if (!allowed && (verb == "grant" || verb == "install" || verb == "retry")) {
             button->setEnabled(false);
             button->setToolTip("Локальная политика блокирует запуск этой сборки.");
         }
@@ -352,7 +363,7 @@ private:
         title->setWordWrap(true);
         heading->addWidget(title, 1);
         heading->addWidget(symbol(allowed ? "dialog-ok" : "dialog-warning"));
-        heading->addWidget(label(allowed ? "Запуск разрешён локально" : "Запуск заблокирован локально"));
+        heading->addWidget(label(allowed ? "Политика издателей: разрешено" : "Политика издателей: заблокировано"));
         panel->addLayout(heading);
 
         auto *identity = new QGridLayout;
@@ -455,17 +466,25 @@ private:
             const bool documents = name == "documents" || folders;
             grid->addWidget(symbol(scope.icon), row, 0);
             grid->addLayout(description(scope.title, scope.description), row, 1);
-            const QString state = documents ? (granted ? "Включено" : "Отключено")
-                                            : (granted ? "Доступ есть" : "Нет доступа");
+            const QString decision = permission["decision"].toString();
+            QString state = documents ? (granted ? "Включено" : "Отключено")
+                                      : (granted ? "Доступ есть" : "Нет доступа");
+            if (decision == "denied")
+                state = "Запрещено";
+            else if (decision == "pending")
+                state = "Ожидает решения";
             grid->addWidget(label(state), row, 2);
-            auto *actions = new QHBoxLayout;
-            actions->addStretch();
+            auto *actions = new QVBoxLayout;
             if (documents)
                 actions->addWidget(action("grant", folders ? (granted ? "Добавить папку…" : "Выбрать папку…")
                                                        : (granted ? "Добавить файл…" : "Выбрать файл…"), name));
             else if (!granted)
                 actions->addWidget(action("grant", "Разрешить", name));
-            if (granted || documents)
+            if (allowed && decision == "denied")
+                actions->addWidget(action("retry", "Спросить при следующем открытии", name));
+            if (decision == "pending")
+                actions->addWidget(action("revoke", "Запретить", name));
+            else if (granted || documents)
                 actions->addWidget(action("revoke", documents ? "Отозвать всё" : "Отозвать", name));
             grid->addLayout(actions, row++, 3);
         }

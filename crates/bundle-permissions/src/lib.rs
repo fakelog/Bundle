@@ -20,6 +20,63 @@ pub struct Policy {
     portal_id: String,
 }
 
+/// Effective grant and eligibility for a *future* desktop consent request
+/// are separate. Pending never authorizes launch or any sandbox resource.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RequiredDecision {
+    Granted,
+    Denied,
+    Pending,
+}
+
+impl RequiredDecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Granted => "granted",
+            Self::Denied => "denied",
+            Self::Pending => "pending",
+        }
+    }
+
+    pub fn granted(self) -> bool {
+        self == Self::Granted
+    }
+}
+
+fn required_keys(manifest: &Manifest) -> Vec<String> {
+    manifest
+        .builtins()
+        .filter(|p| manifest.required(*p))
+        .map(|p| p.name().to_owned())
+        .chain(
+            manifest
+                .devices()
+                .filter(|(_, _, required)| *required)
+                .map(|(name, _, _)| format!("device={name}")),
+        )
+        .collect()
+}
+
+/// Call only with an exact validated manifest key; never construct a profile
+/// path from an unchecked CLI argument.
+fn required_decision(base: &Path, key: &str) -> Result<RequiredDecision> {
+    let grant = checked_marker(base, key)?;
+    // Tombstones survive re-arming; observing retry first also keeps a
+    // lock-free report from seeing a spurious orphan during a concurrent edit.
+    let retry = checked_marker(base, &format!("retry-{key}"))?;
+    let decided = checked_marker(base, &format!("decided-{key}"))?;
+    if retry && !decided {
+        return Err("invalid permission profile: retry without prior decision".into());
+    }
+    Ok(if grant {
+        RequiredDecision::Granted
+    } else if decided && !retry {
+        RequiredDecision::Denied
+    } else {
+        RequiredDecision::Pending
+    })
+}
+
 fn private_dir(dir: &Path) -> Result<()> {
     match fs::DirBuilder::new().mode(0o700).create(dir) {
         Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
@@ -120,17 +177,7 @@ impl Policy {
         Self {
             base,
             requested: manifest.builtins().collect(),
-            required: manifest
-                .builtins()
-                .filter(|p| manifest.required(*p))
-                .map(|p| p.name().to_owned())
-                .chain(
-                    manifest
-                        .devices()
-                        .filter(|(_, _, required)| *required)
-                        .map(|(name, _, _)| format!("device={name}")),
-                )
-                .collect(),
+            required: required_keys(manifest),
             devices: manifest
                 .devices()
                 .map(|(name, _, _)| format!("device={name}"))
@@ -158,14 +205,12 @@ impl Policy {
 
     pub fn check_required(&self) -> Result<()> {
         for key in &self.required {
-            if !self.marker(key)? {
-                let detail = if self.marker(&format!("decided-{key}"))? {
-                    "previously denied or revoked; explicit grant required"
-                } else {
-                    "no decision recorded; open the package file from a graphical session with desktop notifications, or grant access explicitly"
-                };
-                return Err(format!("required permission not granted: {key} ({detail})").into());
-            }
+            let detail = match required_decision(&self.base, key)? {
+                RequiredDecision::Granted => continue,
+                RequiredDecision::Denied => "previously denied or revoked; grant explicitly or use bundle permissions retry",
+                RequiredDecision::Pending => "awaiting consent; open the package file from a graphical session with desktop notifications, or grant access explicitly",
+            };
+            return Err(format!("required permission not granted: {key} ({detail})").into());
         }
         Ok(())
     }
@@ -187,7 +232,14 @@ impl Policy {
         }
         let _lock = self.choices_lock()?;
         for key in &self.required {
-            if !self.marker(&format!("decided-{key}"))? {
+            // A pending retry must never re-enable bulk/default grants. Old
+            // runtimes see the preserved tombstone; reject orphan retry state.
+            let decided = checked_marker(&self.base, &format!("decided-{key}"))?;
+            let retry = checked_marker(&self.base, &format!("retry-{key}"))?;
+            if retry && !decided {
+                return Err("invalid permission profile: retry without prior decision".into());
+            }
+            if !decided {
                 self.store_required(key, true)?;
             }
         }
@@ -207,6 +259,39 @@ impl Policy {
             return self.record_choice(key, grant);
         }
         self.set(Permission::parse(name)?, grant)
+    }
+
+    /// Re-arm only the interactive prompt for one exact required scope. Keep
+    /// the original denial in place for older embedded and non-interactive paths.
+    pub fn retry_required(&self, scope: &str) -> Result<()> {
+        let name = match scope.strip_prefix("--") {
+            Some(key) if key.starts_with("device=") => key,
+            _ => scope,
+        };
+        let key = self
+            .required
+            .iter()
+            .find(|k| k.as_str() == name)
+            .ok_or("scope is not a declared required permission")?;
+        let _choices = self.choices_lock()?;
+        match required_decision(&self.base, key)? {
+            RequiredDecision::Granted => Err("permission already granted; revoke it first".into()),
+            RequiredDecision::Pending => Ok(()),
+            RequiredDecision::Denied => {
+                // Do not let a deny→retry pair resurrect an answer to an older
+                // in-flight request for the same scopes. Never block a prompt
+                // waiting to acquire choices or publisher locks.
+                let prompt = self.private_lock_file("permission-prompt.lock")?;
+                match prompt.try_lock() {
+                    Ok(()) => {}
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        return Err("finish the active permission prompt before re-arming".into());
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+                self.write_marker(&format!("retry-{key}"), true)
+            }
+        }
     }
 
     fn marker(&self, name: &str) -> Result<bool> {
@@ -329,7 +414,12 @@ impl Policy {
     // grant. A process interruption therefore leaves a valid old/new choice.
     fn store_required(&self, key: &str, grant: bool) -> Result<()> {
         let decided = format!("decided-{key}");
+        let retry = format!("retry-{key}");
         if grant {
+            // A new explicit choice supersedes eligibility to ask again. Do
+            // not grant if the decision files are malformed.
+            required_decision(&self.base, key)?;
+            self.write_marker(&retry, false)?;
             let existing = self.marker(key)?;
             self.write_marker(key, true)?;
             if let Err(error) = self.write_marker(&decided, true) {
@@ -343,7 +433,10 @@ impl Policy {
             Ok(())
         } else {
             self.write_marker(&decided, true)?;
-            self.write_marker(key, false)
+            // Even if retry cleanup fails, still withdraw the effective grant.
+            let cleanup = self.write_marker(&retry, false);
+            self.write_marker(key, false)?;
+            cleanup
         }
     }
 
@@ -374,12 +467,22 @@ fn marker(base: &Path, name: &str) -> Result<bool> {
     }
 }
 
+fn checked_marker(base: &Path, name: &str) -> Result<bool> {
+    match base.join(name).symlink_metadata() {
+        Ok(m) if m.is_file() && m.len() == 0 => Ok(true),
+        Ok(_) => Err("invalid permission marker in profile".into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Inspect grants without requiring, creating or mutating a profile.
 pub struct PermissionView {
     portal_id: String,
     base: Option<PathBuf>,
     requested: Vec<Permission>,
     devices: Vec<String>,
+    required: Vec<String>,
 }
 
 impl PermissionView {
@@ -388,6 +491,7 @@ impl PermissionView {
             portal_id: document_portal_id(digest),
             base: Policy::existing_profile(digest)?,
             requested: manifest.builtins().collect(),
+            required: required_keys(manifest),
             devices: manifest
                 .devices()
                 .map(|(name, _, _)| format!("device={name}"))
@@ -423,16 +527,28 @@ impl PermissionView {
         self.marker(key)
     }
 
+    /// Read effective access and (only for required scopes) consent state from
+    /// the same grant observation. Reading a missing profile never creates it.
+    pub fn scope_status(&self, name: &str) -> Result<(bool, Option<RequiredDecision>)> {
+        if let Some(key) = self.required.iter().find(|k| k.as_str() == name) {
+            let decision = match &self.base {
+                Some(base) => required_decision(base, key)?,
+                None => RequiredDecision::Pending,
+            };
+            return Ok((decision.granted(), Some(decision)));
+        }
+        if !self.requested.iter().any(|p| p.name() == name)
+            && !self.devices.iter().any(|k| k == name)
+        {
+            return Err("permission not requested".into());
+        }
+        Ok((self.marker(name)?, None))
+    }
+
     fn marker(&self, name: &str) -> Result<bool> {
-        let Some(base) = &self.base else {
-            return Ok(false);
-        };
-        // Report malformed state to the operator instead of treating it as absent.
-        match base.join(name).symlink_metadata() {
-            Ok(m) if m.is_file() && m.len() == 0 => Ok(true),
-            Ok(_) => Err("invalid permission marker in profile".into()),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e.into()),
+        match &self.base {
+            Some(base) => checked_marker(base, name),
+            None => Ok(false),
         }
     }
 }

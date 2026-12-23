@@ -1,7 +1,7 @@
 use super::{
-    Policy, digest_key,
+    Policy, RequiredDecision, digest_key,
     notify::{Outcome, notify},
-    with_publisher_policy,
+    required_decision, with_publisher_policy,
 };
 use bundle_core::{Device, Manifest, Permission, Result};
 
@@ -18,14 +18,15 @@ impl Policy {
     fn next_request(&self, manifest: &Manifest) -> Result<Option<Request<'_>>> {
         let mut pending = Vec::new();
         for key in &self.required {
-            if !self.marker(key)? {
-                if self.marker(&format!("decided-{key}"))? {
+            match required_decision(&self.base, key)? {
+                RequiredDecision::Granted => {}
+                RequiredDecision::Pending => pending.push(key.as_str()),
+                RequiredDecision::Denied => {
                     return Err(format!(
-                        "required permission not granted: {key} (previously denied or revoked; explicit grant required)"
+                        "required permission not granted: {key} (previously denied or revoked; grant explicitly or use bundle permissions retry)"
                     )
                     .into());
                 }
-                pending.push(key.as_str());
             }
         }
         if pending.is_empty() {
