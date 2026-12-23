@@ -136,10 +136,26 @@ pub fn launch(
     if let Some(bus) = &proxy {
         command.arg("--ro-bind").arg(&bus.socket).arg("/bus");
     }
-    let documents = available(access.documents(), optional(Permission::Documents))?.flatten();
-    if let Some(dir) = &documents {
+    let selected = access.selected_document();
+    let documents = if let Some((view, _)) = selected {
+        // This mode must stage the exact verified FUSE recipient view, even
+        // for an optional manifest scope. Never rediscover a path or fall back
+        // to launching without the chosen file.
+        if !args.is_empty() {
+            return Err("selected-file launch does not take extra application arguments".into());
+        }
+        let pin = view.try_clone()?;
+        command.args(["--ro-bind-fd", &pin.as_raw_fd().to_string(), "/documents"]);
+        super::mount::inherit(&mut command, pin);
+        true
+    } else if let Some(dir) =
+        available(access.documents(), optional(Permission::Documents))?.flatten()
+    {
         command.arg("--ro-bind").arg(dir).arg("/documents");
-    }
+        true
+    } else {
+        false
+    };
     let folders = available(access.folder_view(), optional(Permission::DocumentFolders))?.flatten();
     if let Some(view) = &folders {
         command
@@ -268,7 +284,7 @@ pub fn launch(
     if let Some(view) = fonts {
         view.bind(&mut command);
     }
-    if documents.is_some() {
+    if documents {
         command.args([
             "--ro-bind",
             "/documents",
@@ -382,9 +398,13 @@ pub fn launch(
     command
         .arg("--")
         .arg(format!("/app/{}", manifest.entrypoint))
-        .args(&manifest.argv)
-        .args(args)
-        .stdin(image);
+        .args(&manifest.argv);
+    if let Some((_, sandbox_path)) = selected {
+        command.arg(sandbox_path);
+    } else {
+        command.args(args);
+    }
+    command.stdin(image);
     let signals = super::supervisor::Signals::install()?;
     let mut child = access.start(|| Ok(command.spawn()?))?;
     // Release parent copies of setup descriptors, including sealed fonts.

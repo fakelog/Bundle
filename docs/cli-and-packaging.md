@@ -100,6 +100,20 @@ bundle verify "$work/org.example.Hello.bundle"
 На полноценной целевой VM `tests/argv.sh /путь/к/bundle` сравнит байты argv
 при запуске через вход установленного приложения и напрямую через собранный доверенный загрузчик.
 
+### Открыть документ в приложении
+
+```sh
+./reader.bundle --bundle-open-file                   # выбрать и открыть
+bundle documents choose --sha256 DIGEST reader.bundle --json   # выбрать без запуска
+bundle documents path reader.bundle DOC_ID --json               # только посмотреть путь
+```
+
+Замените `DIGEST` на хеш сборки из `bundle permissions --json reader.bundle`
+и `DOC_ID` на `document_id` из квитанции. Без `--json` команды `choose` и
+`path` печатают путь внутри песочницы, а не путь хоста. `--sha256 DIGEST`
+необязателен; если указан и не совпадает, выбор не начинается.
+[Границы доступа и примеры](open-document.md).
+
 ### Исходное дерево, AppImage и выбор формата
 
 `bundle sdk migrate` планирует миграцию по исходным материалам без исполнения.

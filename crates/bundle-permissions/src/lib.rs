@@ -30,7 +30,7 @@ pub use account::{account_home, account_home_path, managed_data_home};
 pub mod instances;
 mod notify;
 mod prompt;
-pub use prompt::{LaunchAccess, OnceConsent};
+pub use prompt::{LaunchAccess, OnceConsent, ReadDocumentPath, SelectedDocument};
 
 pub struct Policy {
     digest: [u8; 32],
@@ -610,6 +610,8 @@ fn checked_marker(base: &Path, name: &str) -> Result<bool> {
 
 /// Inspect grants without requiring, creating or mutating a profile.
 pub struct PermissionView {
+    app_id: String,
+    digest: [u8; 32],
     portal_id: String,
     base: Option<PathBuf>,
     requested: Vec<Permission>,
@@ -684,6 +686,8 @@ impl PermissionView {
             capture(None)
         };
         Ok(Self {
+            app_id: manifest.id.clone(),
+            digest: *digest,
             portal_id: document_portal_id(digest),
             base,
             requested: manifest.builtins().collect(),
@@ -892,11 +896,18 @@ pub fn try_with_publisher_policy<T>(
     publisher: Option<&[u8; 32]>,
     commit: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
+    let _lock = try_publisher_guard(id, publisher)?;
+    commit()
+}
+
+// Private so a portal can hold the existing policy lock for just one bounded
+// committing method call, not its chooser, inventory, FUSE, or confirmation.
+fn try_publisher_guard(id: &str, publisher: Option<&[u8; 32]>) -> Result<fs::File> {
     let lock = publisher_policy_lock(id, publisher)?;
     lock.try_lock_shared()
         .map_err(|e| format!("publisher policy busy or unavailable: {e}"))?;
     require_publisher(id, publisher)?;
-    commit()
+    Ok(lock)
 }
 
 fn publisher_policy_lock(id: &str, publisher: Option<&[u8; 32]>) -> Result<fs::File> {

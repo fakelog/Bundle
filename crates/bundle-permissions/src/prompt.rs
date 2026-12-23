@@ -7,7 +7,9 @@ use bundle_core::{Device, Manifest, Permission, Result};
 use std::{fs::File, os::unix::fs::MetadataExt};
 
 mod access;
+mod selected;
 pub use access::LaunchAccess;
+pub use selected::{ReadDocumentPath, SelectedDocument};
 
 #[cfg(test)]
 mod tests;

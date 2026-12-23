@@ -1,3 +1,4 @@
+pub(crate) mod read;
 mod writable;
 pub(super) use writable::{add_writable, select_writable, writable_basename, writable_view};
 
@@ -117,6 +118,15 @@ fn local_file(uri: &str) -> Result<PathBuf> {
 }
 
 fn response(message: &Message, owner: &str, path: &str) -> Result<Option<PathBuf>> {
+    response_with(message, owner, path, local_file)
+}
+
+fn response_with(
+    message: &Message,
+    owner: &str,
+    path: &str,
+    decode: fn(&str) -> Result<PathBuf>,
+) -> Result<Option<PathBuf>> {
     let header = message.header();
     if !bus::authentic(message, Type::Signal, owner)
         || header.path().is_none_or(|p| p.as_str() != path)
@@ -133,12 +143,13 @@ fn response(message: &Message, owner: &str, path: &str) -> Result<Option<PathBuf
     let [uri] = uris.as_slice() else {
         return Err("expected exactly one file".into());
     };
-    local_file(uri).map(Some)
+    decode(uri).map(Some)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Selection {
     File,
+    ReadOnlyFileExplicit,
     Folder,
     WritableFile,
     WritableName,
@@ -192,7 +203,11 @@ async fn choose(app: &str, selection: Selection) -> Result<PathBuf> {
             &owner,
             DESKTOP_PATH,
             "org.freedesktop.portal.FileChooser",
-            3,
+            if selection == Selection::ReadOnlyFileExplicit {
+                1
+            } else {
+                3
+            },
         )
         .await?;
         let doc_owner = activate(&conn, DOCUMENTS).await?;
@@ -236,6 +251,12 @@ async fn choose(app: &str, selection: Selection) -> Result<PathBuf> {
         options.insert("multiple", Variant::from(false));
         options.insert("writable", Variant::from(false));
     }
+    if selection == Selection::ReadOnlyFileExplicit {
+        // FileChooser v1 defaults to a file rather than a directory;
+        // directory selection itself was introduced by v3.
+        options.insert("multiple", Variant::from(false));
+        options.insert("accept_label", Variant::from("Разрешить постоянное чтение"));
+    }
     if selection == Selection::WritableFile {
         options.insert("accept_label", Variant::from("Разрешить изменение файла"));
     }
@@ -253,6 +274,9 @@ async fn choose(app: &str, selection: Selection) -> Result<PathBuf> {
             "Bundle: приложение сможет создать, изменить, заменить или удалить файл по выбранному новому имени ({app})"
         ),
         Selection::File => format!("Bundle {app}"),
+        Selection::ReadOnlyFileExplicit => {
+            format!("Bundle: разрешить этой сборке постоянно читать выбранный файл ({app})")
+        }
     };
     let reply = bus::call(
         &conn,
@@ -271,7 +295,13 @@ async fn choose(app: &str, selection: Selection) -> Result<PathBuf> {
         return Err("unexpected portal request handle".into());
     }
     while let Some(message) = messages.next().await {
-        if let Some(file) = response(&message?, &owner, &path)? {
+        let message = message?;
+        let file = if selection == Selection::ReadOnlyFileExplicit {
+            response_with(&message, &owner, &path, read::local_uri)?
+        } else {
+            response(&message, &owner, &path)?
+        };
+        if let Some(file) = file {
             if bus::owner(&conn, DESKTOP).await? != owner {
                 return Err("desktop portal changed".into());
             }
@@ -448,6 +478,9 @@ async fn documents(
     selection: Selection,
     selected: Option<PathBuf>,
 ) -> Result<()> {
+    if selection == Selection::ReadOnlyFileExplicit {
+        return Err("explicit read documents require a verified host selection".into());
+    }
     if selection == Selection::WritableName
         || (selection == Selection::WritableFile && operation != "revoke")
     {
@@ -458,9 +491,9 @@ async fn documents(
             filesystem(move || match selection {
                 Selection::File => export_fd(&path),
                 Selection::Folder => export_folder_fd(&path),
-                Selection::WritableFile | Selection::WritableName => {
-                    Err("invalid selection".into())
-                }
+                Selection::ReadOnlyFileExplicit
+                | Selection::WritableFile
+                | Selection::WritableName => Err("invalid selection".into()),
             })
             .await?,
         ),
@@ -507,6 +540,9 @@ async fn documents(
 }
 
 pub(super) fn portal(operation: &str, app: &str, selection: Selection) -> Result<()> {
+    if selection == Selection::ReadOnlyFileExplicit {
+        return Err("explicit read documents require a verified host selection".into());
+    }
     let file = if matches!(operation, "add" | "first") {
         if matches!(selection, Selection::WritableFile | Selection::WritableName) {
             return Err(

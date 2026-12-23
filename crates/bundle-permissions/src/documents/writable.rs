@@ -279,7 +279,7 @@ async fn commit_writable(
     Ok((id, new_name))
 }
 
-async fn verified_mount(conn: &Connection, owner: &str) -> Result<PathBuf> {
+pub(super) async fn verified_mount(conn: &Connection, owner: &str) -> Result<PathBuf> {
     let bytes = bus::call(conn, owner, DOC_PATH, DOCUMENTS, "GetMountPoint", &())
         .await?
         .body()
@@ -300,7 +300,7 @@ async fn confirm_export(
         return Err("portal returned a different document".into());
     }
     let recipient = app.to_owned();
-    filesystem(move || pin_writable_view(&mount, &recipient)).await?;
+    filesystem(move || pin_recipient_view(&mount, &recipient)).await?;
     if bus::owner(conn, DOCUMENTS).await? != owner {
         return Err("documents portal changed".into());
     }
@@ -309,19 +309,36 @@ async fn confirm_export(
 
 // No host path or another recipient's permission map ever leaves this module.
 async fn host_for_build(conn: &Connection, owner: &str, app: &str, id: &str) -> Result<PathBuf> {
-    let info = bus::call(conn, owner, DOC_PATH, DOCUMENTS, "Info", &id).await?;
-    let (host, perms): (Vec<u8>, HashMap<String, Vec<String>>) = info.body().deserialize()?;
-    let allowed = perms.get(app).is_some_and(|v| {
-        v.len() == 2 && v.iter().any(|x| x == "read") && v.iter().any(|x| x == "write")
-    });
-    let bytes = host.strip_suffix(&[0]).ok_or("invalid portal filename")?;
-    if !allowed || !bytes.starts_with(b"/") || bytes.contains(&0) {
-        return Err("unexpected portal filename or writable rights".into());
+    let (host, rights) = info_for_recipient(conn, owner, app, id).await?;
+    if rights.len() != 2
+        || !rights.iter().any(|x| x == "read")
+        || !rights.iter().any(|x| x == "write")
+    {
+        return Err("unexpected writable document rights".into());
     }
-    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    Ok(host)
 }
 
-fn safe_basename(path: &Path) -> Result<&str> {
+// Return only this exact recipient's rights; never expose the host pathname to a caller.
+pub(super) async fn info_for_recipient(
+    conn: &Connection,
+    owner: &str,
+    app: &str,
+    id: &str,
+) -> Result<(PathBuf, Vec<String>)> {
+    let info = bus::call(conn, owner, DOC_PATH, DOCUMENTS, "Info", &id).await?;
+    let (host, mut perms): (Vec<u8>, HashMap<String, Vec<String>>) = info.body().deserialize()?;
+    let bytes = host.strip_suffix(&[0]).ok_or("invalid portal filename")?;
+    if !bytes.starts_with(b"/") || bytes.contains(&0) {
+        return Err("invalid portal filename".into());
+    }
+    Ok((
+        PathBuf::from(std::ffi::OsStr::from_bytes(bytes)),
+        perms.remove(app).unwrap_or_default(),
+    ))
+}
+
+pub(super) fn safe_basename(path: &Path) -> Result<&str> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -364,13 +381,25 @@ pub(crate) fn writable_basename(app: &str, id: &str) -> Result<String> {
     })
 }
 
-fn open_beneath(dir: &File, path: &Path, flags: libc::c_int) -> Result<File> {
+pub(super) fn open_beneath(dir: &File, path: &Path, flags: libc::c_int) -> Result<File> {
+    open_beneath_inner(dir, path, flags, true)
+}
+
+pub(super) fn open_beneath_inner(
+    dir: &File,
+    path: &Path,
+    flags: libc::c_int,
+    same_mount: bool,
+) -> Result<File> {
     use std::os::fd::FromRawFd;
     let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
     // SAFETY: the extensible open_how ABI requires zeroed unused fields.
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
     how.flags = (flags | libc::O_CLOEXEC) as u64;
-    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_XDEV;
+    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS;
+    if same_mount {
+        how.resolve |= libc::RESOLVE_NO_XDEV;
+    }
     // SAFETY: live directory descriptor and NUL-terminated relative path.
     let fd = unsafe {
         libc::syscall(
@@ -390,7 +419,7 @@ fn open_beneath(dir: &File, path: &Path, flags: libc::c_int) -> Result<File> {
 
 // Root and child must be on the same actual Documents Portal filesystem;
 // never hand a path that could late-resolve to the host directory to bwrap.
-fn pin_writable_view(mount: &Path, app: &str) -> Result<File> {
+pub(super) fn pin_portal_root(mount: &Path) -> Result<File> {
     let root = File::options()
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -411,10 +440,14 @@ fn pin_writable_view(mount: &Path, app: &str) -> Result<File> {
             && fields.next() == Some(&b"portal"[..])
     });
     if !valid {
-        return Err("writable documents require the XDG Documents Portal FUSE mount".into());
+        return Err("documents require the XDG Documents Portal FUSE mount".into());
     }
+    Ok(root)
+}
+
+pub(super) fn pin_recipient_view(mount: &Path, app: &str) -> Result<File> {
     open_beneath(
-        &root,
+        &pin_portal_root(mount)?,
         &Path::new("by-app").join(app),
         libc::O_PATH | libc::O_DIRECTORY,
     )
@@ -427,7 +460,7 @@ pub(crate) fn writable_view(app: &str) -> Result<File> {
         needs_version(&conn, &owner, DOC_PATH, DOCUMENTS, 2).await?;
         let mount = verified_mount(&conn, &owner).await?;
         let id = app.to_owned();
-        let fd = filesystem(move || pin_writable_view(&mount, &id)).await?;
+        let fd = filesystem(move || pin_recipient_view(&mount, &id)).await?;
         if bus::owner(&conn, DOCUMENTS).await? != owner {
             return Err("documents portal changed".into());
         }

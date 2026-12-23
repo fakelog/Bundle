@@ -159,6 +159,7 @@ enum Action<'a> {
     Desktop(&'a [std::ffi::OsString]),
     GrantRequired,
     ChooseFile,
+    OpenFile,
     RevokeDocuments,
 }
 
@@ -178,6 +179,7 @@ fn embedded_action(args: &[std::ffi::OsString]) -> Action<'_> {
     match args {
         [delimiter, rest @ ..] if delimiter == "--" => Action::Desktop(rest),
         [arg] if arg == "--bundle-choose-file" => Action::ChooseFile,
+        [arg] if arg == "--bundle-open-file" => Action::OpenFile,
         [arg] if arg == "--bundle-revoke-documents" => Action::RevokeDocuments,
         [arg] if arg == "--bundle-grant-required" => Action::GrantRequired,
         _ => Action::Desktop(args),
@@ -197,21 +199,35 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
         return Err("desktop package changed".into());
     }
     let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
+    let desktop_consent = || -> Result<_> {
+        if !desktop_session() {
+            return Ok(None);
+        }
+        let once = policy.request_required(
+            &package.manifest,
+            &package.digest,
+            package.publisher.as_ref(),
+        )?;
+        require_trust(package)?;
+        Ok(once)
+    };
+    let mut selected = None;
     let (args, once) = match action {
         Action::Run(args) => (args, None),
-        Action::Desktop(args) => {
-            let once = if desktop_session() {
-                let once = policy.request_required(
-                    &package.manifest,
-                    &package.digest,
-                    package.publisher.as_ref(),
-                )?;
-                require_trust(package)?;
-                once
-            } else {
-                None
-            };
-            (args, once)
+        Action::Desktop(args) => (args, desktop_consent()?),
+        Action::OpenFile => {
+            // Never export a file while the application is still awaiting
+            // required consent. A one-time grant remains private to this launch.
+            let once = desktop_consent()?;
+            if once.is_none() {
+                policy.check_required()?;
+            }
+            selected = Some(policy.choose_read_document(
+                &package.manifest,
+                &package.digest,
+                package.publisher.as_ref(),
+            )?);
+            (&[][..], once)
         }
         Action::GrantRequired => {
             bundle_permissions::with_publisher_policy(
@@ -232,11 +248,12 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
             (&[][..], None)
         }
     };
-    let access = policy.launch_access(
+    let access = policy.launch_access_with_document(
         &package.manifest,
         &package.digest,
         package.publisher.as_ref(),
         once,
+        selected,
     )?;
     let (driver, kind) = driver(package.filesystem)?;
     bundle_sandbox::launch(

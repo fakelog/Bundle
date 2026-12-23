@@ -1,7 +1,10 @@
-use super::{OnceConsent, Policy};
-use crate::{DeviceGrantMode, Directory, device_grants, try_with_publisher_policy};
+use super::{OnceConsent, Policy, SelectedDocument};
+use crate::{DeviceGrantMode, Directory, checked_marker, device_grants, try_with_publisher_policy};
 use bundle_core::{Manifest, Permission, Result};
-use std::{fs::File, path::PathBuf};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+};
 
 /// Effective rights during resource staging and one spawn only. Management
 /// APIs deliberately accept Policy/PermissionView, never this type.
@@ -10,6 +13,14 @@ pub struct LaunchAccess<'p> {
     manifest: &'p Manifest,
     once: Option<OnceConsent<'p>>,
     _choices: Option<File>,
+    selected: Option<StagedSelection<'p>>,
+}
+
+struct StagedSelection<'p> {
+    document: SelectedDocument<'p>,
+    view: File,
+    _virtual_file: File,
+    _documents: File,
 }
 
 impl Policy {
@@ -19,6 +30,17 @@ impl Policy {
         digest: &[u8; 32],
         publisher: Option<&[u8; 32]>,
         once: Option<OnceConsent<'p>>,
+    ) -> Result<LaunchAccess<'p>> {
+        self.launch_access_with_document(manifest, digest, publisher, once, None)
+    }
+
+    pub fn launch_access_with_document<'p>(
+        &'p self,
+        manifest: &'p Manifest,
+        digest: &[u8; 32],
+        publisher: Option<&[u8; 32]>,
+        once: Option<OnceConsent<'p>>,
+        selected: Option<SelectedDocument<'p>>,
     ) -> Result<LaunchAccess<'p>> {
         if self.app_id != manifest.id || &self.digest != digest {
             return Err("permission policy does not match verified package".into());
@@ -31,22 +53,44 @@ impl Policy {
         {
             return Err("one-time consent does not match the verified launch".into());
         }
-        if once.is_none() {
+        if let Some(s) = &selected
+            && (!std::ptr::eq(self, s.policy)
+                || !std::ptr::eq(manifest, s.manifest)
+                || s.publisher.as_ref() != publisher)
+        {
+            return Err("selected document does not match the verified launch".into());
+        }
+        if once.is_none() && selected.is_none() {
             return Ok(LaunchAccess {
                 policy: self,
                 manifest,
                 once: None,
                 _choices: self.lock_required_for_launch()?,
+                selected: None,
             });
         }
-        let choices = Some(self.choices_lock()?);
-        let access = LaunchAccess {
+        let choices = self.choices_lock()?;
+        let mut access = LaunchAccess {
             policy: self,
             manifest,
             once,
-            _choices: choices,
+            _choices: Some(choices),
+            selected: None,
         };
         access.check_required()?;
+        if let Some(document) = selected {
+            // choices -> documents (try). Never wait behind an active picker.
+            // A read receipt cannot resurrect a revoked grant on its own.
+            let lock = self.document_lock(Permission::Documents)?;
+            access.check_documents_marker()?;
+            let (view, file) = document.export.launch_view()?;
+            access.selected = Some(StagedSelection {
+                document,
+                view,
+                _virtual_file: file,
+                _documents: lock,
+            });
+        }
         Ok(access)
     }
 }
@@ -65,6 +109,21 @@ impl LaunchAccess<'_> {
         } else {
             self.policy.check_required()
         }
+    }
+
+    fn check_documents_marker(&self) -> Result<()> {
+        if !checked_marker(&self.policy.base, Permission::Documents.name())? {
+            return Err("selected read access is disabled; reopen the package".into());
+        }
+        Ok(())
+    }
+
+    /// Only the validated recipient view and its sandbox path leave the
+    /// permissions crate; neither the host name nor source descriptor does.
+    pub fn selected_document(&self) -> Option<(&File, &Path)> {
+        self.selected
+            .as_ref()
+            .map(|s| (&s.view, Path::new(&s.document.info().sandbox_path)))
     }
 
     fn once_covers(&self, key: &str) -> bool {
@@ -108,12 +167,27 @@ impl LaunchAccess<'_> {
 
     /// Keep choices and prompt guards through spawn, never through supervision.
     pub fn start<T>(self, spawn: impl FnOnce() -> Result<T>) -> Result<T> {
-        if let Some(t) = &self.once {
-            self.check_required()?;
-            // choices -> publisher is the reverse of management's normal
-            // order. Never block here: abort if an editor holds publisher.
-            try_with_publisher_policy(&t.manifest.id, t.publisher.as_ref(), || {
-                t.stamp.validate(&t.manifest.id, t.publisher.as_ref())?;
+        let publisher = self
+            .once
+            .as_ref()
+            .map(|t| t.publisher.as_ref())
+            .or_else(|| {
+                self.selected
+                    .as_ref()
+                    .map(|s| s.document.publisher.as_ref())
+            });
+        if let Some(key) = publisher {
+            // Reverse of management's normal order: one nonblocking lock for
+            // both decisions, even when a one-shot grant and a file coexist.
+            try_with_publisher_policy(&self.manifest.id, key, || {
+                self.check_required()?;
+                if let Some(t) = &self.once {
+                    t.stamp.validate(&self.manifest.id, key)?;
+                }
+                if let Some(s) = &self.selected {
+                    s.document.stamp.validate(&self.manifest.id, key)?;
+                    self.check_documents_marker()?;
+                }
                 spawn()
             })
         } else {

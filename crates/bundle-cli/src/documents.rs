@@ -3,7 +3,9 @@ use super::{expected_digest, text};
 use bundle_core::{Permission, Result};
 use std::{ffi::OsString, fs::File, path::Path};
 
-pub(super) const HELP: &str = "  bundle documents list FILE [--json]
+pub(super) const HELP: &str = "  bundle documents choose [--sha256 DIGEST] FILE [--json]
+  bundle documents path FILE DOC_ID [--json]
+  bundle documents list FILE [--json]
   bundle documents revoke [--sha256 DIGEST] FILE DOC_ID
   bundle documents folders list FILE [--json]
   bundle documents folders revoke [--sha256 DIGEST] FILE FOLDER_ID
@@ -93,6 +95,44 @@ fn receipt(app: &str, digest: &str, id: &str, name: &str, enabled: bool, json: b
     Ok(())
 }
 
+// Both operations return the same six-field receipt. A query opens only the
+// read-only view: it must not create a profile or re-enable an old grant.
+enum ReadAction<'a> {
+    Choose(Option<&'a str>),
+    Path(&'a str),
+}
+
+fn read_document(file: &Path, action: ReadAction<'_>, json: bool) -> Result<()> {
+    let mut file = File::open(file)?;
+    let info = match action {
+        ReadAction::Choose(expected) => {
+            let digest = expected.map(expected_digest).transpose()?;
+            let (package, policy) = bundle_runtime::policy_pinned(&mut file, digest.as_deref())?;
+            let selected = policy.choose_read_document(
+                &package.manifest,
+                &package.digest,
+                package.publisher.as_ref(),
+            )?;
+            selected.info().clone()
+        }
+        ReadAction::Path(id) => {
+            let (_, view) = bundle_runtime::inspect_permissions(&mut file)?;
+            view.read_document_path(id)?
+        }
+    };
+    if json {
+        println!("{}", serde_json::to_string(&info)?);
+    } else {
+        println!("{}", info.sandbox_path);
+        if !info.local_enabled {
+            eprintln!(
+                "The local documents grant is disabled; this path is not mounted on next launch."
+            );
+        }
+    }
+    Ok(())
+}
+
 fn reserve(path: &Path, expected: Option<&str>, json: bool) -> Result<()> {
     let digest = expected.map(expected_digest).transpose()?;
     let (package, policy) =
@@ -123,6 +163,26 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
     match args {
         [] => println!("{HELP}"),
         [flag] if flag == "--help" || flag == "-h" => println!("{HELP}"),
+        [op, tail @ ..]
+            if permission == Permission::Documents && (op == "choose" || op == "path") =>
+        {
+            let (tail, json) = match tail {
+                [args @ .., flag] if flag == "--json" => (args, true),
+                _ => (tail, false),
+            };
+            match (op.to_str(), tail) {
+                (Some("choose"), [file]) => {
+                    read_document(file.as_ref(), ReadAction::Choose(None), json)?
+                }
+                (Some("choose"), [flag, digest, file]) if flag == "--sha256" => {
+                    read_document(file.as_ref(), ReadAction::Choose(Some(text(digest)?)), json)?
+                }
+                (Some("path"), [file, id]) => {
+                    read_document(file.as_ref(), ReadAction::Path(text(id)?), json)?
+                }
+                _ => return Err(HELP.into()),
+            }
+        }
         [op, tail @ ..]
             if permission == Permission::DocumentsWrite && (op == "reserve" || op == "path") =>
         {
