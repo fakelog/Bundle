@@ -2,6 +2,7 @@
 mod audio;
 mod bus;
 mod proxy_binary;
+mod regional;
 pub use proxy_binary::{PROXY_PATH, proxy_version};
 mod devices;
 pub mod explain;

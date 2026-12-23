@@ -126,6 +126,11 @@ pub fn observe(manifest: &Manifest, granted: &BTreeSet<String>) -> Resources {
                 "portal_runtime_unchecked",
                 "The portal and actual recipient view are only resolved at runtime; items not queried.",
             ),
+            RegionalSettings => {
+                let regional = super::regional::selected();
+                let (code, detail) = regional.observation();
+                Observation::new(Candidate, code, detail)
+            }
             Notifications | DesktopSettings => *proxy.get_or_insert_with(filtered_bus),
         };
         out.scopes.insert(p.name().into(), o);

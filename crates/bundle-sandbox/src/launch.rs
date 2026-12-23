@@ -303,7 +303,6 @@ pub fn launch(
     for (key, value) in [
         ("HOME", "/home/app"),
         ("PATH", "/app/bin:/usr/bin"),
-        ("LANG", "C.UTF-8"),
         ("XDG_DATA_HOME", "/home/app/data"),
         ("XDG_CONFIG_HOME", "/home/app/config"),
         ("XDG_CACHE_HOME", "/home/app/cache"),
@@ -312,6 +311,13 @@ pub fn launch(
         ("APPDIR", "/app"),
     ] {
         command.args(["--setenv", key, value]);
+    }
+    if policy.allows(Permission::RegionalSettings)? {
+        for (key, value) in super::regional::selected().environment() {
+            command.args(["--setenv", key, value]);
+        }
+    } else {
+        command.args(["--setenv", "LANG", super::regional::DEFAULT_LANG]);
     }
     command.args(["--chdir", "/app"]);
     if proxy.is_some() {

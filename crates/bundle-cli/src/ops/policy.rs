@@ -23,6 +23,7 @@ const BUILTINS: &[&str] = &[
     "documents-write",
     "network",
     "notifications",
+    "regional-settings",
     "wayland",
 ];
 

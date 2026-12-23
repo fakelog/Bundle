@@ -78,6 +78,9 @@ impl Manifest {
             return Err("unsupported manifest version".into());
         }
         validate_id(&self.id)?;
+        if self.permissions.contains(&Permission::RegionalSettings) {
+            return Err("regional-settings must be declared in permission.optional".into());
+        }
         if self.permissions.contains(&Permission::DesktopSettings) {
             return Err("desktop-settings must be declared in permission.optional".into());
         }
@@ -148,6 +151,8 @@ pub enum Permission {
     Notifications,
     #[serde(rename = "desktop-settings")]
     DesktopSettings,
+    #[serde(rename = "regional-settings")]
+    RegionalSettings,
 }
 
 impl Permission {
@@ -162,6 +167,7 @@ impl Permission {
             Self::DocumentFolders => "document-folders",
             Self::Notifications => "notifications",
             Self::DesktopSettings => "desktop-settings",
+            Self::RegionalSettings => "regional-settings",
         }
     }
     pub fn parse(value: &str) -> Result<Self> {
@@ -175,6 +181,7 @@ impl Permission {
             "document-folders" => Ok(Self::DocumentFolders),
             "notifications" => Ok(Self::Notifications),
             "desktop-settings" => Ok(Self::DesktopSettings),
+            "regional-settings" => Ok(Self::RegionalSettings),
             _ => Err("unknown permission".into()),
         }
     }

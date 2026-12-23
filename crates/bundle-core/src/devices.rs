@@ -24,6 +24,8 @@ pub struct Group {
     pub notifications: bool,
     #[serde(rename = "desktop-settings", skip_serializing_if = "is_false")]
     pub desktop_settings: bool,
+    #[serde(rename = "regional-settings", skip_serializing_if = "is_false")]
+    pub regional_settings: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -60,6 +62,7 @@ impl Group {
             (DocumentFolders, self.document_folders),
             (Notifications, self.notifications),
             (DesktopSettings, self.desktop_settings),
+            (RegionalSettings, self.regional_settings),
         ]
         .into_iter()
         .filter_map(|(p, on)| on.then_some(p))
@@ -78,6 +81,9 @@ impl Requests {
             })
     }
     pub fn validate(&self) -> Result<()> {
+        if self.required.regional_settings {
+            return Err("regional-settings must be optional".into());
+        }
         if self.required.desktop_settings {
             return Err("desktop-settings must be optional".into());
         }
