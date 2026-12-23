@@ -102,6 +102,7 @@ fn desktop_session() -> bool {
 // must never turn forwarded application arguments into permission changes.
 fn embedded_action(args: &[std::ffi::OsString], terminal: bool) -> Action<'_> {
     match args {
+        [delimiter, rest @ ..] if delimiter == "--" => Action::Run(rest),
         [] if !terminal => Action::Desktop,
         [arg] if arg == "--bundle-choose-file" => Action::ChooseFile,
         [arg] if arg == "--bundle-revoke-documents" => Action::RevokeDocuments,
@@ -177,8 +178,11 @@ mod tests {
             "--bundle-revoke-documents",
         ] {
             let args = ["--".into(), flag.into()];
-            assert!(matches!(embedded_action(&args, false), Action::Run(a) if a == args));
+            assert!(matches!(embedded_action(&args, false), Action::Run(a) if a == &args[1..]));
         }
+        let literal = vec!["--".into(), "--".into(), "".into()];
+        assert!(matches!(embedded_action(&literal, false), Action::Run(a) if a == &literal[1..]));
+        assert!(matches!(embedded_action(&["--".into()], false), Action::Run([])));
         assert!(matches!(
             embedded_action(&["--bundle-grant-required".into()], false),
             Action::GrantRequired

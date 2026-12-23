@@ -343,8 +343,8 @@ fn main() -> Result<()> {
                 Some(&digest),
             )?)
         }
-        [cmd, id, rest @ ..] if cmd == "--internal-managed-v1" => {
-            std::process::exit(app::open_entry(id, rest)?)
+        [cmd, scope, id, rest @ ..] if cmd == "--internal-managed-v1" => {
+            std::process::exit(app::open_entry(scope, id, rest)?)
         }
         [cmd, ..] if cmd == "run" || cmd == "run-pinned" || cmd == "desktop-open" => {
             return Err("obsolete launch command; open the application's executable or a registered entry; refresh existing Bundle shortcuts".into());
