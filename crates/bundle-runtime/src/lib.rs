@@ -7,7 +7,7 @@ use bundle_fs_squashfs::Squashfs;
 pub use bundle_permissions::{set_publisher, with_existing_publisher_lock};
 use bundle_sandbox::FuseKind;
 pub use bundle_sandbox::{BWRAP, enter_if_helper};
-use std::io::{IsTerminal, Read, Seek};
+use std::io::{Read, Seek};
 
 const BACKENDS: &[&dyn FilesystemBackend] = &[&Erofs, &Squashfs, &Dwarfs];
 
@@ -88,36 +88,36 @@ pub fn run_pinned(
 
 enum Action<'a> {
     Run(&'a [std::ffi::OsString]),
-    Desktop,
+    Desktop(&'a [std::ffi::OsString]),
     GrantRequired,
     ChooseFile,
     RevokeDocuments,
 }
 
 pub fn run_desktop(file: &mut std::fs::File) -> Result<i32> {
-    launch(file, Action::Desktop, None)
+    launch(file, Action::Desktop(&[]), None)
 }
 
 fn desktop_session() -> bool {
     let present = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
-    present("DBUS_SESSION_BUS_ADDRESS") && (present("WAYLAND_DISPLAY") || present("DISPLAY"))
+    // The consent transport resolves and validates the local session bus itself.
+    present("WAYLAND_DISPLAY") || present("DISPLAY")
 }
 
-// Only direct execution interprets these switches. CLI and desktop launches
-// must never turn forwarded application arguments into permission changes.
-fn embedded_action(args: &[std::ffi::OsString], terminal: bool) -> Action<'_> {
+// Only the embedded loader interprets a single control switch. After `--`,
+// every argument belongs to the application, even if it is a control switch.
+fn embedded_action(args: &[std::ffi::OsString]) -> Action<'_> {
     match args {
-        [delimiter, rest @ ..] if delimiter == "--" => Action::Run(rest),
-        [] if !terminal => Action::Desktop,
+        [delimiter, rest @ ..] if delimiter == "--" => Action::Desktop(rest),
         [arg] if arg == "--bundle-choose-file" => Action::ChooseFile,
         [arg] if arg == "--bundle-revoke-documents" => Action::RevokeDocuments,
         [arg] if arg == "--bundle-grant-required" => Action::GrantRequired,
-        _ => Action::Run(args),
+        _ => Action::Desktop(args),
     }
 }
 
 pub fn run_embedded(file: &mut std::fs::File, args: &[std::ffi::OsString]) -> Result<i32> {
-    let action = embedded_action(args, std::io::stdin().is_terminal());
+    let action = embedded_action(args);
     launch(file, action, None)
 }
 
@@ -131,7 +131,7 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
     let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
     let args = match action {
         Action::Run(args) => args,
-        Action::Desktop => {
+        Action::Desktop(args) => {
             if desktop_session() {
                 policy.request_required(
                     &package.manifest,
@@ -140,7 +140,7 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
                 )?;
                 require_trust(package)?;
             }
-            &[]
+            args
         }
         Action::GrantRequired => {
             policy.grant_required_defaults()?;
@@ -174,25 +174,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_argument_free_nonterminal_execution_can_prompt() {
-        assert!(matches!(embedded_action(&[], false), Action::Desktop));
-        assert!(matches!(embedded_action(&[], true), Action::Run([])));
+    fn embedded_execution_preserves_application_arguments_and_control_switches() {
+        assert!(matches!(embedded_action(&[]), Action::Desktop([])));
         for flag in [
             "--bundle-grant-required",
             "--bundle-choose-file",
             "--bundle-revoke-documents",
         ] {
             let args = ["--".into(), flag.into()];
-            assert!(matches!(embedded_action(&args, false), Action::Run(a) if a == &args[1..]));
+            assert!(matches!(embedded_action(&args), Action::Desktop(a) if a == &args[1..]));
         }
         let literal = vec!["--".into(), "--".into(), "".into()];
-        assert!(matches!(embedded_action(&literal, false), Action::Run(a) if a == &literal[1..]));
+        assert!(matches!(embedded_action(&literal), Action::Desktop(a) if a == &literal[1..]));
         assert!(matches!(
-            embedded_action(&["--".into()], false),
-            Action::Run([])
+            embedded_action(&["--".into()]),
+            Action::Desktop([])
         ));
         assert!(matches!(
-            embedded_action(&["--bundle-grant-required".into()], false),
+            embedded_action(&["--bundle-grant-required".into()]),
             Action::GrantRequired
         ));
     }
