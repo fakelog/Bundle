@@ -57,6 +57,24 @@ impl Policy {
         Ok(parent)
     }
 
+    /// Returns the canonical private parent without creating a per-build profile.
+    pub fn profiles_root() -> Result<PathBuf> {
+        Self::root()
+    }
+
+    /// Locate an existing private profile without creating any directories.
+    pub fn existing_profile(digest: &[u8; 32]) -> Result<Option<PathBuf>> {
+        let root = Self::state_home()?.join("bundle");
+        let profile = root.join(digest_key(digest));
+        for path in [&root, &profile] {
+            match path.symlink_metadata() {
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                meta => check_private(path, meta?)?,
+            }
+        }
+        Ok(Some(profile))
+    }
+
     pub fn profile_dir(digest: &[u8; 32]) -> Result<PathBuf> {
         let base = Self::root()?.join(digest_key(digest));
         private_dir(&base)?;
@@ -150,11 +168,7 @@ impl Policy {
     }
 
     fn marker(&self, name: &str) -> Result<bool> {
-        match self.base.join(name).symlink_metadata() {
-            Ok(m) => Ok(m.is_file() && m.len() == 0),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e.into()),
-        }
+        marker(&self.base, name)
     }
 
     fn portal(&self, operation: &str) -> Result<()> {
@@ -245,6 +259,61 @@ impl Policy {
     }
 }
 
+fn marker(base: &Path, name: &str) -> Result<bool> {
+    match base.join(name).symlink_metadata() {
+        Ok(m) => Ok(m.is_file() && m.len() == 0),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Inspect grants without requiring, creating or mutating a profile.
+pub struct PermissionView {
+    base: Option<PathBuf>,
+    requested: Vec<Permission>,
+    devices: Vec<String>,
+}
+
+impl PermissionView {
+    pub fn open(digest: &[u8; 32], manifest: &Manifest) -> Result<Self> {
+        Ok(Self {
+            base: Policy::existing_profile(digest)?,
+            requested: manifest.builtins().collect(),
+            devices: manifest
+                .devices()
+                .map(|(name, _, _)| format!("device={name}"))
+                .collect(),
+        })
+    }
+
+    pub fn allows(&self, p: Permission) -> Result<bool> {
+        if !self.requested.contains(&p) {
+            return Ok(false);
+        }
+        self.marker(p.name())
+    }
+
+    pub fn allows_device(&self, key: &str) -> Result<bool> {
+        if !self.devices.iter().any(|d| d == key) {
+            return Err("device not requested".into());
+        }
+        self.marker(key)
+    }
+
+    fn marker(&self, name: &str) -> Result<bool> {
+        let Some(base) = &self.base else {
+            return Ok(false);
+        };
+        // Report malformed state to the operator instead of treating it as absent.
+        match base.join(name).symlink_metadata() {
+            Ok(m) if m.is_file() && m.len() == 0 => Ok(true),
+            Ok(_) => Err("invalid permission marker in profile".into()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
 pub enum Directory {
     Data,
     Cache,
@@ -287,14 +356,71 @@ fn pin(path: &Path) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+/// Independent local policy decision; it says nothing about package integrity.
+pub fn publisher_status(id: &str, publisher: Option<&[u8; 32]>) -> Result<&'static str> {
+    Ok(match (current_publisher(id)?, publisher) {
+        (None, None) => "unsigned_allowed",
+        (Some(bytes), _) if bytes.is_empty() => "revoked",
+        (Some(bytes), Some(key)) if bytes == key => "trusted",
+        (Some(_), None) => "signature_required",
+        _ => "untrusted",
+    })
+}
+
 pub fn require_publisher(id: &str, publisher: Option<&[u8; 32]>) -> Result<()> {
-    match (current_publisher(id)?, publisher) {
-        (None, None) => Ok(()),
-        (Some(bytes), _) if bytes.is_empty() => Err("publisher trust revoked".into()),
-        (Some(bytes), Some(key)) if bytes == key => Ok(()),
-        (Some(_), None) => Err("signature required for this application".into()),
+    match publisher_status(id, publisher)? {
+        "trusted" | "unsigned_allowed" => Ok(()),
+        "revoked" => Err("publisher trust revoked".into()),
+        "signature_required" => Err("signature required for this application".into()),
         _ => Err("untrusted publisher for this application".into()),
     }
+}
+
+/// Serialize a short local commit with publisher revocation or replacement.
+/// The callback must not call set_publisher, and should not perform slow I/O.
+pub fn with_pinned_publisher<T>(
+    id: &str,
+    publisher: &[u8; 32],
+    commit: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    with_publisher_policy(id, Some(publisher), commit)
+}
+
+/// Hold the existing publisher directory lock across a short commit that
+/// rechecks several publisher pins at once. Never create trust state here.
+pub fn with_existing_publisher_lock<T>(commit: impl FnOnce() -> Result<T>) -> Result<T> {
+    let root = Policy::state_home()?.join("bundle");
+    let dir = root.join("publishers");
+    check_private(&root, root.symlink_metadata()?)?;
+    let lock = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&dir)?;
+    check_private(&dir, lock.metadata()?)?;
+    lock.lock_shared()?;
+    commit()
+}
+
+/// Serialize a short local commit with publisher changes, including an
+/// explicit choice to operate on an unsigned revision of an unpinned ID.
+pub fn with_publisher_policy<T>(
+    id: &str,
+    publisher: Option<&[u8; 32]>,
+    commit: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    bundle_core::validate_id(id)?;
+    let dir = Policy::root()?.join("publishers");
+    if publisher.is_none() {
+        private_dir(&dir)?;
+    }
+    let lock = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&dir)?;
+    check_private(&dir, lock.metadata()?)?;
+    lock.lock_shared()?;
+    require_publisher(id, publisher)?;
+    commit()
 }
 
 // A zero-length pin is a revocation, never a return to unsigned mode.

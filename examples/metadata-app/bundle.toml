@@ -1,0 +1,7 @@
+version = 1
+id = "org.example.BundleHello"
+entrypoint = "usr/bin/bundle-meta-hello"
+
+[desktop]
+name = "Bundle Hello"
+comment = "Print a greeting to the terminal"

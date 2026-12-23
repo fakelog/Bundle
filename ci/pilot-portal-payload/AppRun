@@ -1,0 +1,15 @@
+#!/usr/bin/python3
+"""The pilot reads exactly one operator-created test document, no output files."""
+import os
+from pathlib import Path
+import sys
+
+if len(sys.argv) != 2:
+    sys.exit(2)
+if sys.argv[1] == "denied":
+    sys.exit(1 if "BUNDLE_DOCUMENTS" in os.environ else 0)
+root = Path(os.environ["BUNDLE_DOCUMENTS"])
+files = list(root.glob("*/pilot-selected.txt"))
+if len(files) != 1 or files[0].read_text(encoding="utf-8") != "bundle-local-pilot-document\n":
+    sys.exit(3)
+print("bundle-pilot-document-read")

@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "channels": [
+    {
+      "name": "stable",
+      "apps": [
+        {"id": "org.example.Reader", "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+        {"id": "org.example.Tools", "digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
+      ]
+    },
+    {
+      "name": "testing",
+      "apps": [
+        {"id": "org.example.Reader", "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+        {"id": "org.example.Tools", "digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+version = 1
+id = "org.example.SdkStatic"
+entrypoint = "AppRun"
+
+[desktop]
+name = "Bundle SDK Static"
+comment = "A static Linux publisher sample"

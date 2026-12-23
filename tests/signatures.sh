@@ -37,6 +37,7 @@ expected = {
     'publisher_sha256': None if publisher == 'null' else publisher,
     'allowed': allowed == 'true',
     'installed': installed == 'true',
+    'desktop_status': 'this_path' if installed == 'true' else 'none',
     'permissions': [{'name': 'network', 'granted': granted == 'true'}],
 }
 assert set(actual) == set(expected), actual

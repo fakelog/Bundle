@@ -1,0 +1,51 @@
+name: Bundle checks
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: bundle-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# No credentials, publishing, self-hosted machines or privileged test runs.
+# FUSE, desktop and hardware acceptance have separate, explicit VM gates.
+env:
+  RUSTUP_TOOLCHAIN: "1.100.1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Ubuntu 24.04 / ${{ matrix.gate }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        gate: [native, musl, headless, portability-headless]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install system prerequisites for headless integration
+        if: matrix.gate == 'headless' || matrix.gate == 'portability-headless'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends openssl erofs-utils desktop-file-utils shared-mime-info qt6-base-dev qt6-qpa-plugins
+      - name: Install musl linker tools
+        if: matrix.gate == 'musl' || matrix.gate == 'portability-headless'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends musl-tools binutils
+      - name: Select pinned toolchain
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          case "${{ matrix.gate }}" in
+            native) rustup component add --toolchain "$RUSTUP_TOOLCHAIN" rustfmt clippy ;;
+            musl|portability-headless) rustup target add --toolchain "$RUSTUP_TOOLCHAIN" x86_64-unknown-linux-musl ;;
+          esac
+          rustc -vV
+          cargo -V
+      - name: Run as ordinary user
+        run: bash ci/hosted.sh "${{ matrix.gate }}"

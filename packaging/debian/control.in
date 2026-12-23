@@ -1,0 +1,11 @@
+Package: fakelog-bundle
+Version: @VERSION@
+Architecture: amd64
+Section: utils
+Priority: optional
+Maintainer: Bundle Packaging Contributors <bundle-packaging@example.invalid>
+Depends: openssl, erofs-utils
+Description: Bundle host utilities (headless release candidate)
+ Verify and pack offline Bundle files with a private, matching CLI and loader.
+ This package provides fakelog-bundle and does not replace ruby-bundler.
+ Running sandboxed applications needs separate host qualification.

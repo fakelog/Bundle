@@ -1,4 +1,5 @@
 #include "manager.h"
+#include "operations.h"
 
 #include <QApplication>
 #include <QCommandLineParser>
@@ -16,11 +17,19 @@ int main(int argc, char **argv)
     QCommandLineParser parser;
     parser.setApplicationDescription("Управление разрешениями пакетов Bundle");
     parser.addHelpOption();
+    QCommandLineOption operations("operations", "Операторский обзор без изменения состояния");
+    parser.addOption(operations);
     parser.addPositionalArgument("FILE", "Путь к пакету Bundle", "[FILE]");
     parser.process(app);
     const auto files = parser.positionalArguments();
-    if (files.size() > 1)
+    if (files.size() > 1 || (parser.isSet(operations) && !files.isEmpty()))
         parser.showHelp(2);
+
+    if (parser.isSet(operations)) {
+        std::unique_ptr<QWidget> window(createOperations());
+        window->show();
+        return app.exec();
+    }
 
     const QString path = files.isEmpty() ? choosePackage(nullptr) : files.first();
     if (path.isEmpty())

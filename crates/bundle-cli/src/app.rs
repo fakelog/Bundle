@@ -1,0 +1,257 @@
+//! User-owned, explicitly selected local revisions, separate from legacy
+//! desktop integration. No network access or unknown publisher transitions.
+pub(crate) mod store;
+
+use bundle_core::Result;
+use serde_json::{Value, json};
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    io::{self, Write},
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
+use store::{Entry, Revision, Store};
+
+const HELP: &str = "bundle app install FILE
+bundle app list [--json]
+bundle app audit --json
+bundle app info ID [--json]
+bundle app path ID [--null]
+bundle app run ID [--] [ARG ...]
+bundle app update ID FILE [--allow-unsigned] [--from CURRENT_DIGEST]
+bundle app rollback ID
+bundle app migrate-data ID
+bundle app backup-data ID NEW_DIRECTORY [--previous] [--allow-unsigned]
+bundle app restore-data ID BACKUP_DIRECTORY [--allow-unsigned]
+bundle app shortcut ID
+bundle app shortcut-refresh ID
+bundle app unshortcut ID
+bundle app remove ID
+bundle app gc
+bundle app gc --dry-run --json
+bundle app gc --apply-plan PLAN --expected-plan-sha256 SHA
+
+Operations use the local per-user store. Updates select a file, not a version order.
+Rollback switches revisions; each revision retains its separate data and grants.
+Use 'bundle app path ID' for the active object with legacy permission commands.";
+
+fn id(s: &OsStr) -> Result<&str> {
+    let id = s.to_str().ok_or("app ID must be UTF-8")?;
+    bundle_core::validate_id(id)?;
+    Ok(id)
+}
+fn describe(r: &Revision) -> Value {
+    let root = env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(".local/state"))
+        });
+    // JSON only carries displayable paths; no lossy text is ever reopened.
+    let path = root.map(|p| p.join("bundle").join(&r.digest));
+    json!({"digest": r.digest, "publisher": r.publisher, "profile": path.as_ref().and_then(|p|p.to_str()),
+           "profile_relative": format!("bundle/{}", r.digest)})
+}
+fn info(id: &str, e: &Entry) -> Value {
+    json!({"id":id,"active":describe(&e.active),"previous":e.previous.as_ref().map(describe)})
+}
+
+pub fn command(args: &[OsString]) -> Result<()> {
+    let Some((cmd, args)) = args.split_first() else {
+        println!("{HELP}");
+        return Ok(());
+    };
+    if cmd == "-h" || cmd == "--help" {
+        println!("{HELP}");
+        return Ok(());
+    }
+    if cmd == "audit" {
+        if args.len() != 1 || args[0] != "--json" {
+            return Err(HELP.into());
+        }
+        println!("{}", serde_json::to_string(&store::audit()?)?);
+        return Ok(());
+    }
+    if cmd == "shortcut-refresh" {
+        let [name] = args else {
+            return Err(HELP.into());
+        };
+        let name = id(name)?;
+        return Store::with_read(|store| {
+            let store = store.ok_or("no installed application registry")?;
+            let entry = store.get(name)?;
+            store.load(name, &entry.active)?;
+            if bundle_xdg::managed_shortcut_refresh(name)? {
+                println!("updated managed shortcut for {name} to this CLI");
+            } else {
+                println!("managed shortcut for {name} already points to this CLI");
+            }
+            Ok(())
+        });
+    }
+    if cmd == "gc" && !args.is_empty() {
+        return store::gc_plan::command(args);
+    }
+    let mut store = Store::open()?;
+    match (cmd.to_str(), args) {
+        (Some("install"), [path]) => {
+            let name = store.install(Path::new(path), None, false, None)?;
+            println!("{name} {}", store.get(&name)?.active.digest);
+        }
+        (Some("update"), [name, path, flags @ ..]) => {
+            let name = id(name)?;
+            let mut unsigned = false;
+            let mut from = None;
+            let mut flags = flags.iter();
+            while let Some(flag) = flags.next() {
+                if flag == "--allow-unsigned" && !unsigned {
+                    unsigned = true;
+                } else if flag == "--from" && from.is_none() {
+                    let s = flags
+                        .next()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| store::is_digest(s))
+                        .ok_or("--from requires lowercase Bundle digest")?;
+                    from = Some(s);
+                } else {
+                    return Err(HELP.into());
+                }
+            }
+            store.install(Path::new(path), Some(name), unsigned, from)?;
+            println!("{name} {}", store.get(name)?.active.digest);
+            collect_after_commit(&store);
+        }
+        (Some("list"), []) => {
+            for (id, e) in store.entries() {
+                println!("{id}\t{}", e.active.digest);
+            }
+        }
+        (Some("list"), [flag]) if flag == "--json" => {
+            let rows: Vec<_> = store.entries().iter().map(|(id, e)| info(id, e)).collect();
+            println!("{}", serde_json::to_string(&rows)?);
+        }
+        (Some("info"), [name]) => {
+            let name = id(name)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&info(name, store.get(name)?))?
+            );
+        }
+        (Some("info"), [name, flag]) if flag == "--json" => {
+            let name = id(name)?;
+            println!("{}", serde_json::to_string(&info(name, store.get(name)?))?);
+        }
+        (Some("path"), [name, flags @ ..])
+            if flags.is_empty() || flags == [OsString::from("--null")] =>
+        {
+            let e = store.get(id(name)?)?;
+            let path = store.path(&e.active);
+            let mut out = io::stdout().lock();
+            out.write_all(path.as_os_str().as_bytes())?;
+            out.write_all(if flags.is_empty() { b"\n" } else { b"\0" })?;
+        }
+        (Some("run"), [name, rest @ ..]) => {
+            let name = id(name)?;
+            let active = store.get(name)?.active.clone();
+            let (mut file, _) = store.load(name, &active)?;
+            // The pinned, open descriptor stays usable if a concurrent remove
+            // unlinks the object. No registry lock is held while the app runs.
+            drop(store);
+            let rest = if rest.first().is_some_and(|s| s == "--") {
+                &rest[1..]
+            } else {
+                rest
+            };
+            std::process::exit(bundle_runtime::run_pinned(
+                &mut file,
+                rest,
+                Some(&active.digest),
+            )?);
+        }
+        (Some(verb @ ("backup-data" | "restore-data")), [name, path, options @ ..]) => {
+            let name = id(name)?;
+            let mut previous = false;
+            let mut unsigned = false;
+            for flag in options {
+                if flag == "--allow-unsigned" && !unsigned {
+                    unsigned = true;
+                } else if flag == "--previous" && verb == "backup-data" && !previous {
+                    previous = true;
+                } else {
+                    return Err(HELP.into());
+                }
+            }
+            let e = store.get(name)?;
+            let target = if previous {
+                e.previous
+                    .as_ref()
+                    .ok_or("no previous revision to back up")?
+            } else {
+                &e.active
+            };
+            let (_, package) = store.load(name, target)?;
+            if verb == "backup-data" {
+                bundle_runtime::backup_profile(&package, Path::new(path), unsigned)?;
+                println!("backed up {name} {} (data/config only)", target.digest);
+            } else {
+                bundle_runtime::restore_profile(&package, Path::new(path), unsigned)?;
+                println!(
+                    "restored {name} {} (data/config only; grants not restored)",
+                    target.digest
+                );
+            }
+        }
+        (Some("migrate-data"), [name]) => {
+            let name = id(name)?;
+            let entry = store.get(name)?;
+            let old = entry
+                .previous
+                .as_ref()
+                .ok_or("no previous revision to migrate from")?;
+            let (_, previous) = store.load(name, old)?;
+            let (_, active) = store.load(name, &entry.active)?;
+            bundle_runtime::transfer_profile(&previous, &active)?;
+            println!(
+                "transferred data/config {} -> {}; grants not transferred",
+                old.digest, entry.active.digest
+            );
+        }
+        (Some("rollback"), [name]) => {
+            let name = id(name)?;
+            store.rollback(name)?;
+            println!("{name} {}", store.get(name)?.active.digest);
+        }
+        (Some("shortcut"), [name]) => {
+            let name = id(name)?;
+            let entry = store.get(name)?;
+            store.load(name, &entry.active)?;
+            bundle_xdg::managed_shortcut(name, true)?;
+        }
+        (Some("unshortcut"), [name]) => {
+            let name = id(name)?;
+            bundle_xdg::managed_shortcut(name, false)?;
+        }
+        (Some("remove"), [name]) => {
+            let name = id(name)?;
+            store.get(name)?;
+            bundle_xdg::managed_shortcut(name, false)?;
+            store.remove(name)?;
+            println!("removed {name}; runtime profiles preserved");
+            collect_after_commit(&store);
+        }
+        (Some("gc"), []) => println!("removed {} unreferenced package files", store.gc()?),
+        _ => return Err(HELP.into()),
+    }
+    Ok(())
+}
+fn collect_after_commit(store: &Store) {
+    if let Err(err) = store.gc() {
+        eprintln!(
+            "warning: activation already committed; run 'bundle app gc' to reclaim unused files: {err}"
+        );
+    }
+}

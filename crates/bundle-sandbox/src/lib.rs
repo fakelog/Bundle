@@ -52,9 +52,11 @@ impl FuseKind {
         }
     }
 }
+/// Host binary used by both sandbox stages and the readiness report.
+pub const BWRAP: &str = "/usr/bin/bwrap";
 
 fn mount_command(driver: &Path) -> Command {
-    let mut command = Command::new("/usr/bin/bwrap");
+    let mut command = Command::new(BWRAP);
     command
         .env_clear()
         .args([

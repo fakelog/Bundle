@@ -4,9 +4,9 @@ use bundle_fs::FilesystemBackend;
 use bundle_fs_dwarfs::Dwarfs;
 use bundle_fs_erofs::Erofs;
 use bundle_fs_squashfs::Squashfs;
-pub use bundle_permissions::set_publisher;
+pub use bundle_permissions::{set_publisher, with_existing_publisher_lock};
 use bundle_sandbox::FuseKind;
-pub use bundle_sandbox::enter_if_helper;
+pub use bundle_sandbox::{BWRAP, enter_if_helper};
 use std::io::{Read, Seek};
 
 const BACKENDS: &[&dyn FilesystemBackend] = &[&Erofs, &Squashfs, &Dwarfs];
@@ -40,10 +40,23 @@ pub fn verify(file: &mut (impl Read + Seek)) -> Result<Package> {
     bundle_format::verify(file, BACKENDS)
 }
 
+pub fn publisher_status(package: &Package) -> Result<&'static str> {
+    bundle_permissions::publisher_status(&package.manifest.id, package.publisher.as_ref())
+}
+
 pub fn require_trust(package: &Package) -> Result<()> {
     bundle_permissions::require_publisher(&package.manifest.id, package.publisher.as_ref())
 }
 
+pub fn inspect_permissions(
+    file: &mut std::fs::File,
+) -> Result<(Package, bundle_permissions::PermissionView)> {
+    let package = verify(&mut snapshot::snapshot(file)?)?;
+    let view = bundle_permissions::PermissionView::open(&package.digest, &package.manifest)?;
+    Ok((package, view))
+}
+
+/// Open a writable profile. Use inspect_permissions for read-only reporting.
 pub fn policy(file: &mut std::fs::File) -> Result<(Package, bundle_permissions::Policy)> {
     policy_pinned(file, None)
 }
@@ -60,28 +73,28 @@ pub fn policy_pinned(
     Ok((package, policy))
 }
 
-pub fn run(file: &mut std::fs::File, args: &[String]) -> Result<i32> {
+pub fn run(file: &mut std::fs::File, args: &[std::ffi::OsString]) -> Result<i32> {
     run_pinned(file, args, None)
 }
 
 pub fn run_pinned(
     file: &mut std::fs::File,
-    args: &[String],
+    args: &[std::ffi::OsString],
     expected: Option<&str>,
 ) -> Result<i32> {
     launch(file, Action::Run(args), expected)
 }
 
 enum Action<'a> {
-    Run(&'a [String]),
-    Embedded(&'a [String]),
+    Run(&'a [std::ffi::OsString]),
+    Embedded(&'a [std::ffi::OsString]),
     ChooseFile,
     RevokeDocuments,
 }
 
 // Only direct execution interprets these switches. CLI and desktop launches
 // must never turn forwarded application arguments into permission changes.
-pub fn run_embedded(file: &mut std::fs::File, args: &[String]) -> Result<i32> {
+pub fn run_embedded(file: &mut std::fs::File, args: &[std::ffi::OsString]) -> Result<i32> {
     let action = match args {
         [arg] if arg == "--bundle-choose-file" => Action::ChooseFile,
         [arg] if arg == "--bundle-revoke-documents" => Action::RevokeDocuments,
@@ -126,6 +139,12 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
         args,
     )
 }
+
+mod profile_backup;
+pub use profile_backup::{backup_profile, restore_profile};
+
+mod profile_transfer;
+pub use profile_transfer::transfer_profile;
 
 mod shared;
 mod snapshot;

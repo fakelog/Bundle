@@ -1,0 +1,27 @@
+{
+  "id": "org.example.BundleHello",
+  "runtime": "org.freedesktop.Platform",
+  "runtime-version": "24.08",
+  "sdk": "org.freedesktop.Sdk",
+  "command": "bundle-meta-hello",
+  "finish-args": ["--socket=wayland", "--share=network"],
+  "modules": [
+    {
+      "name": "bundle-meta-hello",
+      "buildsystem": "simple",
+      "build-commands": [
+        "cc -std=c11 -Os -static main.c -o bundle-meta-hello",
+        "install -Dm755 bundle-meta-hello /app/bin/bundle-meta-hello",
+        "install -Dm644 org.example.BundleHello.desktop /app/share/applications/org.example.BundleHello.desktop",
+        "install -Dm644 org.example.BundleHello.metainfo.xml /app/share/metainfo/org.example.BundleHello.metainfo.xml",
+        "install -Dm644 org.example.BundleHello.png /app/share/icons/hicolor/128x128/apps/org.example.BundleHello.png"
+      ],
+      "sources": [
+        {"type": "file", "path": "src/main.c"},
+        {"type": "file", "path": "assets/org.example.BundleHello.desktop"},
+        {"type": "file", "path": "assets/org.example.BundleHello.metainfo.xml"},
+        {"type": "file", "path": "assets/org.example.BundleHello.png"}
+      ]
+    }
+  ]
+}

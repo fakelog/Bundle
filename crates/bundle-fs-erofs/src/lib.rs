@@ -1,3 +1,4 @@
+mod reproducible;
 use bundle_core::Result;
 use bundle_fs::FilesystemBackend;
 use std::{io::Read, os::unix::fs::PermissionsExt, path::Path, process::Command};
@@ -11,7 +12,7 @@ impl FilesystemBackend for Erofs {
         "erofs"
     }
     fn pack(&self, source: &Path, output: &Path) -> Result<()> {
-        if !Command::new("mkfs.erofs")
+        if !Command::new(pack_tool()?)
             .arg(output)
             .arg(source)
             .status()?
@@ -58,6 +59,19 @@ impl FilesystemBackend for Erofs {
             entry,
         )
     }
+}
+
+/// Only search absolute directories, as with the FUSE driver. Its selected path
+/// is shared by the actual packing operation and the diagnostic command.
+pub fn pack_tool() -> Result<std::path::PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("mkfs.erofs"))
+        .find(|file| {
+            file.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .ok_or_else(|| "mkfs.erofs missing from absolute PATH directories".into())
 }
 
 pub fn driver_path() -> Result<std::path::PathBuf> {

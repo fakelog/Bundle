@@ -1,0 +1,3 @@
+#!/bin/sh
+# Intentionally unique command name; the loader stays beside the real ELF.
+exec /usr/libexec/fakelog-bundle/bundle "$@"

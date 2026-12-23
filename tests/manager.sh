@@ -1,8 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
-[[ -S $XDG_RUNTIME_DIR/wayland-bundle && $XDG_RUNTIME_DIR == "$HOME/runtime" ]]
-cli=$1
-dir=$(mktemp -d "$HOME/manager.XXXXXXXX")
+cli=$(realpath -- "${1:?usage: manager.sh CLI [--offscreen]}")
+if [[ ${2:-} == --offscreen ]]; then
+    # The same widget->CLI contract, not evidence of working KDE/Wayland.
+    dir=$(mktemp -d)
+    export HOME="$dir/home" XDG_RUNTIME_DIR="$dir/runtime" QT_QPA_PLATFORM=offscreen
+    export XDG_CACHE_HOME="$dir/cache" XDG_CONFIG_HOME="$dir/config"
+    mkdir -m700 "$HOME" "$XDG_RUNTIME_DIR"
+else
+    [[ $# == 1 && -S $XDG_RUNTIME_DIR/wayland-bundle && $XDG_RUNTIME_DIR == "$HOME/runtime" ]]
+    dir=$(mktemp -d "$HOME/manager.XXXXXXXX")
+fi
 trap 'rm -rf -- "$dir"' EXIT
 cd "$dir"
 export XDG_STATE_HOME="$dir/state" XDG_DATA_HOME="$dir/data"

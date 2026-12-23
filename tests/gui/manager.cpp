@@ -89,8 +89,38 @@ int main(int argc, char **argv) try
     require(rights().contains("device=dri: false\n"), "CLI did not observe DRI revocation");
     click("grant-wayland");
     require(rights().contains("wayland: true\n"), "CLI did not observe Wayland grant");
+    require(label("desktopStatus") == "Не создан", "New package has stale desktop state");
     click("install");
+    require(label("desktopStatus") == "Создан для этого файла", "Incorrect registered desktop path");
     require(QFile::exists(desktop), "Shortcut not installed");
+    const auto receipt = qEnvironmentVariable("XDG_DATA_HOME")
+                         + "/bundle-desktop/receipts-v1/os-medusa-bundle-" + hash + ".json";
+    require(QFile::rename(receipt, receipt + ".backup"), "Could not preserve receipt");
+    {
+        QFile broken(receipt);
+        require(broken.open(QIODevice::WriteOnly) && broken.write("damaged") == 7,
+                "Could not simulate a damaged receipt");
+    }
+    click("refresh");
+    require(label("desktopStatus") == "Состояние неизвестно"
+            && !window->findChild<QAbstractButton *>("uninstall"),
+            "Unreadable receipt must disable only shortcut actions");
+    click("revoke-wayland");
+    require(rights().contains("wayland: false\n"), "Cannot revoke with unreadable receipt");
+    click("grant-wayland");
+    require(QFile::remove(receipt) && QFile::rename(receipt + ".backup", receipt),
+            "Could not restore valid receipt");
+    click("refresh");
+    require(label("desktopStatus") == "Создан для этого файла", "Receipt restoration not shown");
+    require(QFile::copy(file, "same-build.bundle"), "Could not copy the portable package");
+    {
+        std::unique_ptr<QWidget> other(createManager("same-build.bundle"));
+        other->show();
+        require(QTest::qWaitFor([&] {
+            auto *status = other->findChild<QLabel *>("desktopStatus");
+            return status && status->text() == "Создан для другой копии";
+        }), "Identical file was mistaken for registered path");
+    }
     const auto screenshot = qEnvironmentVariable("BUNDLE_MANAGER_SCREENSHOT");
     if (!screenshot.isEmpty())
         require(window->grab().save(screenshot), "Could not capture window");

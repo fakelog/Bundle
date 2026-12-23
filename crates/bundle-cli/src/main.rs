@@ -1,11 +1,17 @@
+mod app;
 mod appdir;
 mod appimage;
+mod doctor;
+mod ops;
+mod sdk;
 use bundle_core::{Manifest, Permission, Result};
 use bundle_format::assemble;
 use bundle_fs::FilesystemBackend;
+use bundle_fs_erofs::Erofs;
 use bundle_runtime::verify;
 use std::{
     env,
+    ffi::{OsStr, OsString},
     fs::File,
     io::Read,
     os::{fd::AsRawFd, unix::fs::PermissionsExt},
@@ -16,17 +22,26 @@ fn fingerprint(key: &[u8; 32]) -> String {
     key.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn permissions(requests: &[String]) -> Result<Vec<Permission>> {
+fn text(value: &OsStr) -> Result<&str> {
+    value
+        .to_str()
+        .ok_or_else(|| "expected UTF-8 text for this argument".into())
+}
+
+fn permissions(requests: &[OsString]) -> Result<Vec<Permission>> {
     requests
         .iter()
-        .map(|value| Permission::parse(value))
+        .map(|value| Permission::parse(text(value)?))
         .collect()
 }
 
 fn read_manifest(path: &Path) -> Result<Manifest> {
+    read_manifest_from(path, File::open(path)?)
+}
+
+fn read_manifest_from(path: &Path, file: File) -> Result<Manifest> {
     let mut bytes = Vec::new();
-    File::open(path)?
-        .take(u64::from(bundle_format::MAX_JSON) + 1)
+    file.take(u64::from(bundle_format::MAX_JSON) + 1)
         .read_to_end(&mut bytes)?;
     if path.extension().is_some_and(|ext| ext == "toml") {
         if bytes.len() > bundle_format::MAX_JSON as usize {
@@ -57,7 +72,7 @@ fn expected_digest(value: &str) -> Result<String> {
     Ok(value.to_ascii_lowercase())
 }
 
-fn integrate(path: &str, expected: Option<&str>, install: bool) -> Result<()> {
+fn integrate(path: &Path, expected: Option<&str>, install: bool) -> Result<()> {
     let expected = expected.map(expected_digest).transpose()?;
     let mut file = File::open(path)?;
     let package = verify(&mut file)?;
@@ -73,7 +88,7 @@ fn integrate(path: &str, expected: Option<&str>, install: bool) -> Result<()> {
     Ok(())
 }
 
-fn change_permissions(path: &str, expected: Option<&str>, name: &str, grant: bool) -> Result<()> {
+fn change_permissions(path: &Path, expected: Option<&str>, name: &str, grant: bool) -> Result<()> {
     let digest = expected.map(expected_digest).transpose()?;
     let (package, policy) =
         bundle_runtime::policy_pinned(&mut File::open(path)?, digest.as_deref())?;
@@ -90,9 +105,24 @@ fn change_permissions(path: &str, expected: Option<&str>, name: &str, grant: boo
 }
 
 fn report_permissions(path: &Path) -> Result<()> {
-    let (package, policy) = bundle_runtime::policy(&mut File::open(path)?)?;
+    let (package, policy) = bundle_runtime::inspect_permissions(&mut File::open(path)?)?;
     let allowed = bundle_runtime::require_trust(&package).is_ok();
-    let installed = bundle_xdg::installed(&package.key())?;
+    // Desktop metadata is independent of the permissions policy. A damaged
+    // shortcut receipt must not hide grants or prevent the UI from revoking them.
+    let key = package.key();
+    let (installed, desktop_status) = match bundle_xdg::installed(&key) {
+        Ok(installed) => match bundle_xdg::desktop_status(&key, path) {
+            Ok(status) => (installed, status),
+            Err(error) => {
+                eprintln!("cannot determine shortcut status: {error}");
+                (installed, "unknown")
+            }
+        },
+        Err(error) => {
+            eprintln!("cannot determine shortcut status: {error}");
+            (false, "unknown")
+        }
+    };
     let mut permissions: Vec<serde_json::Value> = Vec::new();
     let mut seen = Vec::new();
     for p in package.manifest.builtins() {
@@ -114,27 +144,19 @@ fn report_permissions(path: &Path) -> Result<()> {
     }
     let report = serde_json::json!({
         "id": &package.manifest.id,
-        "sha256": package.key(),
+        "sha256": key,
         "desktop_name": package.manifest.desktop.as_ref().map(|d| d.name.as_str()),
         "publisher_sha256": package.publisher.as_ref().map(fingerprint),
         "allowed": allowed,
         "installed": installed,
+        "desktop_status": desktop_status,
         "permissions": permissions,
     });
     println!("{}", serde_json::to_string(&report)?);
     Ok(())
 }
 
-fn pack(root: &Path, manifest: Manifest, dest: &Path) -> Result<()> {
-    pack_with(root, manifest, dest, bundle_runtime::filesystem("erofs")?)
-}
-
-fn pack_with(
-    root: &Path,
-    manifest: Manifest,
-    dest: &Path,
-    backend: &dyn FilesystemBackend,
-) -> Result<()> {
+fn payload_root(root: &Path, manifest: &Manifest) -> Result<PathBuf> {
     manifest.validate()?;
     let root = root.canonicalize()?;
     let exe = root.join(&manifest.entrypoint).canonicalize()?;
@@ -142,6 +164,81 @@ fn pack_with(
     if !exe.starts_with(&root) || !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
         return Err("entry must be executable inside payload".into());
     }
+    Ok(root)
+}
+
+fn lint(root: &Path, id: &str) -> Result<()> {
+    let manifest = appdir::import(root, id, Vec::new())?;
+    payload_root(root, &manifest)?;
+    println!("{}", serde_json::to_string_pretty(&manifest)?);
+    Ok(())
+}
+
+struct Reproducible {
+    epoch: u32,
+    mkfs_sha256: String,
+}
+
+fn authored_pack_options(
+    args: &[OsString],
+) -> Result<(&Path, Option<Reproducible>, &'static dyn FilesystemBackend)> {
+    let (mut output, mut epoch, mut digest) = (None, None, None);
+    let mut backend = None;
+    let mut reproducible = false;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "-o" && output.is_none() {
+            output = Some(Path::new(args.next().ok_or("missing output")?));
+        } else if arg == "--filesystem" && backend.is_none() {
+            backend = Some(bundle_runtime::filesystem(text(
+                args.next().ok_or("missing filesystem")?,
+            )?)?);
+        } else if arg == "--reproducible" && !reproducible {
+            reproducible = true;
+        } else if arg == "--source-date-epoch" && epoch.is_none() {
+            let s = text(args.next().ok_or("missing epoch")?)?;
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("epoch must be a non-negative decimal integer".into());
+            }
+            epoch = Some(
+                s.parse::<u32>()
+                    .map_err(|_| "epoch out of range (0..4294967295)")?,
+            );
+        } else if arg == "--mkfs-sha256" && digest.is_none() {
+            digest = Some(expected_digest(text(
+                args.next().ok_or("missing mkfs SHA-256")?,
+            )?)?);
+        } else {
+            return Err("unknown or repeated authored pack option".into());
+        }
+    }
+    let options = match (reproducible, epoch, digest) {
+        (false, None, None) => None,
+        (true, Some(epoch), Some(mkfs_sha256)) => Some(Reproducible { epoch, mkfs_sha256 }),
+        _ => {
+            return Err(
+                "use --reproducible, --source-date-epoch and --mkfs-sha256 together".into(),
+            );
+        }
+    };
+    let backend = backend.unwrap_or(&Erofs);
+    if options.is_some() && backend.name() != "erofs" {
+        return Err("reproducible packing requires EROFS".into());
+    }
+    Ok((output.ok_or("missing -o OUTPUT")?, options, backend))
+}
+
+fn pack_with(
+    root: &Path,
+    manifest: Manifest,
+    dest: &Path,
+    backend: &dyn FilesystemBackend,
+    repro: Option<&Reproducible>,
+) -> Result<()> {
+    if repro.is_some() && !root.symlink_metadata()?.is_dir() {
+        return Err("reproducible pack requires a non-symlink payload directory".into());
+    }
+    let root = payload_root(root, &manifest)?;
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -152,7 +249,11 @@ fn pack_with(
     }
     let temp = tempfile::tempdir_in(&parent)?;
     let image = temp.path().join("image");
-    backend.pack(&root, &image)?;
+    if let Some(r) = repro {
+        Erofs::pack_reproducible(&root, &image, r.epoch, &r.mkfs_sha256)?;
+    } else {
+        backend.pack(&root, &image)?;
+    }
     let runtime = env::current_exe()?.with_file_name("bundle-runtime");
     let mut out = tempfile::NamedTempFile::new_in(parent)?;
     assemble(
@@ -169,21 +270,27 @@ fn pack_with(
 }
 
 const HELP: &str = "Bundle — Linux application containers
-  bundle doctor
   bundle import-appimage INPUT ID -o OUTPUT
   bundle import-appimage INPUT --manifest FILE [--filesystem erofs|squashfs|dwarfs] -o OUTPUT
+  bundle app --help
+  bundle ops --help
+  bundle doctor [--for run|pack|desktop] [--json]
+  bundle sdk inspect APPDIR [--id ID | --manifest FILE] [--json]
+  bundle sdk migrate --help
+  bundle lint APPDIR [--id ID]
   bundle pack APPDIR -o OUTPUT [network] [wayland] [--device=dri] [audio] [documents] [notifications]
-  bundle pack PAYLOAD --manifest FILE [--filesystem erofs|squashfs|dwarfs] -o OUTPUT
+  bundle pack PAYLOAD --manifest FILE [--filesystem erofs|squashfs|dwarfs] -o OUTPUT [--reproducible --source-date-epoch SECONDS --mkfs-sha256 DIGEST]
   bundle pack PAYLOAD ID ENTRY OUTPUT [network] [wayland] [--device=dri] [audio] [documents] [notifications]
   bundle sign FILE PRIVATE.pem -o OUTPUT
   bundle trust ID PUBLIC.pem
   bundle untrust ID
   bundle inspect [--manifest] FILE
   bundle verify|check FILE
-  bundle run FILE [ARGS...]
+  bundle run [--] FILE [ARGS...]
   bundle permissions [--json] FILE
   bundle grant|revoke [--sha256 DIGEST] FILE PERMISSION
   bundle install|uninstall [--sha256 DIGEST] FILE
+  bundle uninstall --digest DIGEST
 
 audio grants shared PulseAudio access, including microphone and system audio capture.
 Use --device=dri for DRI, or grant/revoke --device=NAME declared in a JSON or TOML manifest.
@@ -191,7 +298,20 @@ Only execute trusted builds directly. Use bundle run in a test VM.";
 
 fn main() -> Result<()> {
     bundle_runtime::enter_if_helper()?;
-    let args: Vec<_> = env::args().skip(1).collect();
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    if args.first().is_some_and(|command| command == "app") {
+        return app::command(&args[1..]);
+    }
+    // A delimiter before the package path is consumed; arguments after the path
+    // are forwarded verbatim, including a literal "--" or a leading hyphen.
+    let args = match args.as_slice() {
+        [cmd, delimiter, _, ..] if cmd == "run" && delimiter == "--" => {
+            let mut args = args;
+            args.remove(1);
+            args
+        }
+        _ => args,
+    };
     match args.as_slice() {
         [] => println!("{HELP}"),
         [flag] if flag == "--help" || flag == "-h" => println!("{HELP}"),
@@ -200,11 +320,13 @@ fn main() -> Result<()> {
             bundle_runtime::sign(&mut File::open(path)?, private.as_ref(), output.as_ref())?;
         }
         [cmd, id, public] if cmd == "trust" => {
+            let id = text(id)?;
             let key = bundle_format::publisher(public.as_ref())?;
             bundle_runtime::set_publisher(id, Some(&key))?;
             println!("trusted {id} {}", fingerprint(&key));
         }
         [cmd, id] if cmd == "untrust" => {
+            let id = text(id)?;
             bundle_runtime::set_publisher(id, None)?;
             println!("revoked publisher for {id}");
         }
@@ -224,18 +346,21 @@ fn main() -> Result<()> {
         [cmd, key, path] if cmd == "run-pinned" => std::process::exit(bundle_runtime::run_pinned(
             &mut File::open(path)?,
             &[],
-            Some(key),
+            Some(text(key)?),
         )?),
+        [cmd, flag, digest] if cmd == "uninstall" && flag == "--digest" => {
+            bundle_xdg::uninstall_registered(&expected_digest(text(digest)?)?)?
+        }
         [cmd, path] if cmd == "install" || cmd == "uninstall" => {
-            integrate(path, None, cmd == "install")?
+            integrate(path.as_ref(), None, cmd == "install")?
         }
         [cmd, flag, digest, path]
             if (cmd == "install" || cmd == "uninstall") && flag == "--sha256" =>
         {
-            integrate(path, Some(digest), cmd == "install")?
+            integrate(path.as_ref(), Some(text(digest)?), cmd == "install")?
         }
         [cmd, path] if cmd == "permissions" => {
-            let (package, policy) = bundle_runtime::policy(&mut File::open(path)?)?;
+            let (package, policy) = bundle_runtime::inspect_permissions(&mut File::open(path)?)?;
             println!("{} {}", package.manifest.id, package.key());
             for p in package.manifest.builtins() {
                 let suffix = if package.manifest.required(p) {
@@ -259,12 +384,17 @@ fn main() -> Result<()> {
             report_permissions(Path::new(path))?
         }
         [cmd, path, name] if cmd == "grant" || cmd == "revoke" => {
-            change_permissions(path, None, name, cmd == "grant")?
+            change_permissions(path.as_ref(), None, text(name)?, cmd == "grant")?
         }
         [cmd, flag, digest, path, name]
             if (cmd == "grant" || cmd == "revoke") && flag == "--sha256" =>
         {
-            change_permissions(path, Some(digest), name, cmd == "grant")?
+            change_permissions(
+                path.as_ref(),
+                Some(text(digest)?),
+                text(name)?,
+                cmd == "grant",
+            )?
         }
         [cmd, flag, path] if cmd == "inspect" && flag == "--manifest" => {
             let p = verify(&mut File::open(path)?)?;
@@ -315,7 +445,7 @@ fn main() -> Result<()> {
                 input.as_ref(),
                 appimage::Launch::Explicit(Box::new(manifest)),
                 dest.as_ref(),
-                bundle_runtime::filesystem(name)?,
+                bundle_runtime::filesystem(text(name)?)?,
             )?
         }
         [cmd, input, manifest_flag, manifest, flag, dest]
@@ -332,28 +462,22 @@ fn main() -> Result<()> {
         [cmd, input, id, flag, dest] if cmd == "import-appimage" && flag == "-o" => {
             appimage::convert(
                 input.as_ref(),
-                appimage::Launch::Detect(id),
+                appimage::Launch::Detect(text(id)?),
                 dest.as_ref(),
                 bundle_runtime::filesystem("erofs")?,
             )?
         }
-        [cmd, root, flag, file, fs_flag, name, out, dest]
-            if cmd == "pack"
-                && flag == "--manifest"
-                && fs_flag == "--filesystem"
-                && out == "-o" =>
-        {
+        [cmd, root] if cmd == "lint" => lint(root.as_ref(), "org.example.Preview")?,
+        [cmd, root, flag, id] if cmd == "lint" && flag == "--id" => lint(root.as_ref(), text(id)?)?,
+        [cmd, root, flag, file, options @ ..] if cmd == "pack" && flag == "--manifest" => {
+            let (dest, repro, backend) = authored_pack_options(options)?;
             pack_with(
                 root.as_ref(),
                 read_manifest(file.as_ref())?,
-                dest.as_ref(),
-                bundle_runtime::filesystem(name)?,
+                dest,
+                backend,
+                repro.as_ref(),
             )?
-        }
-        [cmd, root, flag, file, out, dest]
-            if cmd == "pack" && flag == "--manifest" && out == "-o" =>
-        {
-            pack(root.as_ref(), read_manifest(file.as_ref())?, dest.as_ref())?
         }
         [cmd, root, flag, dest, requests @ ..] if cmd == "pack" && flag == "-o" => {
             let id = Path::new(dest)
@@ -361,70 +485,19 @@ fn main() -> Result<()> {
                 .and_then(|s| s.to_str())
                 .ok_or("invalid output name")?;
             let manifest = appdir::import(root.as_ref(), id, permissions(requests)?)?;
-            pack(root.as_ref(), manifest, dest.as_ref())?
+            pack_with(root.as_ref(), manifest, dest.as_ref(), &Erofs, None)?
         }
         [cmd, root, id, entry, dest, requests @ ..] if cmd == "pack" && id != "--manifest" => {
-            let manifest = Manifest::new(id.clone(), entry.clone(), permissions(requests)?);
-            pack(root.as_ref(), manifest, dest.as_ref())?
+            let manifest = Manifest::new(
+                text(id)?.into(),
+                text(entry)?.into(),
+                permissions(requests)?,
+            );
+            pack_with(root.as_ref(), manifest, dest.as_ref(), &Erofs, None)?
         }
-        [cmd] if cmd == "doctor" => {
-            let mut ready = match bundle_runtime::driver("erofs") {
-                Ok((path, _)) => {
-                    println!("erofsfuse: {}", path.display());
-                    true
-                }
-                Err(error) => {
-                    println!("erofsfuse: {error}");
-                    false
-                }
-            };
-            match bundle_runtime::driver("squashfs") {
-                Ok((path, _)) => println!("squashfuse_ll: {} (optional)", path.display()),
-                Err(error) => println!("squashfuse_ll: {error} (optional)"),
-            }
-            match bundle_runtime::driver("dwarfs") {
-                Ok((path, _)) => println!("dwarfs: {} (optional)", path.display()),
-                Err(error) => println!("dwarfs: {error} (optional)"),
-            }
-            for name in [
-                "mkfs.erofs",
-                "bwrap",
-                "xdg-dbus-proxy",
-                "update-desktop-database",
-                "update-mime-database",
-            ] {
-                let optional = matches!(
-                    name,
-                    "xdg-dbus-proxy" | "update-desktop-database" | "update-mime-database"
-                );
-                let found = env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| {
-                    p.is_absolute()
-                        && p.join(name)
-                            .metadata()
-                            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-                });
-                println!(
-                    "{}{}: {}",
-                    name,
-                    if optional { " (optional)" } else { "" },
-                    found
-                );
-                ready &= optional || found;
-            }
-            let fuse = File::options()
-                .read(true)
-                .write(true)
-                .open("/dev/fuse")
-                .is_ok();
-            println!("/dev/fuse: {fuse}");
-            let runtime = env::current_exe()?
-                .with_file_name("bundle-runtime")
-                .is_file();
-            println!("bundle-runtime: {runtime}");
-            if !ready || !fuse || !runtime {
-                return Err("missing Bundle prerequisites".into());
-            }
-        }
+        [cmd, options @ ..] if cmd == "ops" => ops::command(options)?,
+        [cmd, options @ ..] if cmd == "sdk" => sdk::command(options)?,
+        [cmd, options @ ..] if cmd == "doctor" => doctor::run(options)?,
         _ => return Err(HELP.into()),
     }
     Ok(())
@@ -433,6 +506,48 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authored_pack_requires_complete_unambiguous_options() {
+        let sha = "89ab".repeat(16);
+        let opts = |s: &str| s.split_whitespace().map(OsString::from).collect::<Vec<_>>();
+        assert!(authored_pack_options(&opts("-o dest")).unwrap().1.is_none());
+        let valid = opts(&format!(
+            "--mkfs-sha256 {sha} -o dest --source-date-epoch 0 --reproducible"
+        ));
+        let (dest, config, backend) = authored_pack_options(&valid).unwrap();
+        assert_eq!(backend.name(), "erofs");
+        let config = config.unwrap();
+        assert_eq!(
+            (dest, config.epoch, config.mkfs_sha256),
+            (Path::new("dest"), 0, sha.clone())
+        );
+        for s in [
+            "",
+            "-o",
+            "-o dest -o other",
+            "-o dest --reproducible",
+            "-o dest --source-date-epoch 0",
+            "-o dest --source-date-epoch -1",
+            "-o dest --source-date-epoch +1",
+            "-o dest --source-date-epoch 4294967296",
+            "-o dest --mkfs-sha256 123",
+            "-o dest --unknown",
+            "-o dest --reproducible --reproducible",
+        ] {
+            assert!(authored_pack_options(&opts(s)).is_err(), "{s}");
+        }
+        for extra in [
+            "-o other",
+            "--reproducible",
+            "--source-date-epoch 1",
+            &format!("--mkfs-sha256 {sha}"),
+        ] {
+            let mut args = valid.clone();
+            args.extend(opts(extra));
+            assert!(authored_pack_options(&args).is_err(), "{extra}");
+        }
+    }
 
     fn parse(text: &str) -> Result<Manifest> {
         let dir = tempfile::tempdir()?;

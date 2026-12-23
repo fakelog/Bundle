@@ -1,0 +1,7 @@
+version = 1
+id = "org.example.SdkShared"
+entrypoint = "bin/sdk-example"
+
+[desktop]
+name = "Bundle SDK Shared"
+comment = "An app with its own two-level shared-library chain"

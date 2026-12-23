@@ -3,7 +3,7 @@ use crate::{FuseKind, filter, limits};
 use bundle_core::Result;
 use std::{
     env,
-    ffi::CString,
+    ffi::{CString, OsStr, OsString},
     fs::{self, File},
     io::{self, Read},
     os::{
@@ -30,32 +30,43 @@ pub fn enter_if_helper() -> Result<()> {
     if unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) } != 0 {
         return Err(io::Error::last_os_error().into());
     }
-    let args: Vec<_> = env::args().skip(1).collect();
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    // Only these supervisor-generated fields are text. The application argv is opaque.
     let code = match args.as_slice() {
         [mode, kind, offset, size, entry] if mode == "check" => {
-            let _mount =
-                Mount::start(FuseKind::parse(kind)?, offset.parse()?, size.parse()?, true)?;
-            check_entry(entry, true)?;
+            let _mount = Mount::start(
+                FuseKind::parse(control_text(kind)?)?,
+                control_text(offset)?.parse()?,
+                control_text(size)?.parse()?,
+                true,
+            )?;
+            check_entry(control_text(entry)?, true)?;
             0
         }
         [mode, network, devices, kind, offset, size, entry, rest @ ..] if mode == "run" => {
-            let network = network.parse::<bool>()?;
+            let network = control_text(network)?.parse::<bool>()?;
             let access = super::devices::verify_staged(
-                devices,
+                control_text(devices)?,
                 std::path::Path::new("/run/bundle-devices"),
             )?;
             let _mount = Mount::start(
-                FuseKind::parse(kind)?,
-                offset.parse()?,
-                size.parse()?,
+                FuseKind::parse(control_text(kind)?)?,
+                control_text(offset)?.parse()?,
+                control_text(size)?.parse()?,
                 false,
             )?;
-            check_entry(entry, false)?;
+            check_entry(control_text(entry)?, false)?;
             run_inner(rest, network, access)?
         }
         _ => return Err("invalid mount helper arguments".into()),
     };
     process::exit(code)
+}
+
+fn control_text(value: &OsStr) -> Result<&str> {
+    value
+        .to_str()
+        .ok_or_else(|| "non-UTF-8 mount control argument".into())
 }
 
 struct Mount;
@@ -175,9 +186,9 @@ fn check_entry(entry: &str, probe: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_inner(args: &[String], network: bool, access: filter::DeviceAccess) -> Result<i32> {
+fn run_inner(args: &[OsString], network: bool, access: filter::DeviceAccess) -> Result<i32> {
     let filter = filter::application(network, access)?;
-    let mut command = Command::new("/usr/bin/bwrap");
+    let mut command = Command::new(super::BWRAP);
     command
         .arg("--seccomp")
         .arg(filter.as_raw_fd().to_string())

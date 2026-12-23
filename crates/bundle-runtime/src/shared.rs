@@ -43,6 +43,11 @@ fn record(
     Ok(lock)
 }
 
+/// While holding the directory flock, find *any* live launcher's snapshot lease.
+pub(super) fn has_live_reader(profile: &File) -> io::Result<bool> {
+    Ok(i32::from(record(profile, libc::F_GETLK, libc::F_WRLCK, 0, 0)?.l_type) != libc::F_UNLCK)
+}
+
 fn existing(profile: &File, len: u64) -> Result<Option<File>> {
     let lock = record(profile, libc::F_GETLK, libc::F_WRLCK, 0, 0)?;
     if i32::from(lock.l_type) != libc::F_RDLCK || lock.l_pid <= 0 || lock.l_len != 1 {

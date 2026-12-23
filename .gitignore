@@ -2,3 +2,5 @@
 /dist/
 /.mixdog/
 /.serena/
+
+__pycache__/

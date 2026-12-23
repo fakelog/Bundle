@@ -7,3 +7,5 @@ edition.workspace = true
 bundle-core.workspace = true
 bundle-fs.workspace = true
 bundle-sandbox.workspace = true
+sha2.workspace = true
+rustix = { version = "1.1.6", features = ["fs"] }

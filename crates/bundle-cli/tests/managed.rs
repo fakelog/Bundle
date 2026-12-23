@@ -1,0 +1,354 @@
+//! No external filesystem drivers: assemble small *format* fixtures and
+//! exercise the installed CLI, not the mounted application. See managed-vm.sh.
+use bundle_core::Manifest;
+use bundle_fs_erofs::Erofs;
+use serde_json::Value;
+use std::{
+    ffi::{OsStr, OsString},
+    fs,
+    os::unix::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+use tempfile::TempDir;
+const ID: &str = "org.example.Managed";
+struct Case(TempDir);
+impl Case {
+    fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+    fn path(&self, p: &str) -> PathBuf {
+        self.0.path().join(p)
+    }
+    fn cmd(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bundle"));
+        cmd.current_dir(self.0.path())
+            .env("HOME", self.0.path())
+            .env("XDG_DATA_HOME", self.path("xdg-data"))
+            .env("XDG_STATE_HOME", self.path("xdg-state"));
+        cmd
+    }
+    fn call(&self, args: &[&str]) -> Output {
+        self.cmd().args(args).output().unwrap()
+    }
+    fn ok(&self, args: &[&str]) -> String {
+        let o = self.call(args);
+        assert!(
+            o.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8(o.stdout).unwrap()
+    }
+    fn fail(&self, args: &[&str]) -> String {
+        let o = self.call(args);
+        assert!(!o.status.success(), "{args:?}");
+        String::from_utf8(o.stderr).unwrap()
+    }
+    fn report(&self) -> Value {
+        serde_json::from_str(&self.ok(&["app", "info", ID, "--json"])).unwrap()
+    }
+    fn make(&self, name: &str, id: &str, rev: &str) {
+        let mut image = [0; 4096];
+        image[1024..1028].copy_from_slice(&0xe0f5e1e2u32.to_le_bytes());
+        image[1036] = 12;
+        image[1060] = 1;
+        let mut elf = [0; 64];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[18] = 62;
+        let mut manifest = Manifest::new(id.into(), "AppRun".into(), vec![]);
+        manifest.argv.push(rev.into());
+        let mut output = fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(self.path(name))
+            .unwrap();
+        bundle_format::assemble(
+            &mut output,
+            &mut &elf[..],
+            &mut &image[..],
+            &manifest,
+            &Erofs,
+        )
+        .unwrap();
+    }
+}
+#[test]
+fn lifecycle_survives_missing_source_preserves_profiles_and_rollback() {
+    let t = Case::new();
+    t.make("a", ID, "first");
+    t.make("b", ID, "second");
+    t.make("c", ID, "third");
+    t.ok(&["app", "install", "a"]);
+    let a = t.report()["active"].clone();
+    assert!(t.report()["previous"].is_null());
+    // Identical bytes are idempotent and installed bytes outlive the source.
+    let original = PathBuf::from(t.ok(&["app", "path", ID]).trim_end());
+    let bytes = fs::read(&original).unwrap();
+    t.ok(&["app", "install", "a"]);
+    fs::remove_file(t.path("a")).unwrap();
+    assert_eq!(bytes, fs::read(&original).unwrap());
+    let profile = Path::new(a["profile"].as_str().unwrap()).join("data");
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&profile)
+        .unwrap();
+    fs::write(profile.join("settings"), b"keep").unwrap();
+    t.fail(&["app", "update", ID, "b"]);
+    fs::write(t.path("bad"), b"not an application").unwrap();
+    t.fail(&["app", "update", ID, "bad", "--allow-unsigned"]);
+    t.make("other", "org.example.Other", "first");
+    t.fail(&["app", "update", ID, "other", "--allow-unsigned"]);
+    assert_eq!(a, t.report()["active"]);
+    t.ok(&["app", "update", ID, "b", "--allow-unsigned"]);
+    let b = t.report()["active"].clone();
+    assert_ne!(a, b);
+    assert_eq!(a, t.report()["previous"]);
+    assert!(
+        !Path::new(b["profile"].as_str().unwrap())
+            .join("data/settings")
+            .exists()
+    );
+    t.ok(&["app", "rollback", ID]);
+    assert_eq!(a, t.report()["active"]);
+    assert_eq!(fs::read(profile.join("settings")).unwrap(), b"keep");
+    t.ok(&["app", "rollback", ID]);
+    assert_eq!(b, t.report()["active"]);
+    t.ok(&["app", "update", ID, "c", "--allow-unsigned"]);
+    assert!(
+        !original.exists(),
+        "unreferenced object should be collected"
+    );
+    t.ok(&["app", "remove", ID]);
+    assert_eq!(t.ok(&["app", "list", "--json"]).trim(), "[]");
+    assert_eq!(fs::read(profile.join("settings")).unwrap(), b"keep");
+}
+#[test]
+fn concurrent_compare_and_swap_only_allows_one_update() {
+    let t = Case::new();
+    for n in ["a", "b", "c"] {
+        t.make(n, ID, n);
+    }
+    t.ok(&["app", "install", "a"]);
+    let old = t.report()["active"]["digest"].as_str().unwrap().to_owned();
+    let children: Vec<_> = ["b", "c"]
+        .into_iter()
+        .map(|f| {
+            t.cmd()
+                .args(["app", "update", ID, f, "--allow-unsigned", "--from", &old])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let outs: Vec<_> = children
+        .into_iter()
+        .map(|c| c.wait_with_output().unwrap())
+        .collect();
+    assert_eq!(outs.iter().filter(|o| o.status.success()).count(), 1);
+    assert_eq!(
+        outs.iter()
+            .filter(|o| String::from_utf8_lossy(&o.stderr).contains("active version changed"))
+            .count(),
+        1
+    );
+    assert_eq!(t.report()["previous"]["digest"], old);
+}
+#[test]
+fn native_source_and_non_utf8_data_home() {
+    let t = Case::new();
+    t.make("a", ID, "first");
+    let file = OsString::from_vec(b"file-\xff.bundle".to_vec());
+    let home = t.0.path().join(OsStr::from_bytes(b"data-\xfe"));
+    fs::rename(t.path("a"), t.0.path().join(&file)).unwrap();
+    assert!(
+        t.cmd()
+            .env("XDG_DATA_HOME", &home)
+            .args(["app", "install"])
+            .arg(&file)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let out = t
+        .cmd()
+        .env("XDG_DATA_HOME", &home)
+        .args(["app", "path", ID, "--null"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let bytes = out.stdout.strip_suffix(&[0]).unwrap();
+    assert!(Path::new(OsStr::from_bytes(bytes)).is_file());
+}
+#[test]
+fn corrupt_registry_is_not_overwritten_and_absent_objects_are_not_run() {
+    let t = Case::new();
+    t.make("a", ID, "first");
+    t.ok(&["app", "install", "a"]);
+    let path = PathBuf::from(t.ok(&["app", "path", ID]).trim_end());
+    fs::remove_file(path).unwrap();
+    t.fail(&["app", "run", ID]);
+    let registry = t.path("xdg-data/bundle-store/registry.json");
+    fs::write(&registry, b"broken").unwrap();
+    t.fail(&["app", "install", "a"]);
+    assert_eq!(fs::read(registry).unwrap(), b"broken");
+}
+#[test]
+fn garbage_collection_keeps_active_and_unknown_files() {
+    let t = Case::new();
+    t.make("a", ID, "first");
+    t.ok(&["app", "install", "a"]);
+    let a = PathBuf::from(t.ok(&["app", "path", ID]).trim_end());
+    let objects = a.parent().unwrap();
+    fs::write(objects.join("note"), b"unmanaged").unwrap();
+    let orphan = objects.join("0".repeat(64));
+    fs::write(&orphan, b"orphan").unwrap();
+    t.ok(&["app", "gc"]);
+    assert!(a.is_file());
+    assert!(objects.join("note").is_file());
+    assert!(!orphan.exists());
+}
+
+#[test]
+fn failed_write_does_not_activate_new_build() {
+    use std::os::unix::process::CommandExt;
+    let t = Case::new();
+    t.make("a", ID, "a");
+    t.make("b", ID, "b");
+    t.ok(&["app", "install", "a"]);
+    let old = t.report();
+    let mut cmd = t.cmd();
+    // Limit only this test child to force a normal ENOSPC-like write error.
+    // SAFETY: these libc calls are async-signal-safe and affect only the child.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
+            }
+            let lim = libc::rlimit {
+                rlim_cur: 1024,
+                rlim_max: 1024,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &lim) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = cmd
+        .args(["app", "update", ID, "b", "--allow-unsigned"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(old, t.report());
+    t.ok(&["app", "update", ID, "b", "--allow-unsigned"]);
+}
+
+// Exercise the existing OpenSSL/Bundle public signing and trust interfaces;
+// no host keys, services, FUSE or GUI are involved.
+#[test]
+fn signed_revisions_require_existing_publisher_policy_on_each_transition() {
+    let t = Case::new();
+    for (pubname, key) in [("alice.pem", "alice.key"), ("bob.pem", "bob.key")] {
+        for args in [
+            vec!["genpkey", "-algorithm", "ED25519", "-out", key],
+            vec!["pkey", "-in", key, "-pubout", "-out", pubname],
+        ] {
+            let o = Command::new("/usr/bin/openssl")
+                .current_dir(t.0.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        }
+    }
+    for (name, rev, key) in [
+        ("a", "A", "alice.key"),
+        ("b", "B", "alice.key"),
+        ("other", "B", "bob.key"),
+    ] {
+        let raw = format!("{name}.unsigned");
+        t.make(&raw, ID, rev);
+        t.ok(&["sign", &raw, key, "-o", name]);
+    }
+    t.fail(&["app", "install", "a"]);
+    t.ok(&["trust", ID, "alice.pem"]);
+    t.ok(&["app", "install", "a"]);
+    let a = t.report()["active"].clone();
+    assert!(a["publisher"].is_string());
+    t.fail(&["app", "update", ID, "other", "--allow-unsigned"]);
+    assert_eq!(t.report()["active"], a);
+    t.ok(&["app", "update", ID, "b"]);
+    let b = t.report()["active"].clone();
+    assert_ne!(a, b);
+    t.ok(&["untrust", ID]);
+    t.fail(&["app", "rollback", ID]);
+    t.fail(&["app", "run", ID]);
+    assert_eq!(t.report()["active"], b);
+    t.ok(&["trust", ID, "alice.pem"]);
+    t.ok(&["app", "rollback", ID]);
+    assert_eq!(t.report()["active"], a);
+}
+
+#[test]
+fn read_only_audit_separates_backup_integrity_from_trust() {
+    let t = Case::new();
+    let audit = || serde_json::from_str::<Value>(&t.ok(&["app", "audit", "--json"])).unwrap();
+    assert_eq!(audit(), serde_json::json!({"schema":1,"apps":[]}));
+    assert!(!t.path("xdg-data").exists() && !t.path("xdg-state").exists());
+    t.make("a", ID, "a");
+    t.make("b", ID, "b");
+    t.ok(&["app", "install", "a"]);
+    let old = PathBuf::from(t.ok(&["app", "path", ID]).trim_end());
+    t.ok(&["app", "update", ID, "b", "--allow-unsigned"]);
+    let active = PathBuf::from(t.ok(&["app", "path", ID]).trim_end());
+    let state = audit();
+    assert_eq!(state["apps"][0]["previous"]["trust"], "unsigned_allowed");
+    assert_eq!(state["apps"][0]["active"]["integrity"], "ok");
+    assert!(!t.path("xdg-state").exists());
+    fs::rename(&old, t.path("holding")).unwrap();
+    fs::remove_file(&active).unwrap();
+    fs::write(&active, b"not a package").unwrap();
+    let state = audit();
+    assert_eq!(state["apps"][0]["previous"]["integrity"], "missing");
+    assert_eq!(
+        state["apps"][0]["active"]["integrity"],
+        "verification_failed"
+    );
+    assert_eq!(state["apps"][0]["active"]["trust"], "not_checked");
+    assert_eq!(fs::read(active).unwrap(), b"not a package");
+}
+
+#[test]
+fn audit_reports_revocation_separately_from_verified_bytes() {
+    let t = Case::new();
+    t.make("a", ID, "a");
+    for args in [
+        vec!["genpkey", "-algorithm", "ED25519", "-out", "key.pem"],
+        vec!["pkey", "-in", "key.pem", "-pubout", "-out", "pub.pem"],
+    ] {
+        assert!(
+            Command::new("/usr/bin/openssl")
+                .current_dir(t.0.path())
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    t.ok(&["sign", "a", "key.pem", "-o", "signed"]);
+    t.ok(&["trust", ID, "pub.pem"]);
+    t.ok(&["app", "install", "signed"]);
+    let audit = || serde_json::from_str::<Value>(&t.ok(&["app", "audit", "--json"])).unwrap();
+    assert_eq!(audit()["apps"][0]["active"]["trust"], "trusted");
+    t.ok(&["untrust", ID]);
+    let report = audit();
+    assert_eq!(report["apps"][0]["active"]["integrity"], "ok");
+    assert_eq!(report["apps"][0]["active"]["trust"], "revoked");
+    assert!(!Path::new(t.report()["active"]["profile"].as_str().unwrap()).exists());
+}

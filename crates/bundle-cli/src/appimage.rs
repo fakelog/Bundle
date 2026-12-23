@@ -253,7 +253,7 @@ pub fn convert(
             *manifest
         }
     };
-    crate::pack_with(&root, manifest, output, backend)
+    crate::pack_with(&root, manifest, output, backend, None)
 }
 
 #[cfg(test)]

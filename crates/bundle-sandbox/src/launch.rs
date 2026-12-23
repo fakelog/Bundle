@@ -34,7 +34,7 @@ pub fn launch(
     bounds: (u64, u64),
     manifest: &Manifest,
     policy: &Policy,
-    args: &[String],
+    args: &[std::ffi::OsString],
 ) -> Result<i32> {
     // SAFETY: identity queries have no preconditions. Map these IDs in a
     // fresh user namespace so D-Bus EXTERNAL uses the actual peer identity.

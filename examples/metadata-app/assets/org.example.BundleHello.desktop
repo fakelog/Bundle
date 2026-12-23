@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Bundle Hello
+Name[fr_FR]=Bonjour Bundle
+Comment=Print a greeting to the terminal
+Comment[fr_FR]=Afficher un message dans le terminal
+Exec=bundle-meta-hello
+Icon=org.example.BundleHello
+Terminal=true
+Categories=Utility;

@@ -389,12 +389,33 @@ private:
         const bool installed = data["installed"].toBool();
         auto *desktop = new QHBoxLayout;
         desktop->addWidget(symbol("applications-other"));
-        desktop->addLayout(description("Ярлык в меню приложений",
-                                       installed ? "Удаление сохранит пакет и его данные."
-                                                 : "Также добавится обработчик файлов .bundle."), 1);
-        desktop->addWidget(label(installed ? "Создан" : "Не создан"));
-        desktop->addWidget(installed ? action("uninstall", "Удалить ярлык")
-                                     : action("install", "Создать ярлык"));
+        const QString state = data["desktop_status"].toString(installed ? "legacy_untracked" : "none");
+        const QMap<QString, QString> states{
+            {"none", "Не создан"}, {"this_path", "Создан для этого файла"},
+            {"other_path", "Создан для другой копии"}, {"modified", "Изменён вручную"},
+            {"legacy_untracked", "Старый ярлык без записи об установке"},
+            {"pending_install", "Создание не завершено"}, {"pending_remove", "Удаление не завершено"},
+            {"entry_missing", "Файл ярлыка отсутствует"}
+        };
+        QString hint = "Удаление ярлыка сохранит пакет и его данные.";
+        if (state == "other_path")
+            hint = "Удаление затронет ярлык другой копии этой же сборки, но не сам пакет.";
+        else if (state == "modified")
+            hint = "Bundle не перезапишет этот файл. Проверьте ярлык в каталоге приложений.";
+        else if (state == "legacy_untracked")
+            hint = "Для старых ярлыков без записи используйте исходный путь пакета.";
+        else if (state == "none")
+            hint = "Также добавится обработчик файлов .bundle.";
+        else if (state == "unknown")
+            hint = "Не удалось прочитать сведения о ярлыке. Разрешения по-прежнему доступны.";
+        desktop->addLayout(description("Ярлык в меню приложений", hint), 1);
+        auto *stateLabel = label(states.value(state, "Состояние неизвестно"));
+        stateLabel->setObjectName("desktopStatus");
+        desktop->addWidget(stateLabel);
+        if (state == "none" || state == "pending_install" || state == "entry_missing")
+            desktop->addWidget(action("install", state == "none" ? "Создать ярлык" : "Восстановить ярлык"));
+        if (states.contains(state) && state != "none" && state != "modified")
+            desktop->addWidget(action("uninstall", "Удалить ярлык"));
         panel->addLayout(desktop);
         content->addWidget(details);
     }

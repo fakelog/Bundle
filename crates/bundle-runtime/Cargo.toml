@@ -13,6 +13,7 @@ bundle-fs-dwarfs.workspace = true
 bundle-fs-erofs.workspace = true
 bundle-fs-squashfs.workspace = true
 libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
-[dev-dependencies]
 tempfile.workspace = true

@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "require_signed": true,
+  "apps": [
+    {
+      "id": "org.example.First",
+      "digests": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      ],
+      "publishers": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+      "allowed_scopes": ["wayland"]
+    },
+    {
+      "id": "org.example.Second",
+      "digests": ["cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"],
+      "publishers": ["dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"],
+      "allowed_scopes": []
+    }
+  ]
+}
