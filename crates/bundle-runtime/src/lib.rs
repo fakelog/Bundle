@@ -40,6 +40,11 @@ pub fn verify(file: &mut (impl Read + Seek)) -> Result<Package> {
     bundle_format::verify(file, BACKENDS)
 }
 
+/// Verify an immutable snapshot without opening permission or publisher state.
+pub fn verify_snapshot(file: &mut std::fs::File) -> Result<Package> {
+    verify(&mut snapshot::snapshot(file)?)
+}
+
 pub fn publisher_status(package: &Package) -> Result<&'static str> {
     bundle_permissions::publisher_status(&package.manifest.id, package.publisher.as_ref())
 }

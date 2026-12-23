@@ -4,6 +4,7 @@ mod appimage;
 mod doctor;
 mod documents;
 mod ops;
+mod permission_diff;
 mod sdk;
 use bundle_core::{Manifest, Permission, Result};
 use bundle_format::assemble;
@@ -289,6 +290,7 @@ const HELP: &str = "Bundle — Linux application containers
   bundle verify|check FILE
   bundle documents --help
   bundle permissions [--json] FILE
+  bundle permissions diff OLD NEW [--json]
   bundle grant|revoke [--sha256 DIGEST] FILE PERMISSION
   bundle install|uninstall [--sha256 DIGEST] FILE
   bundle uninstall --digest DIGEST
@@ -363,6 +365,9 @@ fn main() -> Result<()> {
             integrate(path.as_ref(), Some(text(digest)?), cmd == "install")?
         }
         [cmd, args @ ..] if cmd == "documents" => documents::command(args)?,
+        [cmd, verb, args @ ..] if cmd == "permissions" && verb == "diff" && !args.is_empty() => {
+            permission_diff::command(args)?
+        }
         [cmd, path] if cmd == "permissions" => {
             let (package, policy) = bundle_runtime::inspect_permissions(&mut File::open(path)?)?;
             println!("{} {}", package.manifest.id, package.key());

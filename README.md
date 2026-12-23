@@ -81,6 +81,18 @@ bundle app remove org.example.Reader
 обновлений, перенос данных и ограничения описаны в [жизненном цикле](docs/lifecycle.md)
 и [переносе профиля](docs/profile-transfer.md).
 
+Перед обновлением сравните заявленные права старого и нового пакетов:
+
+```sh
+bundle permissions diff reader.bundle reader-new.bundle
+bundle permissions diff reader.bundle reader-new.bundle --json
+```
+
+Команда показывает новые, удалённые и изменённые запросы, включая переход
+от необязательного права к обязательному и изменения условий для устройств.
+Сравниваются проверенные пакеты с одним ID. Это не выдача прав и не
+подтверждение доверия к издателю. [Описание отчёта](docs/permissions-diff.md).
+
 ## Установка Bundle
 
 Для `0.4.0-rc2` соберите CLI и runtime вместе из **одного checkout** (инструкция ниже).
