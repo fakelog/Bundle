@@ -184,7 +184,7 @@ fn required_state(state: ReviewedState) -> &'static str {
     }
 }
 
-fn declarations(m: &Manifest) -> BTreeMap<String, &'static str> {
+pub(super) fn declarations(m: &Manifest) -> BTreeMap<String, &'static str> {
     let mut out = BTreeMap::new();
     for p in m.builtins() {
         let kind = if m.permission.is_none() {

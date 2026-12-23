@@ -195,6 +195,91 @@ impl Protection {
         Ok(())
     }
 
+    /// Consent management uses a literal XDG route: no symlink or parent
+    /// traversal, even in a missing portion stripped by the generic resolver.
+    pub(crate) fn resolve_consent_state(path: &Path) -> Result<Self> {
+        if path
+            .as_os_str()
+            .as_bytes()
+            .split(|b| *b == b'/')
+            .any(|p| p == b"..")
+        {
+            return Err("parent traversal in consent state path".into());
+        }
+        let location = Self::resolve(path)?;
+        location.check_consent_authority()?;
+        Ok(location)
+    }
+
+    // Permission withdrawal has a stricter authority contract than generic
+    // path exclusion. Canonicalizing alone could conceal intermediate symlink
+    // hops through attacker-writable directories. Open the configured spelling
+    // literally using openat2 NO_SYMLINKS|NO_MAGICLINKS, and bind its identity
+    // to the pinned canonical anchor. The actual state home must belong to
+    // the target user. Root-owned secure ancestors are fine, but no
+    // group/world-writable authority is accepted.
+    fn check_consent_authority(&self) -> Result<()> {
+        // SAFETY: geteuid has no arguments or preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let secure = |file: &File, user_owned: bool| -> Result<()> {
+            let m = file.metadata()?;
+            if !m.is_dir()
+                || m.mode() & 0o022 != 0
+                || (m.uid() != uid && (user_owned || m.uid() != 0))
+            {
+                return Err("unsafe state directory authority".into());
+            }
+            Ok(())
+        };
+        self.still_current()?;
+        let literal_anchor = || -> Result<()> {
+            let literal = absolute_dir(&self.prefix)?;
+            secure(&literal, self.missing.is_empty())?;
+            if inode(&literal)? != inode(&self.anchor)? || mount(&literal)? != mount(&self.anchor)?
+            {
+                return Err("consent state route changed".into());
+            }
+            Ok(())
+        };
+        literal_anchor()?;
+        for path in self.prefix.ancestors() {
+            // Never canonicalize here: the kernel must see the configured
+            // ancestor and reject every symlink in that route.
+            secure(&absolute_dir(path)?, false)?;
+        }
+        self.still_current()?;
+        literal_anchor()
+    }
+
+    /// Existing selected directory, or verified absence below an existing anchor.
+    pub(crate) fn selected_directory(&self) -> Result<Option<File>> {
+        self.check_consent_authority()?;
+        if self.missing.is_empty() {
+            Ok(Some(self.anchor.try_clone()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Provision only the missing XDG state-home components, from the same
+    /// pinned existing parent seen by the read-only inspection. Never follow
+    /// a newly materialized symlink or take over a concurrent creation.
+    pub(crate) fn create_state_directory(&self, touched: &mut bool) -> Result<File> {
+        use std::os::unix::fs::DirBuilderExt;
+        self.check_consent_authority()?;
+        let mut dir = self.anchor.try_clone()?;
+        for name in &self.missing {
+            let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+            fs::DirBuilder::new().mode(0o700).create(path.join(name))?;
+            *touched = true;
+            let next = pin_directory(&dir, name)?;
+            super::check_private(&path.join(name), next.metadata()?)?;
+            File::open(path)?.sync_all()?;
+            dir = next;
+        }
+        Ok(dir)
+    }
+
     /// Check a descriptor-pinned root, parent chain and leaf. The leaf may be
     /// absent for data export; callers that need a directory validate its pin.
     pub fn excludes(

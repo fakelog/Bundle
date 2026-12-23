@@ -1,6 +1,7 @@
 mod device_access;
 pub use bundle_permissions::{
-    AuditError, DeviceGrantMode, PersistentAuditRow, PersistentAuditSnapshot, valid_device_path,
+    AuditError, DeviceGrantMode, PersistentAuditRow, PersistentAuditSnapshot, WithdrawalReport,
+    valid_device_path,
 };
 pub use device_access::{
     DeviceCandidate, DeviceInventory, change_named_device, device_inventory, grant_device_paths,
@@ -55,6 +56,30 @@ pub fn verify(file: &mut (impl Read + Seek)) -> Result<Package> {
 /// Verify an immutable snapshot without opening permission or publisher state.
 pub fn verify_snapshot(file: &mut std::fs::File) -> Result<Package> {
     verify(&mut snapshot::snapshot(file)?)
+}
+
+/// Without an expected digest, this operation is strictly plan-only. A caller
+/// applying the plan must supply the build digest the user actually reviewed.
+/// Verification uses the same immutable package snapshot in both modes. Never
+/// require publisher trust to *withdraw* access, and never open a launch policy.
+pub fn withdraw_permissions(
+    file: &mut std::fs::File,
+    expected: Option<&str>,
+) -> Result<WithdrawalReport> {
+    // SAFETY: getuid and geteuid have no preconditions.
+    let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+    if uid == 0 || uid != euid {
+        return Err("permission withdrawal must run as the target non-root user".into());
+    }
+    let package = verify_snapshot(file).map_err(|_| "cannot verify bundle snapshot")?;
+    if expected.is_some_and(|digest| digest != package.key()) {
+        return Err("package SHA-256 does not match the reviewed build".into());
+    }
+    bundle_permissions::revoke_all_permissions(
+        &package.manifest,
+        &package.digest,
+        expected.is_some(),
+    )
 }
 
 /// Observe persistent decisions for an already verified package. No application

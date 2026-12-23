@@ -11,6 +11,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod withdraw;
+mod withdraw_local;
+pub use withdraw::{WithdrawalReport, revoke_all_permissions};
+
 mod audit;
 pub use audit::{
     AuditError, PersistentAuditRow, PersistentAuditSnapshot, persistent_permission_snapshot,
@@ -25,10 +29,10 @@ mod bus;
 pub use bus::consent_address_available;
 /// Canonical home directory of an OS account, independent of the process environment.
 mod account;
+mod documents;
 mod folder_source;
 #[doc(hidden)]
 pub mod protected_paths;
-mod documents;
 pub use account::{account_home, account_home_path, managed_data_home};
 pub mod instances;
 mod notify;

@@ -9,6 +9,7 @@ mod instances;
 mod ops;
 mod permission_diff;
 mod permission_explain;
+mod permission_withdraw;
 mod sdk;
 use bundle_core::{Manifest, Permission, Result};
 use bundle_format::assemble;
@@ -347,6 +348,8 @@ const HELP: &str = "Bundle — Linux application containers
   bundle permissions diff OLD NEW [--json]
   bundle permissions explain FILE [--json]
   bundle permissions retry [--sha256 DIGEST] FILE SCOPE
+  bundle permissions revoke-all --plan FILE [--json]
+  bundle permissions revoke-all --sha256 DIGEST FILE --confirm [--json]
   bundle instances [--json] FILE | --digest DIGEST
   bundle stop [--sha256 DIGEST] FILE | --digest DIGEST
   bundle grant|revoke [--sha256 DIGEST] FILE PERMISSION
@@ -426,6 +429,12 @@ fn main() -> Result<()> {
         [cmd, args @ ..] if cmd == "data" => data::command(args)?,
         [cmd, args @ ..] if cmd == "documents" => documents::command(args)?,
         [cmd, args @ ..] if cmd == "instances" || cmd == "stop" => instances::command(cmd == "stop", args)?,
+        [cmd, verb, args @ ..] if cmd == "permissions" && verb == "revoke-all" => {
+            let code = permission_withdraw::command(args)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         [cmd, verb, args @ ..] if cmd == "permissions" && verb == "explain" => {
             permission_explain::command(args)?
         }

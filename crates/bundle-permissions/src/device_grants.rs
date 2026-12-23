@@ -125,6 +125,18 @@ fn open_record(path: &Path) -> Result<Option<fs::File>> {
     Ok(Some(file))
 }
 
+// Shared by management operations that persist or confirm a denial. Unlike
+// a legacy grant, this marker is relied upon to suppress future defaults.
+pub(super) fn decision_marker(base: &Path, key: &str) -> Result<Option<fs::File>> {
+    let marker = open_record(&base.join(format!("decided-{key}")))?;
+    if let Some(file) = &marker
+        && file.metadata()?.len() != 0
+    {
+        return Err("invalid permission decision marker".into());
+    }
+    Ok(marker)
+}
+
 fn read_mode(base: &Path, key: &str) -> Result<DeviceGrantMode> {
     let Some(file) = open_record(&base.join(key))? else {
         return Ok(DeviceGrantMode::None);
@@ -217,18 +229,16 @@ impl Policy {
         if grant {
             self.replace_device_grant(key, &[], || Ok(()))
         } else {
-            let result: Result<()> = (|| {
-                let dir = self.explicit_device_dir()?;
-                self.persist_device_tombstone(key, &dir)?;
-                let cleanup = self.write_marker(&format!("retry-{key}"), false);
-                self.write_marker(key, false)?;
-                dir.sync_all()?;
-                cleanup?;
-                if self.device_mode(key)? != DeviceGrantMode::None {
-                    return Err("device grant changed before confirmation".into());
-                }
-                Ok(())
-            })();
+            let result = self.explicit_device_dir().and_then(|dir| {
+                let base = std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+                super::withdraw_local::withdraw_in_dir(
+                    &dir,
+                    &base,
+                    key,
+                    self.required.iter().any(|declared| declared == key),
+                    &mut false,
+                )
+            });
             result.map_err(|error| {
                 format!("device revocation not confirmed ({error}); inspect current permissions")
                     .into()
