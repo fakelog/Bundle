@@ -136,17 +136,10 @@ impl Policy {
         if self.required.is_empty() {
             return Ok(());
         }
-        let lock = fs::File::open(&self.base)?;
-        lock.lock()?;
+        let _lock = self.choices_lock()?;
         for key in &self.required {
-            // Older CLI versions revoke by removing only the grant file.
-            let decided = format!("decided-{key}");
-            if !self.marker(&decided)? {
-                self.write_marker(&decided, true)?;
-                if let Err(error) = self.write_marker(key, true) {
-                    self.write_marker(&decided, false)?;
-                    return Err(error);
-                }
+            if !self.marker(&format!("decided-{key}"))? {
+                self.store_required(key, true)?;
             }
         }
         Ok(())
@@ -234,10 +227,57 @@ impl Policy {
         if !self.required.iter().any(|name| name == key) {
             return self.write_marker(key, grant);
         }
-        let lock = fs::File::open(&self.base)?;
-        lock.lock()?;
-        self.write_marker(&format!("decided-{key}"), true)?;
-        self.write_marker(key, grant)
+        let _lock = self.choices_lock()?;
+        self.store_required(key, grant)
+    }
+
+    // Never open and close the digest-directory inode to lock choices: even
+    // an unrelated close by this process would drop its POSIX snapshot lease.
+    fn choices_lock(&self) -> Result<fs::File> {
+        let file = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.base.join("permission-choices.lock"))?;
+        let meta = file.metadata()?;
+        // SAFETY: geteuid has no arguments and no preconditions.
+        if !meta.is_file()
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.mode() & 0o077 != 0
+            || meta.nlink() != 1
+        {
+            return Err("expected private permission choice lock".into());
+        }
+        file.lock()?;
+        Ok(file)
+    }
+
+    // Format remains readable by earlier runtimes: grant exists => granted;
+    // decided without grant => revoked; neither => no decision. During first
+    // grant, grant-only is already effective and can be completed on retry.
+    // During revoke, persist the tombstone before removing the effective
+    // grant. A process interruption therefore leaves a valid old/new choice.
+    fn store_required(&self, key: &str, grant: bool) -> Result<()> {
+        let decided = format!("decided-{key}");
+        if grant {
+            let existing = self.marker(key)?;
+            self.write_marker(key, true)?;
+            if let Err(error) = self.write_marker(&decided, true) {
+                // Preserve any old grant. Reject a failed first decision
+                // without leaving a newly granted right after a normal error.
+                if !existing {
+                    self.write_marker(key, false)?;
+                }
+                return Err(error);
+            }
+            Ok(())
+        } else {
+            self.write_marker(&decided, true)?;
+            self.write_marker(key, false)
+        }
     }
 
     fn write_marker(&self, name: &str, grant: bool) -> Result<()> {
@@ -448,4 +488,120 @@ pub fn set_publisher(id: &str, publisher: Option<&[u8; 32]>) -> Result<()> {
     file.persist(path)?;
     lock.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod decision_tests {
+    use super::*;
+    use std::{io, os::fd::AsRawFd, process::Command};
+
+    fn policy(base: &Path) -> Policy {
+        Policy {
+            base: base.to_path_buf(),
+            requested: vec![Permission::Network, Permission::Audio],
+            devices: vec!["device=reader".into()],
+            required: vec!["network".into(), "device=reader".into()],
+            portal_id: String::new(),
+        }
+    }
+
+    #[test]
+    fn interrupted_first_grant_is_recoverable_without_reviving_revocations() {
+        let temp = tempfile::tempdir().unwrap();
+        let p = policy(temp.path());
+        // Grant-only is both an older explicit choice and the intermediate
+        // point reached by an interrupted new first grant.
+        fs::File::create(temp.path().join("network")).unwrap();
+        p.grant_required_defaults().unwrap();
+        p.grant_required_defaults().unwrap();
+        p.check_required().unwrap();
+        assert!(p.marker("decided-network").unwrap());
+        assert!(p.allows_device("device=reader").unwrap());
+        assert!(!p.allows(Permission::Audio).unwrap());
+
+        // Both a new explicit revoke and an older client's unlink must stick.
+        p.change("device=reader", false).unwrap();
+        fs::remove_file(temp.path().join("network")).unwrap();
+        p.grant_required_defaults().unwrap();
+        assert!(!p.allows_device("device=reader").unwrap());
+        assert!(!p.allows(Permission::Network).unwrap());
+        assert!(p.check_required().is_err());
+        p.change("network", true).unwrap();
+        assert!(p.allows(Permission::Network).unwrap());
+    }
+
+    #[test]
+    fn failed_first_write_does_not_manufacture_a_revocation() {
+        let temp = tempfile::tempdir().unwrap();
+        let p = policy(temp.path());
+        let key = temp.path().join("network");
+        fs::create_dir(&key).unwrap();
+        assert!(p.grant_required_defaults().is_err());
+        assert!(!p.marker("decided-network").unwrap());
+        fs::remove_dir(&key).unwrap();
+
+        // Fail the second write, not the first. An explicit call failure
+        // does not grant a new right or delete an existing one.
+        let decided = temp.path().join("decided-network");
+        fs::create_dir(&decided).unwrap();
+        assert!(p.change("network", true).is_err());
+        assert!(!p.marker("network").unwrap());
+        fs::File::create(&key).unwrap();
+        assert!(p.change("network", true).is_err());
+        assert!(p.marker("network").unwrap());
+        fs::remove_dir(&decided).unwrap();
+        p.grant_required_defaults().unwrap();
+        p.check_required().unwrap();
+    }
+
+    // Regression for Linux POSIX record locks: closing *any* fd for the
+    // directory inode within the owner process drops its snapshot lease.
+    #[test]
+    fn choices_do_not_release_directory_lease() {
+        const PROBE: &str = "BUNDLE_TEST_QUERY_PARENT_CHOICE_LEASE";
+        let flock = |kind: i32| libc::flock {
+            l_type: kind as _,
+            l_whence: libc::SEEK_SET as _,
+            l_start: 7,
+            l_len: 1,
+            l_pid: 0,
+        };
+        if let Some(path) = env::var_os(PROBE) {
+            let fd = fs::File::open(path).unwrap();
+            let mut query = flock(libc::F_WRLCK);
+            // SAFETY: fd and flock outlive this fcntl call.
+            assert_eq!(
+                unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETLK, &mut query) },
+                0
+            );
+            assert_eq!(i32::from(query.l_type), libc::F_RDLCK);
+            // SAFETY: getppid has no preconditions.
+            assert_eq!(query.l_pid, unsafe { libc::getppid() });
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let fd = fs::File::open(temp.path()).unwrap();
+        let mut lease = flock(libc::F_RDLCK);
+        // SAFETY: fd and flock outlive this fcntl call.
+        let status = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETLK, &mut lease) };
+        assert_eq!(status, 0, "{}", io::Error::last_os_error());
+        let p = policy(temp.path());
+        p.grant_required_defaults().unwrap();
+        p.change("network", false).unwrap();
+        let child = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "decision_tests::choices_do_not_release_directory_lease",
+            ])
+            .env(PROBE, temp.path())
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+    }
 }
