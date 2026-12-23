@@ -78,6 +78,12 @@ pub(super) struct PlanAction {
     after: Entry,
     package_bytes: u64,
 }
+impl PlanAction {
+    pub(super) fn matches_target(&self, package: &Package) -> bool {
+        package.manifest.id == self.id && Revision::from_package(package) == self.after.active
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Plan {
@@ -652,6 +658,23 @@ impl PreparedPlan {
             }
             Ok(Self { plan, observed })
         })
+    }
+
+    /// The exact installed revision already verified for this plan, not the
+    /// rollback slot and not a second read of the store.
+    pub(super) fn review_baseline(&self, action: &PlanAction) -> Result<Option<&Package>> {
+        let Some(before) = &action.before else {
+            if action.action == Action::Install {
+                return Ok(None);
+            }
+            return Err("missing registry baseline for prepared action".into());
+        };
+        let observed = self
+            .observed
+            .get(&action.id)
+            .filter(|o| o.revision == before.active)
+            .ok_or("missing verified baseline for prepared action")?;
+        Ok(Some(&observed.package))
     }
 
     pub(super) fn bytes(&self) -> Result<Vec<u8>> {

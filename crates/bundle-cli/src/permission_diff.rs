@@ -79,12 +79,12 @@ fn requests(manifest: &Manifest) -> Result<BTreeMap<String, Request>> {
 }
 
 #[derive(Serialize)]
-struct Revision {
+pub(crate) struct Revision {
     sha256: String,
     publisher_sha256: Option<String>,
 }
 
-fn revision(package: &Package) -> Revision {
+pub(crate) fn revision(package: &Package) -> Revision {
     Revision {
         sha256: package.key(),
         publisher_sha256: package.publisher.as_ref().map(fingerprint),
@@ -108,7 +108,7 @@ struct Change {
 }
 
 #[derive(Serialize)]
-struct Report {
+pub(crate) struct Report {
     schema: u32,
     id: String,
     before: Revision,
@@ -129,7 +129,7 @@ fn open(path: &Path) -> Result<Package> {
     bundle_runtime::verify_snapshot(&mut file)
 }
 
-fn compare(before: Package, after: Package) -> Result<Report> {
+pub(crate) fn compare(before: &Package, after: &Package) -> Result<Report> {
     if before.manifest.id != after.manifest.id {
         return Err("permission diff requires two builds with the same application ID".into());
     }
@@ -139,8 +139,8 @@ fn compare(before: Package, after: Package) -> Result<Report> {
     let mut report = Report {
         schema: 1,
         id: before.manifest.id.clone(),
-        before: revision(&before),
-        after: revision(&after),
+        before: revision(before),
+        after: revision(after),
         publisher_changed: before.publisher != after.publisher,
         added: Vec::new(),
         removed: Vec::new(),
@@ -184,7 +184,7 @@ fn describe(request: &Request) -> Result<String> {
 fn run(old: &Path, new: &Path, json: bool) -> Result<()> {
     let before = open(old).map_err(|error| format!("cannot verify old package: {error}"))?;
     let after = open(new).map_err(|error| format!("cannot verify new package: {error}"))?;
-    let report = compare(before, after)?;
+    let report = compare(&before, &after)?;
     if json {
         println!("{}", serde_json::to_string(&report)?);
     } else {

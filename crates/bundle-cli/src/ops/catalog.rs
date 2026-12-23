@@ -1,13 +1,13 @@
 //! Curated local channel sets; channel names confer neither trust nor ordering.
 use super::{
-    deploy::{MAX_APPS, PreparedPlan, check_package, hash, open_regular},
+    deploy::{Inputs, MAX_APPS, PreparedPlan, check_package, hash, open_regular},
     kit::{
         AppReport, Envelope, FileStamp, begin_output, build_checked, fd_path, include_size,
         parent_path, prepare_member, publish, stage_open_kit, verify_live,
     },
     policy::Policy,
 };
-use crate::app::store::is_digest;
+use crate::{app::store::is_digest, permission_diff};
 use bundle_core::{Result, validate_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,11 +27,12 @@ use std::{
 const SCHEMA: u32 = 1;
 const MAX_CHANNELS: usize = 8;
 const MAX_MANIFEST: u64 = 512 << 10;
+const MAX_METADATA: usize = 1 << 20;
 const USE: &str = "bundle ops catalog build OUT --policy POLICY --selection SELECTION -- FILE...\n\
 bundle ops catalog list CATALOG --json\n\
 bundle ops catalog diff OLD NEW --json\n\
 bundle ops catalog materialize CATALOG --channel NAME --expected-manifest-sha256 HASH --policy POLICY OUT\n\
-bundle ops catalog prepare CATALOG --channel NAME --expected-manifest-sha256 HASH --policy POLICY OUT";
+bundle ops catalog prepare CATALOG --channel NAME --expected-manifest-sha256 HASH --policy POLICY OUT [--permission-review]";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -525,7 +526,7 @@ fn materialize(
 }
 
 fn stage_metadata(path: &Path, bytes: &[u8]) -> Result<()> {
-    if bytes.len() > 1 << 20 {
+    if bytes.len() > MAX_METADATA {
         return Err("prepared deployment metadata exceeds 1 MiB".into());
     }
     let mut f = OpenOptions::new()
@@ -538,12 +539,52 @@ fn stage_metadata(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn omitted_permission_review() -> Value {
+    json!({"schema":1,"scope":"declared_permissions","status":"omitted_size_limit"})
+}
+
+fn permission_review(planned: &PreparedPlan, inputs: &Inputs<'_>) -> Result<Value> {
+    let staged: BTreeMap<_, _> = inputs
+        .packages
+        .iter()
+        .map(|candidate| (candidate.package.manifest.id.as_str(), &candidate.package))
+        .collect();
+    let mut apps = Vec::new();
+    let mut rows_size = 0;
+    for action in &planned.plan.actions {
+        let after = staged
+            .get(action.id.as_str())
+            .copied()
+            .filter(|package| action.matches_target(package))
+            .ok_or("missing verified target for permission review")?;
+        let row = match planned.review_baseline(action)? {
+            None => json!({
+                "id":action.id,"status":"no_baseline","before":null,
+                "after":permission_diff::revision(after),"diff":null,
+            }),
+            Some(before) => json!({
+                "id":action.id,"status":"compared","before":permission_diff::revision(before),
+                "after":permission_diff::revision(after),"diff":permission_diff::compare(before, after)?,
+            }),
+        };
+        // Row bytes alone are a lower bound for the final document.
+        // Do not accumulate an unbounded collection just to omit it.
+        rows_size += serde_json::to_vec(&row)?.len();
+        if rows_size > MAX_METADATA {
+            return Ok(omitted_permission_review());
+        }
+        apps.push(row);
+    }
+    Ok(json!({"schema":1,"scope":"declared_permissions","status":"complete","apps":apps}))
+}
+
 fn prepare(
     catalog: &Path,
     channel: &str,
     expected: &str,
     policy_path: &Path,
     output: &Path,
+    include_permission_review: bool,
 ) -> Result<Value> {
     let selected = Selected::open(catalog, channel, expected)?;
     let (policy, policy_bytes) = Policy::load_with_bytes(policy_path)?;
@@ -574,11 +615,19 @@ fn prepare(
             })
         })
         .collect::<Vec<_>>();
-    let review = json!({"schema":SCHEMA,"scope":"local_deployment_preparation",
+    let mut review = json!({"schema":SCHEMA,"scope":"local_deployment_preparation",
         "catalog_manifest_sha256":selected.catalog.sha256,"channel":channel,
         "policy_sha256":kit_report.policy_sha256,"kit_sha256":kit_report.kit_sha256,
         "plan_sha256":hash(&bytes),"apps":apps});
+    if include_permission_review {
+        review["permission_review"] = permission_review(&planned, &inputs)?;
+    }
     let mut review_bytes = serde_json::to_vec(&review)?;
+    if include_permission_review && review_bytes.len() >= MAX_METADATA {
+        // Include the trailing newline in the existing file size limit.
+        review["permission_review"] = omitted_permission_review();
+        review_bytes = serde_json::to_vec(&review)?;
+    }
     review_bytes.push(b'\n');
     stage_metadata(&stage.join("plan.json"), &bytes)?;
     stage_metadata(&stage.join("review.json"), &review_bytes)?;
@@ -616,24 +665,35 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
         [verb, old, new, json] if verb == "diff" && json == "--json" => {
             diff(Path::new(old), Path::new(new))?
         }
-        [verb, path, cf, channel, df, digest, pf, policy, out]
-            if (verb == "materialize" || verb == "prepare")
-                && cf == "--channel"
-                && df == "--expected-manifest-sha256"
-                && pf == "--policy" =>
+        [
+            verb,
+            path,
+            cf,
+            channel,
+            df,
+            digest,
+            pf,
+            policy,
+            out,
+            extra @ ..,
+        ] if (verb == "materialize" || verb == "prepare")
+            && cf == "--channel"
+            && df == "--expected-manifest-sha256"
+            && pf == "--policy" =>
         {
-            let operation = if verb == "prepare" {
-                prepare
-            } else {
-                materialize
-            };
-            operation(
-                Path::new(path),
-                channel.to_str().ok_or("invalid channel")?,
-                digest.to_str().ok_or("invalid manifest SHA-256")?,
-                Path::new(policy),
-                Path::new(out),
-            )?
+            let input = Path::new(path);
+            let channel = channel.to_str().ok_or("invalid channel")?;
+            let digest = digest.to_str().ok_or("invalid manifest SHA-256")?;
+            let policy = Path::new(policy);
+            let out = Path::new(out);
+            match (verb.to_str(), extra) {
+                (Some("materialize"), []) => materialize(input, channel, digest, policy, out)?,
+                (Some("prepare"), []) => prepare(input, channel, digest, policy, out, false)?,
+                (Some("prepare"), [flag]) if flag == "--permission-review" => {
+                    prepare(input, channel, digest, policy, out, true)?
+                }
+                _ => return Err(USE.into()),
+            }
         }
         _ => return Err(USE.into()),
     };
