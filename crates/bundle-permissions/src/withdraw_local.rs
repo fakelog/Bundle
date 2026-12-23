@@ -148,11 +148,21 @@ pub(super) fn withdraw_in_dir(
     } else {
         Ok(())
     };
+    // A current explicit optional request may be waiting even when the
+    // effective marker is absent. Cancel it before withdrawing access.
+    let cancel = if !required {
+        crate::prompt::cancel_optional_request(base, scope).map(|removed| {
+            *touched |= removed;
+        })
+    } else {
+        Ok(())
+    };
     // Even if retry cleanup failed, reduce access now. Return uncertainty
     // rather than claiming denial under a possibly live retry.
     let grant = unlink(base, scope, touched);
     let durable = dir.sync_all();
     retry?;
+    cancel?;
     grant?;
     durable?;
     let expected = if required { "denied" } else { "disabled" };

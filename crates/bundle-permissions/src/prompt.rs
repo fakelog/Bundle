@@ -8,9 +8,12 @@ use std::{fs::File, os::unix::fs::MetadataExt};
 
 mod access;
 mod folder;
+mod optional;
 mod selected;
 pub use access::LaunchAccess;
 pub use folder::{ReadFolderPath, SelectedFolder};
+pub use optional::validate_optional_scope;
+pub(crate) use optional::{cancel_optional_request, optional_request_key};
 pub use selected::{BatchFailure, ReadDocumentBatch, ReadDocumentPath, SelectedDocument};
 
 #[cfg(test)]
@@ -183,6 +186,7 @@ impl Policy {
                     scopes: once,
                     _prompt: prompt,
                     stamp,
+                    optional: None,
                 }));
             };
             let body = format!(
@@ -251,8 +255,9 @@ impl PublisherStamp {
     }
 }
 
-/// An unforgeable, non-serializable decision from this particular prompt.
-/// The prompt lock prevents re-arming a denial underneath a pending decision.
+/// Non-serializable consent for this particular launch. Required once choices
+/// and the explicit optional request have disjoint authority and state.
+/// The prompt lock prevents a second prompt or re-arming a required denial.
 pub struct OnceConsent<'p> {
     policy: &'p Policy,
     manifest: &'p Manifest,
@@ -261,4 +266,5 @@ pub struct OnceConsent<'p> {
     scopes: ReviewedStates,
     _prompt: File,
     stamp: PublisherStamp,
+    optional: Option<optional::Consent>,
 }

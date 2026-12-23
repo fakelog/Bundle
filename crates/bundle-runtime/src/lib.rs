@@ -194,6 +194,7 @@ enum Launch<'a> {
     OpenFile,
     OpenFiles,
     OpenFolder,
+    RequestOptional(Option<&'a str>),
 }
 
 pub fn run_desktop(file: &mut std::fs::File) -> Result<i32> {
@@ -217,6 +218,18 @@ fn embedded_action(args: &[std::ffi::OsString]) -> Action<'_> {
         [arg] if arg == "--bundle-open-folder" => Action::Launch(Launch::OpenFolder),
         [arg] if arg == "--bundle-revoke-documents" => Action::RevokeDocuments,
         [arg] if arg == "--bundle-grant-required" => Action::GrantRequired,
+        [arg, rest @ ..]
+            if arg == "--bundle-request-permission"
+                || arg.as_encoded_bytes().starts_with(b"--bundle-request-permission=") =>
+        {
+            let scope = if rest.is_empty() {
+                arg.to_str()
+                    .and_then(|s| s.strip_prefix("--bundle-request-permission="))
+            } else {
+                None
+            };
+            Action::Launch(Launch::RequestOptional(scope))
+        }
         _ => Action::Launch(Launch::Desktop(args)),
     }
 }
@@ -227,12 +240,32 @@ pub fn run_embedded(file: &mut std::fs::File, args: &[std::ffi::OsString]) -> Re
 }
 
 fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) -> Result<i32> {
+    let optional_key = match &action {
+        Action::Launch(Launch::RequestOptional(scope)) => {
+            let key = scope.ok_or("use exactly --bundle-request-permission=SCOPE")?;
+            // SAFETY: identity queries have no preconditions.
+            let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+            if uid == 0 || uid != euid || !desktop_session() {
+                return Err(
+                    "explicit optional permission request requires a non-root graphical session"
+                        .into(),
+                );
+            }
+            Some(key)
+        }
+        _ => None,
+    };
     let shared = shared::acquire(file)?;
     let package = &shared.package;
     require_trust(package)?;
     if expected.is_some_and(|key| key != package.key()) {
         return Err("desktop package changed".into());
     }
+    // Reject an undeclared, unsupported or non-exact optional scope before
+    // asking for *any* consent, including the required scopes.
+    let optional = optional_key
+        .map(|key| bundle_permissions::validate_optional_scope(&package.manifest, key))
+        .transpose()?;
     let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
     let action = match action {
         Action::Launch(action) => action,
@@ -270,6 +303,18 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
     let (args, once) = match action {
         Launch::Run(args) => (args, None),
         Launch::Desktop(args) => (args, desktop_consent()?),
+        Launch::RequestOptional(_) => {
+            let scope = optional.ok_or("missing validated optional permission")?;
+            let required_once = desktop_consent()?;
+            let token = policy.request_optional_for_launch(
+                &package.manifest,
+                &package.digest,
+                package.publisher.as_ref(),
+                required_once,
+                scope,
+            )?;
+            (&[][..], Some(token))
+        }
         Launch::OpenFile | Launch::OpenFiles | Launch::OpenFolder => {
             // Required consent precedes every explicit Open picker.
             // A one-time grant remains private to the resulting single launch.

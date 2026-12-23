@@ -372,7 +372,10 @@ pub(super) fn collect(access: &LaunchAccess<'_>) -> Result<(Nodes, Pins)> {
     let mut pins = Pins::new();
     if access.allows(Permission::DeviceDri)? {
         nodes = resolve_dri();
-        if nodes.is_empty() && !super::launch::resource_optional(manifest, Permission::DeviceDri) {
+        if nodes.is_empty()
+            && (access.explicit_optional_scope() == Some(Permission::DeviceDri)
+                || !super::launch::resource_optional(manifest, Permission::DeviceDri))
+        {
             return Err("device=dri: no DRM render nodes available".into());
         }
     }

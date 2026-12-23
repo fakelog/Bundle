@@ -183,6 +183,16 @@ impl Policy {
             selected: None,
         };
         access.check_required()?;
+        access.check_optional()?;
+        if let Some(token) = &access.once
+            && token.optional.is_some()
+        {
+            // Reject trust changes before staging even the first optional
+            // resource. Lock order is choices -> try publisher only.
+            try_with_publisher_policy(&manifest.id, publisher, || {
+                token.stamp.validate(&manifest.id, publisher)
+            })?;
+        }
         if let Some(receipt) = selected {
             // choices -> exact recipient lock (try). Never resurrect a revoked
             // optional marker and never wait behind an active host picker.
@@ -215,6 +225,19 @@ impl LaunchAccess<'_> {
         } else {
             self.policy.check_required()
         }
+    }
+
+    fn check_optional(&self) -> Result<()> {
+        if let Some(optional) = self.once.as_ref().and_then(|t| t.optional.as_ref()) {
+            optional.validate(&self.policy.base)?;
+        }
+        Ok(())
+    }
+
+    /// An explicit user-selected optional scope must be available during this
+    /// launch's resource staging. It does not change the package declaration.
+    pub fn explicit_optional_scope(&self) -> Option<Permission> {
+        self.once.as_ref()?.optional.as_ref().map(|c| c.scope())
     }
 
     fn check_selection_marker(&self, scope: Permission) -> Result<()> {
@@ -268,7 +291,13 @@ impl LaunchAccess<'_> {
     }
 
     pub fn allows(&self, p: Permission) -> Result<bool> {
-        if self.once_covers(p.name()) {
+        if self.once_covers(p.name())
+            || self
+                .once
+                .as_ref()
+                .and_then(|t| t.optional.as_ref())
+                .is_some_and(|c| c.scope() == p && c.is_once())
+        {
             Ok(true)
         } else {
             self.policy.allows(p)
@@ -318,9 +347,13 @@ impl LaunchAccess<'_> {
                 if let Some(t) = &self.once {
                     t.stamp.validate(&self.manifest.id, key)?;
                 }
+                self.check_optional()?;
                 if let Some(s) = &self.selected {
                     s.receipt.authority().3.validate(&self.manifest.id, key)?;
                     self.check_selection_marker(s.receipt.scope())?;
+                }
+                if let Some(optional) = self.once.as_ref().and_then(|t| t.optional.as_ref()) {
+                    optional.consume(&self.policy.base)?;
                 }
                 spawn()
             })

@@ -39,7 +39,7 @@ mod notify;
 mod prompt;
 pub use prompt::{
     BatchFailure, LaunchAccess, OnceConsent, ReadDocumentBatch, ReadDocumentPath, ReadFolderPath,
-    SelectedDocument, SelectedFolder,
+    SelectedDocument, SelectedFolder, validate_optional_scope,
 };
 
 pub struct Policy {
@@ -509,6 +509,20 @@ impl Policy {
 
     fn record_choice(&self, key: &str, grant: bool) -> Result<()> {
         if !self.required.iter().any(|name| name == key) {
+            // Only explicit non-portal optional requests use choices. Portal
+            // writers retain their separate document lock ordering.
+            if prompt::optional_request_key(key) {
+                let _lock = self.choices_lock()?;
+                let cancel = prompt::cancel_optional_request(&self.base, key);
+                // Withdraw even if cancellation encountered an error. A
+                // failed cancellation must never be reported as success.
+                if !grant {
+                    self.write_marker(key, false)?;
+                    return cancel.map(|_| ());
+                }
+                cancel?;
+                return self.write_marker(key, true);
+            }
             return self.write_marker(key, grant);
         }
         let _lock = self.choices_lock()?;

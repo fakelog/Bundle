@@ -1,0 +1,327 @@
+//! Explicit user-initiated optional consent. The per-scope active marker is
+//! only a cancellation rendezvous: by itself it never confers any right.
+//! The actual decision lives in a non-serializable launch token.
+use super::{OnceConsent, Policy, PublisherStamp, ReviewedStates, digest_key, notify};
+use crate::{notify::Outcome, with_publisher_policy};
+use bundle_core::{Manifest, Permission, Result};
+use std::{
+    fs::{self, File},
+    io::ErrorKind,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+};
+
+fn wording(p: Permission) -> Option<&'static str> {
+    Some(match p {
+        Permission::Network => "сеть, включая локальные службы",
+        Permission::Wayland => "окна Wayland",
+        Permission::DeviceDri => "графика DRI (все подходящие узлы рендеринга)",
+        Permission::Audio => "звук, микрофон и запись системного звука",
+        Permission::Notifications => "показ и закрытие уведомлений",
+        Permission::DesktopSettings => "чтение опубликованных настроек рабочего стола",
+        Permission::RegionalSettings => "язык, региональные форматы и часовой пояс",
+        Permission::UserFonts => "чтение копий пользовательских шрифтов",
+        _ => return None,
+    })
+}
+
+/// No implicit declarations, aliases, required scopes, named devices or
+/// portal exports can enter this path.
+pub fn validate_optional_scope(manifest: &Manifest, key: &str) -> Result<Permission> {
+    let p = Permission::parse(key)?;
+    if p.name() != key
+        || wording(p).is_none()
+        || !manifest.permission.as_ref().is_some_and(|r| {
+            r.optional.builtins().any(|item| item == p) && !manifest.required(p)
+        })
+    {
+        return Err("expected one declared non-portal optional builtin permission".into());
+    }
+    Ok(p)
+}
+
+pub(crate) fn optional_request_key(key: &str) -> bool {
+    Permission::parse(key)
+        .is_ok_and(|p| p.name() == key && wording(p).is_some())
+}
+
+fn active_path(base: &Path, key: &str) -> PathBuf {
+    base.join(format!("optional-request-{key}"))
+}
+
+// Called only under the choices lock. Never follow the leaf or touch any
+// host resource. Current grant/revoke writers cancel even an absent grant.
+pub(crate) fn cancel_optional_request(base: &Path, key: &str) -> Result<bool> {
+    if !optional_request_key(key) {
+        return Ok(false);
+    }
+    match fs::remove_file(active_path(base, key)) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn checked(file: &File) -> Result<()> {
+    let m = file.metadata()?;
+    // SAFETY: geteuid takes no arguments.
+    if !m.is_file()
+        || m.uid() != unsafe { libc::geteuid() }
+        || m.nlink() != 1
+        || m.len() != 0
+        || m.mode() & 0o7177 != 0
+    {
+        return Err("invalid private optional permission marker".into());
+    }
+    Ok(())
+}
+
+fn pin(path: &Path) -> Result<Option<File>> {
+    // Inspect the inode without opening a device or FIFO for IO.
+    match File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(fd) => {
+            checked(&fd)?;
+            Ok(Some(fd))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn create(path: &Path) -> Result<File> {
+    let file = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    checked(&file)?;
+    Ok(file)
+}
+
+fn matches_pin(original: &File, path: &Path) -> Result<bool> {
+    let Some(current) = pin(path)? else {
+        return Ok(false);
+    };
+    let a = original.metadata()?;
+    let b = current.metadata()?;
+    if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+        return Ok(false);
+    }
+    checked(original)?;
+    Ok(true)
+}
+
+struct Pending {
+    scope: Permission,
+    active: File,
+}
+
+impl Pending {
+    fn validate(&self, base: &Path) -> Result<()> {
+        if !matches_pin(&self.active, &active_path(base, self.scope.name()))? {
+            return Err("optional permission request superseded; reopen the package".into());
+        }
+        Ok(())
+    }
+
+    // Used after a negative/unanswered notification. The prompt lock is held,
+    // but a concurrent host writer may already have removed this marker.
+    fn cleanup(&self, policy: &Policy) {
+        let Ok(lock) = policy.private_lock_file("permission-choices.lock") else {
+            return;
+        };
+        if lock.try_lock().is_ok() && self.validate(&policy.base).is_ok() {
+            let _ = cancel_optional_request(&policy.base, self.scope.name());
+        }
+    }
+}
+
+enum Grant {
+    Once,
+    Persistent(File),
+}
+
+pub(super) struct Consent {
+    pending: Pending,
+    grant: Grant,
+}
+
+impl Consent {
+    pub(super) fn scope(&self) -> Permission {
+        self.pending.scope
+    }
+
+    pub(super) fn is_once(&self) -> bool {
+        matches!(self.grant, Grant::Once)
+    }
+
+    pub(super) fn validate(&self, base: &Path) -> Result<()> {
+        self.pending.validate(base)?;
+        let path = base.join(self.scope().name());
+        let current = match &self.grant {
+            Grant::Once => pin(&path)?.is_none(),
+            Grant::Persistent(grant) => matches_pin(grant, &path)?,
+        };
+        if !current {
+            return Err("optional permission choice changed; reopen the package".into());
+        }
+        Ok(())
+    }
+
+    // Under the same choices guard as resource staging and the final trusted
+    // spawn. A crashed/abandoned request may leave a marker, but no decision
+    // can be reconstructed from it, and the next prompt replaces it.
+    pub(super) fn consume(&self, base: &Path) -> Result<()> {
+        self.validate(base)?;
+        if !cancel_optional_request(base, self.scope().name())? {
+            return Err("optional permission request was cancelled".into());
+        }
+        Ok(())
+    }
+}
+
+impl Policy {
+    /// Explicit embedded launch only. Reuse the required one-shot lock/stamp
+    /// if present; otherwise take the same prompt lock for this one action.
+    pub fn request_optional_for_launch<'p>(
+        &'p self,
+        manifest: &'p Manifest,
+        digest: &[u8; 32],
+        publisher: Option<&[u8; 32]>,
+        required_once: Option<OnceConsent<'p>>,
+        scope: Permission,
+    ) -> Result<OnceConsent<'p>> {
+        // SAFETY: identity queries have no preconditions.
+        let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+        if uid == 0 || uid != euid || self.app_id != manifest.id || &self.digest != digest
+        {
+            return Err("optional request requires the verified package and non-root user".into());
+        }
+        validate_optional_scope(manifest, scope.name())?;
+        let mut token = match required_once {
+            Some(token) => {
+                if !std::ptr::eq(self, token.policy)
+                    || !std::ptr::eq(manifest, token.manifest)
+                    || &token.digest != digest
+                    || token.publisher.as_ref() != publisher
+                    || token.optional.is_some()
+                {
+                    return Err("consent does not match the verified launch".into());
+                }
+                token
+            }
+            None => {
+                let prompt = self.private_lock_file("permission-prompt.lock")?;
+                prompt.try_lock()?;
+                let stamp = with_publisher_policy(&manifest.id, publisher, || {
+                    PublisherStamp::read(&manifest.id, publisher)
+                })?;
+                OnceConsent {
+                    policy: self,
+                    manifest,
+                    digest: *digest,
+                    publisher: publisher.copied(),
+                    scopes: ReviewedStates::new(),
+                    _prompt: prompt,
+                    stamp,
+                    optional: None,
+                }
+            }
+        };
+        let check_required = || -> Result<()> {
+            if self.next_request(manifest, &token.scopes)?.is_some() {
+                return Err("required permission still awaiting consent".into());
+            }
+            Ok(())
+        };
+        // As in the required prompt: publisher -> try choices, never a
+        // publisher lock across a dialog or resource staging.
+        let (pending, previous) = with_publisher_policy(&manifest.id, publisher, || {
+            let choices = self.private_lock_file("permission-choices.lock")?;
+            choices.try_lock()?;
+            token.stamp.validate(&manifest.id, publisher)?;
+            check_required()?;
+            let previous = pin(&self.base.join(scope.name()))?;
+            cancel_optional_request(&self.base, scope.name())?;
+            let active = create(&active_path(&self.base, scope.name()))?;
+            Ok((Pending { scope, active }, previous))
+        })?;
+        let decision = if let Some(grant) = previous {
+            Grant::Persistent(grant)
+        } else {
+            let summary = format!("Bundle: {}", manifest.id);
+            let signature = if publisher.is_some() {
+                "Доверенный издатель"
+            } else {
+                "Без подписи"
+            };
+            let access = wording(scope).ok_or("invalid optional permission")?;
+            let hex = digest_key(digest);
+            let body = format!(
+                "Запрошено необязательное разрешение: {access}. Разрешить, если ресурс доступен?\n{signature} · SHA-256: {hex}"
+            );
+            let outcome = match notify(&summary, &body) {
+                Ok(Outcome::Allow) => Outcome::Allow,
+                Ok(Outcome::AllowOnce) => Outcome::AllowOnce,
+                Ok(Outcome::Deny) => {
+                    pending.cleanup(self);
+                    return Err(
+                        "optional permission denied by user; application was not launched".into(),
+                    );
+                }
+                Ok(Outcome::Unanswered(reason)) => {
+                    pending.cleanup(self);
+                    return Err(format!(
+                        "optional permission request not answered ({reason}); application was not launched"
+                    ).into());
+                }
+                Err(error) => {
+                    pending.cleanup(self);
+                    return Err(format!(
+                        "could not complete optional permission prompt: {error}; application was not launched"
+                    ).into());
+                }
+            };
+            let committed = with_publisher_policy(&manifest.id, publisher, || {
+                let choices = self.private_lock_file("permission-choices.lock")?;
+                choices.try_lock()?;
+                token.stamp.validate(&manifest.id, publisher)?;
+                check_required()?;
+                pending.validate(&self.base)?;
+                let path = self.base.join(scope.name());
+                if pin(&path)?.is_some() {
+                    return Err("optional permission choice changed; reopen the package".into());
+                }
+                match outcome {
+                    Outcome::AllowOnce => Ok(Grant::Once),
+                    Outcome::Allow => {
+                        // Old-compatible marker, but no reentrant choices
+                        // lock or cancellation of this very request.
+                        let grant = create(&path).map_err(|e| format!(
+                            "could not confirm permanent optional permission ({e}); inspect saved rights before retrying"
+                        ))?;
+                        Ok(Grant::Persistent(grant))
+                    }
+                    _ => Err("optional permission was not authorized".into()),
+                }
+            });
+            match committed {
+                Ok(grant) => grant,
+                Err(error) => {
+                    pending.cleanup(self);
+                    return Err(error);
+                }
+            }
+        };
+        token.optional = Some(Consent {
+            pending,
+            grant: decision,
+        });
+        Ok(token)
+    }
+}

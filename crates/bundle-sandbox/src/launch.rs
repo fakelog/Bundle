@@ -119,7 +119,8 @@ pub fn launch(
     }
     let runtime = format!("/run/user/{uid}");
     let manifest = access.manifest();
-    let optional = |p| resource_optional(manifest, p);
+    let explicit = access.explicit_optional_scope();
+    let optional = |p| resource_optional(manifest, p) && explicit != Some(p);
     let network = access.allows(Permission::Network)?;
     let (path, kind) = driver;
     let mut command = super::mount_command(bwrap, path)?;
@@ -137,7 +138,8 @@ pub fn launch(
     let proxy = if notifications || settings {
         available(
             super::bus::Proxy::start(notifications, settings),
-            !notifications || optional(Permission::Notifications),
+            (!notifications || optional(Permission::Notifications))
+                && (!settings || optional(Permission::DesktopSettings)),
         )?
     } else {
         None
@@ -237,7 +239,13 @@ pub fn launch(
     }
     let fonts = if access.allows(Permission::UserFonts)? {
         match super::fonts::Snapshot::prepare(uid, display.is_some()) {
+            Ok(None) if explicit == Some(Permission::UserFonts) => {
+                return Err("user-fonts: no eligible user fonts available".into());
+            }
             Ok(view) => view.map(|view| view.outer(&mut command)),
+            Err(_) if explicit == Some(Permission::UserFonts) => {
+                return Err("user-fonts: safe font snapshot unavailable".into());
+            }
             Err(_) => {
                 // Preparation is all-or-nothing. Never print host filenames.
                 eprintln!("optional user-fonts snapshot unavailable");
@@ -371,7 +379,17 @@ pub fn launch(
         command.args(["--setenv", key, value]);
     }
     if access.allows(Permission::RegionalSettings)? {
-        for (key, value) in super::regional::selected().environment() {
+        let selected = super::regional::selected();
+        if explicit == Some(Permission::RegionalSettings) {
+            let (status, reason) = selected.observation();
+            if status == "regional_default" {
+                return Err(format!("regional-settings: {reason}").into());
+            }
+            // A locale or timezone alone is useful, but say which part is
+            // unavailable without disclosing the user's actual preferences.
+            eprintln!("regional-settings: {reason}");
+        }
+        for (key, value) in selected.environment() {
             command.args(["--setenv", key, value]);
         }
     } else {
