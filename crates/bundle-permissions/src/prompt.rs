@@ -42,6 +42,9 @@ impl Policy {
                 Permission::DeviceDri => "графика DRI (все узлы рендеринга)",
                 Permission::Audio => "звук, микрофон и запись системного звука",
                 Permission::Notifications => "показ и закрытие уведомлений",
+                Permission::DesktopSettings => {
+                    return Err("desktop-settings must be optional".into());
+                }
                 Permission::Documents
                 | Permission::DocumentFolders
                 | Permission::DocumentsWrite => {

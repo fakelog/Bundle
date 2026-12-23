@@ -238,12 +238,30 @@ fn checks(p: Profile) -> Vec<Check> {
             "passive checks do not mount EROFS, create namespaces, test host ABI, or run a payload",
             "Use bundle check FILE; then run a known test application in the target VM.",
         ));
-        rows.push(located(
-            "xdg-dbus-proxy",
-            in_path("xdg-dbus-proxy"),
-            false,
-            "Needed only for notifications.",
-        ));
+        let proxy = match bundle_runtime::proxy_version() {
+            Ok(version) => Check::new(
+                "xdg-dbus-proxy",
+                Status::Ok,
+                false,
+                format!("{} {version}", bundle_runtime::PROXY_PATH),
+                "Version check only; the desktop services were not contacted.",
+            ),
+            Err(e) => Check::new(
+                "xdg-dbus-proxy",
+                if matches!(
+                    Path::new(bundle_runtime::PROXY_PATH).try_exists(),
+                    Ok(false)
+                ) {
+                    Status::Missing
+                } else {
+                    Status::Unsupported
+                },
+                false,
+                e.to_string(),
+                "Install xdg-dbus-proxy >= 0.1.9 at the system path for notifications or desktop-settings.",
+            ),
+        };
+        rows.push(proxy);
     }
     if p.includes(Profile::Pack) {
         rows.push(located(

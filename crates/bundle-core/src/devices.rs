@@ -22,6 +22,8 @@ pub struct Group {
     #[serde(rename = "documents-write", skip_serializing_if = "is_false")]
     pub documents_write: bool,
     pub notifications: bool,
+    #[serde(rename = "desktop-settings", skip_serializing_if = "is_false")]
+    pub desktop_settings: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -57,6 +59,7 @@ impl Group {
             (DocumentsWrite, self.documents_write),
             (DocumentFolders, self.document_folders),
             (Notifications, self.notifications),
+            (DesktopSettings, self.desktop_settings),
         ]
         .into_iter()
         .filter_map(|(p, on)| on.then_some(p))
@@ -75,6 +78,9 @@ impl Requests {
             })
     }
     pub fn validate(&self) -> Result<()> {
+        if self.required.desktop_settings {
+            return Err("desktop-settings must be optional".into());
+        }
         if self.required.documents_write {
             return Err("documents-write must be optional".into());
         }

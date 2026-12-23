@@ -217,9 +217,16 @@ bundle revoke reader.bundle wayland
 | `network` | Сеть, включая локальные службы |
 | `documents` | Чтение выбранных вами файлов через системный диалог |
 | `notifications` | Отправка уведомлений через xdg-dbus-proxy |
+| `desktop-settings` (только optional) | Чтение опубликованных XDG Settings Portal настроек, например цветовой схемы, и получение их изменений |
 | `audio` | Воспроизведение, **доступ к микрофону и запись системного звука** через PulseAudio или pipewire-pulse |
 | `--device=dri` | Все доступные узлы рендеринга DRM без узлов `card*` |
 | `--device=ИМЯ` | Все символьные устройства, соответствующие запросу в манифесте |
+
+Для `desktop-settings` добавьте `desktop-settings = true` в секцию
+`[permission.optional]` манифеста и отдельно выдайте право:
+`bundle grant reader.bundle desktop-settings`. Это не открывает общую шину.
+Для него и для `notifications` нужен системный
+`/usr/bin/xdg-dbus-proxy` версии **0.1.9 или новее**. См. [точные границы доступа](docs/format.md#desktop-settings).
 
 Изменения применяются при следующем запуске. Для `documents` каждый
 `grant` открывает диалог выбора одного файла. Приложение видит его в

@@ -68,10 +68,12 @@ pub fn launch(
     let (path, kind) = driver;
     let mut command = super::mount_command(path);
     command.args(["--cap-add", "CAP_SETFCAP"]);
-    let proxy = if policy.allows(Permission::Notifications)? {
+    let notifications = policy.allows(Permission::Notifications)?;
+    let settings = policy.allows(Permission::DesktopSettings)?;
+    let proxy = if notifications || settings {
         available(
-            super::bus::Proxy::start(),
-            optional(Permission::Notifications),
+            super::bus::Proxy::start(notifications, settings),
+            !notifications || optional(Permission::Notifications),
         )?
     } else {
         None

@@ -6,7 +6,7 @@ use bundle_fs_erofs::Erofs;
 use bundle_fs_squashfs::Squashfs;
 pub use bundle_permissions::{set_publisher, with_existing_publisher_lock};
 use bundle_sandbox::FuseKind;
-pub use bundle_sandbox::{BWRAP, enter_if_helper};
+pub use bundle_sandbox::{BWRAP, PROXY_PATH, enter_if_helper, proxy_version};
 use std::io::{Read, Seek};
 
 const BACKENDS: &[&dyn FilesystemBackend] = &[&Erofs, &Squashfs, &Dwarfs];

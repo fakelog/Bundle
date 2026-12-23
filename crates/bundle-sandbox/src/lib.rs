@@ -1,6 +1,8 @@
 //! FUSE runs in a private namespace. Applications require a second sandbox.
 mod audio;
 mod bus;
+mod proxy_binary;
+pub use proxy_binary::{PROXY_PATH, proxy_version};
 mod devices;
 mod filter;
 mod gpu;

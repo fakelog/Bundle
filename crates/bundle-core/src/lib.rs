@@ -78,6 +78,9 @@ impl Manifest {
             return Err("unsupported manifest version".into());
         }
         validate_id(&self.id)?;
+        if self.permissions.contains(&Permission::DesktopSettings) {
+            return Err("desktop-settings must be declared in permission.optional".into());
+        }
         if self.permissions.contains(&Permission::DocumentsWrite) {
             return Err("documents-write must be declared in permission.optional".into());
         }
@@ -143,6 +146,8 @@ pub enum Permission {
     #[serde(rename = "documents-write")]
     DocumentsWrite,
     Notifications,
+    #[serde(rename = "desktop-settings")]
+    DesktopSettings,
 }
 
 impl Permission {
@@ -156,6 +161,7 @@ impl Permission {
             Self::DocumentsWrite => "documents-write",
             Self::DocumentFolders => "document-folders",
             Self::Notifications => "notifications",
+            Self::DesktopSettings => "desktop-settings",
         }
     }
     pub fn parse(value: &str) -> Result<Self> {
@@ -168,6 +174,7 @@ impl Permission {
             "documents-write" => Ok(Self::DocumentsWrite),
             "document-folders" => Ok(Self::DocumentFolders),
             "notifications" => Ok(Self::Notifications),
+            "desktop-settings" => Ok(Self::DesktopSettings),
             _ => Err("unknown permission".into()),
         }
     }
