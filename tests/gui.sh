@@ -115,6 +115,7 @@ if [[ ${GPU_TEST:-0} == 1 ]]; then
 fi
 make -C gui PROFILE="${PROFILE:-debug}" all manager-test
 bash tests/manager.sh "$bundle"
+# Exercise shipped portal permissions without changing the proxy rules.
 bash tests/documents.sh "$bundle"
-bash tests/portal-probe.sh "$bundle"
+echo 'NOT_RUN: retired experimental portal probe (different policy; not a shipped-policy gate)'
 SESSION
