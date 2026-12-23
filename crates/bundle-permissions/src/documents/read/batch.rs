@@ -33,7 +33,7 @@ pub(in crate::documents) fn decode_many(uris: &[String]) -> Result<Vec<PathBuf>>
     Ok(paths)
 }
 
-fn batch_local_uri(uri: &str) -> Result<PathBuf> {
+pub(super) fn batch_local_uri(uri: &str) -> Result<PathBuf> {
     let path = uri
         .strip_prefix("file:")
         .ok_or("expected a local file URI")?;

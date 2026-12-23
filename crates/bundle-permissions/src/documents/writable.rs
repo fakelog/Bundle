@@ -338,7 +338,7 @@ pub(super) async fn info_for_recipient(
     ))
 }
 
-pub(super) fn safe_basename(path: &Path) -> Result<&str> {
+pub(crate) fn safe_basename(path: &Path) -> Result<&str> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())

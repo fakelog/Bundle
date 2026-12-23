@@ -143,29 +143,38 @@ impl<'p> From<SelectedDocument<'p>> for ReadDocumentBatch<'p> {
     }
 }
 
-struct SelectionGuard {
+pub(super) struct SelectionGuard {
+    permission: Permission,
     _documents: File,
-    first: bool,
-    stamp: PublisherStamp,
-    label: String,
+    pub(super) first: bool,
+    pub(super) stamp: PublisherStamp,
+    pub(super) label: String,
 }
 
 impl Policy {
-    fn prepare_read_selection(
+    pub(super) fn prepare_read_selection(
         &self,
+        p: Permission,
         manifest: &Manifest,
         digest: &[u8; 32],
         publisher: Option<&[u8; 32]>,
     ) -> Result<SelectionGuard> {
-        let p = Permission::Documents;
         if self.app_id != manifest.id || &self.digest != digest {
             return Err("permission policy does not match verified package".into());
         }
-        if !self.requested.contains(&p) || !manifest.builtins().any(|s| s == p) {
-            return Err("documents was not requested".into());
+        if !matches!(p, Permission::Documents | Permission::DocumentFolders)
+            || !self.requested.contains(&p)
+            || !manifest.builtins().any(|s| s == p)
+        {
+            return Err(format!("{} was not requested", p.name()).into());
         }
-        // Publisher -> nonblocking per-build documents lock. Drop publisher
-        // before the dialog; retain documents.lock across selection and commit.
+        if p == Permission::DocumentFolders
+            && (manifest.required(p) || self.required.iter().any(|key| key == p.name()))
+        {
+            return Err("document-folders must be an optional permission".into());
+        }
+        // Publisher -> nonblocking per-build scope lock. Drop publisher before
+        // the dialog; retain the exact scope lock across selection and commit.
         let (documents, stamp) = with_publisher_policy(&self.app_id, publisher, || {
             Ok((
                 self.document_lock(p)?,
@@ -178,6 +187,7 @@ impl Policy {
             None => "Без подписи",
         };
         Ok(SelectionGuard {
+            permission: p,
             _documents: documents,
             first,
             stamp,
@@ -189,7 +199,7 @@ impl Policy {
         })
     }
 
-    fn selection_publisher_guard(
+    pub(super) fn selection_publisher_guard(
         &self,
         stamp: &PublisherStamp,
         publisher: Option<&[u8; 32]>,
@@ -199,12 +209,12 @@ impl Policy {
         Ok(guard)
     }
 
-    fn confirm_read_marker(
+    pub(super) fn confirm_read_marker(
         &self,
         guard: &SelectionGuard,
         publisher: Option<&[u8; 32]>,
     ) -> Result<()> {
-        let p = Permission::Documents;
+        let p = guard.permission;
         try_with_publisher_policy(&self.app_id, publisher, || {
             guard.stamp.validate(&self.app_id, publisher)?;
             // Never recreate or remove a pre-existing marker to repair the selection.
@@ -238,7 +248,8 @@ impl Policy {
         digest: &[u8; 32],
         publisher: Option<&[u8; 32]>,
     ) -> Result<SelectedDocument<'p>> {
-        let guard = self.prepare_read_selection(manifest, digest, publisher)?;
+        let guard =
+            self.prepare_read_selection(Permission::Documents, manifest, digest, publisher)?;
         let source = read::select(&guard.label)?;
         drop(self.selection_publisher_guard(&guard.stamp, publisher)?);
         let export = read::commit(&self.portal_id, guard.first, source, || {
@@ -282,7 +293,7 @@ impl Policy {
             e
         };
         let guard = self
-            .prepare_read_selection(manifest, digest, publisher)
+            .prepare_read_selection(Permission::Documents, manifest, digest, publisher)
             .map_err(|_| {
                 observe(BatchFailure::new(
                     "failed",

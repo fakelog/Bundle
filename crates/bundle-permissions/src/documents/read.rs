@@ -2,6 +2,7 @@
 //! the source FD. The only path exported to callers is relative to its own
 //! read-only Documents Portal view.
 mod batch;
+pub(crate) mod folder;
 pub(super) use batch::decode_many;
 pub(crate) use batch::{commit_many, launch_views, rollback_many, select_many};
 

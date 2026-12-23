@@ -10,6 +10,8 @@ pub(super) const HELP: &str = "  bundle documents choose [--sha256 DIGEST] FILE 
   bundle documents path FILE DOC_ID [--json]
   bundle documents list FILE [--json]
   bundle documents revoke [--sha256 DIGEST] FILE DOC_ID
+  bundle documents folders choose [--sha256 DIGEST] FILE [--json]
+  bundle documents folders path FILE FOLDER_ID [--json]
   bundle documents folders list FILE [--json]
   bundle documents folders revoke [--sha256 DIGEST] FILE FOLDER_ID
   bundle documents writable list FILE [--json]
@@ -63,10 +65,10 @@ fn revoke(path: &Path, expected: Option<&str>, id: &str, permission: Permission)
     policy.revoke_portal_item(permission, id)?;
     println!(
         "Revoked {} access: {id} (scope {}, build {})",
-        if permission == Permission::DocumentsWrite {
-            "read/write"
-        } else {
-            "read"
+        match permission {
+            Permission::DocumentFolders => "all recorded",
+            Permission::DocumentsWrite => "read/write",
+            _ => "read",
         },
         permission.name(),
         package.key()
@@ -98,42 +100,98 @@ fn receipt(app: &str, digest: &str, id: &str, name: &str, enabled: bool, json: b
     Ok(())
 }
 
-// Both operations return the same six-field receipt. A query opens only the
+// A choose/path pair shares one scope-specific receipt. A query opens only the
 // read-only view: it must not create a profile or re-enable an old grant.
 enum ReadAction<'a> {
     Choose(Option<&'a str>),
     Path(&'a str),
 }
 
-fn read_document(file: &Path, action: ReadAction<'_>, json: bool) -> Result<()> {
-    let mut file = File::open(file)?;
-    let info = match action {
-        ReadAction::Choose(expected) => {
-            let digest = expected.map(expected_digest).transpose()?;
-            let (package, policy) = bundle_runtime::policy_pinned(&mut file, digest.as_deref())?;
-            let selected = policy.choose_read_document(
-                &package.manifest,
-                &package.digest,
-                package.publisher.as_ref(),
-            )?;
-            selected.info().clone()
-        }
-        ReadAction::Path(id) => {
-            let (_, view) = bundle_runtime::inspect_permissions(&mut file)?;
-            view.read_document_path(id)?
-        }
-    };
+fn print_read_path(
+    info: &impl serde::Serialize,
+    sandbox_path: &str,
+    enabled: bool,
+    permission: Permission,
+    json: bool,
+) -> Result<()> {
     if json {
-        println!("{}", serde_json::to_string(&info)?);
+        println!("{}", serde_json::to_string(info)?);
     } else {
-        println!("{}", info.sandbox_path);
-        if !info.local_enabled {
+        println!("{sandbox_path}");
+        if !enabled {
             eprintln!(
-                "The local documents grant is disabled; this path is not mounted on next launch."
+                "The local {} grant is disabled; this path is not mounted on next launch.",
+                permission.name()
             );
         }
     }
     Ok(())
+}
+
+fn read_path(
+    file: &Path,
+    action: ReadAction<'_>,
+    permission: Permission,
+    json: bool,
+) -> Result<()> {
+    let mut file = File::open(file)?;
+    match action {
+        ReadAction::Choose(expected) => {
+            let digest = expected.map(expected_digest).transpose()?;
+            let (pkg, policy) = bundle_runtime::policy_pinned(&mut file, digest.as_deref())?;
+            if permission == Permission::DocumentFolders {
+                let selected = policy.choose_read_folder(
+                    &pkg.manifest,
+                    &pkg.digest,
+                    pkg.publisher.as_ref(),
+                )?;
+                let info = selected.info();
+                print_read_path(
+                    info,
+                    &info.sandbox_path,
+                    info.local_enabled,
+                    permission,
+                    json,
+                )
+            } else {
+                let selected = policy.choose_read_document(
+                    &pkg.manifest,
+                    &pkg.digest,
+                    pkg.publisher.as_ref(),
+                )?;
+                let info = selected.info();
+                print_read_path(
+                    info,
+                    &info.sandbox_path,
+                    info.local_enabled,
+                    permission,
+                    json,
+                )
+            }
+        }
+        ReadAction::Path(id) => {
+            let (_, view) = bundle_runtime::inspect_permissions(&mut file)?;
+            if permission == Permission::DocumentFolders {
+                let info = view.read_folder_path(id)?;
+                print_read_path(
+                    &info,
+                    &info.sandbox_path,
+                    info.local_enabled,
+                    permission,
+                    json,
+                )
+            } else {
+                let info = view.read_document_path(id)?;
+                print_read_path(
+                    &info,
+                    &info.sandbox_path,
+                    info.local_enabled,
+                    permission,
+                    json,
+                )
+            }
+        }
+    }
 }
 
 fn reserve(path: &Path, expected: Option<&str>, json: bool) -> Result<()> {
@@ -170,7 +228,10 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
             choose_many::command(tail)?
         }
         [op, tail @ ..]
-            if permission == Permission::Documents && (op == "choose" || op == "path") =>
+            if matches!(
+                permission,
+                Permission::Documents | Permission::DocumentFolders
+            ) && (op == "choose" || op == "path") =>
         {
             let (tail, json) = match tail {
                 [args @ .., flag] if flag == "--json" => (args, true),
@@ -178,13 +239,16 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
             };
             match (op.to_str(), tail) {
                 (Some("choose"), [file]) => {
-                    read_document(file.as_ref(), ReadAction::Choose(None), json)?
+                    read_path(file.as_ref(), ReadAction::Choose(None), permission, json)?
                 }
-                (Some("choose"), [flag, digest, file]) if flag == "--sha256" => {
-                    read_document(file.as_ref(), ReadAction::Choose(Some(text(digest)?)), json)?
-                }
+                (Some("choose"), [flag, digest, file]) if flag == "--sha256" => read_path(
+                    file.as_ref(),
+                    ReadAction::Choose(Some(text(digest)?)),
+                    permission,
+                    json,
+                )?,
                 (Some("path"), [file, id]) => {
-                    read_document(file.as_ref(), ReadAction::Path(text(id)?), json)?
+                    read_path(file.as_ref(), ReadAction::Path(text(id)?), permission, json)?
                 }
                 _ => return Err(HELP.into()),
             }

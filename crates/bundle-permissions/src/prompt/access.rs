@@ -1,4 +1,6 @@
-use super::{OnceConsent, Policy, ReadDocumentBatch, SelectedDocument};
+use super::{
+    OnceConsent, Policy, PublisherStamp, ReadDocumentBatch, SelectedDocument, SelectedFolder,
+};
 use crate::{
     DeviceGrantMode, Directory, checked_marker, device_grants, documents::read,
     try_with_publisher_policy,
@@ -21,10 +23,58 @@ pub struct LaunchAccess<'p> {
 }
 
 struct StagedSelection<'p> {
-    documents: ReadDocumentBatch<'p>,
+    receipt: Receipt<'p>,
     view: File,
     virtual_files: Vec<File>,
     _documents: File,
+}
+
+// The two recipient views are disjoint. The kind fixes the policy marker,
+// portal verifier, bubblewrap mount and positional arguments as one choice.
+enum Receipt<'p> {
+    Documents(ReadDocumentBatch<'p>),
+    Folder(SelectedFolder<'p>),
+}
+
+impl<'p> Receipt<'p> {
+    fn scope(&self) -> Permission {
+        match self {
+            Self::Documents(_) => Permission::Documents,
+            Self::Folder(_) => Permission::DocumentFolders,
+        }
+    }
+
+    fn authority(&self) -> (&'p Policy, &'p Manifest, Option<&[u8; 32]>, &PublisherStamp) {
+        match self {
+            Self::Documents(s) => (s.policy, s.manifest, s.publisher.as_ref(), &s.stamp),
+            Self::Folder(s) => (s.policy, s.manifest, s.publisher.as_ref(), &s.stamp),
+        }
+    }
+
+    fn files(&self) -> Option<&ReadDocumentBatch<'p>> {
+        match self {
+            Self::Documents(s) => Some(s),
+            Self::Folder(_) => None,
+        }
+    }
+
+    fn verified_view(&self) -> Result<(File, Vec<File>)> {
+        match self {
+            Self::Documents(documents) => {
+                documents.check_receipts()?;
+                let (view, files) = read::launch_views(&documents.exports)?;
+                if files.len() != documents.documents().len() {
+                    return Err("incomplete staged document set".into());
+                }
+                Ok((view, files))
+            }
+            Self::Folder(folder) => {
+                folder.check_receipt()?;
+                let (view, selected) = folder.export.launch_view()?;
+                Ok((view, vec![selected]))
+            }
+        }
+    }
 }
 
 impl Policy {
@@ -63,6 +113,40 @@ impl Policy {
         once: Option<OnceConsent<'p>>,
         selected: Option<ReadDocumentBatch<'p>>,
     ) -> Result<LaunchAccess<'p>> {
+        self.launch_access_selected(
+            manifest,
+            digest,
+            publisher,
+            once,
+            selected.map(Receipt::Documents),
+        )
+    }
+
+    pub fn launch_access_with_folder<'p>(
+        &'p self,
+        manifest: &'p Manifest,
+        digest: &[u8; 32],
+        publisher: Option<&[u8; 32]>,
+        once: Option<OnceConsent<'p>>,
+        selected: SelectedFolder<'p>,
+    ) -> Result<LaunchAccess<'p>> {
+        self.launch_access_selected(
+            manifest,
+            digest,
+            publisher,
+            once,
+            Some(Receipt::Folder(selected)),
+        )
+    }
+
+    fn launch_access_selected<'p>(
+        &'p self,
+        manifest: &'p Manifest,
+        digest: &[u8; 32],
+        publisher: Option<&[u8; 32]>,
+        once: Option<OnceConsent<'p>>,
+        selected: Option<Receipt<'p>>,
+    ) -> Result<LaunchAccess<'p>> {
         if self.app_id != manifest.id || &self.digest != digest {
             return Err("permission policy does not match verified package".into());
         }
@@ -74,12 +158,12 @@ impl Policy {
         {
             return Err("one-time consent does not match the verified launch".into());
         }
-        if let Some(s) = &selected
-            && (!std::ptr::eq(self, s.policy)
-                || !std::ptr::eq(manifest, s.manifest)
-                || s.publisher.as_ref() != publisher)
-        {
-            return Err("selected document does not match the verified launch".into());
+        if let Some(s) = &selected {
+            let (policy, declared, key, _) = s.authority();
+            if !std::ptr::eq(self, policy) || !std::ptr::eq(manifest, declared) || key != publisher
+            {
+                return Err("selected portal entry does not match the verified launch".into());
+            }
         }
         if once.is_none() && selected.is_none() {
             return Ok(LaunchAccess {
@@ -99,18 +183,15 @@ impl Policy {
             selected: None,
         };
         access.check_required()?;
-        if let Some(documents) = selected {
-            // choices -> documents (try). Never wait behind an active picker.
-            // A read receipt cannot resurrect a revoked grant on its own.
-            let lock = self.document_lock(Permission::Documents)?;
-            access.check_documents_marker()?;
-            documents.check_receipts()?;
-            let (view, files) = read::launch_views(&documents.exports)?;
-            if files.len() != documents.documents().len() {
-                return Err("incomplete staged document set".into());
-            }
+        if let Some(receipt) = selected {
+            // choices -> exact recipient lock (try). Never resurrect a revoked
+            // optional marker and never wait behind an active host picker.
+            let scope = receipt.scope();
+            let lock = self.document_lock(scope)?;
+            access.check_selection_marker(scope)?;
+            let (view, files) = receipt.verified_view()?;
             access.selected = Some(StagedSelection {
-                documents,
+                receipt,
                 view,
                 virtual_files: files,
                 _documents: lock,
@@ -136,8 +217,8 @@ impl LaunchAccess<'_> {
         }
     }
 
-    fn check_documents_marker(&self) -> Result<()> {
-        if !checked_marker(&self.policy.base, Permission::Documents.name())? {
+    fn check_selection_marker(&self, scope: Permission) -> Result<()> {
+        if !checked_marker(&self.policy.base, scope.name())? {
             return Err("selected read access is disabled; reopen the package".into());
         }
         Ok(())
@@ -147,23 +228,33 @@ impl LaunchAccess<'_> {
     /// permissions crate; neither the host name nor source descriptor does.
     pub fn selected_document(&self) -> Option<(&File, &Path)> {
         let selected = self.selected.as_ref()?;
-        let [info] = selected.documents.documents() else {
+        let [info] = selected.receipt.files()?.documents() else {
             return None;
         };
         Some((&selected.view, Path::new(&info.sandbox_path)))
     }
 
     pub fn selected_document_view(&self) -> Option<&File> {
-        self.selected.as_ref().map(|s| &s.view)
+        self.selected
+            .as_ref()
+            .and_then(|s| s.receipt.files().map(|_| &s.view))
     }
 
     pub fn selected_document_paths(&self) -> impl Iterator<Item = &str> {
-        self.selected.iter().flat_map(|s| {
-            s.documents
-                .documents()
-                .iter()
-                .map(|info| info.sandbox_path.as_str())
-        })
+        self.selected
+            .iter()
+            .filter_map(|s| s.receipt.files())
+            .flat_map(|d| d.documents().iter().map(|info| info.sandbox_path.as_str()))
+    }
+
+    /// The descriptor denotes the authenticated by-app folder view, not the
+    /// original host directory. The path is in the sandbox's own namespace.
+    pub fn selected_folder(&self) -> Option<(&File, &Path)> {
+        let s = self.selected.as_ref()?;
+        match &s.receipt {
+            Receipt::Folder(folder) => Some((&s.view, Path::new(&folder.info().sandbox_path))),
+            Receipt::Documents(_) => None,
+        }
     }
 
     fn once_covers(&self, key: &str) -> bool {
@@ -211,18 +302,14 @@ impl LaunchAccess<'_> {
             // Resource staging can take time. Confirm every original source,
             // read grant and virtual file again, not just the first receipt.
             // Never hold the publisher lock across a portal/FUSE exchange.
-            self.check_documents_marker()?;
+            self.check_selection_marker(selection.receipt.scope())?;
             selection.revalidate()?;
         }
         let publisher = self
             .once
             .as_ref()
             .map(|t| t.publisher.as_ref())
-            .or_else(|| {
-                self.selected
-                    .as_ref()
-                    .map(|s| s.documents.publisher.as_ref())
-            });
+            .or_else(|| self.selected.as_ref().map(|s| s.receipt.authority().2));
         if let Some(key) = publisher {
             // Reverse of management's normal order: one nonblocking lock for
             // both decisions, even when a one-shot grant and a file coexist.
@@ -232,8 +319,8 @@ impl LaunchAccess<'_> {
                     t.stamp.validate(&self.manifest.id, key)?;
                 }
                 if let Some(s) = &self.selected {
-                    s.documents.stamp.validate(&self.manifest.id, key)?;
-                    self.check_documents_marker()?;
+                    s.receipt.authority().3.validate(&self.manifest.id, key)?;
+                    self.check_selection_marker(s.receipt.scope())?;
                 }
                 spawn()
             })
@@ -245,8 +332,7 @@ impl LaunchAccess<'_> {
 
 impl StagedSelection<'_> {
     fn revalidate(&self) -> Result<()> {
-        self.documents.check_receipts()?;
-        let (view, files) = read::launch_views(&self.documents.exports)?;
+        let (view, files) = self.receipt.verified_view()?;
         // Compare the original mount passed to bubblewrap, not just names in
         // a freshly resolved by-app view after a portal restart or remount.
         let original_view = self.view.try_clone()?;
@@ -274,6 +360,8 @@ impl StagedSelection<'_> {
                 Ok(())
             }),
         )
-        .map_err(|_| "staged read-only documents no longer confirmed; reopen the package".into())
+        .map_err(|_| {
+            "staged read-only portal selection no longer confirmed; reopen the package".into()
+        })
     }
 }

@@ -161,6 +161,7 @@ enum Action<'a> {
     ChooseFile,
     OpenFile,
     OpenFiles,
+    OpenFolder,
     RevokeDocuments,
 }
 
@@ -182,6 +183,7 @@ fn embedded_action(args: &[std::ffi::OsString]) -> Action<'_> {
         [arg] if arg == "--bundle-choose-file" => Action::ChooseFile,
         [arg] if arg == "--bundle-open-file" => Action::OpenFile,
         [arg] if arg == "--bundle-open-files" => Action::OpenFiles,
+        [arg] if arg == "--bundle-open-folder" => Action::OpenFolder,
         [arg] if arg == "--bundle-revoke-documents" => Action::RevokeDocuments,
         [arg] if arg == "--bundle-grant-required" => Action::GrantRequired,
         _ => Action::Desktop(args),
@@ -214,11 +216,12 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
         Ok(once)
     };
     let mut selected = None;
+    let mut folder = None;
     let (args, once) = match action {
         Action::Run(args) => (args, None),
         Action::Desktop(args) => (args, desktop_consent()?),
-        Action::OpenFile | Action::OpenFiles => {
-            // Consent for required scopes comes before either file picker.
+        Action::OpenFile | Action::OpenFiles | Action::OpenFolder => {
+            // Required consent precedes every explicit Open picker.
             // A one-time grant remains private to the resulting single launch.
             let once = desktop_consent()?;
             if once.is_none() {
@@ -227,11 +230,17 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
             let manifest = &package.manifest;
             let digest = &package.digest;
             let publisher = package.publisher.as_ref();
-            selected = Some(if matches!(action, Action::OpenFiles) {
-                policy.choose_read_documents(manifest, digest, publisher)?
+            if matches!(action, Action::OpenFolder) {
+                folder = Some(policy.choose_read_folder(manifest, digest, publisher)?);
             } else {
-                policy.choose_read_document(manifest, digest, publisher)?.into()
-            });
+                selected = Some(if matches!(action, Action::OpenFiles) {
+                    policy.choose_read_documents(manifest, digest, publisher)?
+                } else {
+                    policy
+                        .choose_read_document(manifest, digest, publisher)?
+                        .into()
+                });
+            }
             (&[][..], once)
         }
         Action::GrantRequired => {
@@ -253,13 +262,22 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
             (&[][..], None)
         }
     };
-    let access = policy.launch_access_with_documents(
-        &package.manifest,
-        &package.digest,
-        package.publisher.as_ref(),
-        once,
-        selected,
-    )?;
+    let access = match folder {
+        Some(folder) => policy.launch_access_with_folder(
+            &package.manifest,
+            &package.digest,
+            package.publisher.as_ref(),
+            once,
+            folder,
+        )?,
+        None => policy.launch_access_with_documents(
+            &package.manifest,
+            &package.digest,
+            package.publisher.as_ref(),
+            once,
+            selected,
+        )?,
+    };
     let (driver, kind) = driver(package.filesystem)?;
     bundle_sandbox::launch(
         (&driver, kind),

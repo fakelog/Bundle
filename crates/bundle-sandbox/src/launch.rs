@@ -155,13 +155,32 @@ pub fn launch(
     } else {
         false
     };
-    let folders = available(access.folder_view(), optional(Permission::DocumentFolders))?.flatten();
-    if let Some(view) = &folders {
+    let selected_folder = access.selected_folder();
+    let folders = if let Some((view, _)) = selected_folder {
+        if selected.is_some() || !args.is_empty() {
+            return Err("selected-folder launch accepts only the confirmed folder".into());
+        }
+        // Explicit selection is mandatory, never best-effort. Stage the
+        // validated recipient directory, not the host source or its parent.
+        let pin = view.try_clone()?;
+        command.args([
+            "--ro-bind-fd",
+            &pin.as_raw_fd().to_string(),
+            "/bundle-folder-view",
+        ]);
+        super::mount::inherit(&mut command, pin);
+        true
+    } else if let Some(view) =
+        available(access.folder_view(), optional(Permission::DocumentFolders))?.flatten()
+    {
         command
             .arg("--ro-bind")
             .arg(view)
             .arg("/bundle-folder-view");
-    }
+        true
+    } else {
+        false
+    };
     let writable = available(
         access.writable_document_view(),
         optional(Permission::DocumentsWrite),
@@ -293,7 +312,7 @@ pub fn launch(
             &format!("{runtime}/doc"),
         ]);
     }
-    if folders.is_some() {
+    if folders {
         let target = format!("{runtime}/bundle-folders");
         command.args([
             "--ro-bind",
@@ -406,6 +425,8 @@ pub fn launch(
             return Err("document selection has no confirmed paths".into());
         }
         command.args(paths);
+    } else if let Some((_, virtual_path)) = selected_folder {
+        command.arg(virtual_path);
     } else {
         command.args(args);
     }
@@ -416,13 +437,14 @@ pub fn launch(
     drop(command);
     // Keep supervising even if optional registration fails. Only a real
     // spawned child can have an instance record, never a consent dialog.
-    let lease = match bundle_permissions::instances::SupervisorLease::register(original.0, original.1) {
-        Ok(lease) => Some(lease),
-        Err(error) => {
-            eprintln!("instance control unavailable: {error}");
-            None
-        }
-    };
+    let lease =
+        match bundle_permissions::instances::SupervisorLease::register(original.0, original.1) {
+            Ok(lease) => Some(lease),
+            Err(error) => {
+                eprintln!("instance control unavailable: {error}");
+                None
+            }
+        };
     let status = signals.wait(&mut child, lease)?;
     // The outer helper checks the staged mount identities before starting
     // the application. Keep the host pins through supervision (there is no

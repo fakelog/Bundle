@@ -117,6 +117,11 @@ bundle documents path reader.bundle DOC_ID --json               # только �
 необязателен; если указан и не совпадает, выбор не начинается.
 [Границы доступа и примеры](open-document.md).
 
+Для приложения, которому нужен каталог, а не файлы: `./reader.bundle --bundle-open-folder`.
+Команды без запуска: `bundle documents folders choose [--sha256 DIGEST] reader.bundle [--json]`
+и `bundle documents folders path reader.bundle FOLDER_ID [--json]`.
+[Границы отдельного права на папки и отзыв](document-folders.md).
+
 ### Исходное дерево, AppImage и выбор формата
 
 `bundle sdk migrate` планирует миграцию по исходным материалам без исполнения.

@@ -7,7 +7,7 @@ use std::{
     fs::{self, File, FileTimes, Metadata, OpenOptions, Permissions},
     io::{self, ErrorKind},
     os::{
-        fd::{AsRawFd, FromRawFd},
+        fd::AsRawFd,
         unix::{
             ffi::OsStrExt,
             fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -123,31 +123,7 @@ pub(super) fn copy_payload(source: &File, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-// Pin the *object* with O_PATH before inspecting its type. Never follow a
-// symlink or traverse a nested mount, even if a component changes concurrently.
-pub(super) fn pin_child(dir: &File, name: &OsStr) -> io::Result<File> {
-    let name = CString::new(name.as_bytes())?;
-    // SAFETY: unused fields in the extensible Linux open_how ABI must be zero.
-    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags = (libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW) as _;
-    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_XDEV | libc::RESOLVE_NO_SYMLINKS
-        | libc::RESOLVE_NO_MAGICLINKS;
-    // SAFETY: the directory descriptor and both pointers are live for this syscall.
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            &how,
-            std::mem::size_of_val(&how),
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: successful openat2 transferred ownership of a new descriptor.
-    Ok(unsafe { File::from_raw_fd(fd as _) })
-}
+pub(super) use bundle_permissions::protected_paths::pin_child;
 
 fn unchanged(first: &Metadata, last: &Metadata) -> bool {
     first.len() == last.len()

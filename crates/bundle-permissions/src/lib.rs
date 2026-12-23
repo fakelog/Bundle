@@ -25,13 +25,17 @@ mod bus;
 pub use bus::consent_address_available;
 /// Canonical home directory of an OS account, independent of the process environment.
 mod account;
+mod folder_source;
+#[doc(hidden)]
+pub mod protected_paths;
 mod documents;
 pub use account::{account_home, account_home_path, managed_data_home};
 pub mod instances;
 mod notify;
 mod prompt;
 pub use prompt::{
-    BatchFailure, LaunchAccess, OnceConsent, ReadDocumentBatch, ReadDocumentPath, SelectedDocument,
+    BatchFailure, LaunchAccess, OnceConsent, ReadDocumentBatch, ReadDocumentPath, ReadFolderPath,
+    SelectedDocument, SelectedFolder,
 };
 
 pub struct Policy {

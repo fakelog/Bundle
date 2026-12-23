@@ -7,8 +7,10 @@ use bundle_core::{Device, Manifest, Permission, Result};
 use std::{fs::File, os::unix::fs::MetadataExt};
 
 mod access;
+mod folder;
 mod selected;
 pub use access::LaunchAccess;
+pub use folder::{ReadFolderPath, SelectedFolder};
 pub use selected::{BatchFailure, ReadDocumentBatch, ReadDocumentPath, SelectedDocument};
 
 #[cfg(test)]

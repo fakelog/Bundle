@@ -1,5 +1,5 @@
 pub(crate) mod read;
-mod writable;
+pub(crate) mod writable;
 pub(super) use writable::{add_writable, select_writable, writable_basename, writable_view};
 
 use super::bus;
@@ -183,6 +183,7 @@ fn response_uris(
 pub(super) enum Selection {
     File,
     ReadOnlyFileExplicit,
+    ReadOnlyFolderExplicit,
     MultipleRead,
     Folder,
     WritableFile,
@@ -191,7 +192,10 @@ pub(super) enum Selection {
 
 impl Selection {
     fn explicit_read(self) -> bool {
-        matches!(self, Self::ReadOnlyFileExplicit | Self::MultipleRead)
+        matches!(
+            self,
+            Self::ReadOnlyFileExplicit | Self::ReadOnlyFolderExplicit | Self::MultipleRead
+        )
     }
 
     fn rights(self) -> Vec<&'static str> {
@@ -241,8 +245,11 @@ async fn bus_id(conn: &Connection) -> Result<String> {
 }
 
 async fn choose(app: &str, selection: Selection) -> Result<PathBuf> {
-    if selection == Selection::MultipleRead {
-        return Err("multiple selection requires a batch consumer".into());
+    if matches!(
+        selection,
+        Selection::MultipleRead | Selection::ReadOnlyFolderExplicit
+    ) {
+        return Err("selection requires an epoch-aware consumer".into());
     }
     let paths = choose_paths(app, selection, &mut None, &mut None).await?;
     let [path]: [PathBuf; 1] = paths.try_into().map_err(|_| "expected one file")?;
@@ -269,7 +276,14 @@ async fn choose_paths(
             &owner,
             DESKTOP_PATH,
             "org.freedesktop.portal.FileChooser",
-            if selection.explicit_read() { 1 } else { 3 },
+            if matches!(
+                selection,
+                Selection::ReadOnlyFileExplicit | Selection::MultipleRead
+            ) {
+                1
+            } else {
+                3
+            },
         )
         .await?;
         let doc_owner = activate(&conn, DOCUMENTS).await?;
@@ -279,13 +293,16 @@ async fn choose_paths(
             DOC_PATH,
             DOCUMENTS,
             match selection {
-                Selection::Folder => 4,
+                Selection::Folder | Selection::ReadOnlyFolderExplicit => 4,
                 Selection::WritableName => 3,
                 _ => 2,
             },
         )
         .await?;
-        if selection == Selection::MultipleRead {
+        if matches!(
+            selection,
+            Selection::MultipleRead | Selection::ReadOnlyFolderExplicit
+        ) {
             *epoch = Some(std::sync::Arc::new(PortalEpoch {
                 owner: doc_owner,
                 bus_id: bus_id(&conn).await?,
@@ -314,7 +331,10 @@ async fn choose_paths(
         return Err("desktop portal changed".into());
     }
     let mut options = HashMap::from([("handle_token", Variant::from(token.as_str()))]);
-    if selection == Selection::Folder {
+    if matches!(
+        selection,
+        Selection::Folder | Selection::ReadOnlyFolderExplicit
+    ) {
         options.insert("directory", Variant::from(true));
         options.insert("multiple", Variant::from(false));
         options.insert("writable", Variant::from(false));
@@ -335,6 +355,9 @@ async fn choose_paths(
         options.insert("accept_label", Variant::from("Разрешить создание файла"));
     }
     let title = match selection {
+        Selection::ReadOnlyFolderExplicit => format!(
+            "Bundle: разрешить этой сборке постоянно читать всю папку, включая вложенные, скрытые и жёстко связанные файлы ({app})"
+        ),
         Selection::Folder => {
             format!("Bundle: разрешить чтение выбранной папки и её содержимого ({app})")
         }
@@ -378,6 +401,11 @@ async fn choose_paths(
                     read::decode_many(&uris)
                 })
                 .transpose()
+            })
+        } else if selection == Selection::ReadOnlyFolderExplicit {
+            response_uris(&message, &owner, &path, Some(64 * 1024)).and_then(|uris| {
+                uris.map(|uris| read::folder::decode(&uris).map(|path| vec![path]))
+                    .transpose()
             })
         } else {
             let decode = if selection.explicit_read() {
@@ -542,6 +570,9 @@ pub(super) fn list_for_build(app: &str) -> Result<Vec<String>> {
 }
 
 pub(super) fn revoke_one_for_build(app: &str, id: &str, selection: Selection) -> Result<()> {
+    if selection == Selection::Folder {
+        return read::folder::revoke_one(app, id);
+    }
     if !printable_id(id) {
         return Err("invalid portal document ID; use an ID from documents list".into());
     }
@@ -590,6 +621,7 @@ async fn documents(
                 Selection::File => export_fd(&path),
                 Selection::Folder => export_folder_fd(&path),
                 Selection::ReadOnlyFileExplicit
+                | Selection::ReadOnlyFolderExplicit
                 | Selection::MultipleRead
                 | Selection::WritableFile
                 | Selection::WritableName => Err("invalid selection".into()),
