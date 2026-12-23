@@ -1,4 +1,5 @@
 //! Desktop shortcuts run the trusted CLI and pin the verified payload digest.
+mod launcher;
 mod retarget;
 pub use retarget::managed_shortcut_refresh;
 
