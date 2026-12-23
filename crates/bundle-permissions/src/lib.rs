@@ -7,6 +7,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod batch;
+pub use batch::{BatchOutcome, ReviewedState, ReviewedStates, batch_scope_allowed};
+
 mod bus;
 mod documents;
 mod notify;

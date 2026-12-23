@@ -4,7 +4,10 @@ use bundle_fs::FilesystemBackend;
 use bundle_fs_dwarfs::Dwarfs;
 use bundle_fs_erofs::Erofs;
 use bundle_fs_squashfs::Squashfs;
-pub use bundle_permissions::{set_publisher, with_existing_publisher_lock};
+pub use bundle_permissions::{
+    BatchOutcome, ReviewedState, ReviewedStates, batch_scope_allowed, set_publisher,
+    with_existing_publisher_lock,
+};
 use bundle_sandbox::FuseKind;
 pub use bundle_sandbox::{BWRAP, PROXY_PATH, enter_if_helper, proxy_version};
 use std::io::{Read, Seek};
@@ -59,6 +62,36 @@ pub fn inspect_permissions(
     let package = verify(&mut snapshot::snapshot(file)?)?;
     let view = bundle_permissions::PermissionView::open(&package.digest, &package.manifest)?;
     Ok((package, view))
+}
+
+/// Commit only decisions independently reviewed and authorized by the caller.
+pub fn grant_reviewed_required(
+    file: &mut std::fs::File,
+    digest: &str,
+    publisher: &[u8; 32],
+    expected: &ReviewedStates,
+) -> Result<BatchOutcome> {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return Err("approved permission grants must run as the target non-root user".into());
+    }
+    let package = verify_snapshot(file)?;
+    if package.key() != digest || package.publisher.as_ref() != Some(publisher) {
+        return Err("verified build or signing key changed; review a fresh plan".into());
+    }
+    bundle_permissions::with_pinned_publisher(&package.manifest.id, publisher, || {
+        if expected.is_empty() {
+            // Even a no-op cannot assert a different set of required keys.
+            let view =
+                bundle_permissions::PermissionView::open(&package.digest, &package.manifest)?;
+            if !view.reviewed_required()?.is_empty() {
+                return Err("required permission set changed".into());
+            }
+            return Ok(BatchOutcome::default());
+        }
+        let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
+        policy.grant_reviewed_required(expected)
+    })
 }
 
 /// Open a writable profile. Use inspect_permissions for read-only reporting.
