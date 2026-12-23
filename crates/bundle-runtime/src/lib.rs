@@ -246,7 +246,7 @@ mod tests {
 }
 
 mod profile_backup;
-pub use profile_backup::{backup_profile, restore_profile};
+pub use profile_backup::{backup_profile, restore_profile, restore_profile_to};
 
 mod profile_transfer;
 pub use profile_transfer::transfer_profile;

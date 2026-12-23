@@ -16,7 +16,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Call with verified stored artifacts while holding the application's registry write lock.
+/// Copy between verified builds. Managed callers also lock their registry to
+/// stabilize active/previous selection; direct callers select immutable snapshots.
 /// A fresh destination is required, including absence of permission/grant markers.
 pub fn transfer_profile(previous: &Package, active: &Package) -> Result<()> {
     same_publisher(previous, active)?;
@@ -34,7 +35,7 @@ pub fn transfer_profile(previous: &Package, active: &Package) -> Result<()> {
     })
 }
 
-fn same_publisher(previous: &Package, active: &Package) -> Result<()> {
+pub(super) fn same_publisher(previous: &Package, active: &Package) -> Result<()> {
     if previous.manifest.id != active.manifest.id
         || previous.publisher.is_none()
         || previous.publisher != active.publisher

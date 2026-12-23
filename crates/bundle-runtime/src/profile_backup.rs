@@ -1,7 +1,7 @@
-//! Explicit recovery of an exact installed revision. A backup is a private
+//! Explicit recovery of verified revisions. A backup is a private
 //! local directory, not a signed package and not an archive to extract.
 use crate::{
-    profile_transfer::{copy_payload, fd_path, pin_child, publish},
+    profile_transfer::{copy_payload, fd_path, pin_child, publish, same_publisher},
     require_trust,
     shared::has_live_reader,
 };
@@ -150,8 +150,8 @@ fn read_identity(source: &File) -> Result<Identity> {
     Ok(identity)
 }
 
-/// Export data/config of a verified installed revision to a nonexisting
-/// directory. The caller holds the managed store lock until this returns.
+/// Export data/config of a verified build to a nonexisting directory.
+/// Registry locking is only needed for managed active/previous selection.
 pub fn backup_profile(p: &Package, path: &Path, unsigned: bool) -> Result<()> {
     allowed(p, unsigned)?;
     let profile = Policy::existing_profile(&p.digest)?.ok_or("source profile does not exist")?;
@@ -178,9 +178,24 @@ pub fn backup_profile(p: &Package, path: &Path, unsigned: bool) -> Result<()> {
 }
 
 /// Restore a backup to a nonexisting profile for exactly this verified
-/// active revision. Never merges or imports trust or permission markers.
+/// revision. Never merges or imports trust or permission markers.
 pub fn restore_profile(p: &Package, path: &Path, unsigned: bool) -> Result<()> {
     allowed(p, unsigned)?;
+    restore_from(p, p, path)
+}
+
+/// Restore an offline backup identified by a verified old build into the
+/// fresh profile of another verified build of the same trusted publisher.
+/// The backup is not an authenticated data archive; its source must be trusted.
+pub fn restore_profile_to(old: &Package, new: &Package, path: &Path) -> Result<()> {
+    same_publisher(old, new)?;
+    require_trust(old)?;
+    require_trust(new)?;
+    restore_from(old, new, path)
+}
+
+fn restore_from(source_build: &Package, target_build: &Package, path: &Path) -> Result<()> {
+    let expected = Identity::of(source_build);
     // Rebuild the final component without a trailing slash: the direct
     // backup input must not follow a final directory symlink.
     let name = path
@@ -194,19 +209,19 @@ pub fn restore_profile(p: &Package, path: &Path, unsigned: bool) -> Result<()> {
     source
         .try_lock_shared()
         .map_err(|e| format!("backup directory busy: {e}"))?;
-    if read_identity(&source)? != Identity::of(p) {
+    if read_identity(&source)? != expected {
         return Err(
-            "backup does not match the active application ID, revision and publisher".into(),
+            "backup does not match the verified source application ID, revision and publisher".into(),
         );
     }
 
     let parent = Policy::profiles_root()?;
-    let dest = parent.join(p.key());
+    let dest = parent.join(target_build.key());
     absent(&dest)?;
     let stage = stage_at(&parent)?;
     copy_payload(&source, stage.path())?;
-    if read_identity(&source)? != Identity::of(p) {
+    if read_identity(&source)? != expected {
         return Err("backup metadata changed during restore; nothing was published".into());
     }
-    commit(p, stage, &dest, &parent)
+    commit(target_build, stage, &dest, &parent)
 }

@@ -1,6 +1,7 @@
 mod app;
 mod appdir;
 mod appimage;
+mod data;
 mod doctor;
 mod documents;
 mod instances;
@@ -308,6 +309,7 @@ const HELP: &str = "Bundle — Linux application containers
   bundle untrust ID
   bundle inspect [--manifest] FILE
   bundle verify|check FILE
+  bundle data --help
   bundle documents --help
   bundle permissions [--json] FILE
   bundle permissions diff OLD NEW [--json]
@@ -387,6 +389,7 @@ fn main() -> Result<()> {
         {
             integrate(path.as_ref(), Some(text(digest)?), cmd == "install")?
         }
+        [cmd, args @ ..] if cmd == "data" => data::command(args)?,
         [cmd, args @ ..] if cmd == "documents" => documents::command(args)?,
         [cmd, args @ ..] if cmd == "instances" || cmd == "stop" => instances::command(cmd == "stop", args)?,
         [cmd, verb, args @ ..] if cmd == "permissions" && verb == "diff" && !args.is_empty() => {
