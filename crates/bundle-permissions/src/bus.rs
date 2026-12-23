@@ -5,15 +5,29 @@ use zbus::{Connection, DynamicType, Message, message::Type};
 pub(super) const DBUS: &str = "org.freedesktop.DBus";
 pub(super) const BUS_PATH: &str = "/org/freedesktop/DBus";
 
+/// The overall deadline, not a transport or protocol failure.
+#[derive(Debug)]
+pub(super) struct DeadlineExpired;
+
+impl std::fmt::Display for DeadlineExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("D-Bus request timed out")
+    }
+}
+
+impl std::error::Error for DeadlineExpired {}
+
 pub(super) fn run<T>(limit: Duration, future: impl Future<Output = Result<T>>) -> Result<T> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let result = runtime.block_on(async {
         let start = Instant::now();
-        let result = tokio::time::timeout(limit, future).await?;
+        let result = tokio::time::timeout(limit, future)
+            .await
+            .map_err(|_| DeadlineExpired)?;
         if start.elapsed() >= limit {
-            return Err("D-Bus request timed out".into());
+            return Err(DeadlineExpired.into());
         }
         result
     });

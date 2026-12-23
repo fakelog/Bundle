@@ -8,8 +8,46 @@ const SERVICE: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 const WAIT: Duration = Duration::from_secs(60);
 
-pub(super) fn notify(summary: &str, body: &str) -> Result<bool> {
-    bus::run(WAIT, ask(summary, body))
+/// Only Allow and Deny may enter the persistent choice path.
+pub(super) enum Outcome {
+    Allow,
+    Deny,
+    Unanswered(NoAnswer),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum NoAnswer {
+    Closed,
+    Later,
+    Expired,
+    Body,
+}
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Closed => "notification closed without an answer",
+            Self::Later => "decision postponed",
+            Self::Expired => "notification expired",
+            Self::Body => "notification body clicked without choosing an action",
+        })
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
+pub(super) fn notify(summary: &str, body: &str) -> Result<Outcome> {
+    match bus::run(WAIT, ask(summary, body)) {
+        Ok(true) => Ok(Outcome::Allow),
+        Ok(false) => Ok(Outcome::Deny),
+        Err(e) if e.is::<bus::DeadlineExpired>() => {
+            Ok(Outcome::Unanswered(NoAnswer::Expired))
+        }
+        Err(e) => match e.downcast::<NoAnswer>() {
+            Ok(reason) => Ok(Outcome::Unanswered(*reason)),
+            Err(other) => Err(other),
+        },
+    }
 }
 
 fn escape(text: &str) -> String {
@@ -45,14 +83,22 @@ impl Prompt {
                     return match action {
                         a if a == self.allow => Ok(Some(true)),
                         a if a == self.deny => Ok(Some(false)),
+                        a if a == "default" => Err(NoAnswer::Body.into()),
+                        a if a == "bundle-later" => Err(NoAnswer::Later.into()),
                         _ => Err("unexpected notification action".into()),
                     };
                 }
             }
             Some("NotificationClosed") => {
-                let (number, _): (u32, u32) = message.body().deserialize()?;
+                let (number, reason): (u32, u32) = message.body().deserialize()?;
                 if number == id {
-                    return Err("permission notification closed".into());
+                    // freedesktop.org: 1 means expired; no close reason is a denial.
+                    let why = if reason == 1 {
+                        NoAnswer::Expired
+                    } else {
+                        NoAnswer::Closed
+                    };
+                    return Err(why.into());
                 }
             }
             _ => {}
@@ -126,7 +172,14 @@ async fn prepare(conn: &zbus::Connection, summary: &str, body: &str) -> Result<(
         "",
         escape(summary),
         escape(body),
-        vec![&*prompt.allow, "Разрешить", &*prompt.deny, "Запретить"],
+        vec![
+            &*prompt.allow,
+            "Разрешить",
+            &*prompt.deny,
+            "Запретить",
+            "bundle-later",
+            "Позже",
+        ],
         HashMap::<&str, Variant<'_>>::new(),
         WAIT.as_millis() as i32,
     );

@@ -159,7 +159,12 @@ impl Policy {
     pub fn check_required(&self) -> Result<()> {
         for key in &self.required {
             if !self.marker(key)? {
-                return Err(format!("required permission not granted: {key}").into());
+                let detail = if self.marker(&format!("decided-{key}"))? {
+                    "previously denied or revoked; explicit grant required"
+                } else {
+                    "no decision recorded; open the package file from a graphical session with desktop notifications, or grant access explicitly"
+                };
+                return Err(format!("required permission not granted: {key} ({detail})").into());
             }
         }
         Ok(())

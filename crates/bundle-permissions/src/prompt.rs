@@ -1,4 +1,8 @@
-use super::{Policy, digest_key, notify::notify, with_publisher_policy};
+use super::{
+    Policy, digest_key,
+    notify::{Outcome, notify},
+    with_publisher_policy,
+};
 use bundle_core::{Device, Manifest, Permission, Result};
 
 #[cfg(test)]
@@ -16,7 +20,10 @@ impl Policy {
         for key in &self.required {
             if !self.marker(key)? {
                 if self.marker(&format!("decided-{key}"))? {
-                    return Err(format!("required permission not granted: {key}").into());
+                    return Err(format!(
+                        "required permission not granted: {key} (previously denied or revoked; explicit grant required)"
+                    )
+                    .into());
                 }
                 pending.push(key.as_str());
             }
@@ -107,12 +114,31 @@ impl Policy {
                 "Разрешить для этой сборки: {}?\n{signature} · SHA-256: {digest}",
                 request.access
             );
-            let allow = notify(&summary, &body)?;
+            let outcome = notify(&summary, &body).map_err(|e| {
+                format!(
+                    "could not complete permission prompt: {e}; no decision recorded for this request; check desktop notifications and reopen the package"
+                )
+            })?;
+            let allow = match outcome {
+                Outcome::Allow => true,
+                Outcome::Deny => false,
+                Outcome::Unanswered(reason) => {
+                    return Err(format!(
+                        "permission request not answered ({reason}); no decision recorded for {}; open the package again from the desktop to retry",
+                        request.keys.join(", ")
+                    )
+                    .into());
+                }
+            };
             with_publisher_policy(&manifest.id, publisher, || {
                 self.commit_request(manifest, &request, allow)
             })?;
             if !allow {
-                return Err(format!("required permission not granted: {}", request.keys[0]).into());
+                return Err(format!(
+                    "required permission not granted: {} (denied by user)",
+                    request.keys[0]
+                )
+                .into());
             }
         }
     }
