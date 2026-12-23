@@ -40,6 +40,10 @@ fn digest_key(digest: &[u8; 32]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn document_portal_id(digest: &[u8; 32]) -> String {
+    format!("os.medusa.Bundle.h{}", digest_key(digest))
+}
+
 impl Policy {
     fn state_home() -> Result<PathBuf> {
         env::var_os("XDG_STATE_HOME")
@@ -113,7 +117,7 @@ impl Policy {
                 .devices()
                 .map(|(name, _, _)| format!("device={name}"))
                 .collect(),
-            portal_id: format!("os.medusa.Bundle.h{}", digest_key(digest)),
+            portal_id: document_portal_id(digest),
         }
     }
 
@@ -210,13 +214,7 @@ impl Policy {
         if !self.requested.contains(&p) {
             return Err("permission not requested".into());
         }
-        let lock = fs::File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(self.base.join("documents.lock"))?;
-        lock.try_lock()?;
+        let _lock = self.document_lock()?;
         if grant {
             self.portal(if self.allows(p)? { "add" } else { "first" })?;
             self.set_marker(p, true)
@@ -224,6 +222,23 @@ impl Policy {
             self.set_marker(p, false)?;
             self.portal("revoke")
         }
+    }
+
+    fn document_lock(&self) -> Result<fs::File> {
+        let lock = self.private_lock_file("documents.lock")?;
+        lock.try_lock()
+            .map_err(|e| format!("cannot lock document permissions: {e}"))?;
+        Ok(lock)
+    }
+
+    /// Withdraw a single portal read grant. Do not change the aggregate
+    /// mount marker, even when this was the last document for this build.
+    pub fn revoke_document(&self, id: &str) -> Result<()> {
+        if !self.requested.contains(&Permission::Documents) {
+            return Err("documents permission not requested".into());
+        }
+        let _lock = self.document_lock()?;
+        documents::revoke_one_for_build(&self.portal_id, id)
     }
 
     fn set_marker(&self, p: Permission, grant: bool) -> Result<()> {
@@ -324,6 +339,7 @@ fn marker(base: &Path, name: &str) -> Result<bool> {
 
 /// Inspect grants without requiring, creating or mutating a profile.
 pub struct PermissionView {
+    portal_id: String,
     base: Option<PathBuf>,
     requested: Vec<Permission>,
     devices: Vec<String>,
@@ -332,6 +348,7 @@ pub struct PermissionView {
 impl PermissionView {
     pub fn open(digest: &[u8; 32], manifest: &Manifest) -> Result<Self> {
         Ok(Self {
+            portal_id: document_portal_id(digest),
             base: Policy::existing_profile(digest)?,
             requested: manifest.builtins().collect(),
             devices: manifest
@@ -339,6 +356,15 @@ impl PermissionView {
                 .map(|(name, _, _)| format!("device={name}"))
                 .collect(),
         })
+    }
+
+    /// Return the portal's recorded document IDs for this exact build.
+    /// This is independent of the local marker (which controls the mount).
+    pub fn document_ids(&self) -> Result<Vec<String>> {
+        if !self.requested.contains(&Permission::Documents) {
+            return Err("documents permission not requested".into());
+        }
+        documents::list_for_build(&self.portal_id)
     }
 
     pub fn allows(&self, p: Permission) -> Result<bool> {

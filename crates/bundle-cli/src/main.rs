@@ -2,6 +2,7 @@ mod app;
 mod appdir;
 mod appimage;
 mod doctor;
+mod documents;
 mod ops;
 mod sdk;
 use bundle_core::{Manifest, Permission, Result};
@@ -286,6 +287,7 @@ const HELP: &str = "Bundle — Linux application containers
   bundle untrust ID
   bundle inspect [--manifest] FILE
   bundle verify|check FILE
+  bundle documents --help
   bundle permissions [--json] FILE
   bundle grant|revoke [--sha256 DIGEST] FILE PERMISSION
   bundle install|uninstall [--sha256 DIGEST] FILE
@@ -360,6 +362,7 @@ fn main() -> Result<()> {
         {
             integrate(path.as_ref(), Some(text(digest)?), cmd == "install")?
         }
+        [cmd, args @ ..] if cmd == "documents" => documents::command(args)?,
         [cmd, path] if cmd == "permissions" => {
             let (package, policy) = bundle_runtime::inspect_permissions(&mut File::open(path)?)?;
             println!("{} {}", package.manifest.id, package.key());

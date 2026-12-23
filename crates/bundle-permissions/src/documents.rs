@@ -213,6 +213,91 @@ async fn filesystem<T: Send + 'static>(
     Ok(tokio::task::spawn_blocking(move || task().map_err(|e| e.to_string())).await??)
 }
 
+// IDs are opaque portal tokens, never paths. The List reply also carries
+// host paths as byte strings; they must not escape this module.
+fn printable_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 255
+        && id != "."
+        && id != ".."
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+async fn listed_ids(conn: &Connection, owner: &str, app: &str) -> Result<Vec<String>> {
+    // A blank app would list documents for the whole host user.
+    if app.is_empty() {
+        return Err("missing build-specific document scope".into());
+    }
+    let reply = bus::call(conn, owner, DOC_PATH, DOCUMENTS, "List", &app).await?;
+    let records: HashMap<String, Vec<u8>> = reply.body().deserialize()?;
+    let mut ids: Vec<_> = records.into_keys().collect();
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+async fn revoke_read(conn: &Connection, owner: &str, app: &str, id: &str) -> Result<()> {
+    bus::call(
+        conn,
+        owner,
+        DOC_PATH,
+        DOCUMENTS,
+        "RevokePermissions",
+        &(id, app, vec!["read"]),
+    )
+    .await?
+    .body()
+    .deserialize::<()>()?;
+    Ok(())
+}
+
+pub(super) fn list_for_build(app: &str) -> Result<Vec<String>> {
+    // Metadata only: no chooser, mount access, local profile writes or AddFull.
+    bus::run(Duration::from_secs(60), async {
+        let conn = bus::connect().await?;
+        let owner = activate(&conn, DOCUMENTS).await?;
+        let ids = listed_ids(&conn, &owner, app).await?;
+        if bus::owner(&conn, DOCUMENTS).await? != owner {
+            return Err("documents portal changed".into());
+        }
+        if !ids.iter().all(|id| printable_id(id)) {
+            return Err("unsupported document identifier".into());
+        }
+        Ok(ids)
+    })
+    .map_err(|_| "could not list this build's documents; check the Documents Portal session".into())
+}
+
+pub(super) fn revoke_one_for_build(app: &str, id: &str) -> Result<()> {
+    if !printable_id(id) {
+        return Err("invalid portal document ID; use an ID from documents list".into());
+    }
+    // Distinguish a confirmed absent ID from an unavailable service or an
+    // ambiguous reply. Never retry a mutation automatically.
+    let scope_contains_id = bus::run(Duration::from_secs(60), async {
+        let conn = bus::connect().await?;
+        let owner = activate(&conn, DOCUMENTS).await?;
+        let ids = listed_ids(&conn, &owner, app).await?;
+        if bus::owner(&conn, DOCUMENTS).await? != owner {
+            return Err("documents portal changed".into());
+        }
+        if !ids.iter().any(|entry| entry == id) {
+            return Ok(false);
+        }
+        revoke_read(&conn, &owner, app, id).await?;
+        if bus::owner(&conn, DOCUMENTS).await? != owner {
+            return Err("documents portal changed".into());
+        }
+        Ok(true)
+    })
+    .map_err(|_| "document revocation not confirmed; re-list this build before retrying")?;
+    if !scope_contains_id {
+        return Err("document ID not listed for this build; refresh documents list".into());
+    }
+    Ok(())
+}
+
 async fn documents(operation: &str, app: &str, selected: Option<PathBuf>) -> Result<()> {
     let selected = match selected {
         Some(path) => Some(filesystem(move || export_fd(&path)).await?),
@@ -221,20 +306,8 @@ async fn documents(operation: &str, app: &str, selected: Option<PathBuf>) -> Res
     let conn = bus::connect().await?;
     let owner = activate(&conn, DOCUMENTS).await?;
     if matches!(operation, "first" | "revoke") {
-        let list = bus::call(&conn, &owner, DOC_PATH, DOCUMENTS, "List", &app).await?;
-        let grants: HashMap<String, Vec<u8>> = list.body().deserialize()?;
-        for id in grants.keys() {
-            bus::call(
-                &conn,
-                &owner,
-                DOC_PATH,
-                DOCUMENTS,
-                "RevokePermissions",
-                &(id, app, vec!["read"]),
-            )
-            .await?
-            .body()
-            .deserialize::<()>()?;
+        for id in listed_ids(&conn, &owner, app).await? {
+            revoke_read(&conn, &owner, app, &id).await?;
         }
     }
     if operation != "revoke" {
