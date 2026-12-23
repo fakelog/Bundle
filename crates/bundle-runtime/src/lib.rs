@@ -182,7 +182,10 @@ mod tests {
         }
         let literal = vec!["--".into(), "--".into(), "".into()];
         assert!(matches!(embedded_action(&literal, false), Action::Run(a) if a == &literal[1..]));
-        assert!(matches!(embedded_action(&["--".into()], false), Action::Run([])));
+        assert!(matches!(
+            embedded_action(&["--".into()], false),
+            Action::Run([])
+        ));
         assert!(matches!(
             embedded_action(&["--bundle-grant-required".into()], false),
             Action::GrantRequired
