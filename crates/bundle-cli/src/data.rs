@@ -1,4 +1,4 @@
-//! Explicit data/config recovery addressed by verified files, not by a registry.
+//! Profile recovery, usage and cache management addressed by verified files.
 use super::{expected_digest, text};
 use bundle_core::Result;
 use bundle_format::Package;
@@ -10,6 +10,10 @@ use std::{
 };
 
 const HELP: &str = "Usage:
+  bundle data usage FILE [--json]
+  bundle data cache reset [--sha256 DIGEST] FILE
+  bundle data cache restore [--sha256 DIGEST] FILE HOLD_ID
+  bundle data cache purge --sha256 DIGEST FILE HOLD_ID --confirm
   bundle data backup [--sha256 DIGEST] FILE NEW_DIRECTORY [--allow-unsigned]
   bundle data restore [--sha256 DIGEST] FILE BACKUP_DIRECTORY [--allow-unsigned]
   bundle data migrate [--from-sha256 OLD_SHA --to-sha256 NEW_SHA] OLD.bundle NEW.bundle
@@ -18,7 +22,9 @@ const HELP: &str = "Usage:
 DIGEST is the verified Bundle digest, not the whole-file checksum. Use ./ for paths
 beginning with '-'. Cross-build operations require distinct signed builds of the
 same app and its current pinned publisher. Close writers before copying a profile.
-Only data/config are copied. An existing destination is never merged or replaced.";
+Only data/config are copied. An existing destination is never merged or replaced.
+Cache reset keeps the old cache under a hold ID; it does not reclaim disk space.
+Cache restore never merges directories. Cache purge permanently removes one hold.";
 
 fn path(arg: &OsStr) -> Result<&Path> {
     if arg.is_empty() || arg.as_encoded_bytes().starts_with(b"-") {
@@ -46,6 +52,51 @@ fn package(path: &Path, expected: Option<&str>) -> Result<Package> {
     Ok(pkg)
 }
 
+fn cache_command(args: &[OsString]) -> Result<()> {
+    let (verb, args) = args.split_first().ok_or(HELP)?;
+    let (expected, args) = match args {
+        [flag, digest, rest @ ..] if flag == "--sha256" => {
+            (Some(expected_digest(text(digest)?)?), rest)
+        }
+        _ => (None, args),
+    };
+    match args {
+        [file] if verb == "reset" => {
+            let pkg = package(path(file)?, expected.as_deref())?;
+            match bundle_runtime::reset_cache(&pkg)? {
+                Some(id) => println!(
+                    "{} {}: cache reset; previous cache held as {id}",
+                    pkg.manifest.id, pkg.key()
+                ),
+                None => println!(
+                    "{} {}: cache absent or empty; nothing changed",
+                    pkg.manifest.id, pkg.key()
+                ),
+            }
+        }
+        [file, id] if verb == "restore" => {
+            let id = text(id)?;
+            let pkg = package(path(file)?, expected.as_deref())?;
+            bundle_runtime::restore_cache(&pkg, id)?;
+            println!("{} {}: restored cache from {id}", pkg.manifest.id, pkg.key());
+        }
+        [file, id, confirm] if verb == "purge" && confirm == "--confirm" => {
+            let digest = expected
+                .as_deref()
+                .ok_or("cache purge requires --sha256 DIGEST before FILE")?;
+            let id = text(id)?;
+            let pkg = package(path(file)?, Some(digest))?;
+            let removed = bundle_runtime::purge_cache(&pkg, digest, id)?;
+            println!(
+                "{} {}: purged {id}; {removed} entries removed (including the hold directory)",
+                pkg.manifest.id, pkg.key()
+            );
+        }
+        _ => return Err(HELP.into()),
+    }
+    Ok(())
+}
+
 pub fn command(args: &[OsString]) -> Result<()> {
     if args.is_empty() || matches!(args, [flag] if flag == "--help" || flag == "-h") {
         println!("{HELP}");
@@ -56,6 +107,23 @@ pub fn command(args: &[OsString]) -> Result<()> {
         return Err("run data operations as the target user, not root".into());
     }
     let (verb, args) = args.split_first().ok_or(HELP)?;
+    if verb == "usage" {
+        let (file, json) = match args {
+            [file] => (path(file)?, false),
+            [file, flag] if flag == "--json" => (path(file)?, true),
+            _ => return Err(HELP.into()),
+        };
+        let usage = bundle_runtime::cache_usage(&package(file, None)?)?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&usage)?);
+        } else {
+            println!("{usage}");
+        }
+        return Ok(());
+    }
+    if verb == "cache" {
+        return cache_command(args);
+    }
     if verb == "backup" || verb == "restore" {
         let (expected, args) = match args {
             [flag, value, rest @ ..] if flag == "--sha256" => {

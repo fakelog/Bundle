@@ -858,6 +858,28 @@ pub fn with_publisher_policy<T>(
     publisher: Option<&[u8; 32]>,
     commit: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
+    let lock = publisher_policy_lock(id, publisher)?;
+    lock.lock_shared()?;
+    require_publisher(id, publisher)?;
+    commit()
+}
+
+/// Try to serialize a short policy-checked commit without waiting. This is
+/// appropriate when the caller already owns another exclusive lock, such as
+/// a profile lock, and cannot safely wait for the publisher lock.
+pub fn try_with_publisher_policy<T>(
+    id: &str,
+    publisher: Option<&[u8; 32]>,
+    commit: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let lock = publisher_policy_lock(id, publisher)?;
+    lock.try_lock_shared()
+        .map_err(|e| format!("publisher policy busy or unavailable: {e}"))?;
+    require_publisher(id, publisher)?;
+    commit()
+}
+
+fn publisher_policy_lock(id: &str, publisher: Option<&[u8; 32]>) -> Result<fs::File> {
     bundle_core::validate_id(id)?;
     let dir = Policy::root()?.join("publishers");
     if publisher.is_none() {
@@ -868,9 +890,7 @@ pub fn with_publisher_policy<T>(
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(&dir)?;
     check_private(&dir, lock.metadata()?)?;
-    lock.lock_shared()?;
-    require_publisher(id, publisher)?;
-    commit()
+    Ok(lock)
 }
 
 // A zero-length pin is a revocation, never a return to unsigned mode.
