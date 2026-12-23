@@ -161,6 +161,14 @@ impl Policy {
             apps,
         })
     }
+    /// Whether this declaration is on the app's schema-1 allowlist. This
+    /// does not imply that the artifact is admitted or the scope is granted.
+    pub(super) fn declaration_allowed(&self, id: &str, name: &str) -> bool {
+        self.apps
+            .get(id)
+            .is_some_and(|rule| rule.allowed_scopes.contains(name))
+    }
+
     pub fn check(&self, package: &Package) -> Vec<Violation> {
         self.check_revision(
             &package.manifest.id,

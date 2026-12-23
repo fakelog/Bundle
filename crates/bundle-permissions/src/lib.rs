@@ -11,6 +11,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod audit;
+pub use audit::{
+    AuditError, PersistentAuditRow, PersistentAuditSnapshot, persistent_permission_snapshot,
+};
 mod batch;
 pub use batch::{BatchOutcome, ReviewedState, ReviewedStates, batch_scope_allowed};
 
@@ -19,9 +23,9 @@ pub use device_grants::{DeviceGrantMode, valid_device_path};
 
 mod bus;
 pub use bus::consent_address_available;
-mod documents;
 /// Canonical home directory of an OS account, independent of the process environment.
 mod account;
+mod documents;
 pub use account::{account_home, account_home_path, managed_data_home};
 pub mod instances;
 mod notify;
@@ -820,13 +824,17 @@ fn open_pin(path: &Path) -> Result<Option<(fs::File, Vec<u8>)>> {
 
 /// Independent local policy decision; it says nothing about package integrity.
 pub fn publisher_status(id: &str, publisher: Option<&[u8; 32]>) -> Result<&'static str> {
-    Ok(match (current_publisher(id)?, publisher) {
+    Ok(pin_status(current_publisher(id)?.as_deref(), publisher))
+}
+
+fn pin_status(pin: Option<&[u8]>, publisher: Option<&[u8; 32]>) -> &'static str {
+    match (pin, publisher) {
         (None, None) => "unsigned_allowed",
-        (Some(bytes), _) if bytes.is_empty() => "revoked",
-        (Some(bytes), Some(key)) if bytes == key => "trusted",
+        (Some([]), _) => "revoked",
+        (Some(bytes), Some(key)) if bytes == key.as_slice() => "trusted",
         (Some(_), None) => "signature_required",
         _ => "untrusted",
-    })
+    }
 }
 
 pub fn require_publisher(id: &str, publisher: Option<&[u8; 32]>) -> Result<()> {

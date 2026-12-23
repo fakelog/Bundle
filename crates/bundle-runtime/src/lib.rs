@@ -1,10 +1,11 @@
 mod device_access;
+pub use bundle_permissions::{
+    AuditError, DeviceGrantMode, PersistentAuditRow, PersistentAuditSnapshot, valid_device_path,
+};
 pub use device_access::{
     DeviceCandidate, DeviceInventory, change_named_device, device_inventory, grant_device_paths,
 };
-pub use bundle_permissions::DeviceGrantMode;
 mod explain;
-pub use explain::{LaunchExplanation, explain_permissions};
 use bundle_core::{Permission, Result};
 use bundle_format::Package;
 use bundle_fs::FilesystemBackend;
@@ -17,6 +18,7 @@ pub use bundle_permissions::{
 };
 use bundle_sandbox::FuseKind;
 pub use bundle_sandbox::{BWRAP, PROXY_PATH, enter_if_helper, proxy_version};
+pub use explain::{LaunchExplanation, explain_permissions};
 use std::io::{Read, Seek};
 
 const BACKENDS: &[&dyn FilesystemBackend] = &[&Erofs, &Squashfs, &Dwarfs];
@@ -53,6 +55,18 @@ pub fn verify(file: &mut (impl Read + Seek)) -> Result<Package> {
 /// Verify an immutable snapshot without opening permission or publisher state.
 pub fn verify_snapshot(file: &mut std::fs::File) -> Result<Package> {
     verify(&mut snapshot::snapshot(file)?)
+}
+
+/// Observe persistent decisions for an already verified package. No application
+/// is launched and no state or trust directories are created.
+pub fn audit_persistent_permissions(
+    package: &Package,
+) -> std::result::Result<PersistentAuditSnapshot, AuditError> {
+    bundle_permissions::persistent_permission_snapshot(
+        &package.digest,
+        &package.manifest,
+        package.publisher.as_ref(),
+    )
 }
 
 pub fn publisher_status(package: &Package) -> Result<&'static str> {
@@ -263,22 +277,22 @@ mod tests {
     }
 }
 
-mod profile_lock;
 pub mod data_exchange;
+mod profile_lock;
 pub use bundle_permissions::managed_data_home;
 mod profile_backup;
 pub use profile_backup::{backup_profile, restore_profile, restore_profile_to};
 
 mod profile_cache;
-pub use profile_cache::{cache_usage, purge_cache, reset_cache, restore_cache, Usage};
+pub use profile_cache::{Usage, cache_usage, purge_cache, reset_cache, restore_cache};
 
 mod profile_transfer;
 pub use profile_transfer::transfer_profile;
 
+mod instances;
 mod shared;
 mod snapshot;
-mod instances;
-pub use instances::{InstanceTarget, InstanceReport, StopReport, instances, stop_instances};
+pub use instances::{InstanceReport, InstanceTarget, StopReport, instances, stop_instances};
 
 pub fn check(file: &mut std::fs::File) -> Result<&'static str> {
     let mut image = snapshot::snapshot(file)?;

@@ -12,7 +12,8 @@ use serde::Serialize;
 use std::{collections::BTreeSet, ffi::OsString, fs::File, io::Read, path::Path};
 
 const LIMIT: u64 = 256 * 1024;
-const USAGE: &str = "bundle ops permissions plan FILE --policy POLICY --json\n\
+const USAGE: &str = "bundle ops permissions audit --policy POLICY [--expected-policy-sha256 SHA] [--expect FILE --expected-expect-sha256 SHA] --json -- FILE...\n\
+bundle ops permissions plan FILE --policy POLICY --json\n\
 bundle ops permissions grant FILE --policy POLICY --plan PLAN --expected-plan-sha256 APPROVED_SHA";
 
 #[derive(Serialize)]
@@ -142,6 +143,11 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
     if args.is_empty() || matches!(args, [help] if help == "--help" || help == "-h") {
         println!("{USAGE}");
         return Ok(());
+    }
+    if let [cmd, rest @ ..] = args
+        && cmd == "audit"
+    {
+        return super::permissions_audit::command(rest);
     }
     // SAFETY: geteuid has no arguments or preconditions.
     if unsafe { libc::geteuid() } == 0 {

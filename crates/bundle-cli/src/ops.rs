@@ -4,6 +4,7 @@ mod deploy;
 mod inventory;
 mod kit;
 mod permissions;
+mod permissions_audit;
 pub(crate) mod policy;
 mod retention;
 
@@ -21,6 +22,7 @@ use std::{
 
 const HELP: &str = "bundle ops inventory --json [--verify]\n\
 bundle ops policy check --policy POLICY [--verify] --json\n\
+bundle ops permissions audit --policy POLICY [--expected-policy-sha256 SHA] [--expect FILE --expected-expect-sha256 SHA] --json -- FILE...\n\
 bundle ops permissions plan FILE --policy POLICY --json\n\
 bundle ops permissions grant FILE --policy POLICY --plan PLAN --expected-plan-sha256 SHA\n\
 bundle ops kit build OUT --policy POLICY -- FILE...\n\

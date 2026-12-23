@@ -49,7 +49,7 @@ pub(super) fn inspect(base: Option<&Path>, key: &str) -> Result<ReviewedState> {
     })
 }
 
-fn device_state(state: &device_grants::Observation) -> ReviewedState {
+pub(super) fn device_state(state: &device_grants::Observation) -> ReviewedState {
     if state.mode.granted() {
         ReviewedState::Granted
     } else if state.retry {
