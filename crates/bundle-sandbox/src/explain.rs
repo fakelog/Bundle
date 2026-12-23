@@ -131,6 +131,11 @@ pub fn observe(
                 "portal_runtime_unchecked",
                 "The portal and actual recipient view are only resolved at runtime; items not queried.",
             ),
+            UserFonts => Observation::new(
+                Dynamic,
+                "user_fonts_snapshot_unchecked",
+                "Font sources are not inspected; the optional snapshot is prepared only at launch.",
+            ),
             RegionalSettings => {
                 let regional = super::regional::selected();
                 let (code, detail) = regional.observation();

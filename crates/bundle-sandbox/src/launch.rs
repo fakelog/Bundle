@@ -192,6 +192,18 @@ pub fn launch(
         command.args(["--ro-bind", "/etc/fonts", "/etc/fonts"]);
         command.arg("--ro-bind").arg(socket).arg("/display");
     }
+    let fonts = if access.allows(Permission::UserFonts)? {
+        match super::fonts::Snapshot::prepare(uid, display.is_some()) {
+            Ok(view) => view.map(|view| view.outer(&mut command)),
+            Err(_) => {
+                // Preparation is all-or-nothing. Never print host filenames.
+                eprintln!("optional user-fonts snapshot unavailable");
+                None
+            }
+        }
+    } else {
+        None
+    };
     if network {
         command.arg("--share-net");
         for path in ["/etc/resolv.conf", "/etc/hosts", "/etc/ssl/certs"] {
@@ -253,6 +265,9 @@ pub fn launch(
     ]);
     super::gpu::bind_metadata(&mut command, &nodes);
     super::devices::bind(&mut command, &nodes, false);
+    if let Some(view) = fonts {
+        view.bind(&mut command);
+    }
     if documents.is_some() {
         command.args([
             "--ro-bind",
@@ -372,6 +387,8 @@ pub fn launch(
         .stdin(image);
     let signals = super::supervisor::Signals::install()?;
     let mut child = access.start(|| Ok(command.spawn()?))?;
+    // Release parent copies of setup descriptors, including sealed fonts.
+    drop(command);
     // Keep supervising even if optional registration fails. Only a real
     // spawned child can have an instance record, never a consent dialog.
     let lease = match bundle_permissions::instances::SupervisorLease::register(original.0, original.1) {

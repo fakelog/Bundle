@@ -7,4 +7,5 @@ edition.workspace = true
 bundle-permissions.workspace = true
 bundle-core.workspace = true
 libc.workspace = true
+sha2.workspace = true
 tempfile.workspace = true

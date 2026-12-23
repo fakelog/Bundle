@@ -297,7 +297,7 @@ fn export_fd(path: &Path) -> Result<File> {
 
 // The early directory feature deliberately covers only an owned subdirectory
 // of the effective OS account's home, not an arbitrary host path or HOME override.
-fn account_home(uid: libc::uid_t) -> Result<PathBuf> {
+pub fn account_home(uid: libc::uid_t) -> Result<PathBuf> {
     use std::ffi::{CStr, OsStr};
     let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
     let mut buf = vec![0u8; 65536];

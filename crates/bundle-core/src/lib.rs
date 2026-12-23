@@ -78,6 +78,9 @@ impl Manifest {
             return Err("unsupported manifest version".into());
         }
         validate_id(&self.id)?;
+        if self.permissions.contains(&Permission::UserFonts) {
+            return Err("user-fonts must be declared in permission.optional".into());
+        }
         if self.permissions.contains(&Permission::RegionalSettings) {
             return Err("regional-settings must be declared in permission.optional".into());
         }
@@ -153,6 +156,8 @@ pub enum Permission {
     DesktopSettings,
     #[serde(rename = "regional-settings")]
     RegionalSettings,
+    #[serde(rename = "user-fonts")]
+    UserFonts,
 }
 
 impl Permission {
@@ -168,6 +173,7 @@ impl Permission {
             Self::Notifications => "notifications",
             Self::DesktopSettings => "desktop-settings",
             Self::RegionalSettings => "regional-settings",
+            Self::UserFonts => "user-fonts",
         }
     }
     pub fn parse(value: &str) -> Result<Self> {
@@ -182,6 +188,7 @@ impl Permission {
             "notifications" => Ok(Self::Notifications),
             "desktop-settings" => Ok(Self::DesktopSettings),
             "regional-settings" => Ok(Self::RegionalSettings),
+            "user-fonts" => Ok(Self::UserFonts),
             _ => Err("unknown permission".into()),
         }
     }

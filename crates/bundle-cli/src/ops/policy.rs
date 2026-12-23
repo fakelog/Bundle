@@ -24,6 +24,7 @@ const BUILTINS: &[&str] = &[
     "network",
     "notifications",
     "regional-settings",
+    "user-fonts",
     "wayland",
 ];
 

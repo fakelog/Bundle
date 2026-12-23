@@ -62,6 +62,9 @@ impl Policy {
                 Permission::DeviceDri => "графика DRI (все узлы рендеринга)",
                 Permission::Audio => "звук, микрофон и запись системного звука",
                 Permission::Notifications => "показ и закрытие уведомлений",
+                Permission::UserFonts => {
+                    return Err("user-fonts must be optional".into());
+                }
                 Permission::RegionalSettings => {
                     return Err("regional-settings must be optional".into());
                 }

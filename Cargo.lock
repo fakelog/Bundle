@@ -157,6 +157,7 @@ dependencies = [
  "bundle-core",
  "bundle-permissions",
  "libc",
+ "sha2",
  "tempfile",
 ]
 

@@ -8,6 +8,7 @@ mod devices;
 pub use devices::{device_candidates, validate_device_paths};
 pub mod explain;
 mod filter;
+mod fonts;
 mod gpu;
 mod launch;
 mod limits;

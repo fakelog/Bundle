@@ -26,6 +26,8 @@ pub struct Group {
     pub desktop_settings: bool,
     #[serde(rename = "regional-settings", skip_serializing_if = "is_false")]
     pub regional_settings: bool,
+    #[serde(rename = "user-fonts", skip_serializing_if = "is_false")]
+    pub user_fonts: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -63,6 +65,7 @@ impl Group {
             (Notifications, self.notifications),
             (DesktopSettings, self.desktop_settings),
             (RegionalSettings, self.regional_settings),
+            (UserFonts, self.user_fonts),
         ]
         .into_iter()
         .filter_map(|(p, on)| on.then_some(p))
@@ -81,6 +84,9 @@ impl Requests {
             })
     }
     pub fn validate(&self) -> Result<()> {
+        if self.required.user_fonts {
+            return Err("user-fonts must be optional".into());
+        }
         if self.required.regional_settings {
             return Err("regional-settings must be optional".into());
         }
