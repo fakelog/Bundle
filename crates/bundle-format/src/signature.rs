@@ -3,7 +3,14 @@
 use super::{Digest, Package, Result, SIGNED, Sha256};
 use std::{
     fs::{self, File},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{
+            fs::{MetadataExt, PermissionsExt},
+            process::CommandExt,
+        },
+    },
     path::Path,
     process::Command,
 };
@@ -58,7 +65,6 @@ pub(super) fn verify(
     signature: &[u8],
 ) -> Result<[u8; 32]> {
     let id = fingerprint(key)?;
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir()?;
@@ -81,6 +87,128 @@ pub(super) fn verify(
             "message",
         ])
         .output()?;
+    if !output.status.success() {
+        return Err("invalid publisher signature".into());
+    }
+    Ok(id)
+}
+
+// All inputs to this transport are public verification data with fixed small
+// bounds. Neither package bytes nor private signing keys are inherited by the
+// child through these descriptors. Keep CLOEXEC in the parent at all times.
+fn sealed_public_input(bytes: &[u8]) -> io::Result<File> {
+    const SEALS: libc::c_int =
+        libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+    // SAFETY: a fixed NUL-terminated name and defined flags; success returns
+    // a fresh anonymous memory-file descriptor owned by this caller.
+    let fd = unsafe {
+        libc::memfd_create(
+            c"bundle-public-signature-input".as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: ownership was just returned by memfd_create.
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    if fd <= libc::STDERR_FILENO {
+        // Command::output configures fd 0, 1 and 2 in the child. Move any
+        // inputs allocated there above that range, with CLOEXEC atomically.
+        // SAFETY: file owns fd; this command takes an integer minimum FD.
+        let high = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, libc::STDERR_FILENO + 1) };
+        if high < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: successful F_DUPFD_CLOEXEC returns a new owned FD; assigning
+        // drops the original descriptor without affecting the duplicate.
+        file = unsafe { File::from_raw_fd(high) };
+    }
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(bytes)?;
+    file.rewind()?;
+    let fd = file.as_raw_fd();
+    // SAFETY: file owns fd; F_ADD_SEALS takes this integer bitmask.
+    if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, SEALS) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: these commands only inspect the live descriptor/inode.
+    let applied = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+    if applied < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if applied & SEALS != SEALS || flags & libc::FD_CLOEXEC == 0 {
+        return Err(io::Error::other(
+            "verification memory input is not sealed/private",
+        ));
+    }
+    // Verify exact content *after* sealing, not just before. Opening the
+    // procfs descriptor link must also identify this very inode.
+    let meta = file.metadata()?;
+    let proc_meta = fs::metadata(format!("/proc/self/fd/{fd}"))?;
+    if (meta.dev(), meta.ino()) != (proc_meta.dev(), proc_meta.ino())
+        || meta.len() != bytes.len() as u64
+    {
+        return Err(io::Error::other(
+            "verification memory input identity changed",
+        ));
+    }
+    let mut actual = vec![0; bytes.len()];
+    file.read_exact(&mut actual)?;
+    if actual != bytes {
+        return Err(io::Error::other(
+            "verification memory input content changed",
+        ));
+    }
+    file.rewind()?;
+    Ok(file)
+}
+
+pub(super) fn verify_memory(
+    hash: &Sha256,
+    footer: &[u8],
+    key: &[u8],
+    signature: &[u8],
+) -> Result<[u8; 32]> {
+    let id = fingerprint(key)?;
+    // verify_using supplies the fixed-format 64-byte Ed25519 signature.
+    let key_file = sealed_public_input(key)?;
+    let signature_file = sealed_public_input(signature)?;
+    let message_file = sealed_public_input(&message(hash, footer))?;
+    let fds = [
+        key_file.as_raw_fd(),
+        signature_file.as_raw_fd(),
+        message_file.as_raw_fd(),
+    ];
+    let [key_path, signature_path, message_path] = fds.map(|fd| format!("/proc/self/fd/{fd}"));
+    let mut command = openssl("pkeyutl");
+    command
+        .current_dir("/")
+        .args(["-verify", "-rawin", "-pubin", "-keyform", "DER", "-inkey"])
+        .arg(key_path)
+        .arg("-sigfile")
+        .arg(signature_path)
+        .arg("-in")
+        .arg(message_path);
+    // SAFETY: after fork, before exec, only async-signal-safe fcntl calls
+    // and raw OS-error capture run here. All descriptors remain owned by
+    // the parent until Command::output returns. Clear CLOEXEC exclusively in
+    // the verifier child, never exposing these FDs to unrelated parent execs.
+    unsafe {
+        command.pre_exec(move || {
+            for fd in fds {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let output = command.output()?;
     if !output.status.success() {
         return Err("invalid publisher signature".into());
     }

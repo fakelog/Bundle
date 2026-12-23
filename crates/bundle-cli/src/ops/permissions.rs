@@ -13,6 +13,7 @@ use std::{collections::BTreeSet, ffi::OsString, fs::File, io::Read, path::Path};
 
 const LIMIT: u64 = 256 * 1024;
 const USAGE: &str = "bundle ops permissions audit --policy POLICY [--expected-policy-sha256 SHA] [--expect FILE --expected-expect-sha256 SHA] --json -- FILE...\n\
+bundle ops permissions baseline --policy POLICY --expected-policy-sha256 SHA --out NEW_EXPECTED.json --json -- FILE...\n\
 bundle ops permissions plan FILE --policy POLICY --json\n\
 bundle ops permissions grant FILE --policy POLICY --plan PLAN --expected-plan-sha256 APPROVED_SHA";
 
@@ -148,6 +149,11 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
         && cmd == "audit"
     {
         return super::permissions_audit::command(rest);
+    }
+    if let [cmd, rest @ ..] = args
+        && cmd == "baseline"
+    {
+        return super::permissions_audit::candidate_command(rest);
     }
     // SAFETY: geteuid has no arguments or preconditions.
     if unsafe { libc::geteuid() } == 0 {

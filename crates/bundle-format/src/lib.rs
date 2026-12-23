@@ -38,6 +38,27 @@ pub fn verify(
     file: &mut (impl Read + Seek),
     backends: &[&dyn FilesystemBackend],
 ) -> Result<Package> {
+    verify_using(file, backends, signature::verify)
+}
+
+/// Verify with the same format, checksum, image, manifest and Ed25519 checks
+/// as `verify`, but transport public signature inputs through sealed anonymous
+/// memory descriptors instead of named temporary files. Requires Linux
+/// memfd/procfs support; fails closed without a disk-backed fallback.
+pub fn verify_memory_signature(
+    file: &mut (impl Read + Seek),
+    backends: &[&dyn FilesystemBackend],
+) -> Result<Package> {
+    verify_using(file, backends, signature::verify_memory)
+}
+
+type SignatureVerifier = fn(&Sha256, &[u8], &[u8], &[u8]) -> Result<[u8; 32]>;
+
+fn verify_using(
+    file: &mut (impl Read + Seek),
+    backends: &[&dyn FilesystemBackend],
+    verify_signature: SignatureVerifier,
+) -> Result<Package> {
     let end = file.seek(SeekFrom::End(0))?;
     let hashed = end.checked_sub(32).ok_or("missing digest")?;
     if hashed > MAX_HASH_BYTES {
@@ -98,7 +119,7 @@ pub fn verify(
     file.seek(SeekFrom::Start(offset))?;
     backend.check_image(&mut file.take(size), size)?;
     let publisher = if signed {
-        Some(signature::verify(&hash, &footer[..32], &key, &sig)?)
+        Some(verify_signature(&hash, &footer[..32], &key, &sig)?)
     } else {
         None
     };

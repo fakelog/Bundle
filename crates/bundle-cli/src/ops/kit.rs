@@ -162,7 +162,7 @@ pub(super) fn publish(parent: &File, staged: &OsStr, output: &OsStr) -> Result<(
     Ok(())
 }
 
-fn open_output(output: &Path) -> Result<(File, OsString)> {
+pub(super) fn open_output(output: &Path) -> Result<(File, OsString)> {
     let (parent, name) = parent_path(output)?;
     let parent = OpenOptions::new()
         .read(true)
@@ -202,7 +202,7 @@ pub(super) fn begin_output(
 // Canonicalize existing ancestors (including symlinks) and normalize a
 // missing suffix without creating it. Relative symlink targets resolve
 // against their actual parent. The recursion cap makes loops fail closed.
-fn resolved_path(path: &Path, remaining_links: u32) -> Result<PathBuf> {
+pub(super) fn resolved_path(path: &Path, remaining_links: u32) -> Result<PathBuf> {
     if remaining_links == 0 {
         return Err("too many symlinks while resolving protected paths".into());
     }
@@ -238,7 +238,7 @@ fn resolved_path(path: &Path, remaining_links: u32) -> Result<PathBuf> {
     Ok(current)
 }
 
-fn overlaps(destination: &Path, protected: &Path) -> Result<bool> {
+pub(super) fn overlaps(destination: &Path, protected: &Path) -> Result<bool> {
     if destination.starts_with(protected) || protected.starts_with(destination) {
         return Ok(true);
     }

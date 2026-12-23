@@ -1,6 +1,11 @@
 //! File-selected, read-only audit. Only path-free wire types are serializable.
 //! Do not use state initialization, live resource inventory or launch preflight.
 mod baseline;
+mod candidate;
+mod candidate_output;
+mod candidate_paths;
+
+pub(super) use candidate::command as candidate_command;
 
 use super::{
     deploy::{hash, open_regular},

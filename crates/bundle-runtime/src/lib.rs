@@ -58,6 +58,20 @@ pub fn verify_snapshot(file: &mut std::fs::File) -> Result<Package> {
     verify(&mut snapshot::snapshot(file)?)
 }
 
+/// Verify a package without choosing a disk scratch path implicitly.
+/// Snapshots up to 64 MiB use a sealed memfd. Larger snapshots require an
+/// already pinned, caller-validated disk directory; there is no fallback.
+/// Signature verification itself does not create temporary files.
+pub fn verify_snapshot_pinned_scratch(
+    file: &mut std::fs::File,
+    scratch: Option<&std::fs::File>,
+) -> Result<Package> {
+    bundle_format::verify_memory_signature(
+        &mut snapshot::snapshot_pinned_scratch(file, scratch)?,
+        BACKENDS,
+    )
+}
+
 /// Without an expected digest, this operation is strictly plan-only. A caller
 /// applying the plan must supply the build digest the user actually reviewed.
 /// Verification uses the same immutable package snapshot in both modes. Never

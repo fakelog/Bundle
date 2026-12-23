@@ -88,11 +88,23 @@ impl Baseline {
             return Err("expectations_sha256_mismatch");
         }
 
+        Self::parse_bytes(&bytes, policy_sha256)
+    }
+
+    // Shared with the candidate writer. Validate the exact serialized bytes,
+    // including the size bound, before any output inode can be created.
+    pub(super) fn parse_bytes(
+        bytes: &[u8],
+        policy_sha256: &str,
+    ) -> std::result::Result<Self, &'static str> {
+        if bytes.len() as u64 > LIMIT {
+            return Err("expectations_oversized");
+        }
         // Derived struct deserializers also accept positional sequences and
         // Option<T> silently accepts null. Require the documented object shape;
         // then deserialize AGAIN from bytes, not from Value, to detect duplicates.
         let shape: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|_| "expectations_invalid")?;
+            serde_json::from_slice(bytes).map_err(|_| "expectations_invalid")?;
         let artifacts = shape
             .as_object()
             .and_then(|fields| fields.get("artifacts"))
@@ -117,7 +129,7 @@ impl Baseline {
             }
         }
         drop(shape);
-        let input: Input = serde_json::from_slice(&bytes).map_err(|_| "expectations_invalid")?;
+        let input: Input = serde_json::from_slice(bytes).map_err(|_| "expectations_invalid")?;
         if input.schema != 1 || !is_digest(&input.policy_sha256) {
             return Err("expectations_invalid");
         }

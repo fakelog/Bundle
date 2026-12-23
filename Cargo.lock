@@ -73,6 +73,7 @@ dependencies = [
  "bundle-core",
  "bundle-fs",
  "bundle-fs-erofs",
+ "libc",
  "serde",
  "serde_json",
  "sha2",

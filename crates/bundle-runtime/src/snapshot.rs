@@ -3,7 +3,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Seek},
     os::fd::{AsRawFd, FromRawFd},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
 
@@ -12,13 +12,7 @@ pub(super) const SEALS: i32 =
     libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
 const RAMFS_MAGIC: libc::c_long = 0x858458f6; // linux/magic.h
 
-fn disk_file(dir: &Path) -> io::Result<File> {
-    // No directory entry, including during construction. O_EXCL forbids linking.
-    let file = OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_TMPFILE | libc::O_EXCL)
-        .mode(0o400)
-        .open(dir)?;
+fn require_disk(file: &File) -> io::Result<()> {
     let mut info = std::mem::MaybeUninit::uninit();
     // SAFETY: fstatfs initializes the struct on success for this live fd.
     if unsafe { libc::fstatfs(file.as_raw_fd(), info.as_mut_ptr()) } != 0 {
@@ -29,16 +23,64 @@ fn disk_file(dir: &Path) -> io::Result<File> {
     if matches!(kind, libc::TMPFS_MAGIC | RAMFS_MAGIC) {
         return Err(io::Error::other("snapshot needs disk storage"));
     }
+    Ok(())
+}
+
+fn disk_file(dir: &Path) -> io::Result<File> {
+    // No directory entry, including during construction. O_EXCL forbids linking.
+    let file = OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_TMPFILE | libc::O_EXCL)
+        .mode(0o400)
+        .open(dir)?;
+    require_disk(&file)?;
+    Ok(file)
+}
+
+/// Create an anonymous snapshot only inside the caller's already validated,
+/// pinned scratch directory. Do not reopen its pathname or try another root.
+fn pinned_disk_file(dir: &File) -> io::Result<File> {
+    let dir_meta = dir.metadata()?;
+    if !dir_meta.is_dir() {
+        return Err(io::Error::other("snapshot scratch must be a directory"));
+    }
+    require_disk(dir)?;
+    // SAFETY: dir is a live, borrowed FD for a directory, "." is a NUL-
+    // terminated literal, and O_TMPFILE requires the supplied mode argument.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c".".as_ptr(),
+            libc::O_WRONLY | libc::O_TMPFILE | libc::O_EXCL | libc::O_CLOEXEC,
+            0o400 as libc::mode_t,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat succeeded and returned a fresh owned FD.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 0 || meta.dev() != dir_meta.dev() {
+        return Err(io::Error::other("snapshot scratch did not yield an anonymous file"));
+    }
+    require_disk(&file)?;
     Ok(file)
 }
 
 fn disk_snapshot(source: &mut File, len: u64) -> Result<File> {
-    let mut copy = disk_file(Path::new("/var/tmp")).or_else(|err| {
+    let copy = disk_file(Path::new("/var/tmp")).or_else(|err| {
         let home = std::env::home_dir().ok_or(err)?;
         disk_file(&home)
     })?;
+    finish_disk_snapshot(source, len, copy)
+}
+
+fn finish_disk_snapshot(source: &mut File, len: u64, mut copy: File) -> Result<File> {
     copy_exact(source, &mut copy, len)?;
     copy.sync_data()?;
+    // Reopen only the anonymous inode, not the original scratch directory.
+    // Drop the sole write handle before passing the immutable read view on.
     let reader = File::open(format!("/proc/self/fd/{}", copy.as_raw_fd()))?;
     drop(copy);
     Ok(reader)
@@ -52,6 +94,22 @@ fn copy_exact(source: &mut File, copy: &mut File, len: u64) -> Result<()> {
 }
 
 pub(super) fn snapshot(source: &mut File) -> Result<File> {
+    snapshot_with(source, disk_snapshot)
+}
+
+/// The small-snapshot path stays sealed in memory. A larger source requires
+/// a caller-pinned disk directory and has no fallback to system or HOME paths.
+pub(super) fn snapshot_pinned_scratch(source: &mut File, scratch: Option<&File>) -> Result<File> {
+    snapshot_with(source, |source, len| {
+        let dir = scratch.ok_or("large verification snapshot requires pinned disk scratch")?;
+        finish_disk_snapshot(source, len, pinned_disk_file(dir)?)
+    })
+}
+
+fn snapshot_with(
+    source: &mut File,
+    large: impl FnOnce(&mut File, u64) -> Result<File>,
+) -> Result<File> {
     let metadata = source.metadata()?;
     let len = metadata.len();
     if !metadata.is_file() || len < 64 {
@@ -59,7 +117,7 @@ pub(super) fn snapshot(source: &mut File) -> Result<File> {
     }
     source.rewind()?;
     if len > MEMFD_THRESHOLD {
-        return disk_snapshot(source, len);
+        return large(source, len);
     }
     // SAFETY: the name is a NUL-terminated literal. The new fd is owned here.
     let fd = unsafe {
