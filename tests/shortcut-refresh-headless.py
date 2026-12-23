@@ -70,10 +70,17 @@ class Test:
         insist(out.returncode in (0,1),"retirement query failed to produce a status")
         return json.loads(out.stdout)
 
+    def wrapper(self, app):
+        cli_key = hashlib.sha256(os.fsencode(self.new)).hexdigest()
+        return self.data/"bundle-desktop"/"launchers-v1"/cli_key/"managed"/app
+
+    def new_exec_lines(self, app):
+        return f'Exec="{self.wrapper(app)}"\nX-Bundle-Managed-CLI="{self.new}"\n'
+
     def write_journal(self, app, entry, location):
         old_entry = entry.read_text()
         old_line = f'Exec="{self.old}" app run {app}\n'
-        new_line = f'Exec="{self.new}" app run {app}\n'
+        new_line = self.new_exec_lines(app)
         insist(old_entry.count(old_line)==1,"fixture was not old managed format")
         record = {"version":1,"id":app,"old_entry":old_entry,"new_entry":old_entry.replace(old_line,new_line)}
         location.write_text(json.dumps(record),encoding="utf-8")
@@ -117,7 +124,7 @@ class Test:
         helper.chmod(0o755)
         self.cmd(self.new,"app","shortcut-refresh",A,error=b"new shortcut entry is in place; desktop cache refresh pending",
                  env=dict(self.env,PATH=str(failbin)+":"+self.env["PATH"]))
-        insist(journal.is_file() and backup.is_file() and f'Exec="{self.new}" app run {A}' in entry.read_text(),
+        insist(journal.is_file() and backup.is_file() and self.new_exec_lines(A) in entry.read_text(),
                "failed cache refresh did not leave resumable evidence")
         insist(self.references(self.old)["pending_retarget_references"]==1,"journal old CLI retirement unreported")
         self.cmd(self.new,"app","unshortcut",A,error=b"refresh is pending")
@@ -126,6 +133,10 @@ class Test:
         self.cmd("desktop-file-validate",entry)
         insist(not journal.exists() and not backup.exists() and
                json.loads(receipt.read_text())["entry"]==entry.read_text(),"retry did not cleanly finish")
+        insist(self.cmd(self.new,"app","launcher-path",A,"--null")==os.fsencode(self.wrapper(A))+b"\0",
+               "launcher-path did not report the exact app executable")
+        insist(self.references(self.new)["app_executable_references"]==1,
+               "new standalone executable not counted as a CLI reference")
         stable=entry.stat().st_ino,receipt.stat().st_ino
         insist(b"already points" in self.cmd(self.new,"app","shortcut-refresh",A),"idempotent retry not reported")
         insist((entry.stat().st_ino,receipt.stat().st_ino)==stable,"idempotent refresh rewrote files")

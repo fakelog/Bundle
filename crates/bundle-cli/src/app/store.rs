@@ -109,7 +109,7 @@ fn check_private(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
-fn data_home() -> Result<PathBuf> {
+pub(super) fn data_home() -> Result<PathBuf> {
     env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())

@@ -22,26 +22,48 @@ struct Journal {
     new_entry: String,
 }
 
-pub(super) fn managed_entry(id: &str, executable: &Path) -> Result<String> {
+// Old .desktop entries remain readable only as exact migration receipts.
+fn legacy_entry(id: &str, executable: &Path) -> Result<String> {
     validate_id(id)?;
-    if !executable.is_absolute() {
-        return Err("managed shortcut requires an absolute CLI path".into());
-    }
     let cli = quote(executable)?;
     Ok(format!(
         "[Desktop Entry]\nType=Application\nName={id} (Bundle)\nExec={cli} app run {id}\nIcon=application-x-executable\nTerminal=false\nCategories=Utility;\n"
     ))
 }
 
-pub(super) fn managed_path<'a>(entry: &'a str, id: &str) -> Result<&'a Path> {
+const ORIGIN: &str = "X-Bundle-Managed-CLI=";
+pub(super) fn is_managed_direct(entry: &str) -> bool {
+    entry.lines().any(|line| line.starts_with(ORIGIN))
+}
+pub(super) fn managed_entry(id: &str, executable: &Path, root: &Path) -> Result<String> {
+    let app = super::launcher::managed(root, executable, id)?;
+    let exec = quote(&app.path)?;
+    let cli = quote(executable)?;
+    Ok(format!(
+        "[Desktop Entry]\nType=Application\nName={id} (Bundle)\nExec={exec}\n{ORIGIN}{cli}\nIcon=application-x-executable\nTerminal=false\nCategories=Utility;\n"
+    ))
+}
+
+pub(super) fn managed_path<'a>(entry: &'a str, id: &str, root: &Path) -> Result<&'a Path> {
     let invalid = "unrecognized managed shortcut receipt; all files left in place";
-    let line = entry
+    let direct = is_managed_direct(entry);
+    let key = if direct { ORIGIN } else { "Exec=" };
+    let tail = entry
         .lines()
-        .find_map(|line| line.strip_prefix("Exec=\""))
+        .find_map(|line| line.strip_prefix(key))
+        .and_then(|value| value.strip_prefix('"'))
         .ok_or(invalid)?;
-    let (path, _) = line.split_once('"').ok_or(invalid)?;
+    let (path, _) = tail.split_once('"').ok_or(invalid)?;
     let path = Path::new(path);
-    if !path.is_absolute() || managed_entry(id, path)?.as_bytes() != entry.as_bytes() {
+    if !path.is_absolute() {
+        return Err(invalid.into());
+    }
+    let expected = if direct {
+        managed_entry(id, path, root)?
+    } else {
+        legacy_entry(id, path)?
+    };
+    if expected.as_bytes() != entry.as_bytes() {
         return Err(invalid.into());
     }
     Ok(path)
@@ -122,7 +144,7 @@ impl Desktop {
                 "managed shortcut install/remove must finish before shortcut-refresh".into(),
             );
         }
-        managed_path(&receipt.entry, id)?;
+        managed_path(&receipt.entry, id, &self.root)?;
         Ok(receipt)
     }
 
@@ -144,14 +166,16 @@ impl Desktop {
         }
         let _lock = self.lock()?;
         let wanted = self.managed(id)?.entry;
+        let app = super::launcher::managed(&self.root, &self.exe, id)?;
+        app.check()?;
         let receipt = self.refresh_ready(&name, id)?;
         let journal = if let Some(raw) = read_text(&journal_path)? {
             if raw.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
                 return Err("expected a named shortcut refresh journal; left in place".into());
             }
             let record: Journal = serde_json::from_slice(&raw)?;
-            managed_path(&record.old_entry, id)?;
-            managed_path(&record.new_entry, id)?;
+            managed_path(&record.old_entry, id, &self.root)?;
+            managed_path(&record.new_entry, id, &self.root)?;
             if record.version != 1
                 || record.id != id
                 || record.old_entry == record.new_entry
@@ -166,7 +190,12 @@ impl Desktop {
                 return Err("managed desktop file is missing, modified or has an ambiguous backup; left in place".into());
             }
             if receipt.entry == wanted {
+                app.ensure()?;
                 return Ok(false);
+            }
+            if is_managed_direct(&receipt.entry) {
+                let old_cli = managed_path(&receipt.entry, id, &self.root)?;
+                super::launcher::managed(&self.root, old_cli, id)?.check()?;
             }
             let journal = Journal {
                 version: 1,
@@ -177,6 +206,16 @@ impl Desktop {
             self.create_journal(&name, &journal)?;
             journal
         };
+        let old_app = if is_managed_direct(&journal.old_entry) {
+            let cli = managed_path(&journal.old_entry, id, &self.root)?;
+            Some(super::launcher::managed(&self.root, cli, id)?)
+        } else {
+            None
+        };
+        if let Some(old) = &old_app {
+            old.check()?;
+        }
+        app.ensure()?;
         let mut current = read_text(&entry)?;
         let mut saved = read_text(&backup)?;
         let old = journal.old_entry.as_bytes();
@@ -241,6 +280,11 @@ impl Desktop {
                 "new shortcut entry is in place; final receipt persistence uncertain; retry shortcut-refresh with this CLI: {e}"
             ))?;
         }
+        if let Some(old) = old_app
+            && old.path != app.path
+        {
+            old.remove()?;
+        }
         remove_owned(&backup, &journal.old_entry)?;
         fs::remove_file(journal_path)?;
         File::open(self.ledger())?.sync_all().map_err(|e|format!(
@@ -272,16 +316,21 @@ mod tests {
     fn owned_template_is_exact_and_not_arbitrary_exec() {
         let id = "org.example.App";
         let path = Path::new("/opt/Bundle Old/bundle");
-        let generated = managed_entry(id, path).unwrap();
-        assert_eq!(managed_path(&generated, id).unwrap(), path);
-        assert!(managed_path(&generated, "org.example.Other").is_err());
+        let root = Path::new("/tmp/xdg-test-data");
+        let generated = managed_entry(id, path, root).unwrap();
+        assert_eq!(
+            managed_path(&legacy_entry(id, path).unwrap(), id, root).unwrap(),
+            path
+        );
+        assert_eq!(managed_path(&generated, id, root).unwrap(), path);
+        assert!(managed_path(&generated, "org.example.Other", root).is_err());
         for edited in [
-            generated.replace(" app run ", " run "),
+            generated.replace("X-Bundle-Managed-CLI=", "X-Other="),
             generated.replace("Terminal=false", "Terminal=true"),
             format!("{generated}# user edit\n"),
             generated.replace("/opt/Bundle Old/bundle", "relative-bundle"),
         ] {
-            assert!(managed_path(&edited, id).is_err());
+            assert!(managed_path(&edited, id, root).is_err());
         }
     }
 

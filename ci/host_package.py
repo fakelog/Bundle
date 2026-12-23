@@ -328,7 +328,7 @@ def text_regular(path):
 def targets(text):
     """Recognize the restricted quoting used for the real Bundle executable."""
     for line in text.splitlines():
-        if not line.startswith(("Exec=", "TryExec=")):
+        if not line.startswith(("Exec=", "TryExec=", "X-Bundle-Managed-CLI=")):
             continue
         value = line.split("=", 1)[1]
         if value.startswith('"'):
@@ -407,6 +407,41 @@ def launcher_references(old, data):
             except (OSError, ValueError, TypeError, UnicodeError, RuntimeError):
                 if known or suffix == ".desktop":
                     results["unresolved_records"] += 1
+    # Executable app adapters are independently invocable, even if a menu
+    # entry/receipt was manually removed. Inspect only this CLI's path-keyed
+    # namespace, without following links. Never open or run adapter contents.
+    results["app_executable_references"] = 0
+    base = data / "bundle-desktop/launchers-v1"
+    for cli in {old, original}:
+        scope = base / hashlib.sha256(os.fsencode(cli)).hexdigest()
+        try:
+            blocked = False
+            for directory in (base.parent, base, scope):
+                try:
+                    if not stat.S_ISDIR(directory.lstat().st_mode):
+                        results["unresolved_records"] += 1
+                        blocked = True
+                        break
+                except FileNotFoundError:
+                    blocked = True
+                    break
+            if blocked:
+                continue
+            pending_dirs = [(scope, 0)]
+            while pending_dirs:
+                directory, depth = pending_dirs.pop()
+                with os.scandir(directory) as children:
+                    for entry in children:
+                        count += 1
+                        require(count <= 10_000, "too many XDG records to check safely")
+                        if entry.is_dir(follow_symlinks=False) and depth < 2:
+                            pending_dirs.append((Path(entry.path), depth + 1))
+                        elif entry.is_file(follow_symlinks=False):
+                            results["app_executable_references"] += 1
+                        else:
+                            results["unresolved_records"] += 1
+        except OSError:
+            results["unresolved_records"] += 1
     results["pending_retarget_references"] = len(pending_matches)
     return {"schema": 1, "scope": "current_user_xdg_data_home", **results,
             "status": "REVIEW_REQUIRED" if any(results.values()) else "NO_REFERENCE_FOUND",

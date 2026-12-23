@@ -151,14 +151,17 @@ fn managed_is_opt_in_and_targets_id_not_source() {
     assert!(!f.db.root.exists());
     f.db.install(ident(), f.db.managed(&id).unwrap()).unwrap();
     assert!(!f.db.entry("os-medusa-bundle").exists());
+    let app = launcher::managed(&f.db.root, &f.db.exe, &id).unwrap();
     assert!(
         fs::read_to_string(&entry)
             .unwrap()
-            .contains(&format!("Exec=\"/opt/Bundle Tool/bundle\" app run {id}\n"))
+            .contains(&format!("Exec={}\n", quote(&app.path).unwrap()))
     );
+    assert!(app.path.is_file());
+    assert_eq!(app.path.file_name(), Some(std::ffi::OsStr::new(&id)));
     fs::remove_file(&f.source).unwrap();
     f.db.uninstall(ident(), None).unwrap();
-    assert!(!entry.exists());
+    assert!(!entry.exists() && !app.path.exists());
 }
 #[test]
 fn ignores_unrelated_entries_but_never_removes_a_replacement_symlink() {

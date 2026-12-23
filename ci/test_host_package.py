@@ -75,6 +75,19 @@ class HostTests(unittest.TestCase):
             self.assertEqual(package.launcher_references(new, root)["status"], "NO_REFERENCE_FOUND")
             self.assertEqual(before, {p: p.read_bytes() for p in root.rglob("*") if p.is_file()})
 
+    def test_app_adapter_still_references_cli_even_when_menu_and_receipt_removed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            old = root / "old cli"
+            digest = package.hashlib.sha256(package.os.fsencode(old)).hexdigest()
+            adapter = root / "bundle-desktop/launchers-v1" / digest / "managed/org.example.Reader"
+            adapter.parent.mkdir(parents=True)
+            adapter.write_text("not executed")
+            report = package.launcher_references(old, root)
+            self.assertEqual(report["app_executable_references"], 1)
+            self.assertEqual(report["status"], "REVIEW_REQUIRED")
+            self.assertEqual(package.launcher_references(root / "other cli", root)["status"], "NO_REFERENCE_FOUND")
+
     def test_unreadable_bundle_reference_is_not_silently_clear(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

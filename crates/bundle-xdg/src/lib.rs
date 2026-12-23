@@ -393,7 +393,7 @@ impl Desktop {
             phase: Phase::Installing,
             handler: None,
             package: None,
-            entry: retarget::managed_entry(id, &self.exe)?,
+            entry: retarget::managed_entry(id, &self.exe, &self.root)?,
         })
     }
     fn shared<'a>(&self, handler: &'a str) -> [(PathBuf, &'a str); 3] {
@@ -431,7 +431,7 @@ impl Desktop {
         if let Identity::Managed(id) = ident {
             self.reject_pending_retarget(name)?;
             if let Some(r) = &receipt {
-                retarget::managed_path(&r.entry, id)?;
+                retarget::managed_path(&r.entry, id, &self.root)?;
             }
         }
         Ok(receipt)
@@ -641,6 +641,30 @@ pub fn uninstall_registered(key: &str) -> Result<()> {
 
 pub fn desktop_status(key: &str, path: &Path) -> Result<&'static str> {
     Desktop::current()?.status(key, path)
+}
+
+/// Discover an installed, ready, unmodified executable without creating any XDG state.
+pub fn managed_executable(id: &str) -> Result<PathBuf> {
+    let desktop = Desktop::current()?;
+    let name = Identity::Managed(id).name()?;
+    let receipt = desktop
+        .owned_receipt(&name, &Identity::Managed(id))?
+        .ok_or("no application launcher; use 'bundle app shortcut ID' first")?;
+    if receipt.phase != Phase::Ready || !retarget::is_managed_direct(&receipt.entry) {
+        return Err(
+            "launcher is not ready; finish registration or run 'bundle app shortcut-refresh ID'"
+                .into(),
+        );
+    }
+    let cli = retarget::managed_path(&receipt.entry, id, &desktop.root)?;
+    let app = launcher::managed(&desktop.root, cli, id)?;
+    if read_text(&desktop.entry(&name))?.as_deref() != Some(receipt.entry.as_bytes()) {
+        return Err("application shortcut missing or modified".into());
+    }
+    if !app.present()? {
+        return Err("application launcher missing; run 'bundle app shortcut ID'".into());
+    }
+    Ok(app.path)
 }
 
 /// Stable, opt-in managed shortcut. No MIME registration: the store package

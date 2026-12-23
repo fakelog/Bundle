@@ -18,7 +18,7 @@ bundle app list [--json]
 bundle app audit --json
 bundle app info ID [--json]
 bundle app path ID [--null]
-bundle app run ID [--] [ARG ...]
+bundle app launcher-path ID [--null]
 bundle app update ID FILE [--allow-unsigned] [--from CURRENT_DIGEST]
 bundle app rollback ID
 bundle app migrate-data ID
@@ -34,7 +34,8 @@ bundle app gc --apply-plan PLAN --expected-plan-sha256 SHA
 
 Operations use the local per-user store. Updates select a file, not a version order.
 Rollback switches revisions; each revision retains its separate data and grants.
-Use 'bundle app path ID' for the active object with legacy permission commands.";
+Use 'bundle app shortcut ID' to create the app executable; launcher-path prints it.
+Use 'bundle app path ID' to inspect the active package for permission commands.";
 
 fn id(s: &OsStr) -> Result<&str> {
     let id = s.to_str().ok_or("app ID must be UTF-8")?;
@@ -60,6 +61,23 @@ fn info(id: &str, e: &Entry) -> Value {
     json!({"id":id,"active":describe(&e.active),"previous":e.previous.as_ref().map(describe)})
 }
 
+// The launcher supplies registration scope and a fixed ID. The rest are
+// application arguments, including a literal "--", not Bundle options.
+pub(crate) fn open_entry(scope: &OsStr, name: &OsStr, args: &[OsString]) -> Result<i32> {
+    let name = id(name)?;
+    if Path::new(scope) != store::data_home()? {
+        return Err("application launcher belongs to a different XDG data directory".into());
+    }
+    let (mut file, digest) = Store::with_read(|store| {
+        let store = store.ok_or("no installed application registry")?;
+        let active = &store.get(name)?.active;
+        let (file, _) = store.load(name, active)?;
+        Ok((file, active.digest.clone()))
+    })?;
+    // Hold the verified descriptor, not the registry lock, during execution.
+    bundle_runtime::run_pinned(&mut file, args, Some(&digest))
+}
+
 pub fn command(args: &[OsString]) -> Result<()> {
     let Some((cmd, args)) = args.split_first() else {
         println!("{HELP}");
@@ -67,6 +85,30 @@ pub fn command(args: &[OsString]) -> Result<()> {
     };
     if cmd == "-h" || cmd == "--help" {
         println!("{HELP}");
+        return Ok(());
+    }
+    if cmd == "run" {
+        return Err(
+            "open the application itself; 'bundle app shortcut ID' creates its launcher".into(),
+        );
+    }
+    if cmd == "launcher-path" {
+        let [name, flags @ ..] = args else {
+            return Err(HELP.into());
+        };
+        if !flags.is_empty() && flags != [OsString::from("--null")] {
+            return Err(HELP.into());
+        }
+        let name = id(name)?;
+        let path = Store::with_read(|store| {
+            store
+                .ok_or("no installed application registry")?
+                .get(name)?;
+            bundle_xdg::managed_executable(name)
+        })?;
+        let mut out = io::stdout().lock();
+        out.write_all(path.as_os_str().as_bytes())?;
+        out.write_all(if flags.is_empty() { b"\n" } else { b"\0" })?;
         return Ok(());
     }
     if cmd == "audit" {
@@ -153,24 +195,6 @@ pub fn command(args: &[OsString]) -> Result<()> {
             let mut out = io::stdout().lock();
             out.write_all(path.as_os_str().as_bytes())?;
             out.write_all(if flags.is_empty() { b"\n" } else { b"\0" })?;
-        }
-        (Some("run"), [name, rest @ ..]) => {
-            let name = id(name)?;
-            let active = store.get(name)?.active.clone();
-            let (mut file, _) = store.load(name, &active)?;
-            // The pinned, open descriptor stays usable if a concurrent remove
-            // unlinks the object. No registry lock is held while the app runs.
-            drop(store);
-            let rest = if rest.first().is_some_and(|s| s == "--") {
-                &rest[1..]
-            } else {
-                rest
-            };
-            std::process::exit(bundle_runtime::run_pinned(
-                &mut file,
-                rest,
-                Some(&active.digest),
-            )?);
         }
         (Some(verb @ ("backup-data" | "restore-data")), [name, path, options @ ..]) => {
             let name = id(name)?;
