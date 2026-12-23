@@ -20,7 +20,7 @@ pub struct ReadDocumentPath {
 }
 
 impl ReadDocumentPath {
-    fn new(
+    pub(super) fn new(
         app: &str,
         digest: &[u8; 32],
         id: &str,

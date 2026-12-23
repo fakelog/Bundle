@@ -207,6 +207,7 @@ enum Launch<'a> {
     ChooseFile,
     OpenFile,
     OpenFilePath(Option<&'a std::ffi::OsStr>),
+    ReopenDocument(Option<&'a str>),
     OpenFiles,
     OpenFolder,
     RequestOptional(Option<&'a str>),
@@ -222,11 +223,42 @@ fn desktop_session() -> bool {
     present("WAYLAND_DISPLAY") || present("DISPLAY")
 }
 
+fn reopen_document_switch(arg: &std::ffi::OsStr) -> bool {
+    arg == "--bundle-open-document"
+        || arg.as_encoded_bytes().starts_with(b"--bundle-open-document=")
+}
+
+fn existing_document_argument(value: &str) -> Result<(&str, &str)> {
+    let (digest, id) = value
+        .split_once(':')
+        .ok_or("expected SHA-256:DOC_ID")?;
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("expected exactly 64 lowercase hexadecimal SHA-256 digits".into());
+    }
+    bundle_permissions::validate_existing_document_id(id)?;
+    Ok((digest, id))
+}
+
 // Only the embedded loader interprets a single control switch. After `--`,
 // every argument belongs to the application, even if it is a control switch.
 fn embedded_action(args: &[std::ffi::OsString]) -> Action<'_> {
     match args {
         [delimiter, rest @ ..] if delimiter == "--" => Action::Launch(Launch::Desktop(rest)),
+        [arg] if reopen_document_switch(arg) => {
+            Action::Launch(Launch::ReopenDocument(
+                arg.to_str()
+                    .and_then(|s| s.strip_prefix("--bundle-open-document=")),
+            ))
+        }
+        // A reserved reopen control argument cannot be mixed with ordinary
+        // argv or another action. The leading -- escape remains literal.
+        args if args.iter().any(|arg| reopen_document_switch(arg)) => {
+            Action::Launch(Launch::ReopenDocument(None))
+        }
         [arg] if arg == "--bundle-choose-file" => Action::Launch(Launch::ChooseFile),
         [arg] if arg == "--bundle-open-file" => Action::Launch(Launch::OpenFile),
         [arg, rest @ ..]
@@ -282,6 +314,20 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
             return Err("explicit file open requires a non-root graphical session".into());
         }
     }
+    let reopen = match &action {
+        Action::Launch(Launch::ReopenDocument(value)) => {
+            let value = value.ok_or("use exactly --bundle-open-document=SHA256:DOC_ID")?;
+            let selected = existing_document_argument(value)?;
+            // SAFETY: identity queries have no preconditions. This is a
+            // noninteractive per-user operation, not a desktop picker.
+            let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+            if uid == 0 || uid != euid {
+                return Err("existing document open requires the non-root user".into());
+            }
+            Some(selected)
+        }
+        _ => None,
+    };
     let optional_key = match &action {
         Action::Launch(Launch::RequestOptional(scope)) => {
             let key = scope.ok_or("use exactly --bundle-request-permission=SCOPE")?;
@@ -302,6 +348,22 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
     require_trust(package)?;
     if expected.is_some_and(|key| key != package.key()) {
         return Err("desktop package changed".into());
+    }
+    if let Some((digest, _)) = reopen {
+        if digest != package.key() {
+            return Err("document receipt SHA-256 does not match the verified build".into());
+        }
+        if package.publisher.is_none() {
+            return Err("existing document open requires a signed, trusted build".into());
+        }
+        if !package
+            .manifest
+            .builtins()
+            .any(|p| p == Permission::Documents)
+            || package.manifest.required(Permission::Documents)
+        {
+            return Err("existing document open requires declared read documents".into());
+        }
     }
     // Reject an undeclared, unsupported or non-exact optional scope before
     // asking for *any* consent, including the required scopes.
@@ -350,6 +412,7 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
     };
     let mut selected = None;
     let mut folder = None;
+    let mut existing = None;
     let (args, once) = match action {
         Launch::Run(args) => (args, None),
         Launch::Desktop(args) => (args, desktop_consent()?),
@@ -364,6 +427,22 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
                 scope,
             )?;
             (&[][..], Some(token))
+        }
+        Launch::ReopenDocument(_) => {
+            // This mode cannot prompt or modify permission state. Every
+            // required grant must already be persistently effective.
+            let (_, id) = reopen.ok_or("missing verified document receipt selection")?;
+            let publisher = package
+                .publisher
+                .as_ref()
+                .ok_or("missing verified publisher")?;
+            existing = Some(policy.launch_access_with_existing_document(
+                &package.manifest,
+                &package.digest,
+                publisher,
+                id,
+            )?);
+            (&[][..], None)
         }
         Launch::OpenFilePath(path) => {
             // This mode cannot be combined with another embedded switch or
@@ -410,21 +489,25 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
             (&[][..], None)
         }
     };
-    let access = match folder {
-        Some(folder) => policy.launch_access_with_folder(
-            &package.manifest,
-            &package.digest,
-            package.publisher.as_ref(),
-            once,
-            folder,
-        )?,
-        None => policy.launch_access_with_documents(
-            &package.manifest,
-            &package.digest,
-            package.publisher.as_ref(),
-            once,
-            selected,
-        )?,
+    let access = if let Some(existing) = existing {
+        existing
+    } else {
+        match folder {
+            Some(folder) => policy.launch_access_with_folder(
+                &package.manifest,
+                &package.digest,
+                package.publisher.as_ref(),
+                once,
+                folder,
+            )?,
+            None => policy.launch_access_with_documents(
+                &package.manifest,
+                &package.digest,
+                package.publisher.as_ref(),
+                once,
+                selected,
+            )?,
+        }
     };
     let (driver, kind) = driver(package.filesystem)?;
     bundle_sandbox::launch(

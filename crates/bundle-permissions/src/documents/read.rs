@@ -2,7 +2,10 @@
 //! the source FD. The only path exported to callers is relative to its own
 //! read-only Documents Portal view.
 mod batch;
+mod existing;
 pub(crate) mod folder;
+pub(crate) use existing::{Existing, open_existing};
+pub use existing::validate_existing_document_id;
 pub(super) use batch::decode_many;
 pub(crate) use batch::{commit_many, launch_views, rollback_many, select_many};
 

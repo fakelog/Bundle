@@ -1,5 +1,6 @@
 use super::{
-    OnceConsent, Policy, PublisherStamp, ReadDocumentBatch, SelectedDocument, SelectedFolder,
+    OnceConsent, Policy, PublisherStamp, ReadDocumentBatch, ReadDocumentPath, SelectedDocument,
+    SelectedFolder,
 };
 use crate::{
     DeviceGrantMode, Directory, checked_marker, device_grants, documents::read,
@@ -29,17 +30,27 @@ struct StagedSelection<'p> {
     _documents: File,
 }
 
-// The two recipient views are disjoint. The kind fixes the policy marker,
-// portal verifier, bubblewrap mount and positional arguments as one choice.
+// The file and folder recipients are disjoint. ExistingRead carries only
+// observed read authority, not the picker export/rollback capability.
 enum Receipt<'p> {
     Documents(ReadDocumentBatch<'p>),
+    Existing(ExistingRead<'p>),
     Folder(SelectedFolder<'p>),
+}
+
+struct ExistingRead<'p> {
+    policy: &'p Policy,
+    manifest: &'p Manifest,
+    publisher: [u8; 32],
+    stamp: PublisherStamp,
+    observed: read::Existing,
+    info: ReadDocumentPath,
 }
 
 impl<'p> Receipt<'p> {
     fn scope(&self) -> Permission {
         match self {
-            Self::Documents(_) => Permission::Documents,
+            Self::Documents(_) | Self::Existing(_) => Permission::Documents,
             Self::Folder(_) => Permission::DocumentFolders,
         }
     }
@@ -47,13 +58,15 @@ impl<'p> Receipt<'p> {
     fn authority(&self) -> (&'p Policy, &'p Manifest, Option<&[u8; 32]>, &PublisherStamp) {
         match self {
             Self::Documents(s) => (s.policy, s.manifest, s.publisher.as_ref(), &s.stamp),
+            Self::Existing(s) => (s.policy, s.manifest, Some(&s.publisher), &s.stamp),
             Self::Folder(s) => (s.policy, s.manifest, s.publisher.as_ref(), &s.stamp),
         }
     }
 
-    fn files(&self) -> Option<&ReadDocumentBatch<'p>> {
+    fn documents(&self) -> Option<&[ReadDocumentPath]> {
         match self {
-            Self::Documents(s) => Some(s),
+            Self::Documents(s) => Some(s.documents()),
+            Self::Existing(s) => Some(std::slice::from_ref(&s.info)),
             Self::Folder(_) => None,
         }
     }
@@ -67,6 +80,10 @@ impl<'p> Receipt<'p> {
                     return Err("incomplete staged document set".into());
                 }
                 Ok((view, files))
+            }
+            Self::Existing(existing) => {
+                let (view, file) = existing.observed.launch_view()?;
+                Ok((view, vec![file]))
             }
             Self::Folder(folder) => {
                 folder.check_receipt()?;
@@ -137,6 +154,83 @@ impl Policy {
             once,
             Some(Receipt::Folder(selected)),
         )
+    }
+
+    /// Reopen exactly one existing read grant. No prompt, permission mutation,
+    /// source-path access or picker. Keep choices and the exact document lock
+    /// from the first observation through the final trusted spawn.
+    pub fn launch_access_with_existing_document<'p>(
+        &'p self,
+        manifest: &'p Manifest,
+        digest: &[u8; 32],
+        publisher: &[u8; 32],
+        id: &str,
+    ) -> Result<LaunchAccess<'p>> {
+        // SAFETY: credential lookups have no preconditions.
+        let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+        let scope = Permission::Documents;
+        if uid == 0
+            || uid != euid
+            || self.app_id != manifest.id
+            || &self.digest != digest
+            || !self.requested.contains(&scope)
+            || !manifest.builtins().any(|p| p == scope)
+            || manifest.required(scope)
+        {
+            return Err(
+                "existing document requires a verified, signed non-root build declaring read documents"
+                    .into(),
+            );
+        }
+        read::validate_existing_document_id(id)?;
+        let choices = self.choices_lock()?;
+        self.check_required()?;
+        let documents = self.document_lock(scope)?;
+        if !crate::withdraw_local::marker_present(&self.base, scope.name())? {
+            return Err("existing document access is disabled for this build".into());
+        }
+        // Reverse lock order only with a nonblocking publisher check. Never
+        // retain the global policy lock across the portal or FUSE calls.
+        let stamp = try_with_publisher_policy(&self.app_id, Some(publisher), || {
+            PublisherStamp::read(&self.app_id, Some(publisher))
+        })?;
+        let observed = read::open_existing(&self.portal_id, id)?;
+        let info = ReadDocumentPath::new(
+            &self.app_id,
+            digest,
+            observed.id(),
+            observed.relative_path(),
+            true,
+        )?;
+        let (view, file) = observed.pins()?;
+        try_with_publisher_policy(&self.app_id, Some(publisher), || {
+            stamp.validate(&self.app_id, Some(publisher))?;
+            self.check_required()?;
+            if !crate::withdraw_local::marker_present(&self.base, scope.name())? {
+                return Err("existing document access was disabled".into());
+            }
+            Ok(())
+        })?;
+        let receipt = Receipt::Existing(ExistingRead {
+            policy: self,
+            manifest,
+            publisher: *publisher,
+            stamp,
+            observed,
+            info,
+        });
+        Ok(LaunchAccess {
+            policy: self,
+            manifest,
+            once: None,
+            _choices: Some(choices),
+            selected: Some(StagedSelection {
+                receipt,
+                view,
+                virtual_files: vec![file],
+                _documents: documents,
+            }),
+        })
     }
 
     fn launch_access_selected<'p>(
@@ -247,11 +341,25 @@ impl LaunchAccess<'_> {
         Ok(())
     }
 
+    fn check_receipt_marker(&self, receipt: &Receipt<'_>) -> Result<()> {
+        if matches!(receipt, Receipt::Existing(_)) {
+            if !crate::withdraw_local::marker_present(
+                &self.policy.base,
+                Permission::Documents.name(),
+            )? {
+                return Err("existing document access is disabled".into());
+            }
+            Ok(())
+        } else {
+            self.check_selection_marker(receipt.scope())
+        }
+    }
+
     /// Only the validated recipient view and its sandbox path leave the
     /// permissions crate; neither the host name nor source descriptor does.
     pub fn selected_document(&self) -> Option<(&File, &Path)> {
         let selected = self.selected.as_ref()?;
-        let [info] = selected.receipt.files()?.documents() else {
+        let [info] = selected.receipt.documents()? else {
             return None;
         };
         Some((&selected.view, Path::new(&info.sandbox_path)))
@@ -260,14 +368,14 @@ impl LaunchAccess<'_> {
     pub fn selected_document_view(&self) -> Option<&File> {
         self.selected
             .as_ref()
-            .and_then(|s| s.receipt.files().map(|_| &s.view))
+            .and_then(|s| s.receipt.documents().map(|_| &s.view))
     }
 
     pub fn selected_document_paths(&self) -> impl Iterator<Item = &str> {
         self.selected
             .iter()
-            .filter_map(|s| s.receipt.files())
-            .flat_map(|d| d.documents().iter().map(|info| info.sandbox_path.as_str()))
+            .filter_map(|s| s.receipt.documents())
+            .flat_map(|d| d.iter().map(|info| info.sandbox_path.as_str()))
     }
 
     /// The descriptor denotes the authenticated by-app folder view, not the
@@ -276,7 +384,7 @@ impl LaunchAccess<'_> {
         let s = self.selected.as_ref()?;
         match &s.receipt {
             Receipt::Folder(folder) => Some((&s.view, Path::new(&folder.info().sandbox_path))),
-            Receipt::Documents(_) => None,
+            Receipt::Documents(_) | Receipt::Existing(_) => None,
         }
     }
 
@@ -331,7 +439,7 @@ impl LaunchAccess<'_> {
             // Resource staging can take time. Confirm every original source,
             // read grant and virtual file again, not just the first receipt.
             // Never hold the publisher lock across a portal/FUSE exchange.
-            self.check_selection_marker(selection.receipt.scope())?;
+            self.check_receipt_marker(&selection.receipt)?;
             selection.revalidate()?;
         }
         let publisher = self
@@ -350,7 +458,7 @@ impl LaunchAccess<'_> {
                 self.check_optional()?;
                 if let Some(s) = &self.selected {
                     s.receipt.authority().3.validate(&self.manifest.id, key)?;
-                    self.check_selection_marker(s.receipt.scope())?;
+                    self.check_receipt_marker(&s.receipt)?;
                 }
                 if let Some(optional) = self.once.as_ref().and_then(|t| t.optional.as_ref()) {
                     optional.consume(&self.policy.base)?;
@@ -365,6 +473,14 @@ impl LaunchAccess<'_> {
 
 impl StagedSelection<'_> {
     fn revalidate(&self) -> Result<()> {
+        if let Receipt::Existing(existing) = &self.receipt {
+            // The staged view/file are direct clones of the receipt's pinned
+            // originals. Existing::launch_view compares both dev/ino and
+            // mount identities and finishes with a new grant observation.
+            // Do not insert another potentially blocking FUSE check after it.
+            existing.observed.launch_view()?;
+            return Ok(());
+        }
         let (view, files) = self.receipt.verified_view()?;
         // Compare the original mount passed to bubblewrap, not just names in
         // a freshly resolved by-app view after a portal restart or remount.

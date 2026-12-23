@@ -30,7 +30,7 @@ pub use bus::consent_address_available;
 /// Canonical home directory of an OS account, independent of the process environment.
 mod account;
 mod documents;
-pub use documents::read::validate_exact_read_path;
+pub use documents::read::{validate_exact_read_path, validate_existing_document_id};
 mod folder_source;
 #[doc(hidden)]
 pub mod protected_paths;
