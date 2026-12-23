@@ -20,6 +20,7 @@ pub(super) const MAX_APPS: usize = 128;
 pub(super) const MAX_KIT: u64 = 256 << 10;
 const MAX_PLAN: u64 = 1024 << 10;
 const USAGE: &str = "bundle ops deploy plan KIT --policy POLICY --json\n\
+bundle ops deploy adopt KIT --policy POLICY --plan PLAN --expected-plan-sha256 SHA\n\
 bundle ops deploy apply KIT --policy POLICY --plan PLAN [--expected-plan-sha256 SHA]\n\
 bundle ops deploy rollback KIT --policy POLICY --plan PLAN [--expected-plan-sha256 SHA]";
 
@@ -484,7 +485,13 @@ fn warn_restricted_previous(plan: &Plan) {
     }
 }
 
-fn apply(mut inputs: Inputs<'_>, plan: &Plan) -> Result<()> {
+#[derive(Clone, Copy)]
+enum ApplyStatus {
+    Committed,
+    AlreadyApplied,
+}
+
+fn apply(mut inputs: Inputs<'_>, plan: &Plan) -> Result<ApplyStatus> {
     // Avoid creating a store for a rejected plan. Recheck under the exclusive
     // lock because an ordinary app command may run between these two locks.
     let initial = Store::with_read(|store| {
@@ -500,18 +507,14 @@ fn apply(mut inputs: Inputs<'_>, plan: &Plan) -> Result<()> {
         Ok(state)
     })?;
     if initial == Relation::Applied {
-        println!("already applied");
-        warn_restricted_previous(plan);
-        return Ok(());
+        return Ok(ApplyStatus::AlreadyApplied);
     }
     let mut store = Store::open()?;
     match relation(Some(&store), plan) {
         Relation::Applied => {
             verify_current(Some(&store), plan)?;
             verify_previous(Some(&store), &inputs, plan)?;
-            println!("already applied");
-            warn_restricted_previous(plan);
-            return Ok(());
+            return Ok(ApplyStatus::AlreadyApplied);
         }
         Relation::Before | Relation::BeforeOrRolledBack => verify_current(Some(&store), plan)?,
         _ => return Err("stale deployment plan; no activation was performed".into()),
@@ -541,8 +544,51 @@ fn apply(mut inputs: Inputs<'_>, plan: &Plan) -> Result<()> {
         }
         store.activate_many(changes)
     })?;
-    println!("deployment applied");
-    warn_restricted_previous(plan);
+    Ok(ApplyStatus::Committed)
+}
+
+// Never filter an operator-approved batch. Adoption either accepts the exact
+// unchanged plan, or declines it before looking up or opening a writable store.
+fn ensure_install_only(plan: &Plan) -> Result<()> {
+    let incompatible: Vec<_> = plan
+        .actions
+        .iter()
+        .filter(|a| match a.action {
+            Action::Install => a.before.is_some() || a.after.previous.is_some(),
+            Action::Noop => a.before.as_ref() != Some(&a.after),
+            Action::Update => true,
+        })
+        .map(|a| a.id.as_str())
+        .collect();
+    if !incompatible.is_empty() {
+        return Err(format!(
+            "adopt refuses to replace existing revisions ({}); no applications adopted",
+            incompatible.join(", ")
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn adopt(kit: &OsString, policy: &OsString, plan: &OsString, expected: &str) -> Result<()> {
+    // SAFETY: getuid/geteuid take no arguments. Adoption belongs to a real
+    // unprivileged session, never to the image builder or a setuid process.
+    let (real, effective) = unsafe { (libc::getuid(), libc::geteuid()) };
+    if real == 0 || real != effective {
+        return Err("adopt must be run as the unprivileged destination user".into());
+    }
+    let bytes = checked_plan_bytes(Path::new(plan), Some(expected))?;
+    let inputs = Inputs::open(Path::new(kit), Path::new(policy))?;
+    let plan = read_plan(&inputs, &bytes)?;
+    ensure_install_only(&plan)?;
+    let status = apply(inputs, &plan)?;
+    for a in &plan.actions {
+        let outcome = match (status, a.action) {
+            (ApplyStatus::Committed, Action::Install) => "installed",
+            _ => "already_present",
+        };
+        println!("{outcome} {}", a.id);
+    }
     Ok(())
 }
 
@@ -727,7 +773,12 @@ fn execute(
     let inputs = Inputs::open(Path::new(kit), Path::new(policy))?;
     let plan = read_plan(&inputs, &bytes)?;
     if verb == "apply" {
-        apply(inputs, &plan)
+        match apply(inputs, &plan)? {
+            ApplyStatus::Committed => println!("deployment applied"),
+            ApplyStatus::AlreadyApplied => println!("already applied"),
+        }
+        warn_restricted_previous(&plan);
+        Ok(())
     } else {
         rollback(inputs, &plan)
     }
@@ -751,6 +802,19 @@ pub(crate) fn command(args: &[OsString]) -> Result<()> {
             inputs.check_metadata()?;
             println!("{}", serde_json::to_string_pretty(&prepared.plan)?);
             Ok(())
+        }
+        [verb, kit, flag, policy, pf, plan, hash_flag, expected]
+            if verb == "adopt"
+                && flag == "--policy"
+                && pf == "--plan"
+                && hash_flag == "--expected-plan-sha256" =>
+        {
+            adopt(
+                kit,
+                policy,
+                plan,
+                expected.to_str().ok_or("invalid expected plan SHA-256")?,
+            )
         }
         [verb, kit, flag, policy, pf, plan, hash_flag, expected]
             if (verb == "apply" || verb == "rollback")

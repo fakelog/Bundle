@@ -25,6 +25,7 @@ bundle ops kit inspect KIT --policy POLICY --json\n\
 bundle ops kit export-installed OUT --policy POLICY --selection SELECTION\n\
 bundle ops catalog --help\n\
 bundle ops deploy plan KIT --policy POLICY --json\n\
+bundle ops deploy adopt KIT --policy POLICY --plan PLAN --expected-plan-sha256 SHA\n\
 bundle ops deploy apply KIT --policy POLICY --plan PLAN [--expected-plan-sha256 SHA]\n\
 bundle ops deploy rollback KIT --policy POLICY --plan PLAN [--expected-plan-sha256 SHA]";
 
