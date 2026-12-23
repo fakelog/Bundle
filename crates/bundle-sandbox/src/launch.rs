@@ -12,14 +12,28 @@ fn available<T>(result: Result<T>, optional: bool) -> Result<Option<T>> {
     }
 }
 
+fn wayland_socket_path(dir: &Path, display: Option<&Path>) -> Result<std::path::PathBuf> {
+    const INVALID: &str = "expected a Wayland socket name in XDG_RUNTIME_DIR";
+    let display = display.unwrap_or(Path::new("wayland-0"));
+    let name = display
+        .file_name()
+        .filter(|name| name.to_str().is_some_and(|s| s.starts_with("wayland-")))
+        .ok_or(INVALID)?;
+    let socket = dir.join(name);
+    // Compare the original spelling; Path equality normalizes some components.
+    if !dir.is_absolute()
+        || (display.as_os_str() != name && display.as_os_str() != socket.as_os_str())
+    {
+        return Err(INVALID.into());
+    }
+    Ok(socket)
+}
+
 fn wayland_socket() -> Result<std::path::PathBuf> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let dir = std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR missing")?;
-    let name = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".into());
-    if !Path::new(&dir).is_absolute() || !name.starts_with("wayland-") || name.contains('/') {
-        return Err("expected a Wayland socket name in XDG_RUNTIME_DIR".into());
-    }
-    let socket = Path::new(&dir).join(name);
+    let display = std::env::var_os("WAYLAND_DISPLAY");
+    let socket = wayland_socket_path(Path::new(&dir), display.as_deref().map(Path::new))?;
     let metadata = socket.symlink_metadata()?;
     // SAFETY: geteuid has no arguments or preconditions.
     if !metadata.file_type().is_socket() || metadata.uid() != unsafe { libc::geteuid() } {
@@ -263,4 +277,44 @@ pub fn launch(
     Ok(status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wayland_socket_path_accepts_default_and_both_session_spellings() {
+        let dir = Path::new("/run/user/1000");
+        assert_eq!(
+            wayland_socket_path(dir, None).unwrap(),
+            dir.join("wayland-0")
+        );
+        for display in ["wayland-1", "/run/user/1000/wayland-1"] {
+            assert_eq!(
+                wayland_socket_path(dir, Some(Path::new(display))).unwrap(),
+                dir.join("wayland-1")
+            );
+        }
+    }
+
+    #[test]
+    fn wayland_socket_path_requires_an_exact_direct_child() {
+        let dir = Path::new("/run/user/1000");
+        for display in [
+            "",
+            "/tmp/wayland-1",
+            "/run/user/1000/other",
+            "/run/user/1000/sub/wayland-1",
+            "/run/user/1000/./wayland-1",
+            "sub/wayland-1",
+            "wayland-1/",
+        ] {
+            assert!(
+                wayland_socket_path(dir, Some(Path::new(display))).is_err(),
+                "{display}"
+            );
+        }
+        assert!(wayland_socket_path(Path::new("relative"), None).is_err());
+    }
 }
