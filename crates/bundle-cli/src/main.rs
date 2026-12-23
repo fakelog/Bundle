@@ -3,6 +3,7 @@ mod appdir;
 mod appimage;
 mod doctor;
 mod documents;
+mod instances;
 mod ops;
 mod permission_diff;
 mod sdk;
@@ -311,6 +312,8 @@ const HELP: &str = "Bundle — Linux application containers
   bundle permissions [--json] FILE
   bundle permissions diff OLD NEW [--json]
   bundle permissions retry [--sha256 DIGEST] FILE SCOPE
+  bundle instances [--json] FILE | --digest DIGEST
+  bundle stop [--sha256 DIGEST] FILE | --digest DIGEST
   bundle grant|revoke [--sha256 DIGEST] FILE PERMISSION
   bundle install|uninstall [--sha256 DIGEST] FILE
   bundle uninstall --digest DIGEST
@@ -385,6 +388,7 @@ fn main() -> Result<()> {
             integrate(path.as_ref(), Some(text(digest)?), cmd == "install")?
         }
         [cmd, args @ ..] if cmd == "documents" => documents::command(args)?,
+        [cmd, args @ ..] if cmd == "instances" || cmd == "stop" => instances::command(cmd == "stop", args)?,
         [cmd, verb, args @ ..] if cmd == "permissions" && verb == "diff" && !args.is_empty() => {
             permission_diff::command(args)?
         }

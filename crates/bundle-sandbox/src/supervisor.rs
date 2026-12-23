@@ -29,15 +29,37 @@ impl Signals {
         Ok(handlers)
     }
 
-    pub fn wait(&self, child: &mut Child) -> Result<ExitStatus> {
+    pub fn wait(
+        &self,
+        child: &mut Child,
+        mut control: Option<bundle_permissions::instances::SupervisorLease>,
+    ) -> Result<ExitStatus> {
         let mut deadline = None;
+        let mut cooperative_deadline = None;
+        let child_pidfd = if control.is_some() {
+            match own_child_pidfd(child) {
+                Ok(fd) => Some(fd),
+                Err(error) => {
+                    eprintln!("instance control unavailable: {error}");
+                    control = None;
+                    None
+                }
+            }
+        } else {
+            None
+        };
         loop {
             if let Some(status) = child.try_wait()? {
                 return Ok(status);
             }
             let signal = PENDING.swap(0, Ordering::Relaxed);
+            // Preserve the existing external signal path. A cooperative
+            // request never enters this descendant-searching path.
             if signal != 0 {
-                if deadline.is_some() || !forward(child.id(), signal) {
+                if deadline.is_some()
+                    || cooperative_deadline.is_some()
+                    || !forward(child.id(), signal)
+                {
                     let _ = child.kill();
                     return Ok(child.wait()?);
                 }
@@ -47,8 +69,91 @@ impl Signals {
                 let _ = child.kill();
                 return Ok(child.wait()?);
             }
+
+            if let Some(fd) = child_pidfd.as_ref() {
+                if deadline.is_none() && cooperative_deadline.is_none() {
+                    if let Some(lease) = control.as_ref() {
+                        match lease.stop_requested() {
+                            Ok(true) => match signal_owned_child(fd, libc::SIGTERM) {
+                                Ok(()) => {
+                                    cooperative_deadline =
+                                        Some(Instant::now() + Duration::from_secs(5));
+                                }
+                                Err(error) => {
+                                    eprintln!("instance control unavailable: {error}");
+                                    control = None;
+                                }
+                            },
+                            Ok(false) => {}
+                            Err(error) => {
+                                eprintln!("instance control unavailable: {error}");
+                                control = None;
+                            }
+                        }
+                    }
+                }
+                if cooperative_deadline.is_some_and(|d| Instant::now() >= d) {
+                    // Only the original Child's pinned pidfd. Never search
+                    // /proc descendants or fall back to a numeric PID.
+                    match signal_owned_child(fd, libc::SIGKILL) {
+                        Ok(()) => return Ok(child.wait()?),
+                        Err(error) => {
+                            eprintln!("instance control unavailable: {error}");
+                            control = None;
+                            cooperative_deadline = None;
+                        }
+                    }
+                }
+            }
             std::thread::sleep(Duration::from_millis(40));
         }
+    }
+}
+
+/// This is our direct, unreaped spawn child, not a PID taken from a record,
+/// process listing or descendant traversal. Check SIGCHLD disposition to
+/// ensure automatic reaping (and therefore PID recycling) cannot occur.
+/// The single-threaded supervisor is its only waiter.
+fn own_child_pidfd(child: &Child) -> io::Result<OwnedFd> {
+    let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: query only; sigaction initializes the supplied result on success.
+    if unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), action.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let action = unsafe { action.assume_init() };
+    if action.sa_sigaction != libc::SIG_DFL || action.sa_flags & libc::SA_NOCLDWAIT != 0 {
+        return Err(io::Error::other("cannot pin an auto-reaped child"));
+    }
+    // SAFETY: this Child has not been waited on; only this supervisor reaps
+    // it. An exited child retains its PID until wait/try_wait reaps it.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(raw as i32) })
+}
+
+fn signal_owned_child(fd: &OwnedFd, signal: i32) -> io::Result<()> {
+    // SAFETY: the pidfd identifies our original Child and null siginfo is
+    // the standard pidfd_send_signal form.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            signal,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    } == 0
+    {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ESRCH) {
+        // Child already exited; wait/try_wait still observes its status.
+        Ok(())
+    } else {
+        Err(err)
     }
 }
 

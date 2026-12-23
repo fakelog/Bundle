@@ -209,6 +209,7 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
     bundle_sandbox::launch(
         (&driver, kind),
         shared.image.try_clone()?,
+        (&shared.profile, &shared.image),
         (package.offset, package.size),
         &package.manifest,
         &policy,
@@ -252,6 +253,8 @@ pub use profile_transfer::transfer_profile;
 
 mod shared;
 mod snapshot;
+mod instances;
+pub use instances::{InstanceTarget, InstanceReport, StopReport, instances, stop_instances};
 
 pub fn check(file: &mut std::fs::File) -> Result<&'static str> {
     let mut image = snapshot::snapshot(file)?;

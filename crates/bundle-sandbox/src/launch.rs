@@ -50,6 +50,7 @@ fn wayland_socket() -> Result<std::path::PathBuf> {
 pub fn launch(
     driver: (&Path, super::FuseKind),
     image: File,
+    original: (&File, &File),
     bounds: (u64, u64),
     manifest: &Manifest,
     policy: &Policy,
@@ -312,7 +313,16 @@ pub fn launch(
     let signals = super::supervisor::Signals::install()?;
     let mut child = command.spawn()?;
     drop(choices);
-    let status = signals.wait(&mut child)?;
+    // Keep supervising even if optional registration fails. Only a real
+    // spawned child can have an instance record, never a consent dialog.
+    let lease = match bundle_permissions::instances::SupervisorLease::register(original.0, original.1) {
+        Ok(lease) => Some(lease),
+        Err(error) => {
+            eprintln!("instance control unavailable: {error}");
+            None
+        }
+    };
+    let status = signals.wait(&mut child, lease)?;
     Ok(status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))

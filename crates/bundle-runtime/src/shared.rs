@@ -17,7 +17,7 @@ use std::{
 
 pub(super) struct Shared {
     // Closing this fd releases our record before the image fd can be reused.
-    _profile: File,
+    pub profile: File,
     pub image: File,
     pub package: Package,
 }
@@ -62,10 +62,18 @@ fn existing(profile: &File, len: u64) -> Result<Option<File>> {
     else {
         return Ok(None);
     };
+    validated_snapshot(&pin, Some(len))
+}
+
+/// Reopen only a pinned, anonymous snapshot with the same immutable-image
+/// checks used for shared launches. The caller still verifies its digest.
+pub(super) fn validated_snapshot(pin: &File, expected_len: Option<u64>) -> Result<Option<File>> {
     let meta = pin.metadata()?;
+    let len = meta.len();
     // SAFETY: geteuid takes no arguments.
     let uid = unsafe { libc::geteuid() };
-    if !meta.is_file() || meta.nlink() != 0 || meta.uid() != uid || meta.len() != len {
+    if !meta.is_file() || meta.nlink() != 0 || meta.uid() != uid || len < 64
+        || expected_len.is_some_and(|expected| expected != len) {
         return Ok(None);
     }
     let image = File::open(format!("/proc/self/fd/{}", pin.as_raw_fd()))?;
@@ -109,7 +117,7 @@ pub(super) fn acquire(source: &mut File) -> Result<Shared> {
     )?;
     profile.unlock()?;
     Ok(Shared {
-        _profile: profile,
+        profile,
         image,
         package,
     })
