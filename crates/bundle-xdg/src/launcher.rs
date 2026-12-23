@@ -21,7 +21,7 @@ fn entry(root:&Path,path:PathBuf,cli:&Path,argv:&[&str])->Result<AppEntry>{
 }
 pub(super) fn managed(root:&Path,cli:&Path,id:&str)->Result<AppEntry>{
     validate_id(id)?;
-    entry(root,base(root,cli)?.join("managed").join(id),cli,&["--internal-managed-v1",id])
+    entry(root,base(root,cli)?.join("managed").join(id),cli,&["--internal-managed-v1",root.to_str().ok_or("XDG data path must be UTF-8")?,id])
 }
 pub(super) fn pinned(root:&Path,cli:&Path,id:&str,key:&str,source:&Path)->Result<AppEntry>{
     validate_id(id)?;
