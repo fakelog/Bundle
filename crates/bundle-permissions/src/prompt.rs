@@ -83,10 +83,10 @@ impl Policy {
         let mut keys = Vec::new();
         let mut access = Vec::new();
         for permission in manifest.builtins().filter(|p| pending.contains(&p.name())) {
-            // X11 and CUPS reach shared host services. Each gets an individual
+            // X11, CUPS and PC/SC reach shared host services. Each gets an individual
             // decision, never bundled with other builtin approvals or each other.
             let description = match permission {
-                Permission::X11 | Permission::Cups => continue,
+                Permission::X11 | Permission::Cups | Permission::Pcsc => continue,
                 Permission::Network => "сеть, включая локальные службы",
                 Permission::Wayland => "окна Wayland",
                 Permission::DeviceDri => "графика DRI (все узлы рендеринга)",
@@ -134,6 +134,15 @@ impl Policy {
                 pending: observed,
                 keys: vec![key],
                 access: "общий планировщик CUPS: приложению передаются имя пользователя и UID/GID; по политике сервера возможны просмотр очередей и заданий, печать, управление принтерами и настройками. Сервер может использовать свои учётные данные для удалённых принтеров".into(),
+            }));
+        }
+        if pending.contains(&Permission::Pcsc.name()) {
+            let key = Permission::Pcsc.name();
+            observed.retain(|scope, _| scope == key);
+            return Ok(Some(Request {
+                pending: observed,
+                keys: vec![key],
+                access: "общий PC/SC-сервис и доступные ему смарт-карты и токены: приложение может читать и изменять данные, выполнять аутентификацию и подпись, использовать разблокированные карты, отправлять команды управления считывателем и PIN-коды (риск блокировки карты). Отдельное подтверждение каждой операции не гарантируется".into(),
             }));
         }
         let key = pending[0];
@@ -237,6 +246,9 @@ impl Policy {
         }
         if manifest.required(Permission::Cups) && publisher.is_none() {
             return Err("cups requires a signed, locally trusted publisher".into());
+        }
+        if manifest.required(Permission::Pcsc) && publisher.is_none() {
+            return Err("pcsc requires a signed, locally trusted publisher".into());
         }
         if approved.is_some() != self.system.is_some() {
             return Err("system approval requires the exact canonical profile".into());

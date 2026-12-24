@@ -40,7 +40,7 @@ fn permissions(requests: &[OsString]) -> Result<Vec<Permission>> {
         .iter()
         .map(|value| {
             let permission = Permission::parse(text(value)?)?;
-            if matches!(permission, Permission::X11 | Permission::Cups) {
+            if matches!(permission, Permission::X11 | Permission::Cups | Permission::Pcsc) {
                 return Err(format!("{} requires an explicit grouped JSON or TOML manifest (--manifest)", permission.name()).into());
             }
             Ok(permission)
@@ -125,6 +125,22 @@ fn change_permissions(path: &Path, expected: Option<&str>, name: &str, grant: bo
             &mut open_regular_bundle(path)?, digest.as_deref(), name, grant,
         );
     }
+    if name == "pcsc" {
+        // This scope's new explicit commands authenticate a regular inode
+        // before any data open; never open a caller-supplied device or FIFO.
+        let mut file = bundle_runtime::open_explain_input(path)?;
+        if grant {
+            bundle_runtime::grant_pcsc_pinned(&mut file, digest.as_deref())?;
+            eprintln!(
+                "Warning: PC/SC exposes the shared local smart-card service and all cards authorized by the daemon. It may read/write card data, authenticate, sign, use unlocked cards, issue reader control commands and PIN attempts, including locking cards. Per-operation consent is not guaranteed. Revocation affects future launches."
+            );
+        } else {
+            let (_, policy) = bundle_runtime::policy_pinned(&mut file, digest.as_deref())?;
+            // Revocation remains independent of current publisher trust.
+            policy.change(name, false)?;
+        }
+        return Ok(());
+    }
     let (package, policy) =
         bundle_runtime::policy_pinned(&mut File::open(path)?, digest.as_deref())?;
     if grant && name == "documents-write" {
@@ -163,7 +179,12 @@ fn change_permissions(path: &Path, expected: Option<&str>, name: &str, grant: bo
 
 fn retry_permission(path: &Path, expected: Option<&str>, scope: &str) -> Result<()> {
     let digest = expected.map(expected_digest).transpose()?;
-    bundle_runtime::retry_permission(&mut File::open(path)?, digest.as_deref(), scope)?;
+    let mut file = if scope == "pcsc" {
+        bundle_runtime::open_explain_input(path)?
+    } else {
+        File::open(path)?
+    };
+    bundle_runtime::retry_permission(&mut file, digest.as_deref(), scope)?;
     println!("{scope}: pending; no access granted");
     Ok(())
 }
@@ -387,6 +408,9 @@ x11 grants access to a shared local X server (input, clipboard and window conten
 it cannot be used with effective network access or with a Wayland declaration.
 cups requires a signed, locally trusted build and an explicit grouped manifest.
 cups grants access to the shared local CUPS scheduler, not print-only access.
+pcsc requires a signed, locally trusted build and an explicit grouped manifest.
+pcsc exposes the shared local smart-card service, including daemon-authorized
+authentication, signing, reader control, card writes and PIN attempts.
 Use --device=dri for DRI, or grant/revoke --device=NAME declared in a JSON or TOML manifest.
 Open an application via its own executable or registered application entry.
 Only directly execute a portable .bundle from a source you trust.";

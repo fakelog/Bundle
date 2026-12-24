@@ -80,9 +80,10 @@ bundle ops policy check --policy /path/to/policy.json --verify --json
 - `allowed_scopes` ограничивает **запрошенные** обязательные и опциональные
   scopes, а не фактически выданные разрешения. Допустимы `audio`, `cups`,
   `desktop-settings`, `device=dri`, `document-folders`, `documents`, `documents-write`,
-  `network`, `notifications`, `regional-settings`, `user-fonts`, `wayland`, `x11`.
-  Допуск `x11` или `cups` в списке запросов не выдаёт доступ к
-  [общему X11-серверу](x11.md) или [локальному планировщику CUPS](cups.md).
+  `network`, `notifications`, `pcsc`, `regional-settings`, `user-fonts`, `wayland`, `x11`.
+  Допуск `x11`, `cups` или `pcsc` в списке запросов не выдаёт доступ к
+  [общему X11-серверу](x11.md), [локальному планировщику CUPS](cups.md)
+  или [локальному PC/SC-сервису](pcsc.md).
   Свои device-селекторы в схеме 1 всегда запрещены; в отчёте их наличие
   показано обобщённой меткой `device=custom`. Произвольный ярлык не может
   разрешить неизвестный класс оборудования. Ни проверка политики, ни
@@ -178,7 +179,7 @@ Bundle. Утверждаются лишь изначально не решённ
 `network`, `wayland`, `device=dri`, `audio`, `notifications`. Даже если
 `require_signed: false`, здесь неподписанное приложение не допускается.
 Одна подпись не является разрешением. Новый или неподдерживаемый required
-scope (в том числе обязательный `x11` или `cups`, даже если он уже выдан), любой custom
+scope (в том числе обязательный `x11`, `cups` или `pcsc`, даже если он уже выдан), любой custom
 device, явный отказ (`denied`) или поставленный
 пользователем повтор запроса (`retry_pending`) блокирует **всю** выдачу.
 Необязательные и legacy flat права перечислены как неизменяемые; команда не

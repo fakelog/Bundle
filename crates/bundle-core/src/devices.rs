@@ -19,6 +19,8 @@ pub struct Group {
     pub x11: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub cups: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub pcsc: bool,
     pub audio: bool,
     pub documents: bool,
     #[serde(rename = "document-folders", skip_serializing_if = "is_false")]
@@ -60,6 +62,7 @@ impl Group {
             (Wayland, self.wayland),
             (X11, self.x11),
             (Cups, self.cups),
+            (Pcsc, self.pcsc),
             (
                 DeviceDri,
                 matches!(self.device.get("dri"), Some(Device::Dri(true))),

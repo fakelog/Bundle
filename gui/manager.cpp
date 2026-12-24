@@ -49,6 +49,8 @@ const QMap<QString, Scope> scopes{
              "Приложение может перехватывать ввод, читать буфер обмена и содержимое окон других приложений, отправлять события ввода. Только подписанная доверенная сборка и локальный сеанс без выданной сети; отзыв действует для будущих запусков."}},
     {"cups", {"printer", "Общий планировщик печати CUPS",
               "Доступ к общему локальному планировщику. Приложение получит имя пользователя и UID/GID; возможны просмотр очередей и сведений о заданиях, печать и управление принтерами и настройками по политике сервера. Сервер может использовать свои учётные данные для удалённых принтеров. Только подписанная доверенная сборка."}},
+    {"pcsc", {"security-high", "Смарт-карты и токены PC/SC",
+              "Общий локальный сервис PC/SC. Карты и считыватели доступны согласно политике сервера: возможны чтение и изменение данных, аутентификация, подпись, команды управления, PIN-попытки и блокировка карты. Отдельное подтверждение каждой операции не гарантируется. Только подписанная доверенная сборка."}},
     {"device=dri", {"video-card", "Устройство рендеринга DRI",
              "Все узлы рендеринга /dev/dri/renderD*. Разрешены команды драйверов DRM."}},
     {"audio", {"audio-volume-high", "Воспроизведение и запись звука",
@@ -135,7 +137,7 @@ bool validPackage(const QJsonObject &data)
         } else if (!scopes.contains(name)) {
             return false;
         }
-        if ((name == "x11" || name == "cups") && !permission["required"].isBool())
+        if ((name == "x11" || name == "cups" || name == "pcsc") && !permission["required"].isBool())
             return false;
         if ((name == "x11" && seen.contains("wayland"))
             || (name == "wayland" && seen.contains("x11")))
@@ -525,7 +527,27 @@ private:
             button->setEnabled(false);
             button->setToolTip("CUPS доступен только подписанной сборке с доверенным издателем.");
         }
+        if (name == "pcsc" && !signedPublisher && (verb == "grant" || verb == "retry")) {
+            button->setEnabled(false);
+            button->setToolTip("PC/SC доступен только подписанной сборке с доверенным издателем.");
+        }
         connect(button, &QPushButton::clicked, this, [this, args, verb, name] {
+            if (verb == "grant" && name == "pcsc") {
+                QMessageBox confirm(QMessageBox::Warning, "Разрешить доступ к смарт-картам и токенам?",
+                    "Приложение получит полный доступ к локальному PC/SC-сервису и разрешённым сервером картам. "
+                    "Возможны чтение и изменение данных, использование уже разблокированных карт, аутентификация, "
+                    "подпись и команды управления считывателем. Попытки PIN могут заблокировать карту. "
+                    "Подтверждение каждой операции не гарантируется. Решение относится к этой сборке; "
+                    "отзыв не закрывает уже открытое соединение и не отменяет выполненные операции.",
+                    QMessageBox::Yes | QMessageBox::Cancel, this);
+                confirm.setTextFormat(Qt::PlainText);
+                confirm.setDefaultButton(QMessageBox::Cancel);
+                confirm.setEscapeButton(QMessageBox::Cancel);
+                if (confirm.exec() != QMessageBox::Yes) {
+                    run();
+                    return;
+                }
+            }
             if (verb == "grant" && name == "cups") {
                 QMessageBox confirm(QMessageBox::Warning, "Разрешить доступ к планировщику CUPS?",
                     "Это не разрешение только на печать: приложение получит имя пользователя и UID/GID, "
@@ -710,7 +732,7 @@ private:
                                       : (granted ? "Доступ есть" : "Нет доступа");
             if (name == "x11")
                 state = granted ? "Разрешено" : "Не выдано";
-            else if (name == "cups")
+            else if (name == "cups" || name == "pcsc")
                 state = granted ? "Разрешение сохранено" : "Не выдано";
             if (named) {
                 if (deviceMode == "all_matching")

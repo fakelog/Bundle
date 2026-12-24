@@ -68,8 +68,11 @@ Use the separate `bundle sdk metadata --help` workflow for desktop/AppStream val
   likewise not an automatic translation of `--socket=cups`: it uses a fixed
   protected local scheduler socket and a minimal synthetic account record,
   requires an individually approved signed build, and does not filter IPP
-  operations or guarantee printing. Review the workload and publisher recipe
-  separately.
+  operations or guarantee printing. Bundle's explicit [PC/SC permission](pcsc.md)
+  is not an automatic translation of `--socket=pcsc`. It uses only the fixed
+  protected local pcscd pathname socket and an individually approved signed build,
+  not a per-reader or per-operation filter. Review the workload and publisher
+  recipe separately.
 
 ## Check a stock Builder's reading of the example
 

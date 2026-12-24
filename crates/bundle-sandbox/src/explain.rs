@@ -143,6 +143,22 @@ pub fn observe(
                     Observation::new(Unavailable, code, detail)
                 }
             },
+            Pcsc if !signed_package => Observation::new(
+                Unavailable,
+                "pcsc_signed_publisher_required",
+                "PC/SC service access requires a signed, locally trusted publisher.",
+            ),
+            Pcsc => match super::pcsc::observe() {
+                Ok(()) => Observation::new(
+                    Dynamic,
+                    "pcsc_daemon_authorization_unchecked",
+                    "Fixed local PC/SC socket metadata only; no connection, daemon authorization, reader or card inspection.",
+                ),
+                Err(e) => {
+                    let (code, detail) = e.diagnostic();
+                    Observation::new(Unavailable, code, detail)
+                }
+            },
             Audio => match super::audio::socket() {
                 Ok(_) => Observation::new(
                     Candidate,

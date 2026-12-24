@@ -539,6 +539,87 @@ impl User {
     }
 }
 
+// Reuse the exact audited native-root chain and genuine procfd proof for
+// other fixed local service sockets. This wrapper never enters the CUPS
+// account/configuration projection. The caller supplies compile-time fixed
+// /run components and maps the structural errors to its own scope messages.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum NativeSocketError {
+    Identity,
+    Socket,
+    Changed,
+}
+
+pub(super) struct NativeSocketProof {
+    user: User,
+    proc: Proc,
+    socket: Chain,
+}
+
+impl NativeSocketProof {
+    pub(super) fn open(
+        uid: u32,
+        gid: u32,
+        directory: &'static [u8],
+        leaf: &'static [u8],
+        path: &'static str,
+    ) -> std::result::Result<Self, NativeSocketError> {
+        let user = User::read().map_err(|_| NativeSocketError::Identity)?;
+        if user.uid != uid || user.gid != gid {
+            return Err(NativeSocketError::Identity);
+        }
+        let proc = Proc::open().map_err(|_| NativeSocketError::Identity)?;
+        proc.maps().map_err(|_| NativeSocketError::Identity)?;
+        let literal_component = |name: &[u8]| {
+            !name.is_empty() && name != b"." && name != b".."
+                && !name.contains(&b'/') && !name.contains(&0)
+        };
+        if !literal_component(directory) || !literal_component(leaf) {
+            return Err(NativeSocketError::Socket);
+        }
+        let plan = Plan::new(
+            vec![step(b"run", true), step(directory, false)],
+            leaf,
+            Leaf::Socket,
+        );
+        if plan.path.as_slice() != path.as_bytes() {
+            return Err(NativeSocketError::Socket);
+        }
+        let socket = Chain::open(plan).map_err(|_| NativeSocketError::Socket)?;
+        let proof = Self { user, proc, socket };
+        proof.recheck()?;
+        Ok(proof)
+    }
+
+    pub(super) fn socket(&self) -> &File {
+        &self.socket.leaf
+    }
+
+    /// Full bounded identity-map validation before the publisher guard.
+    /// No socket connection or content read is ever performed here.
+    pub(super) fn recheck(&self) -> std::result::Result<(), NativeSocketError> {
+        self.proc.maps().map_err(|_| NativeSocketError::Changed)?;
+        self.recheck_metadata()
+    }
+
+    /// Final short metadata/procfd link check against the same held O_PATH
+    /// descriptor, not a new endpoint and not an account or service query.
+    pub(super) fn recheck_metadata(&self) -> std::result::Result<(), NativeSocketError> {
+        let check = || -> io::Result<()> {
+            if User::read()? != self.user {
+                return Err(invalid());
+            }
+            self.socket.check()?;
+            self.proc.link(&self.socket)?;
+            if User::read()? != self.user {
+                return Err(invalid());
+            }
+            Ok(())
+        };
+        check().map_err(|_| NativeSocketError::Changed)
+    }
+}
+
 struct Probe {
     user: User,
     proc: Proc,

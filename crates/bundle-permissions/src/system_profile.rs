@@ -1418,9 +1418,9 @@ pub fn inspect_system_profile(
     let mut report = CanonicalInspection::new();
     let scopes: BTreeSet<_> = required.iter().map(|p| p.name()).collect();
     if bundle_core::validate_id(app_id).is_err()
-        // X11 and CUPS can have individually reviewed required decisions.
+        // X11, CUPS and PC/SC can have individually reviewed required decisions.
         // Observing these states does not add them to preapproval/batch.
-        || required.iter().any(|p| !matches!(*p, Permission::X11 | Permission::Cups) && !batch_scope_allowed(p.name()))
+        || required.iter().any(|p| !matches!(*p, Permission::X11 | Permission::Cups | Permission::Pcsc) && !batch_scope_allowed(p.name()))
         || scopes.len() != required.len()
     {
         return report.account_unknown("canonical_inspection_input_invalid");

@@ -2,6 +2,7 @@
 mod audio;
 mod bus;
 mod cups;
+mod pcsc;
 mod bwrap;
 pub use bwrap::{BwrapError, CheckedBwrap, passive_bwrap_metadata};
 mod proxy_binary;

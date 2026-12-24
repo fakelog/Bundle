@@ -17,6 +17,7 @@ fn wording(p: Permission) -> Option<&'static str> {
         Permission::Wayland => "окна Wayland",
         Permission::X11 => "общий X11-сервер: перехват ввода, чтение буфера обмена и содержимого окон других приложений, отправка событий ввода",
         Permission::Cups => "общий планировщик CUPS: приложению передаются имя пользователя и UID/GID; по политике сервера возможны просмотр очередей и заданий, печать, управление принтерами и настройками. Сервер может использовать свои учётные данные для удалённых принтеров",
+        Permission::Pcsc => "общий PC/SC-сервис и доступные ему смарт-карты и токены: чтение и изменение данных, аутентификация, подпись, использование разблокированных карт, команды управления и PIN-коды (риск блокировки карты); отдельное подтверждение каждой операции не гарантируется",
         Permission::DeviceDri => "графика DRI (все подходящие узлы рендеринга)",
         Permission::Audio => "звук, микрофон и запись системного звука",
         Permission::Notifications => "показ и закрытие уведомлений",
@@ -210,6 +211,9 @@ impl Policy {
         validate_optional_scope(manifest, scope.name())?;
         if scope == Permission::Cups && publisher.is_none() {
             return Err("cups requires a signed, locally trusted publisher".into());
+        }
+        if scope == Permission::Pcsc && publisher.is_none() {
+            return Err("pcsc requires a signed, locally trusted publisher".into());
         }
         let mut token = match required_once {
             Some(token) => {

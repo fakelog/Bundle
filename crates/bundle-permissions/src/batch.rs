@@ -6,7 +6,7 @@ use serde::Serialize;
 use std::{collections::BTreeMap, path::Path};
 
 /// The bulk reviewed-grant and system preapproval allowlist, not the full
-/// builtin scope inventory. X11 and CUPS deliberately require individual consent.
+/// builtin scope inventory. X11, CUPS and PC/SC deliberately require individual consent.
 pub fn batch_scope_allowed(key: &str) -> bool {
     matches!(
         key,

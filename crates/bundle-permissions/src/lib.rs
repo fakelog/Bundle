@@ -439,12 +439,14 @@ impl Policy {
 
     pub fn lock_required_for_launch(&self) -> Result<Option<fs::File>> {
         // X11 is incompatible with effective host networking; CUPS exposes
-        // the local scheduler and an account projection. Even optional
+        // the local scheduler and an account projection; PC/SC exposes the
+        // local smart-card service. Even optional
         // saved decisions need the choices guard throughout staging/spawn.
         if self.required.is_empty()
             && self.devices.is_empty()
             && !self.requested.contains(&Permission::X11)
             && !self.requested.contains(&Permission::Cups)
+            && !self.requested.contains(&Permission::Pcsc)
         {
             return Ok(None);
         }
@@ -456,13 +458,16 @@ impl Policy {
     // Only the embedded launcher opts into manifest defaults. Serialize with
     // explicit changes so a concurrent revoke always wins over a default.
     pub fn grant_required_defaults(&self) -> Result<()> {
-        // X11 and CUPS are intentionally not eligible for the bulk/default operation.
+        // X11, CUPS and PC/SC are intentionally not eligible for the bulk/default operation.
         // Refuse the whole operation before writing even another scope.
         if self.required.iter().any(|key| key == Permission::X11.name()) {
             return Err("required X11 must be granted individually or through its own consent prompt".into());
         }
         if self.required.iter().any(|key| key == Permission::Cups.name()) {
             return Err("required CUPS must be granted individually or through its own consent prompt".into());
+        }
+        if self.required.iter().any(|key| key == Permission::Pcsc.name()) {
+            return Err("required PC/SC must be granted individually or through its own consent prompt".into());
         }
         if self.required.is_empty() {
             return Ok(());
@@ -663,7 +668,34 @@ impl Policy {
         })
     }
 
+    /// Explicit PC/SC grant for the verified exact signed artifact only.
+    /// No trust record is created; the existing pin is checked under the
+    /// same short publisher guard used by the launch decision.
+    pub fn grant_pcsc(&self, publisher: &[u8; 32]) -> Result<()> {
+        // SAFETY: credential queries require no arguments or preconditions.
+        let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+        if uid == 0 || uid != euid || !self.requested.contains(&Permission::Pcsc) {
+            return Err("PC/SC grant requires a non-root user and a declared permission".into());
+        }
+        self.revalidate_system_profile()?;
+        let choices = self.choices_lock()?;
+        let key = Permission::Pcsc.name();
+        self.with_launch_publisher(Some(publisher), true, || {
+            self.validate_system_metadata()?;
+            self.validate_lock("permission-choices.lock", &choices)?;
+            if self.required.iter().any(|name| name == key) {
+                self.store_required(key, true)
+            } else {
+                prompt::cancel_optional_request(&self.base, key)?;
+                self.write_marker(key, true)
+            }
+        })
+    }
+
     pub fn set(&self, p: Permission, grant: bool) -> Result<()> {
+        if p == Permission::Pcsc && grant {
+            return Err("use the publisher-checked PC/SC grant".into());
+        }
         if p == Permission::Cups && grant {
             return Err("use the publisher-checked CUPS grant".into());
         }

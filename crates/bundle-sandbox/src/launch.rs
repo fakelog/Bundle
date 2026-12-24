@@ -187,6 +187,22 @@ pub fn launch_checked(
     } else {
         None
     };
+    // PC/SC is a raw local smart-card daemon interface. Prepare its exact
+    // socket and the setup-only duplicate before adding any of its arguments.
+    let pcsc = if access.allows(Permission::Pcsc)? {
+        let prepare = || -> Result<_> {
+            if !access.pcsc_has_signed_publisher() {
+                return Err("pcsc: a signed, locally trusted publisher is required".into());
+            }
+            let view = super::pcsc::Snapshot::prepare(uid, gid)?;
+            let socket = super::bwrap::dup_setup(view.socket())
+                .map_err(|_| "pcsc: setup descriptor unavailable")?;
+            Ok((view, socket))
+        };
+        available(prepare(), optional(Permission::Pcsc))?
+    } else {
+        None
+    };
     let (path, kind) = driver;
     let mut command = super::mount_command(bwrap, path)?;
     // This setup-only duplicate is consumed by Bubblewrap after it verifies
@@ -242,6 +258,17 @@ pub fn launch_checked(
             ]);
             super::mount::inherit(&mut command, file);
         }
+        Some(view)
+    } else {
+        None
+    };
+    let pcsc = if let Some((view, socket)) = pcsc {
+        command.args([
+            "--ro-bind-fd",
+            &socket.as_raw_fd().to_string(),
+            "/bundle-pcsc-socket",
+        ]);
+        super::mount::inherit(&mut command, socket);
         Some(view)
     } else {
         None
@@ -596,6 +623,20 @@ pub fn launch_checked(
             view.username(),
         ]);
     }
+    if pcsc.is_some() {
+        // No host pcscd directory, raw USB device, credentials, config or
+        // host socket override. The daemon remains the authorization point.
+        command.args([
+            "--dir",
+            "/run/pcscd",
+            "--ro-bind",
+            "/bundle-pcsc-socket",
+            super::pcsc::SOCKET_PATH,
+            "--setenv",
+            "PCSCLITE_CSOCK_NAME",
+            super::pcsc::SOCKET_PATH,
+        ]);
+    }
     if (display.is_some() || x11.is_some()) && !gpu {
         command.args([
             "--setenv",
@@ -640,6 +681,9 @@ pub fn launch_checked(
         if let Some(view) = &cups {
             view.recheck()?;
         }
+        if let Some(view) = &pcsc {
+            view.recheck()?;
+        }
         Ok(())
     }, || {
         bwrap.recheck()?;
@@ -650,13 +694,17 @@ pub fn launch_checked(
         if let Some(view) = &cups {
             view.recheck_metadata()?;
         }
+        if let Some(view) = &pcsc {
+            view.recheck_metadata()?;
+        }
         Ok(command.spawn()?)
     })?;
     // Release parent copies of setup descriptors, including sealed fonts,
-    // X11 proof/transport, and CUPS proof/synthetic account records.
+    // X11 proof/transport, CUPS proof/account records and the PC/SC socket proof.
     drop(command);
     drop(x11);
     drop(cups);
+    drop(pcsc);
     // Keep supervising even if optional registration fails. Only a real
     // spawned child can have an instance record, never a consent dialog.
     let lease =

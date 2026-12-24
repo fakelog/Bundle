@@ -184,12 +184,57 @@ pub fn policy_pinned(
     Ok((package, policy))
 }
 
+/// Explicitly grant PC/SC only to the immutable verified build and its
+/// already trusted signing key. Check before opening a writable profile.
+pub fn grant_pcsc_pinned(file: &mut std::fs::File, expected: Option<&str>) -> Result<()> {
+    // SAFETY: getuid and geteuid require no arguments.
+    let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+    if uid == 0 || uid != euid {
+        return Err("PC/SC grant requires the target non-root user".into());
+    }
+    let package = verify_snapshot(file)?;
+    if expected.is_some_and(|digest| digest != package.key()) {
+        return Err("package SHA-256 does not match expected digest".into());
+    }
+    if !package.manifest.builtins().any(|p| p == Permission::Pcsc) {
+        return Err("pcsc was not requested".into());
+    }
+    let publisher = package.publisher.as_ref()
+        .ok_or("pcsc requires a signed, locally trusted publisher")?;
+    require_trust(&package)?;
+    let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
+    policy.grant_pcsc(publisher)
+}
+
 /// Authorize a future interactive re-prompt, not execution or access.
 pub fn retry_permission(
     file: &mut std::fs::File,
     expected: Option<&str>,
     scope: &str,
 ) -> Result<()> {
+    // PC/SC retry never grants access, but an unsigned build cannot
+    // enter its interactive consent flow. Refuse before opening profile.
+    if scope == Permission::Pcsc.name() {
+        // SAFETY: credential queries have no preconditions.
+        let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+        if uid == 0 || uid != euid {
+            return Err("PC/SC retry requires the target non-root user".into());
+        }
+        let package = verify_snapshot(file)?;
+        if expected.is_some_and(|digest| digest != package.key()) {
+            return Err("package SHA-256 does not match expected digest".into());
+        }
+        if !package.manifest.required(Permission::Pcsc) || package.publisher.is_none() {
+            return Err("PC/SC retry requires a declared required scope and a signed, locally trusted publisher".into());
+        }
+        require_trust(&package)?;
+        let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
+        return bundle_permissions::with_publisher_policy(
+            &package.manifest.id,
+            package.publisher.as_ref(),
+            || policy.retry_required(scope),
+        );
+    }
     let (package, policy) = policy_pinned(file, expected)?;
     bundle_permissions::with_publisher_policy(
         &package.manifest.id,
@@ -455,6 +500,14 @@ fn launch(
         && (package.manifest.required(Permission::Cups) || optional == Some(Permission::Cups))
     {
         return Err("cups requires a signed, locally trusted publisher".into());
+    }
+    // A raw local smart-card service can be exposed only to a signed build.
+    // Required/explicit unsigned requests must never reach a consent prompt.
+    if matches!(&action, Action::Launch(_))
+        && package.publisher.is_none()
+        && (package.manifest.required(Permission::Pcsc) || optional == Some(Permission::Pcsc))
+    {
+        return Err("pcsc requires a signed, locally trusted publisher".into());
     }
     if matches!(&action, Action::Launch(Launch::OpenFilePath(_)))
         && !package

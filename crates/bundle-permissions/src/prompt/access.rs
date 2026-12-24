@@ -23,6 +23,7 @@ pub struct LaunchAccess<'p> {
     // even when either scope is optional or a one-shot grant.
     x11_network: Option<X11Choices>,
     cups_choice: Option<CupsChoice>,
+    pcsc_choice: Option<PcscChoice>,
     selected: Option<StagedSelection<'p>>,
 }
 
@@ -38,6 +39,12 @@ struct CupsChoice {
     granted: bool,
     // Exact signed publisher of the verified build. The scheduler socket
     // and synthetic account cannot be exposed after a trust change.
+    publisher: Option<[u8; 32]>,
+}
+
+struct PcscChoice {
+    granted: bool,
+    // The exact verified signing key must still be locally trusted at spawn.
     publisher: Option<[u8; 32]>,
 }
 
@@ -268,6 +275,7 @@ impl Policy {
             _choices: Some(choices),
             x11_network: None,
             cups_choice: None,
+            pcsc_choice: None,
             selected: Some(StagedSelection {
                 receipt,
                 view,
@@ -341,6 +349,7 @@ impl Policy {
                 _choices: self.lock_required_for_launch()?,
                 x11_network: None,
                 cups_choice: None,
+                pcsc_choice: None,
                 selected: None,
             }
             .capture_desktop_choices(publisher);
@@ -353,6 +362,7 @@ impl Policy {
             _choices: Some(choices),
             x11_network: None,
             cups_choice: None,
+            pcsc_choice: None,
             selected: None,
         };
         access.check_required()?;
@@ -403,6 +413,14 @@ impl LaunchAccess<'_> {
                 publisher: publisher.copied(),
             });
         }
+        if self.manifest.builtins().any(|p| p == Permission::Pcsc) {
+            let choices = self._choices.as_ref().ok_or("missing PC/SC choices guard")?;
+            self.policy.validate_lock("permission-choices.lock", choices)?;
+            self.pcsc_choice = Some(PcscChoice {
+                granted: self.effective_allows(Permission::Pcsc)?,
+                publisher: publisher.copied(),
+            });
+        }
         Ok(self)
     }
 
@@ -421,6 +439,13 @@ impl LaunchAccess<'_> {
             self.policy.validate_lock("permission-choices.lock", choices)?;
             if observed.granted != self.effective_allows(Permission::Cups)? {
                 return Err("CUPS decision changed during launch".into());
+            }
+        }
+        if let Some(observed) = &self.pcsc_choice {
+            let choices = self._choices.as_ref().ok_or("missing PC/SC choices guard")?;
+            self.policy.validate_lock("permission-choices.lock", choices)?;
+            if observed.granted != self.effective_allows(Permission::Pcsc)? {
+                return Err("PC/SC decision changed during launch".into());
             }
         }
         Ok(())
@@ -528,7 +553,18 @@ impl LaunchAccess<'_> {
         self.cups_choice.as_ref().is_some_and(|rights| rights.publisher.is_some())
     }
 
+    /// The verified signing key for this PC/SC-declaring build is present.
+    /// Existing local publisher trust is rechecked at actual spawn.
+    pub fn pcsc_has_signed_publisher(&self) -> bool {
+        self.pcsc_choice.as_ref().is_some_and(|rights| rights.publisher.is_some())
+    }
+
     pub fn allows(&self, p: Permission) -> Result<bool> {
+        if p == Permission::Pcsc
+            && let Some(observed) = &self.pcsc_choice
+        {
+            return Ok(observed.granted);
+        }
         if p == Permission::Cups
             && let Some(observed) = &self.cups_choice
         {
@@ -652,6 +688,19 @@ impl LaunchAccess<'_> {
         // Exactly the same short, nonblocking final local publisher guard
         // protects CUPS, including launches with only saved choices.
         let publisher = publisher.or(cups_publisher);
+        let pcsc_publisher = self
+            .pcsc_choice
+            .as_ref()
+            .filter(|rights| rights.granted)
+            .and_then(|rights| rights.publisher.as_ref())
+            .map(Some);
+        if let Some(key) = pcsc_publisher
+            && publisher.is_some_and(|current| current != key)
+        {
+            return Err("PC/SC launch authority does not match required publisher".into());
+        }
+        // No saved PC/SC launch bypasses the final exact publisher guard.
+        let publisher = publisher.or(pcsc_publisher);
         before_publisher()?;
         if let Some(key) = publisher {
             // Reverse of management's normal order: one nonblocking lock for
