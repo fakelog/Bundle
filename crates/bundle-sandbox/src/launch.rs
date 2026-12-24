@@ -593,12 +593,23 @@ pub fn launch_checked_with_serial_stdio(
             command.args(["--ro-bind-try", path, path]);
         }
     }
+    // This is an opt-in layout of the SAME private digest directories,
+    // never a host HOME permission. The typed proof prepares only those
+    // fixed native children after consent and retains their exact identities.
+    // Older manifests keep their existing directory acquisition/bind path.
+    let private_home = access.private_home()?;
     for (name, path) in [
         (Directory::Config, "/config"),
         (Directory::Data, "/data"),
         (Directory::Cache, "/cache"),
     ] {
-        command.arg("--bind").arg(access.directory(name)?).arg(path);
+        if let Some(home) = &private_home {
+            let pin = super::bwrap::dup_setup(home.directory(name))?;
+            command.args(["--bind-fd", &pin.as_raw_fd().to_string(), path]);
+            super::mount::inherit(&mut command, pin);
+        } else {
+            command.arg("--bind").arg(access.directory(name)?).arg(path);
+        }
     }
     super::helper(&mut command, "run")?;
     command
@@ -712,6 +723,20 @@ pub fn launch_checked_with_serial_stdio(
     }
     for name in ["data", "config", "cache"] {
         command.args(["--bind", &format!("/{name}"), &format!("/home/app/{name}")]);
+    }
+    if private_home.is_some() {
+        // Fixed relative links in the fresh PRIVATE sandbox HOME. Never
+        // create an alias inside a host-mounted directory. The state target
+        // is already part of the exact existing data mount, not a fourth
+        // store, another inherited FD or a broader home-directory bind.
+        command.args([
+            "--perms", "0700", "--dir", "/home/app/.local",
+            "--symlink", "config", "/home/app/.config",
+            "--symlink", "cache", "/home/app/.cache",
+            "--symlink", "../data", "/home/app/.local/share",
+            "--symlink", "../data/.bundle-xdg-state-v1", "/home/app/.local/state",
+            "--setenv", "XDG_STATE_HOME", "/home/app/.local/state",
+        ]);
     }
     for (key, value) in [
         ("HOME", "/home/app"),
@@ -901,6 +926,9 @@ pub fn launch_checked_with_serial_stdio(
         if let Some(view) = &proxy {
             view.recheck()?;
         }
+        if let Some(home) = &private_home {
+            home.recheck()?;
+        }
         Ok(())
     }, || {
         bwrap.recheck()?;
@@ -919,6 +947,9 @@ pub fn launch_checked_with_serial_stdio(
         }
         if let Some(view) = &proxy {
             view.recheck_metadata()?;
+        }
+        if let Some(home) = &private_home {
+            home.recheck_metadata()?;
         }
         Ok(command.spawn()?)
     })?;
@@ -947,6 +978,9 @@ pub fn launch_checked_with_serial_stdio(
     // separate staged-ready acknowledgement); they have never been inherited.
     drop(device_pins);
     drop(serial);
+    // Retain original private-layout pins through the supervisor lifetime;
+    // only setup-only duplicates of data/config/cache reach Bubblewrap.
+    drop(private_home);
     Ok(status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))

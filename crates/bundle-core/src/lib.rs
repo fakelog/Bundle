@@ -12,6 +12,27 @@ pub struct Desktop {
     pub comment: Option<String>,
 }
 
+/// Opt-in private application home layout. Manifest metadata is covered by
+/// the artifact signature when signed, not a permission or host home alias.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HomeLayout {
+    #[serde(rename = "xdg-v1")]
+    XdgV1,
+}
+
+// An absent field preserves the legacy layout. An explicitly supplied value
+// must be the literal string, not null or an externally tagged enum object.
+fn deserialize_home_layout<'de, D>(deserializer: D) -> std::result::Result<Option<HomeLayout>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    match value.as_str() {
+        "xdg-v1" => Ok(Some(HomeLayout::XdgV1)),
+        _ => Err(serde::de::Error::unknown_variant(&value, &["xdg-v1"])),
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -28,6 +49,12 @@ pub struct Manifest {
     pub permissions: Vec<Permission>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<Requests>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_home_layout"
+    )]
+    pub home_layout: Option<HomeLayout>,
 }
 
 pub fn validate_id(id: &str) -> Result<()> {
@@ -52,6 +79,7 @@ impl Manifest {
             argv: Vec::new(),
             environment: BTreeMap::new(),
             desktop: None,
+            home_layout: None,
         }
     }
 

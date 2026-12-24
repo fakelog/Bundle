@@ -477,7 +477,7 @@ impl Policy {
     }
 }
 
-impl LaunchAccess<'_> {
+impl<'p> LaunchAccess<'p> {
     fn capture_desktop_choices(mut self, publisher: Option<&[u8; 32]>) -> Result<Self> {
         if self.manifest.builtins().any(|p| p == Permission::X11) {
             let choices = self._choices.as_ref().ok_or("missing X11 choices guard")?;
@@ -774,6 +774,20 @@ impl LaunchAccess<'_> {
             Ok(DeviceGrantMode::AllMatching)
         } else {
             self.policy.device_mode(key)
+        }
+    }
+
+    /// Provision the exact manifest opt-in layout only for an actual consent-checked
+    /// launch. The legacy unset layout uses its unchanged directory path.
+    pub fn private_home(&self) -> Result<Option<crate::PrivateHome<'p>>> {
+        match self.manifest.home_layout.as_ref() {
+            None => Ok(None),
+            Some(bundle_core::HomeLayout::XdgV1) => {
+                self.manifest.validate()?;
+                crate::private_home::preflight(self.policy)?;
+                self.check_required()?;
+                crate::PrivateHome::prepare(self.policy).map(Some)
+            }
         }
     }
 

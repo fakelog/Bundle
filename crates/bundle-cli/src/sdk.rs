@@ -111,6 +111,9 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
             manifest.entrypoint,
             s.entrypoint_kind
         );
+        if let Some(bundle_core::HomeLayout::XdgV1) = manifest.home_layout {
+            println!("  home_layout: xdg-v1 (declared; runtime not checked)");
+        }
         for (path, obj) in &s.objects {
             println!("  {:?}: {} {}", path, obj.class, obj.machine);
             for dep in dependencies(&s, path, obj, &names) {
@@ -153,14 +156,18 @@ fn report(
             "version_requirements":versions,"version_requirements_complete":info.version_requirements_complete,
             "dependencies":dependencies(s,path,info,names)})
     }).collect();
-    json!({
+    let mut result = json!({
         "schema":1,
         "scope":"static_inventory_not_loader_resolution",
         "app_id":m.id, "app_id_source":id_source, "temporary_id":temporary_id, "desktop":m.desktop,
         "entrypoint":{"declared":m.entrypoint,"resolved":PathName::from(entry),"kind":s.entrypoint_kind,"shebang_interpreter":s.script_interpreter.as_deref().map(disclose)},
         "partial":s.partial,"notices":s.notices,"objects":objects,
         "limits":{"depth":tree::MAX_DEPTH,"entries":tree::MAX_ENTRIES,"elf_count":tree::MAX_ELFS,"elf_bytes":tree::MAX_ELF_SIZE,"total_elf_bytes":tree::MAX_TOTAL_ELF_SIZE}
-    })
+    });
+    if let Some(layout) = m.home_layout {
+        result["home_layout"] = json!(layout);
+    }
+    result
 }
 
 fn disclose(value: &str) -> &str {

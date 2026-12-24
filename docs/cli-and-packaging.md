@@ -84,6 +84,29 @@ bundle verify "$work/org.example.Hello.bundle"
 используйте `pack AppDir --manifest FILE -o OUTPUT`: этот режим обходит
 автоматический импорт.
 
+Частную структуру традиционных путей XDG выбирают только в явном
+манифесте, например:
+
+```toml
+version = 1
+id = "org.example.Editor"
+entrypoint = "bin/editor"
+home_layout = "xdg-v1"
+```
+
+```sh
+bundle pack payload --manifest app.toml -o editor.bundle
+bundle inspect --manifest editor.bundle
+bundle sdk inspect payload --manifest app.toml --json
+```
+
+`home_layout` — не флаг командной строки и не разрешение; импорт AppDir
+автоматически не включает его. SDK показывает выбранное значение только
+при явном объявлении, не проверяя запуск и подготовку каталогов. Для
+прямого запуска перепакуйте с поддерживающим layout встроенным
+загрузчиком; для управляемого используйте обновлённый доверенный вход.
+[Точная структура частного HOME](format.md#частная-структура-xdg).
+
 У минимального каталога достаточно исполняемого `AppRun`. Если в корне
 есть ровно один `.desktop`, импортируются **только** нелокализованные
 `Name` и `Comment` из группы `[Desktop Entry]` с `Type=Application`.
