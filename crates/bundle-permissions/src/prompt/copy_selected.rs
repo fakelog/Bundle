@@ -354,6 +354,90 @@ impl Policy {
         })
     }
 
+    /// A single explicit native media file, already mounted in the narrow
+    /// protected account volume path. No host mount, persistent document
+    /// grant or raw media file handle enters the launch receipt.
+    pub fn choose_media_copy_document<'p>(
+        &'p self,
+        manifest: &'p Manifest,
+        digest: &[u8; 32],
+        publisher: &[u8; 32],
+        before_commit: impl Fn() -> Result<()>,
+    ) -> Result<SelectedCopy<'p>> {
+        self.choose_media_copy_document_inner(manifest, digest, publisher, None, before_commit)
+    }
+
+    /// Propose exactly one media file before the independent chooser. The
+    /// same pinned original proof must be explicitly confirmed; no fallback
+    /// to the HOME copy or generic Documents Portal export.
+    pub fn choose_media_copy_document_path<'p>(
+        &'p self,
+        manifest: &'p Manifest,
+        digest: &[u8; 32],
+        publisher: &[u8; 32],
+        exact: &Path,
+        before_commit: impl Fn() -> Result<()>,
+    ) -> Result<SelectedCopy<'p>> {
+        self.choose_media_copy_document_inner(manifest, digest, publisher, Some(exact), before_commit)
+    }
+
+    fn choose_media_copy_document_inner<'p>(
+        &'p self,
+        manifest: &'p Manifest,
+        digest: &[u8; 32],
+        publisher: &[u8; 32],
+        exact: Option<&Path>,
+        before_commit: impl Fn() -> Result<()>,
+    ) -> Result<SelectedCopy<'p>> {
+        if let Some(path) = exact {
+            read_copy::validate_exact_media_copy_path(path)?;
+        }
+        crate::system_profile::User::read()?;
+        // Reuse the existing exact signed verified grouped optional
+        // Documents consent, not a new persistent media permission.
+        self.validate_copy_request(manifest, digest)?;
+        before_commit()?;
+        let state_root = self.copy_state_root()?;
+        let guard = SelectionGuard::acquire(self, publisher)?;
+        let profile_inode = native::copy_profile_inode(self)?;
+        let label = format!(
+            "{} · Только чтение одной копии с уже смонтированного FAT/exFAT носителя (до 64 МиБ) · Доверенный издатель SHA-256: {} · Сборка SHA-256: {}",
+            self.app_id, digest_key(publisher), digest_key(digest)
+        );
+        before_commit()?;
+        drop(guard.authorize(self, publisher)?);
+        let prepared = if let Some(path) = exact {
+            // Metadata-only pin of the original native mount/source before
+            // the chooser. The selected path must be the same raw path.
+            let proposed = read_copy::prepare_proposed_media(path, state_root, profile_inode)?;
+            before_commit()?;
+            drop(guard.authorize(self, publisher)?);
+            read_copy::confirm_proposed_media(&label, proposed)?
+        } else {
+            let picked = read_copy::select_media(&label, profile_inode)?;
+            read_copy::prepare_media(picked, state_root)?
+        };
+
+        // Only after explicit independent acceptance and a fresh exact
+        // root/trust/marker check can the typed original be opened for
+        // content. The two-pass read and mount checks hold no publisher lock.
+        before_commit()?;
+        drop(guard.authorize(self, publisher)?);
+        let snapshot = read_copy::seal_media(prepared)?;
+        let sandbox_path = virtual_path(&snapshot)?;
+        snapshot.revalidate()?;
+
+        // The media source and its path/volume/account pins have been
+        // consumed. Authorize only the original sealed snapshot receipt;
+        // the normal launch path also rechecks these same local guards.
+        before_commit()?;
+        drop(guard.authorize(self, publisher)?);
+        Ok(SelectedCopy {
+            policy: self, manifest, publisher: *publisher, stamp: guard.stamp,
+            digest: *digest, marker: guard.marker, snapshot, sandbox_path,
+        })
+    }
+
     /// One explicit multi-file chooser, one selection in response order,
     /// and an all-or-nothing bounded set of anonymous read-only copies.
     /// No path proposals, permanent portal grants or permission writes.

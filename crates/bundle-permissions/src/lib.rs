@@ -78,6 +78,12 @@ pub fn validate_exact_copy_path(path: &Path) -> Result<()> {
     documents::read_copy::validate_exact_copy_path(path)
 }
 
+/// Lexical preflight for the separate one-file native media copy lane.
+/// No source/account/mount observation or persistent consent is acquired.
+pub fn validate_exact_media_copy_path(path: &Path) -> Result<()> {
+    documents::read_copy::validate_exact_media_copy_path(path)
+}
+
 /// Lexical validation for the embedded exact existing-file edit control.
 /// This does not open a file, export a document or establish write consent.
 pub fn validate_exact_write_path(path: &Path) -> Result<()> {

@@ -1,6 +1,7 @@
 //! Copy-only source and chooser. Reuse the narrowly reviewed exact-file
 //! source pinning/lease exclusions, but never the writable portal export,
 //! recipient, SaveFile, Documents activation or stale-rights flow.
+pub(crate) mod media;
 use super::{
     CHANGED, INVALID, PickerResults, WriteSource, fd_access, filesystem, fs_kind, hex32,
     owner_uid, runtime_lease_preflight, safe_basename, selected_uri, validate_path,
@@ -159,21 +160,33 @@ pub(crate) async fn pick_once(label: &str, profile: Inode) -> Result<(PathBuf, U
 }
 
 pub(crate) async fn pick_many(label: &str, profile: Inode) -> Result<(Vec<PathBuf>, User)> {
-    pick(label, profile, None, None, true).await
+    pick(label, profile, None, None, true, false).await
 }
 
 async fn pick_one(
     label: &str, profile: Inode, hint: Option<&Path>, expected_user: Option<User>,
 ) -> Result<(PathBuf, User)> {
-    let (paths, user) = pick(label, profile, hint, expected_user, false).await?;
+    let (paths, user) = pick(label, profile, hint, expected_user, false, false).await?;
+    let [path]: [PathBuf; 1] = paths.try_into().map_err(|_| INVALID)?;
+    Ok((path, user))
+}
+
+pub(crate) async fn pick_media_once(label: &str, profile: Inode) -> Result<(PathBuf, User)> {
+    pick_media_one(label, profile, None, None).await
+}
+
+async fn pick_media_one(
+    label: &str, profile: Inode, hint: Option<&Path>, expected_user: Option<User>,
+) -> Result<(PathBuf, User)> {
+    let (paths, user) = pick(label, profile, hint, expected_user, false, true).await?;
     let [path]: [PathBuf; 1] = paths.try_into().map_err(|_| INVALID)?;
     Ok((path, user))
 }
 
 async fn pick(
-    label: &str, profile: Inode, hint: Option<&Path>, expected_user: Option<User>, multiple: bool,
+    label: &str, profile: Inode, hint: Option<&Path>, expected_user: Option<User>, multiple: bool, media: bool,
 ) -> Result<(Vec<PathBuf>, User)> {
-    if multiple && (hint.is_some() || expected_user.is_some()) {
+    if multiple && (hint.is_some() || expected_user.is_some() || media) {
         return Err(INVALID.into());
     }
     let user = User::read()?;
@@ -216,7 +229,11 @@ async fn pick(
 
     // Explicit warning: no continuing host right or live file reference,
     // but the recipient is allowed to retain this particular copy.
-    let title = if multiple {
+    let title = if media && hint.is_some() {
+        format!("Bundle: подтвердите именно ранее указанный файл с уже смонтированного FAT/exFAT в /run/media; другой выбор отменит передачу. Приложение сможет сохранить одну копию до 64 МиБ ({label})")
+    } else if media {
+        format!("Bundle: передать один файл с уже смонтированного FAT/exFAT в /run/media. Приложение сможет сохранить одну копию до 64 МиБ ({label})")
+    } else if multiple {
         format!(
             "Bundle: выбрать от 1 до 16 файлов общей длиной до 64 МиБ для одной передачи. Приложение сможет сохранить все эти копии ({label})"
         )
@@ -272,6 +289,7 @@ async fn pick(
                 Some(uri) => {
                     let path = read::local_uri(&uri)?;
                     validate_path(&path)?;
+                    if media { media::validate_media_path(&path)?; }
                     Some(vec![path])
                 }
                 None => None,

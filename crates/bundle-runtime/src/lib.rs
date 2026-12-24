@@ -281,6 +281,10 @@ enum Launch<'a> {
     // None records a malformed/mixed reserved copy action. Only an exact
     // single absolute path may be proposed, never ordinary app argv.
     OpenFileCopyPath(Option<&'a std::ffi::OsStr>),
+    // Separate narrow one-file copy from an already mounted native media
+    // volume. Never route an invalid/incompatible proposal to HOME copy.
+    OpenMediaFileCopy,
+    OpenMediaFileCopyPath(Option<&'a std::ffi::OsStr>),
     // False means a malformed/mixed reserved batch copy switch. The only
     // accepted spelling is a single bare switch, with no path proposal.
     OpenFilesCopy(bool),
@@ -310,6 +314,11 @@ fn copy_files_switch(arg: &std::ffi::OsStr) -> bool {
 fn copy_file_switch(arg: &std::ffi::OsStr) -> bool {
     arg == "--bundle-open-file-copy"
         || arg.as_encoded_bytes().starts_with(b"--bundle-open-file-copy=")
+}
+
+fn copy_media_file_switch(arg: &std::ffi::OsStr) -> bool {
+    arg == "--bundle-open-media-file-copy"
+        || arg.as_encoded_bytes().starts_with(b"--bundle-open-media-file-copy=")
 }
 
 fn edit_file_switch(arg: &std::ffi::OsStr) -> bool {
@@ -342,6 +351,16 @@ fn existing_document_argument(value: &str) -> Result<(&str, &str)> {
 fn embedded_action(args: &[std::ffi::OsString]) -> Action<'_> {
     match args {
         [delimiter, rest @ ..] if delimiter == "--" => Action::Launch(Launch::Desktop(rest)),
+        [arg] if arg == "--bundle-open-media-file-copy" => Action::Launch(Launch::OpenMediaFileCopy),
+        [arg] if copy_media_file_switch(arg) => {
+            use std::os::unix::ffi::OsStrExt;
+            let path = arg.as_bytes().strip_prefix(b"--bundle-open-media-file-copy=")
+                .map(std::ffi::OsStr::from_bytes);
+            Action::Launch(Launch::OpenMediaFileCopyPath(path))
+        }
+        args if args.iter().any(|arg| copy_media_file_switch(arg)) => {
+            Action::Launch(Launch::OpenMediaFileCopyPath(None))
+        }
         [arg] if arg == "--bundle-open-files-copy" => Action::Launch(Launch::OpenFilesCopy(true)),
         args if args.iter().any(|arg| copy_files_switch(arg)) => {
             Action::Launch(Launch::OpenFilesCopy(false))
@@ -461,6 +480,19 @@ fn launch(
         }
         _ => None,
     };
+    let media_copy = match &action {
+        Action::Launch(Launch::OpenMediaFileCopy) => Some(None),
+        Action::Launch(Launch::OpenMediaFileCopyPath(path)) => {
+            let path = std::path::Path::new(path.ok_or(
+                "use exactly --bundle-open-media-file-copy or --bundle-open-media-file-copy=/run/media/account/volume/file",
+            )?);
+            // Lexical shape only. The typed media source verifies the
+            // actual local account, native mounted volume and original path.
+            bundle_permissions::validate_exact_media_copy_path(path)?;
+            Some(Some(path))
+        }
+        _ => None,
+    };
     let copies = match &action {
         Action::Launch(Launch::OpenFilesCopy(valid)) => {
             if !*valid {
@@ -470,7 +502,21 @@ fn launch(
         }
         _ => false,
     };
-    if copy.is_some() || copies {
+    if media_copy.is_some() {
+        // The narrow native media path requires the actual stable
+        // non-root credentials, not only an effective UID alias. Reject
+        // mixed/saved credentials before any profile or consent work.
+        let (mut uid, mut euid, mut suid) = (0, 0, 0);
+        let (mut gid, mut egid, mut sgid) = (0, 0, 0);
+        // SAFETY: credential queries receive distinct live output pointers.
+        if unsafe { libc::getresuid(&mut uid, &mut euid, &mut suid) } != 0
+            || unsafe { libc::getresgid(&mut gid, &mut egid, &mut sgid) } != 0
+            || uid == 0 || uid != euid || uid != suid || gid != egid || gid != sgid
+        {
+            return Err("explicit media copy requires unchanged non-root user credentials".into());
+        }
+    }
+    if copy.is_some() || media_copy.is_some() || copies {
         // SAFETY: identity queries take no arguments. The new host chooser
         // additionally authenticates the actual native non-root session.
         let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
@@ -549,7 +595,7 @@ fn launch(
                 require_trust(package)?;
             }
         }
-        if copy.is_some() || copies {
+        if copy.is_some() || media_copy.is_some() || copies {
             // All actual origins reject an unsigned package or anything
             // other than a grouped optional documents declaration before
             // acquiring the digest profile or asking for any consent.
@@ -583,7 +629,7 @@ fn launch(
                     bundle_permissions::validate_optional_scope(&package.manifest, key)?;
                 }
                 let needed = match &action {
-                    Action::Launch(Launch::OpenFile | Launch::OpenFiles | Launch::OpenFilePath(_) | Launch::OpenFileCopy | Launch::OpenFileCopyPath(_) | Launch::OpenFilesCopy(_) | Launch::ReopenDocument(_)) => Some(Permission::Documents),
+                    Action::Launch(Launch::OpenFile | Launch::OpenFiles | Launch::OpenFilePath(_) | Launch::OpenFileCopy | Launch::OpenFileCopyPath(_) | Launch::OpenMediaFileCopy | Launch::OpenMediaFileCopyPath(_) | Launch::OpenFilesCopy(_) | Launch::ReopenDocument(_)) => Some(Permission::Documents),
                     Action::Launch(Launch::OpenFolder) => Some(Permission::DocumentFolders),
                     Action::Launch(Launch::EditFile | Launch::EditFilePath(_)) => Some(Permission::DocumentsWrite),
                     _ => None,
@@ -802,6 +848,29 @@ fn launch(
                     &package.manifest, &package.digest, publisher, &check_system,
                 )?,
             });
+            (&[][..], once)
+        }
+        Launch::OpenMediaFileCopy | Launch::OpenMediaFileCopyPath(_) => {
+            // The separate narrow media picker uses the same required
+            // decisions/root admission and signed optional Documents
+            // authority. It returns only the sealed copy, never an original
+            // media descriptor, persistent grant or mount.
+            let once = desktop_consent()?;
+            if once.is_none() {
+                policy.check_required()?;
+            }
+            check_system()?;
+            let publisher = package.publisher.as_ref().ok_or("missing verified publisher")?;
+            copy_selected = Some(match media_copy.ok_or("missing explicit media file copy request")? {
+                Some(path) => policy.choose_media_copy_document_path(
+                    &package.manifest, &package.digest, publisher, path, &check_system,
+                )?,
+                None => policy.choose_media_copy_document(
+                    &package.manifest, &package.digest, publisher, &check_system,
+                )?,
+            });
+            // Existing SelectedCopy suppresses the ordinary saved Documents
+            // view for this launch and stages just the virtual basename.
             (&[][..], once)
         }
         Launch::OpenFilesCopy(_) => {

@@ -1,7 +1,9 @@
 //! One explicitly accepted file copied to a sealed anonymous snapshot.
 //! Separate the host picker, metadata-only source preparation, and actual
 //! read so the permission caller can revalidate consent/trust in between.
-use super::{bus, filesystem, writable::selected::{copy_source, validate_path}};
+use super::{bus, filesystem, writable::selected::{
+    copy_source::{self, media::{MediaCopySource, validate_media_path}}, validate_path,
+}};
 use bundle_core::Result;
 use crate::system_profile::User;
 use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
@@ -98,6 +100,75 @@ pub(crate) fn seal(prepared: PreparedCopy) -> Result<CopySnapshot> {
     // launcher exits. Never promise a hard syscall cancellation deadline.
     bus::run(COPY, filesystem(move || prepared.source.seal(deadline)))
         .map_err(|_| "file copy could not be verified and sealed; launch refused".into())
+}
+
+// Separate typed media receipts: no HOME source fallback or mixed batch
+// route. The only returned launch authority is the same sealed CopySnapshot.
+pub(crate) struct PickedMediaCopy {
+    path: PathBuf,
+    user: User,
+    profile: (u64, u64),
+}
+pub(crate) struct ProposedMediaCopy {
+    source: MediaCopySource,
+}
+pub(crate) struct PreparedMediaCopy {
+    source: MediaCopySource,
+}
+
+/// Lexical preflight only. The actual protected account and native mounted
+/// path are verified later by the metadata-only media source worker.
+pub(crate) fn validate_exact_media_copy_path(path: &Path) -> Result<()> {
+    validate_media_path(path).map_err(|_| {
+        "expected one normalized visible file under /run/media/<local-account>/<volume>".into()
+    })
+}
+
+pub(crate) fn select_media(label: &str, profile_inode: (u64, u64)) -> Result<PickedMediaCopy> {
+    let (path, user) = bus::run(PICK, copy_source::pick_media_once(label, profile_inode))
+        .map_err(|_| "media copy selection cancelled, unavailable or unsafe; no source opened")?;
+    validate_exact_media_copy_path(&path)?;
+    Ok(PickedMediaCopy { path, user, profile: profile_inode })
+}
+
+pub(crate) fn prepare_media(picked: PickedMediaCopy, state_root: PathBuf) -> Result<PreparedMediaCopy> {
+    let source = bus::run(PREPARE, filesystem(move || {
+        MediaCopySource::prepare(picked.path, state_root, picked.profile, picked.user)
+    })).map_err(|_| "media file source is unavailable, unsafe, changed or exceeds 64 MiB; no source read")?;
+    Ok(PreparedMediaCopy { source })
+}
+
+pub(crate) fn prepare_proposed_media(
+    path: &Path, state_root: PathBuf, profile_inode: (u64, u64),
+) -> Result<ProposedMediaCopy> {
+    validate_exact_media_copy_path(path)?;
+    let path = path.to_owned();
+    let source = bus::run(PREPARE, filesystem(move || {
+        let user = User::read()?;
+        MediaCopySource::prepare(path, state_root, profile_inode, user)
+    })).map_err(|_| "proposed media source is unavailable, unsafe, changed or exceeds 64 MiB; no source read")?;
+    Ok(ProposedMediaCopy { source })
+}
+
+pub(crate) fn confirm_proposed_media(label: &str, proposed: ProposedMediaCopy) -> Result<PreparedMediaCopy> {
+    // The exact proposed proof survives the chooser. The backend matches
+    // the accepted raw path and user before any alternate source lookup.
+    let accepted = bus::run(PICK, proposed.source.confirm(label))
+        .map_err(|_| "media copy confirmation cancelled, unavailable or did not match the proposal; no source read")?;
+    // A different blocking worker is possible. The media proof authenticates
+    // the current worker and original pinned namespace/topology, not a TID
+    // belonging to a prior worker.
+    let source = bus::run(PREPARE, filesystem(move || accepted.recheck_proposed()))
+        .map_err(|_| "proposed media source changed after confirmation; no source read")?;
+    Ok(PreparedMediaCopy { source })
+}
+
+pub(crate) fn seal_media(prepared: PreparedMediaCopy) -> Result<CopySnapshot> {
+    // Both bounded passes and all final source proofs use the same
+    // cooperative deadline; no cancellation guarantee for blocked kernel I/O.
+    let deadline = Instant::now() + COPY;
+    bus::run(COPY, filesystem(move || prepared.source.seal(deadline)))
+        .map_err(|_| "media file copy could not be verified and sealed; launch refused".into())
 }
 
 /// One independent host chooser with multiple selection, not a sequence of

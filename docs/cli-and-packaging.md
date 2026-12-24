@@ -252,6 +252,8 @@ bundle sdk inspect payload --manifest app.toml --json
 ./reader.bundle --bundle-open-file-copy               # одна RO-копия до 64 МиБ, без новой portal-выдачи
 ./reader.bundle --bundle-open-file-copy="/home/user/Документы/Отчёт.pdf"  # предложить точный файл
 ./reader.bundle --bundle-open-files-copy              # 1–16 RO-копий, всего до 64 МиБ
+./reader.bundle --bundle-open-media-file-copy         # одна RO-копия с поддерживаемого тома
+./reader.bundle --bundle-open-media-file-copy="/run/media/user/USB/Отчёт.pdf" # предложить точный файл на томе
 bundle documents choose-many --sha256 DIGEST reader.bundle --json  # выбрать несколько без запуска
 bundle documents choose --sha256 DIGEST reader.bundle --json   # выбрать без запуска
 bundle documents path reader.bundle DOC_ID --json               # только посмотреть путь
@@ -282,6 +284,18 @@ optional `documents`. Вариант `=PATH` лишь предлагает то�
 после проверки метаданных всего набора; при ошибке нет частичного запуска
 или выдачи живых документов.
 [Границы нескольких копий](open-document.md#открыть-несколько-одноразовых-копий).
+
+`--bundle-open-media-file-copy` — отдельный одиночный ключ, свободный
+выбор или точное `=PATH` до 64 МиБ в уже смонтированном нативном
+vfat/exfat-томе под `/run/media/<действительная учётная запись>/<том>`.
+Тот же signed/trusted grouped optional `documents`, обязательный
+аутентифицированный системный выбор, в том числе для точного предложения.
+Исходный файл закрепляется и проверяется, `O_NOATIME` обязателен,
+выполняются два полных ограниченных прохода содержимого; передаётся
+только запечатанная одноразовая RO-копия, без родителя, живого пути
+или новых сохранённых выдач. Не монтирует носители, не перечисляет
+устройства, не переходит к другим расположениям при ошибке.
+[Ограничения копии с носителя](open-document.md#открыть-одноразовую-копию-файла-с-подключённого-носителя).
 
 Для приложения, которому нужен каталог, а не файлы: `./reader.bundle --bundle-open-folder`.
 Команды без запуска: `bundle documents folders choose [--sha256 DIGEST] reader.bundle [--json]`
