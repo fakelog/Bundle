@@ -83,10 +83,10 @@ impl Policy {
         let mut keys = Vec::new();
         let mut access = Vec::new();
         for permission in manifest.builtins().filter(|p| pending.contains(&p.name())) {
-            // X11 reaches a shared display server and has its own explicit request.
-            // Do not bundle that decision with other builtin approvals.
+            // X11 and CUPS reach shared host services. Each gets an individual
+            // decision, never bundled with other builtin approvals or each other.
             let description = match permission {
-                Permission::X11 => continue,
+                Permission::X11 | Permission::Cups => continue,
                 Permission::Network => "сеть, включая локальные службы",
                 Permission::Wayland => "окна Wayland",
                 Permission::DeviceDri => "графика DRI (все узлы рендеринга)",
@@ -125,6 +125,15 @@ impl Policy {
                 pending: observed,
                 keys: vec![key],
                 access: "общий X11-сервер: приложение может перехватывать ввод, читать буфер обмена и содержимое окон других приложений, отправлять события ввода".into(),
+            }));
+        }
+        if pending.contains(&Permission::Cups.name()) {
+            let key = Permission::Cups.name();
+            observed.retain(|scope, _| scope == key);
+            return Ok(Some(Request {
+                pending: observed,
+                keys: vec![key],
+                access: "общий планировщик CUPS: приложению передаются имя пользователя и UID/GID; по политике сервера возможны просмотр очередей и заданий, печать, управление принтерами и настройками. Сервер может использовать свои учётные данные для удалённых принтеров".into(),
             }));
         }
         let key = pending[0];
@@ -225,6 +234,9 @@ impl Policy {
     ) -> Result<Option<OnceConsent<'p>>> {
         if self.app_id != manifest.id || &self.digest != digest {
             return Err("permission policy does not match verified package".into());
+        }
+        if manifest.required(Permission::Cups) && publisher.is_none() {
+            return Err("cups requires a signed, locally trusted publisher".into());
         }
         if approved.is_some() != self.system.is_some() {
             return Err("system approval requires the exact canonical profile".into());

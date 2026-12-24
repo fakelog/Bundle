@@ -166,6 +166,27 @@ pub fn launch_checked(
     } else {
         None
     };
+    // CUPS exposes a broad local scheduler and a minimal account projection.
+    // Duplicate every setup descriptor before adding ANY CUPS arguments;
+    // ordinary optional failure omits the complete resource, including NSS.
+    let cups = if access.allows(Permission::Cups)? {
+        let prepare = || -> Result<_> {
+            if !access.cups_has_signed_publisher() {
+                return Err("cups: a signed, locally trusted publisher is required".into());
+            }
+            let view = super::cups::Snapshot::prepare(uid, gid)?;
+            let duplicate = |file: &File| {
+                super::bwrap::dup_setup(file).map_err(|_| "cups: setup descriptors unavailable")
+            };
+            let socket = duplicate(view.socket())?;
+            let passwd = duplicate(view.passwd())?;
+            let nss = duplicate(view.nsswitch())?;
+            Ok((view, socket, passwd, nss))
+        };
+        available(prepare(), optional(Permission::Cups))?
+    } else {
+        None
+    };
     let (path, kind) = driver;
     let mut command = super::mount_command(bwrap, path)?;
     // This setup-only duplicate is consumed by Bubblewrap after it verifies
@@ -198,6 +219,33 @@ pub fn launch_checked(
         ]);
         super::mount::inherit(&mut command, auth);
     }
+    let cups = if let Some((view, socket, passwd, nss)) = cups {
+        // Only the fixed local socket and distinct, sealed synthetic text
+        // files cross into the outer stage; never bind the host account file,
+        // parent directories, CUPS configuration, spool or client credentials.
+        command.args([
+            "--ro-bind-fd",
+            &socket.as_raw_fd().to_string(),
+            "/bundle-cups-socket",
+        ]);
+        super::mount::inherit(&mut command, socket);
+        for (file, target) in [
+            (passwd, "/bundle-cups-passwd"),
+            (nss, "/bundle-cups-nsswitch"),
+        ] {
+            command.args([
+                "--perms",
+                "0400",
+                "--ro-bind-data",
+                &file.as_raw_fd().to_string(),
+                target,
+            ]);
+            super::mount::inherit(&mut command, file);
+        }
+        Some(view)
+    } else {
+        None
+    };
     let notifications = access.allows(Permission::Notifications)?;
     let settings = access.allows(Permission::DesktopSettings)?;
     let proxy = if notifications || settings {
@@ -524,6 +572,30 @@ pub fn launch_checked(
             "x11",
         ]);
     }
+    if let Some(view) = &cups {
+        // No host client configuration, HOME, group file, device or extra
+        // network/IPC authority. The server itself still decides access and
+        // can use its own configuration, backend services and credentials.
+        command.args([
+            "--dir",
+            "/run/cups",
+            "--ro-bind",
+            "/bundle-cups-socket",
+            super::cups::SOCKET_PATH,
+            "--ro-bind",
+            "/bundle-cups-passwd",
+            "/etc/passwd",
+            "--ro-bind",
+            "/bundle-cups-nsswitch",
+            "/etc/nsswitch.conf",
+            "--setenv",
+            "CUPS_SERVER",
+            super::cups::SOCKET_PATH,
+            "--setenv",
+            "CUPS_USER",
+            view.username(),
+        ]);
+    }
     if (display.is_some() || x11.is_some()) && !gpu {
         command.args([
             "--setenv",
@@ -565,6 +637,9 @@ pub fn launch_checked(
         if let Some(view) = &x11 {
             view.recheck()?;
         }
+        if let Some(view) = &cups {
+            view.recheck()?;
+        }
         Ok(())
     }, || {
         bwrap.recheck()?;
@@ -572,12 +647,16 @@ pub fn launch_checked(
         if let Some(view) = &x11 {
             view.recheck_metadata()?;
         }
+        if let Some(view) = &cups {
+            view.recheck_metadata()?;
+        }
         Ok(command.spawn()?)
     })?;
-    // Release parent copies of setup descriptors, including sealed fonts
-    // and any host-only X11 proof or one-record transport.
+    // Release parent copies of setup descriptors, including sealed fonts,
+    // X11 proof/transport, and CUPS proof/synthetic account records.
     drop(command);
     drop(x11);
+    drop(cups);
     // Keep supervising even if optional registration fails. Only a real
     // spawned child can have an instance record, never a consent dialog.
     let lease =

@@ -81,6 +81,9 @@ impl Manifest {
         if self.permissions.contains(&Permission::X11) {
             return Err("x11 must be declared in permission.required or permission.optional".into());
         }
+        if self.permissions.contains(&Permission::Cups) {
+            return Err("cups must be declared in permission.required or permission.optional".into());
+        }
         if self.permissions.contains(&Permission::UserFonts) {
             return Err("user-fonts must be declared in permission.optional".into());
         }
@@ -147,6 +150,7 @@ pub enum Permission {
     Network,
     Wayland,
     X11,
+    Cups,
     #[serde(rename = "device=dri")]
     DeviceDri,
     Audio,
@@ -170,6 +174,7 @@ impl Permission {
             Self::Network => "network",
             Self::Wayland => "wayland",
             Self::X11 => "x11",
+            Self::Cups => "cups",
             Self::DeviceDri => "device=dri",
             Self::Audio => "audio",
             Self::Documents => "documents",
@@ -186,6 +191,7 @@ impl Permission {
             "network" => Ok(Self::Network),
             "wayland" => Ok(Self::Wayland),
             "x11" => Ok(Self::X11),
+            "cups" => Ok(Self::Cups),
             "--device=dri" | "device=dri" => Ok(Self::DeviceDri),
             "audio" => Ok(Self::Audio),
             "documents" => Ok(Self::Documents),

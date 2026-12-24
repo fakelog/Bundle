@@ -138,10 +138,14 @@ pub fn explain_permissions_with_scratch(
     let manifest = &package.manifest;
     let legacy = manifest.permission.is_none();
     let unsigned_required_x11 = package.publisher.is_none() && manifest.required(Permission::X11);
+    let unsigned_required_cups = package.publisher.is_none() && manifest.required(Permission::Cups);
     let mut blockers = BTreeSet::new();
     if unsigned_required_x11 {
         // Runtime refuses this before asking for any permissions.
         blockers.insert("x11_signed_publisher_required");
+    }
+    if unsigned_required_cups {
+        blockers.insert("cups_signed_publisher_required");
     }
     let mut unknowns = BTreeSet::new();
 
@@ -331,6 +335,13 @@ pub fn explain_permissions_with_scratch(
             row.detail = "Required X11 credential transfer is unavailable without a signed, locally trusted publisher.";
             continue;
         }
+        if unsigned_required_cups && row.scope == Permission::Cups.name() {
+            row.fact = "unavailable";
+            row.effect = "known_blocker";
+            row.reason_code = "cups_signed_publisher_required";
+            row.detail = "Required CUPS scheduler access is unavailable without a signed, locally trusted publisher.";
+            continue;
+        }
         let Some(resource) = resources.scopes.get(&row.scope) else {
             continue;
         };
@@ -414,6 +425,7 @@ pub fn explain_permissions_with_scratch(
         pinned.insert("required_pending_no_prompt");
         if !denied
             && !unsigned_required_x11
+            && !unsigned_required_cups
             && consent_state_readable
             && host.bwrap_executable
             && matches!(publisher_status, "trusted" | "unsigned_allowed")

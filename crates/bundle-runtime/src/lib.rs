@@ -447,6 +447,15 @@ fn launch(
     {
         return Err("x11 requires a signed, locally trusted publisher".into());
     }
+    // The local scheduler and account projection are also signed-only.
+    // Refuse required/explicit CUPS before any prompt; ordinary optional
+    // unsigned launch can continue without exposing either resource.
+    if matches!(&action, Action::Launch(_))
+        && package.publisher.is_none()
+        && (package.manifest.required(Permission::Cups) || optional == Some(Permission::Cups))
+    {
+        return Err("cups requires a signed, locally trusted publisher".into());
+    }
     if matches!(&action, Action::Launch(Launch::OpenFilePath(_)))
         && !package
             .manifest

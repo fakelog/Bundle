@@ -16,6 +16,7 @@ fn wording(p: Permission) -> Option<&'static str> {
         Permission::Network => "сеть, включая локальные службы",
         Permission::Wayland => "окна Wayland",
         Permission::X11 => "общий X11-сервер: перехват ввода, чтение буфера обмена и содержимого окон других приложений, отправка событий ввода",
+        Permission::Cups => "общий планировщик CUPS: приложению передаются имя пользователя и UID/GID; по политике сервера возможны просмотр очередей и заданий, печать, управление принтерами и настройками. Сервер может использовать свои учётные данные для удалённых принтеров",
         Permission::DeviceDri => "графика DRI (все подходящие узлы рендеринга)",
         Permission::Audio => "звук, микрофон и запись системного звука",
         Permission::Notifications => "показ и закрытие уведомлений",
@@ -207,6 +208,9 @@ impl Policy {
             return Err("optional request requires the verified package and non-root user".into());
         }
         validate_optional_scope(manifest, scope.name())?;
+        if scope == Permission::Cups && publisher.is_none() {
+            return Err("cups requires a signed, locally trusted publisher".into());
+        }
         let mut token = match required_once {
             Some(token) => {
                 if !std::ptr::eq(self, token.policy)

@@ -64,7 +64,12 @@ Use the separate `bundle sdk metadata --help` workflow for desktop/AppStream val
   a translation of Flatpak's `--socket=x11` or `--socket=fallback-x11`:
   it cannot coexist with a Wayland declaration or effective network access,
   accepts only a narrowly checked local authorization record, and provides
-  no automatic fallback. Review the workload and publisher recipe separately.
+  no automatic fallback. Bundle's explicit [CUPS permission](cups.md) is
+  likewise not an automatic translation of `--socket=cups`: it uses a fixed
+  protected local scheduler socket and a minimal synthetic account record,
+  requires an individually approved signed build, and does not filter IPP
+  operations or guarantee printing. Review the workload and publisher recipe
+  separately.
 
 ## Check a stock Builder's reading of the example
 

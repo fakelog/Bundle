@@ -127,6 +127,22 @@ pub fn observe(
                     Observation::new(Unavailable, code, detail)
                 }
             },
+            Cups if !signed_package => Observation::new(
+                Unavailable,
+                "cups_signed_publisher_required",
+                "CUPS scheduler access requires a signed, locally trusted publisher.",
+            ),
+            Cups => match super::cups::observe() {
+                Ok(()) => Observation::new(
+                    Dynamic,
+                    "cups_account_content_unchecked",
+                    "Local CUPS socket and account-file metadata only; no account contents, connection, queue or authentication check.",
+                ),
+                Err(e) => {
+                    let (code, detail) = e.diagnostic();
+                    Observation::new(Unavailable, code, detail)
+                }
+            },
             Audio => match super::audio::socket() {
                 Ok(_) => Observation::new(
                     Candidate,

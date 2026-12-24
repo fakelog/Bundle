@@ -16,6 +16,7 @@ const MAX_RULES: usize = 1024;
 const MAX_ALLOWLIST_ITEMS: usize = 128;
 const BUILTINS: &[&str] = &[
     "audio",
+    "cups",
     "desktop-settings",
     "device=dri",
     "document-folders",

@@ -47,6 +47,8 @@ const QMap<QString, Scope> scopes{
                  "Доступ к выбранному сокету Wayland. Без графических устройств отрисовка программная."}},
     {"x11", {"video-display", "Общий X11-сервер",
              "Приложение может перехватывать ввод, читать буфер обмена и содержимое окон других приложений, отправлять события ввода. Только подписанная доверенная сборка и локальный сеанс без выданной сети; отзыв действует для будущих запусков."}},
+    {"cups", {"printer", "Общий планировщик печати CUPS",
+              "Доступ к общему локальному планировщику. Приложение получит имя пользователя и UID/GID; возможны просмотр очередей и сведений о заданиях, печать и управление принтерами и настройками по политике сервера. Сервер может использовать свои учётные данные для удалённых принтеров. Только подписанная доверенная сборка."}},
     {"device=dri", {"video-card", "Устройство рендеринга DRI",
              "Все узлы рендеринга /dev/dri/renderD*. Разрешены команды драйверов DRM."}},
     {"audio", {"audio-volume-high", "Воспроизведение и запись звука",
@@ -133,7 +135,7 @@ bool validPackage(const QJsonObject &data)
         } else if (!scopes.contains(name)) {
             return false;
         }
-        if (name == "x11" && !permission["required"].isBool())
+        if ((name == "x11" || name == "cups") && !permission["required"].isBool())
             return false;
         if ((name == "x11" && seen.contains("wayland"))
             || (name == "wayland" && seen.contains("x11")))
@@ -519,7 +521,26 @@ private:
             button->setEnabled(false);
             button->setToolTip("X11 доступен только подписанной сборке с доверенным издателем.");
         }
+        if (name == "cups" && !signedPublisher && (verb == "grant" || verb == "retry")) {
+            button->setEnabled(false);
+            button->setToolTip("CUPS доступен только подписанной сборке с доверенным издателем.");
+        }
         connect(button, &QPushButton::clicked, this, [this, args, verb, name] {
+            if (verb == "grant" && name == "cups") {
+                QMessageBox confirm(QMessageBox::Warning, "Разрешить доступ к планировщику CUPS?",
+                    "Это не разрешение только на печать: приложение получит имя пользователя и UID/GID, "
+                    "может видеть сведения об очередях и заданиях, печатать и управлять принтерами и их настройками "
+                    "согласно политике сервера. Сервер может использовать свои учётные данные для удалённых "
+                    "принтеров. Решение относится к этой сборке; отзыв не закрывает уже открытое соединение.",
+                    QMessageBox::Yes | QMessageBox::Cancel, this);
+                confirm.setTextFormat(Qt::PlainText);
+                confirm.setDefaultButton(QMessageBox::Cancel);
+                confirm.setEscapeButton(QMessageBox::Cancel);
+                if (confirm.exec() != QMessageBox::Yes) {
+                    run();
+                    return;
+                }
+            }
             if (verb == "grant" && name == "x11") {
                 QMessageBox confirm(QMessageBox::Warning, "Разрешить доступ к общему X11-серверу?",
                     "Приложение может перехватывать ввод, читать буфер обмена и содержимое окон "
@@ -689,6 +710,8 @@ private:
                                       : (granted ? "Доступ есть" : "Нет доступа");
             if (name == "x11")
                 state = granted ? "Разрешено" : "Не выдано";
+            else if (name == "cups")
+                state = granted ? "Разрешение сохранено" : "Не выдано";
             if (named) {
                 if (deviceMode == "all_matching")
                     state = "Все совпадающие";

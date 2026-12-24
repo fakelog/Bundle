@@ -1,6 +1,7 @@
 //! FUSE runs in a private namespace. Applications require a second sandbox.
 mod audio;
 mod bus;
+mod cups;
 mod bwrap;
 pub use bwrap::{BwrapError, CheckedBwrap, passive_bwrap_metadata};
 mod proxy_binary;

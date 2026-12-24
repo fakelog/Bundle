@@ -22,6 +22,7 @@ pub struct LaunchAccess<'p> {
     // Observed under the choices guard. Staging and spawn must agree,
     // even when either scope is optional or a one-shot grant.
     x11_network: Option<X11Choices>,
+    cups_choice: Option<CupsChoice>,
     selected: Option<StagedSelection<'p>>,
 }
 
@@ -30,6 +31,13 @@ struct X11Choices {
     network: bool,
     // X11 credential transport requires a signed build with an exact
     // local publisher recheck, even when all choices are saved.
+    publisher: Option<[u8; 32]>,
+}
+
+struct CupsChoice {
+    granted: bool,
+    // Exact signed publisher of the verified build. The scheduler socket
+    // and synthetic account cannot be exposed after a trust change.
     publisher: Option<[u8; 32]>,
 }
 
@@ -259,6 +267,7 @@ impl Policy {
             once: consent,
             _choices: Some(choices),
             x11_network: None,
+            cups_choice: None,
             selected: Some(StagedSelection {
                 receipt,
                 view,
@@ -266,7 +275,7 @@ impl Policy {
                 _documents: documents,
             }),
         }
-        .capture_x11_network(Some(publisher))
+        .capture_desktop_choices(Some(publisher))
     }
 
     fn validate_launch_token(
@@ -331,9 +340,10 @@ impl Policy {
                 once: None,
                 _choices: self.lock_required_for_launch()?,
                 x11_network: None,
+                cups_choice: None,
                 selected: None,
             }
-            .capture_x11_network(publisher);
+            .capture_desktop_choices(publisher);
         }
         let choices = self.choices_lock()?;
         let mut access = LaunchAccess {
@@ -342,6 +352,7 @@ impl Policy {
             once,
             _choices: Some(choices),
             x11_network: None,
+            cups_choice: None,
             selected: None,
         };
         access.check_required()?;
@@ -369,12 +380,12 @@ impl Policy {
                 _documents: lock,
             });
         }
-        access.capture_x11_network(publisher)
+        access.capture_desktop_choices(publisher)
     }
 }
 
 impl LaunchAccess<'_> {
-    fn capture_x11_network(mut self, publisher: Option<&[u8; 32]>) -> Result<Self> {
+    fn capture_desktop_choices(mut self, publisher: Option<&[u8; 32]>) -> Result<Self> {
         if self.manifest.builtins().any(|p| p == Permission::X11) {
             let choices = self._choices.as_ref().ok_or("missing X11 choices guard")?;
             self.policy.validate_lock("permission-choices.lock", choices)?;
@@ -384,10 +395,18 @@ impl LaunchAccess<'_> {
                 publisher: publisher.copied(),
             });
         }
+        if self.manifest.builtins().any(|p| p == Permission::Cups) {
+            let choices = self._choices.as_ref().ok_or("missing CUPS choices guard")?;
+            self.policy.validate_lock("permission-choices.lock", choices)?;
+            self.cups_choice = Some(CupsChoice {
+                granted: self.effective_allows(Permission::Cups)?,
+                publisher: publisher.copied(),
+            });
+        }
         Ok(self)
     }
 
-    fn check_x11_network(&self) -> Result<()> {
+    fn check_desktop_choices(&self) -> Result<()> {
         if let Some(observed) = &self.x11_network {
             let choices = self._choices.as_ref().ok_or("missing X11 choices guard")?;
             self.policy.validate_lock("permission-choices.lock", choices)?;
@@ -395,6 +414,13 @@ impl LaunchAccess<'_> {
                 || observed.network != self.effective_allows(Permission::Network)?
             {
                 return Err("X11 or network decision changed during launch".into());
+            }
+        }
+        if let Some(observed) = &self.cups_choice {
+            let choices = self._choices.as_ref().ok_or("missing CUPS choices guard")?;
+            self.policy.validate_lock("permission-choices.lock", choices)?;
+            if observed.granted != self.effective_allows(Permission::Cups)? {
+                return Err("CUPS decision changed during launch".into());
             }
         }
         Ok(())
@@ -496,7 +522,18 @@ impl LaunchAccess<'_> {
         self.x11_network.as_ref().is_some_and(|rights| rights.publisher.is_some())
     }
 
+    /// The verified signing key for a CUPS-declaring build is present.
+    /// The final spawn still checks the exact current local publisher pin.
+    pub fn cups_has_signed_publisher(&self) -> bool {
+        self.cups_choice.as_ref().is_some_and(|rights| rights.publisher.is_some())
+    }
+
     pub fn allows(&self, p: Permission) -> Result<bool> {
+        if p == Permission::Cups
+            && let Some(observed) = &self.cups_choice
+        {
+            return Ok(observed.granted);
+        }
         if let Some(observed) = &self.x11_network {
             match p {
                 Permission::X11 => return Ok(observed.x11),
@@ -601,6 +638,20 @@ impl LaunchAccess<'_> {
         // the existing final trust guard. Unsigned X11 is not staged by
         // the launcher; other allowed unsigned launch behavior is unchanged.
         let publisher = publisher.or(x11_publisher);
+        let cups_publisher = self
+            .cups_choice
+            .as_ref()
+            .filter(|rights| rights.granted)
+            .and_then(|rights| rights.publisher.as_ref())
+            .map(Some);
+        if let Some(key) = cups_publisher
+            && publisher.is_some_and(|current| current != key)
+        {
+            return Err("CUPS launch authority does not match required publisher".into());
+        }
+        // Exactly the same short, nonblocking final local publisher guard
+        // protects CUPS, including launches with only saved choices.
+        let publisher = publisher.or(cups_publisher);
         before_publisher()?;
         if let Some(key) = publisher {
             // Reverse of management's normal order: one nonblocking lock for
@@ -628,14 +679,14 @@ impl LaunchAccess<'_> {
                     s.receipt.authority().3.validate(self.policy, key)?;
                     self.check_receipt_marker(&s.receipt)?;
                 }
-                self.check_x11_network()?;
+                self.check_desktop_choices()?;
                 if let Some(optional) = self.once.as_ref().and_then(|t| t.optional.as_ref()) {
                     optional.consume(&self.policy.base)?;
                 }
                 spawn()
             })
         } else {
-            self.check_x11_network()?;
+            self.check_desktop_choices()?;
             spawn()
         }
     }

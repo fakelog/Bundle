@@ -201,7 +201,8 @@ impl ScopeInput {
             _ => false,
         };
         if !valid_state
-            || ((named || builtin == Some(Permission::X11)) && self.kind == "legacy")
+            || ((named || matches!(builtin, Some(Permission::X11 | Permission::Cups)))
+                && self.kind == "legacy")
         {
             return Err("invalid expected scope kind or state".into());
         }

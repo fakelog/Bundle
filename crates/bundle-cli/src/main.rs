@@ -40,8 +40,8 @@ fn permissions(requests: &[OsString]) -> Result<Vec<Permission>> {
         .iter()
         .map(|value| {
             let permission = Permission::parse(text(value)?)?;
-            if permission == Permission::X11 {
-                return Err("x11 requires an explicit grouped JSON or TOML manifest (--manifest)".into());
+            if matches!(permission, Permission::X11 | Permission::Cups) {
+                return Err(format!("{} requires an explicit grouped JSON or TOML manifest (--manifest)", permission.name()).into());
             }
             Ok(permission)
         })
@@ -129,6 +129,17 @@ fn change_permissions(path: &Path, expected: Option<&str>, name: &str, grant: bo
         bundle_runtime::policy_pinned(&mut File::open(path)?, digest.as_deref())?;
     if grant && name == "documents-write" {
         return policy.choose_writable_document(package.publisher.as_ref());
+    }
+    if grant && name == "cups" {
+        let publisher = package
+            .publisher
+            .as_ref()
+            .ok_or("cups requires a signed, locally trusted publisher")?;
+        policy.grant_cups(publisher)?;
+        eprintln!(
+            "Warning: CUPS access discloses your local account name and UID/GID to the app. Raw scheduler access is not print-only: server policy may permit queue/job inspection, printing, printer administration or configuration changes. The server may use its own credentials and remote backends."
+        );
+        return Ok(());
     }
     if grant {
         bundle_runtime::require_trust(&package)?;
@@ -374,6 +385,8 @@ audio grants shared PulseAudio access, including microphone and system audio cap
 x11 requires a signed, locally trusted build and an explicit grouped manifest.
 x11 grants access to a shared local X server (input, clipboard and window contents);
 it cannot be used with effective network access or with a Wayland declaration.
+cups requires a signed, locally trusted build and an explicit grouped manifest.
+cups grants access to the shared local CUPS scheduler, not print-only access.
 Use --device=dri for DRI, or grant/revoke --device=NAME declared in a JSON or TOML manifest.
 Open an application via its own executable or registered application entry.
 Only directly execute a portable .bundle from a source you trust.";
