@@ -337,6 +337,53 @@ void observedReaffirmReview(const SystemPermissionReaffirmReview &review,
     need(!requireToken || review.reaffirmStateSha.has_value());
     need(!review.reaffirmStateSha || isSha(*review.reaffirmStateSha));
 }
+// Optional declarations have their own exact scope allowlist and authority
+// shape; never extend the existing grouped-required validator to accept them.
+void optionalReductionAuthority(const QVariantMap &m, const char *operation,
+                                const SystemReductionTarget &target) {
+    need(isSystemAppId(target.id) && isSha(target.digest) && isSha(target.publisher)
+        && isSha(target.policySha) && isSystemOptionalReductionScope(target.scope) && !target.preapproved);
+    need(number(m["schema"]) == 1 && str(m["operation"]) == QLatin1String(operation)
+        && str(m["id"]) == target.id && sha(m["sha256"]) == target.digest
+        && sha(m["publisher_sha256"]) == target.publisher && sha(m["policy_sha256"]) == target.policySha
+        && str(m["scope"]) == target.scope && str(m["local_trust"]) == "not_checked_for_reduction"
+        && str(m["execution_origin"]) == "unchecked");
+}
+bool knownOptionalSaved(const QString &value) {
+    return oneOf(value, {"granted", "disabled"});
+}
+bool knownOptionalRequest(const QString &value) {
+    return oneOf(value, {"present", "absent"});
+}
+std::optional<QString> nullableOptionalSaved(const QVariant &v) {
+    if (!v.isValid()) return {};
+    const auto value = str(v);
+    need(knownOptionalSaved(value));
+    return value;
+}
+std::optional<QString> nullableOptionalRequest(const QVariant &v) {
+    if (!v.isValid()) return {};
+    const auto value = str(v);
+    need(knownOptionalRequest(value));
+    return value;
+}
+void observedOptionalReductionReview(const SystemOptionalPermissionReview &review, bool requireToken) {
+    need(review.status == "observed" && review.canonicalRuleConfirmed == true
+        && review.localTrust == "not_checked_for_reduction" && !review.reason
+        && knownOptionalSaved(review.savedDecision) && knownOptionalRequest(review.requestMarkerStatus));
+    // A present request is not an actual grant. Either exact marker makes
+    // local reduction actionable, but an absent digest proves both absent.
+    const bool anyMarker = review.savedDecision == "granted" || review.requestMarkerStatus == "present";
+    need(review.revocable == anyMarker
+        && ((review.profileStatus == "existing" && review.choicesLockStatus == "existing")
+            || (review.profileStatus == "absent" && review.choicesLockStatus == "not_checked" && !anyMarker)));
+    if (anyMarker) {
+        need(!requireToken || review.optionalStateSha.has_value());
+        need(!review.optionalStateSha || isSha(*review.optionalStateSha));
+    } else {
+        need(!review.optionalStateSha);
+    }
+}
 quint32 u32(const QVariant &v) {
     const auto n = number(v);
     need(n <= std::numeric_limits<quint32>::max());
@@ -742,6 +789,11 @@ bool isSystemReductionScope(const QString &scope) {
     return requiredScope(scope);
 }
 
+bool isSystemOptionalReductionScope(const QString &scope) {
+    return oneOf(scope, {"network", "wayland", "audio", "notifications", "x11", "cups", "pcsc",
+                         "device=dri", "desktop-settings", "regional-settings", "user-fonts"});
+}
+
 std::optional<SystemPermissionReview> systemPermissionReview(
     const QByteArray &wire, const SystemReductionTarget &target)
 {
@@ -1121,6 +1173,84 @@ std::optional<SystemPermissionReaffirmReceipt> systemPermissionReaffirm(
             }
             // Initialized is a historical auxiliary publication flag when
             // unconfirmed; it is not proof the denial/revision is still current.
+        }
+        return out;
+    } catch (const Invalid &) { return {}; }
+}
+
+std::optional<SystemOptionalPermissionReview> systemOptionalPermissionReview(
+    const QByteArray &wire, const SystemReductionTarget &target)
+{
+    try {
+        const auto m = fields(Reader(wire, systemReductionLimit, 20).read(),
+            {"schema","operation","id","sha256","publisher_sha256","policy_sha256","scope",
+             "status","canonical_rule_confirmed","profile_status","choices_lock_status","saved_decision",
+             "request_marker_status","revocable","optional_state_sha256","local_trust","reason_code","execution_origin"});
+        optionalReductionAuthority(m, "optional_permission_review", target);
+        SystemOptionalPermissionReview out{
+            str(m["status"]), str(m["profile_status"]), str(m["choices_lock_status"]),
+            str(m["saved_decision"]), str(m["request_marker_status"]), str(m["local_trust"]),
+            nullableBoolean(m["canonical_rule_confirmed"]), nullableBoolean(m["revocable"]),
+            nullableSha(m["optional_state_sha256"]), nullableCode(m["reason_code"])};
+        need(!out.canonicalRuleConfirmed || *out.canonicalRuleConfirmed);
+        if (out.status == "observed") {
+            observedOptionalReductionReview(out, true);
+        } else {
+            need(oneOf(out.status, {"blocked", "stale", "unknown"})
+                && !out.revocable && !out.optionalStateSha && out.reason && out.savedDecision == "unknown");
+            if (out.status == "blocked" && out.profileStatus == "existing" && out.choicesLockStatus == "absent") {
+                // Proven absent existing choices lock cannot be provisioned
+                // here, or substituted for an actual marker observation.
+                need(out.canonicalRuleConfirmed == true && out.requestMarkerStatus == "unknown"
+                    && out.reason == QString("canonical_optional_reduction_choices_missing"));
+            } else {
+                need(out.profileStatus == "unknown" && out.choicesLockStatus == "unknown"
+                    && out.requestMarkerStatus == "unknown");
+            }
+        }
+        return out;
+    } catch (const Invalid &) { return {}; }
+}
+
+std::optional<SystemOptionalPermissionReceipt> systemOptionalPermissionRevoke(
+    const QByteArray &wire, const SystemReductionTarget &target,
+    const SystemOptionalPermissionReview &accepted)
+{
+    try {
+        const auto m = fields(Reader(wire, systemReductionLimit, 20).read(),
+            {"schema","operation","id","sha256","publisher_sha256","policy_sha256","scope",
+             "status","canonical_rule_confirmed","before","request_marker_before","after","request_marker_after",
+             "request_cancellation_attempted","grant_removal_attempted","local_trust","reason_code","execution_origin"});
+        optionalReductionAuthority(m, "optional_permission_revoke", target);
+        observedOptionalReductionReview(accepted, false);
+        need(accepted.revocable == true && accepted.profileStatus == "existing"
+            && accepted.choicesLockStatus == "existing");
+        SystemOptionalPermissionReceipt out{
+            str(m["status"]), str(m["local_trust"]), nullableBoolean(m["canonical_rule_confirmed"]),
+            nullableOptionalSaved(m["before"]), nullableOptionalRequest(m["request_marker_before"]),
+            nullableOptionalSaved(m["after"]), nullableOptionalRequest(m["request_marker_after"]), nullableCode(m["reason_code"]),
+            boolean(m["request_cancellation_attempted"]), boolean(m["grant_removal_attempted"])};
+        need(!out.canonicalRuleConfirmed || *out.canonicalRuleConfirmed);
+        need(out.before.has_value() == out.requestMarkerBefore.has_value());
+        const bool attempted = out.requestCancellationAttempted || out.grantRemovalAttempted;
+        const bool originalRequest = accepted.requestMarkerStatus == "present";
+        const bool originalGrant = accepted.savedDecision == "granted";
+        if (out.status == "confirmed") {
+            need(out.canonicalRuleConfirmed == true && attempted
+                && out.before == accepted.savedDecision && out.requestMarkerBefore == accepted.requestMarkerStatus
+                && out.requestCancellationAttempted == originalRequest && out.grantRemovalAttempted == originalGrant
+                && out.after == QString("disabled") && out.requestMarkerAfter == QString("absent") && !out.reason);
+        } else {
+            need(oneOf(out.status, {"blocked", "stale", "error", "unconfirmed"})
+                && !out.after && !out.requestMarkerAfter && out.reason
+                && (out.status == "unconfirmed") == attempted);
+            if (attempted) {
+                need(out.before == accepted.savedDecision && out.requestMarkerBefore == accepted.requestMarkerStatus
+                    && (!out.requestCancellationAttempted || originalRequest)
+                    && (!out.grantRemovalAttempted || originalGrant));
+            }
+            // A failed/stale preflight may observe a changed pair of old
+            // markers, or neither. Never display an after claim from it.
         }
         return out;
     } catch (const Invalid &) { return {}; }

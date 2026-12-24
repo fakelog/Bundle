@@ -205,8 +205,23 @@ struct SystemPermissionReaffirmReceipt {
     bool permissionMarkerMutationAttempted;
 };
 
+// A grouped optional reduction cancels only this build's selected active
+// request and/or saved grant, without a required decision or publisher check.
+struct SystemOptionalPermissionReview {
+    QString status, profileStatus, choicesLockStatus, savedDecision, requestMarkerStatus, localTrust;
+    std::optional<bool> canonicalRuleConfirmed, revocable;
+    std::optional<QString> optionalStateSha, reason;
+};
+struct SystemOptionalPermissionReceipt {
+    QString status, localTrust;
+    std::optional<bool> canonicalRuleConfirmed;
+    std::optional<QString> before, requestMarkerBefore, after, requestMarkerAfter, reason;
+    bool requestCancellationAttempted, grantRemovalAttempted;
+};
+
 bool isSystemAppId(const QString &id);
 bool isSystemReductionScope(const QString &scope);
+bool isSystemOptionalReductionScope(const QString &scope);
 std::optional<SystemPermissionReview> systemPermissionReview(
     const QByteArray &wire, const SystemReductionTarget &target);
 std::optional<SystemPermissionRevoke> systemPermissionRevoke(
@@ -227,6 +242,11 @@ std::optional<SystemPermissionReaffirmReview> systemPermissionReaffirmReview(
 std::optional<SystemPermissionReaffirmReceipt> systemPermissionReaffirm(
     const QByteArray &wire, const SystemReductionTarget &target,
     const SystemPermissionReaffirmReview &accepted);
+std::optional<SystemOptionalPermissionReview> systemOptionalPermissionReview(
+    const QByteArray &wire, const SystemReductionTarget &target);
+std::optional<SystemOptionalPermissionReceipt> systemOptionalPermissionRevoke(
+    const QByteArray &wire, const SystemReductionTarget &target,
+    const SystemOptionalPermissionReview &accepted);
 std::optional<SystemSlots> systemSlots(const QByteArray &wire);
 std::optional<SystemInspection> systemInspect(const QByteArray &wire, const QString &expectedId);
 

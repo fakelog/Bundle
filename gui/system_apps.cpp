@@ -23,19 +23,22 @@ namespace {
 
 enum class Request {
     List, Inspect, Review, Revoke, PostReview, RetryReview, Retry, PostRetryReview,
-    GrantReview, Grant, PostGrantReview, ReaffirmReview, Reaffirm, PostReaffirmReview
+    GrantReview, Grant, PostGrantReview, ReaffirmReview, Reaffirm, PostReaffirmReview,
+    OptionalReview, OptionalRevoke, PostOptionalReview
 };
 
 bool isWriter(Request r) {
-    return r == Request::Revoke || r == Request::Retry || r == Request::Grant || r == Request::Reaffirm;
+    return r == Request::Revoke || r == Request::Retry || r == Request::Grant
+        || r == Request::Reaffirm || r == Request::OptionalRevoke;
 }
 bool isPostRead(Request r) {
     return r == Request::PostReview || r == Request::PostRetryReview
-        || r == Request::PostGrantReview || r == Request::PostReaffirmReview;
+        || r == Request::PostGrantReview || r == Request::PostReaffirmReview
+        || r == Request::PostOptionalReview;
 }
 bool isReviewRead(Request r) {
     return r == Request::Review || r == Request::RetryReview || r == Request::GrantReview
-        || r == Request::ReaffirmReview;
+        || r == Request::ReaffirmReview || r == Request::OptionalReview;
 }
 bool isRetryLane(Request r) {
     return r == Request::RetryReview || r == Request::Retry || r == Request::PostRetryReview;
@@ -45,6 +48,9 @@ bool isGrantLane(Request r) {
 }
 bool isReaffirmLane(Request r) {
     return r == Request::ReaffirmReview || r == Request::Reaffirm || r == Request::PostReaffirmReview;
+}
+bool isOptionalLane(Request r) {
+    return r == Request::OptionalReview || r == Request::OptionalRevoke || r == Request::PostOptionalReview;
 }
 
 QLabel *plainLabel(const QString &text, const char *name)
@@ -360,12 +366,72 @@ QString reaffirmReceiptText(const Ops::SystemReductionTarget &target,
         + "\nКод причины: " + code(value.reason);
 }
 
+// Optional management describes two independent local markers. Neither
+// request-marker observation nor its absence is a live-process assertion.
+QString optionalTargetText(const Ops::SystemReductionTarget &target)
+{
+    return "ID: " + target.id + "\nSHA-256 сборки: " + target.digest
+        + "\nSHA-256 подписавшего издателя: " + target.publisher
+        + "\nSHA-256 root-политики: " + target.policySha
+        + "\nНеобязательное право: " + target.scope;
+}
+
+QString optionalSaved(const QString &state)
+{
+    if (state == "granted") return "выдано";
+    if (state == "disabled") return "не выдано";
+    return "не подтверждено";
+}
+
+QString optionalRequestMarker(const QString &state)
+{
+    if (state == "present") return "есть";
+    if (state == "absent") return "нет";
+    return "не подтверждено";
+}
+
+QString optionalReviewText(const Ops::SystemReductionTarget &target,
+                           const Ops::SystemOptionalPermissionReview &value)
+{
+    return optionalTargetText(target)
+        + "\nКаноническое root-правило: " + (value.canonicalRuleConfirmed == true ? "подтверждено" : "не подтверждено")
+        + "\nКанонический профиль: " + value.profileStatus
+        + "\nБлокировка выбора: " + value.choicesLockStatus
+        + "\nСохранённая выдача: " + optionalSaved(value.savedDecision)
+        + "\nСлужебная отметка явного запроса: " + optionalRequestMarker(value.requestMarkerStatus)
+        + "\nЛокальное доверие издателю не проверялось для уменьшения доступа."
+          "\nСлужебная отметка нужна для отмены ещё не использованного явного запроса. "
+          "Она не является выдачей и не доказывает, что существует диалог, действующий запрос "
+          "или неиспользованное одноразовое согласие. Её отсутствие не доказывает отсутствие "
+          "работающего приложения или уже использованного одноразового согласия."
+        + "\nОтсутствие сохранённой выдачи не означает постоянный запрет. "
+          "Доступ к ресурсу и готовность запуска не проверялись."
+        + "\nКод причины: " + code(value.reason);
+}
+
+QString optionalReceiptText(const Ops::SystemReductionTarget &target,
+                            const Ops::SystemOptionalPermissionReceipt &value)
+{
+    return optionalTargetText(target) + "\nРезультат операции: " + value.status
+        + "\nКаноническое root-правило в отчёте: "
+        + (value.canonicalRuleConfirmed == true ? "подтверждено" : "не подтверждено")
+        + "\nИсходная сохранённая выдача: " + optionalSaved(value.before.value_or(QString("unknown")))
+        + "\nИсходная служебная отметка запроса: " + optionalRequestMarker(value.requestMarkerBefore.value_or(QString("unknown")))
+        + "\nКонечная сохранённая выдача в отчёте: " + optionalSaved(value.after.value_or(QString("unknown")))
+        + "\nКонечная служебная отметка запроса в отчёте: " + optionalRequestMarker(value.requestMarkerAfter.value_or(QString("unknown")))
+        + "\nПопытка снять отметку запроса: " + (value.requestCancellationAttempted ? "да" : "нет")
+        + "\nПопытка снять сохранённую выдачу: " + (value.grantRemovalAttempted ? "да" : "нет")
+        + "\nЛокальное доверие не проверялось."
+        + "\nКод причины: " + code(value.reason);
+}
+
 class SystemApps final : public QWidget {
     using Target = Ops::SystemReductionTarget;
     using Review = Ops::SystemPermissionReview;
     using RetryReview = Ops::SystemPermissionRetryReview;
     using GrantReview = Ops::SystemPermissionGrantReview;
     using ReaffirmReview = Ops::SystemPermissionReaffirmReview;
+    using OptionalReview = Ops::SystemOptionalPermissionReview;
     QPushButton *refresh = new QPushButton("Обновить список");
     QPushButton *inspect = new QPushButton("Проверить выбранный слот");
     QPushButton *cancel = new QPushButton("Отменить чтение");
@@ -373,13 +439,19 @@ class SystemApps final : public QWidget {
     QPushButton *retryReviewButton = new QPushButton("Проверить возможность повторного запроса…");
     QPushButton *grantReviewButton = new QPushButton("Проверить возможность постоянной выдачи…");
     QPushButton *reaffirmReviewButton = new QPushButton("Проверить ревизию прежнего отказа…");
+    QPushButton *optionalReviewButton = new QPushButton("Проверить необязательное право…");
     QComboBox *scopeChoice = new QComboBox;
+    QComboBox *optionalScopeChoice = new QComboBox;
     QLabel *status = plainLabel("Список не запрашивался. Нажмите «Обновить список».", "systemAppsStatus");
     QLabel *detailStatus = plainLabel("Выберите слот после чтения списка.", "systemAppsDetailStatus");
     QTableWidget *table = new QTableWidget;
     QPlainTextEdit *detail = new QPlainTextEdit;
     QVector<Ops::SystemSlot> rows;
     QVector<Target> eligible;
+    // Distinct typed lane: shared exact tuple shape with preapproved=false,
+    // populated solely from candidate non-required declarations. A required
+    // selector can never authorize this lane, even for an overlapping name.
+    QVector<Target> optionalEligible;
     QProcess *job = nullptr;
     QMessageBox *confirmation = nullptr;
     QMessageBox *acknowledgement = nullptr;
@@ -423,6 +495,21 @@ class SystemApps final : public QWidget {
         const auto selected = selectedTarget();
         return selected && *selected == target;
     }
+    std::optional<Target> selectedOptionalTarget() const {
+        const int index = optionalScopeChoice->currentIndex();
+        if (index < 0 || index >= optionalEligible.size())
+            return {};
+        const auto &target = optionalEligible.at(index);
+        if (selectedId() != target.id || target.preapproved
+            || !Ops::isSystemOptionalReductionScope(target.scope)
+            || !Ops::isSha(target.digest) || !Ops::isSha(target.publisher) || !Ops::isSha(target.policySha))
+            return {};
+        return target;
+    }
+    bool sameOptionalTarget(const Target &target) const {
+        const auto selected = selectedOptionalTarget();
+        return selected && *selected == target;
+    }
     void updateButtons() {
         const bool idle = !job && !confirmation && !acknowledgement;
         refresh->setEnabled(idle);
@@ -434,17 +521,26 @@ class SystemApps final : public QWidget {
         retryReviewButton->setEnabled(idle && selectedTarget().has_value());
         grantReviewButton->setEnabled(idle && selectedTarget().has_value());
         reaffirmReviewButton->setEnabled(idle && selectedTarget().has_value());
+        optionalScopeChoice->setEnabled(idle && !optionalEligible.isEmpty());
+        optionalReviewButton->setEnabled(idle && selectedOptionalTarget().has_value());
     }
     void clearEligibility() {
         const QSignalBlocker block(scopeChoice);
+        const QSignalBlocker optionalBlock(optionalScopeChoice);
         eligible.clear();
+        optionalEligible.clear();
         scopeChoice->clear();
+        optionalScopeChoice->clear();
         scopeChoice->setCurrentIndex(-1);
+        optionalScopeChoice->setCurrentIndex(-1);
     }
-    void offerRequiredActions(const Ops::SystemInspection &report) {
+    void offerPermissionActions(const Ops::SystemInspection &report) {
         clearEligibility();
         // Eligibility comes solely from the freshly parsed exact root tuple
-        // and actual required declarations. A local trust/decision diagnosis
+        // and actual declaration summary. Optional rows here are candidates
+        // only: the nonempty matched system rule requires grouped permission
+        // declarations, and the fresh CLI independently verifies the exact
+        // optional scope against the actual signed artifact. A local trust/decision diagnosis
         // can be unknown or revoked. Fresh reduction review checks its own
         // canonical profile without trust. Fresh reaffirm-denied-review
         // independently requires an existing exact denial and a genuinely
@@ -462,16 +558,24 @@ class SystemApps final : public QWidget {
             || d.selectedRule->preapproved.isEmpty())
             return;
         const QSignalBlocker block(scopeChoice);
+        const QSignalBlocker optionalBlock(optionalScopeChoice);
         for (const auto &row : artifact.declared) {
-            if (!row.required || !Ops::isSystemReductionScope(row.scope)
-                || !d.selectedRule->allowed.contains(row.scope))
+            if (!d.selectedRule->allowed.contains(row.scope))
                 continue;
-            eligible.append(Target{report.id, artifact.digest, *artifact.publisher, *d.policySha,
-                                   row.scope, d.selectedRule->preapproved.contains(row.scope)});
-            scopeChoice->addItem(row.scope);
+            const bool listed = d.selectedRule->preapproved.contains(row.scope);
+            if (row.required && Ops::isSystemReductionScope(row.scope)) {
+                eligible.append(Target{report.id, artifact.digest, *artifact.publisher, *d.policySha,
+                                       row.scope, listed});
+                scopeChoice->addItem(row.scope);
+            } else if (!row.required && !listed && Ops::isSystemOptionalReductionScope(row.scope)) {
+                optionalEligible.append(Target{report.id, artifact.digest, *artifact.publisher, *d.policySha,
+                                               row.scope, false});
+                optionalScopeChoice->addItem(row.scope);
+            }
         }
-        // The user must deliberately select one exact scope.
+        // Neither selector automatically chooses a scope.
         scopeChoice->setCurrentIndex(-1);
+        optionalScopeChoice->setCurrentIndex(-1);
     }
     void clearList() {
         clearEligibility();
@@ -513,7 +617,8 @@ class SystemApps final : public QWidget {
             return;
         poisoned = true;
         output.clear();
-        detailStatus->setText((isReaffirmLane(request) ? QString("Ответ создания ревизии")
+        detailStatus->setText((isOptionalLane(request) ? QString("Ответ отзыва необязательного права")
+                              : isReaffirmLane(request) ? QString("Ответ создания ревизии")
                               : isGrantLane(request) ? QString("Ответ постоянной выдачи")
                               : isRetryLane(request) ? QString("Ответ разрешения повторного запроса")
                                                      : QString("Ответ отзыва"))
@@ -664,8 +769,17 @@ class SystemApps final : public QWidget {
             "Исторический результат подтверждён; текущее решение или ревизия неизвестны или изменились. "
             "Эта команда не выдавала право и не разрешала повтор запроса.");
     }
+    void postOptionalUnknown(const QString &fresh = {}) {
+        completeAction(historicalReceipt
+            + "\n\nУменьшение необязательного права подтверждено отчётом завершившейся команды, "
+              "но новое наблюдение не подтвердило отсутствие обоих маркеров." + fresh,
+            "Историческое уменьшение подтверждено; текущие маркеры неизвестны или изменились. "
+            "Постоянный запрет или прекращение уже использованного доступа не устанавливались.");
+    }
     void postReadFailed(Request completed) {
-        if (completed == Request::PostReaffirmReview)
+        if (completed == Request::PostOptionalReview)
+            postOptionalUnknown();
+        else if (completed == Request::PostReaffirmReview)
             postReaffirmUnknown();
         else if (completed == Request::PostGrantReview)
             postGrantUnknown();
@@ -685,7 +799,9 @@ class SystemApps final : public QWidget {
         box->deleteLater();
         clearEligibility();
         detail->clear();
-        detailStatus->setText(isReaffirmLane(request)
+        detailStatus->setText(isOptionalLane(request)
+            ? "Отзыв необязательного права не начат. Для нового действия заново проверьте слот."
+            : isReaffirmLane(request)
             ? "Создание ревизии не начато. Для нового действия заново проверьте слот."
             : isGrantLane(request)
             ? "Постоянная выдача не начата. Для нового действия заново проверьте слот."
@@ -922,6 +1038,70 @@ class SystemApps final : public QWidget {
             // Never reuse a positive or reduction token. This explicit
             // modal accepts only the distinct missing-revision review.
             start(Request::Reaffirm, target.id, target, {}, {}, {}, value);
+        });
+        updateButtons();
+        box->QDialog::open();
+    }
+
+    void confirmOptional(const Target &target, const OptionalReview &value) {
+        if (job || confirmation || !sameOptionalTarget(target) || request != Request::OptionalReview
+            || target.preapproved || value.status != "observed"
+            || value.canonicalRuleConfirmed != true || value.revocable != true
+            || value.profileStatus != "existing" || value.choicesLockStatus != "existing"
+            || (value.savedDecision != "granted" && value.savedDecision != "disabled")
+            || (value.requestMarkerStatus != "present" && value.requestMarkerStatus != "absent")
+            || (value.savedDecision != "granted" && value.requestMarkerStatus != "present")
+            || value.localTrust != "not_checked_for_reduction"
+            || !value.optionalStateSha || !Ops::isSha(*value.optionalStateSha) || value.reason) {
+            clearEligibility();
+            updateButtons();
+            return;
+        }
+        const bool requestMarker = value.requestMarkerStatus == "present";
+        const bool savedGrant = value.savedDecision == "granted";
+        const QString action = requestMarker && savedGrant ? "Отменить отметку запроса и снять выдачу"
+            : requestMarker ? "Отменить отметку запроса" : "Снять выдачу";
+        const auto token = ++generation;
+        auto *box = confirmation = new QMessageBox(QMessageBox::Warning,
+            "Уменьшить доступ по одному необязательному праву?",
+            optionalReviewText(target, value)
+                + "\n\nБудет выполнено: " + action + "."
+                  "\nЭто относится только к точной сборке и текущему каноническому профилю. "
+                  "Сначала отменяется наблюдавшаяся служебная отметка, затем снимается наблюдавшаяся "
+                  "сохранённая выдача (если они есть). Отмена отметки может прервать ещё не использованный "
+                  "явный запрос поддерживающего runtime, но не обещает закрытия уже показанного диалога."
+                  "\n\nЭто не постоянный запрет: пользователь сможет отдельно запросить это optional-право позднее. "
+                  "Будущие обычные или переносимые запуски той же сборки в том же профиле могут учитывать "
+                  "снятие выдачи, старый runtime может не учитывать отмену запроса. Уже запущенные процессы, "
+                  "использованное одноразовое согласие и открытые дескрипторы не отзываются немедленно."
+                  "\n\nОперация не создаёт профиль, блокировки или решения по обязательным правам, не меняет "
+                  "доверие, root-политику, данные, портальные записи или установку. "
+                  "При ошибке один маркер мог быть снят, а другой нет. Прежнее состояние не считается "
+                  "сохранённым; нет автоматического повтора, восстановления выдачи или остановки приложения.",
+            QMessageBox::Cancel, this);
+        box->setTextFormat(Qt::PlainText);
+        auto *remove = box->addButton(action, QMessageBox::DestructiveRole);
+        box->setDefaultButton(QMessageBox::Cancel);
+        box->setEscapeButton(QMessageBox::Cancel);
+        connect(box, &QMessageBox::finished, this, [this, box, remove, token, target, value] {
+            if (confirmation != box)
+                return;
+            confirmation = nullptr;
+            const bool accepted = generation == token && box->clickedButton() == remove
+                && sameOptionalTarget(target) && !job && request == Request::OptionalReview;
+            disconnect(box, nullptr, this, nullptr);
+            box->deleteLater();
+            if (!accepted) {
+                ++generation;
+                clearEligibility();
+                detail->clear();
+                detailStatus->setText("Отзыв необязательного права не начат. "
+                                      "Для нового действия заново проверьте слот.");
+                updateButtons();
+                return;
+            }
+            // Use only the distinct optional comparison token, once.
+            start(Request::OptionalRevoke, target.id, target, {}, {}, {}, {}, value);
         });
         updateButtons();
         box->QDialog::open();
@@ -1185,11 +1365,87 @@ class SystemApps final : public QWidget {
         }
     }
 
+    void handleOptionalResult(Request next, const Target &target,
+                              const std::optional<OptionalReview> &accepted,
+                              bool usable, int exit, const QByteArray &wire) {
+        if (next == Request::OptionalRevoke) {
+            const auto result = usable && accepted
+                ? Ops::systemOptionalPermissionRevoke(wire, target, *accepted) : std::nullopt;
+            if (result && result->status == "confirmed" && exit == 0) {
+                historicalReceipt = optionalReceiptText(target, *result)
+                    + "\n\nКоманда подтвердила долговечное снятие наблюдавшихся маркеров "
+                      "этого необязательного права. Постоянный запрет не установлен, "
+                      "работающие процессы не останавливались.";
+                detail->setPlainText(historicalReceipt);
+                start(Request::PostOptionalReview, target.id, target);
+            } else if (result && result->status != "confirmed" && exit == 1) {
+                completeAction(optionalReceiptText(target, *result)
+                    + "\n\nПопытка не равна подтверждению удаления. Служебная отметка или выдача "
+                      "могли быть сняты частично; текущее состояние не подтверждено. "
+                      "Проверьте точный слот заново.",
+                    "Уменьшение необязательного права не подтверждено. Автоматического повтора, "
+                    "восстановления выдачи, отката или остановки процессов нет.");
+            } else {
+                completeAction(optionalTargetText(target)
+                    + "\n\nНет пригодного отчёта. Один или оба маркера могли измениться. "
+                      "Доступ или его отсутствие сейчас не подтверждены. Проверьте слот вручную.",
+                    "Результат отзыва необязательного права неизвестен. Автоматического повтора или отката нет.");
+            }
+            return;
+        }
+        const auto value = usable ? Ops::systemOptionalPermissionReview(wire, target) : std::nullopt;
+        const bool observed = value && value->status == "observed" && exit == 0;
+        const bool nonAction = value && value->status != "observed" && exit == 1;
+        if (next == Request::PostOptionalReview) {
+            // Only the exact fresh point observation can confirm both local
+            // markers absent. A now-missing profile may have been removed
+            // externally; this is not proof of profile continuity. No
+            // post-read can start a new writer, even if it returns a token.
+            if (observed && value->canonicalRuleConfirmed == true
+                && value->savedDecision == "disabled" && value->requestMarkerStatus == "absent"
+                && value->revocable == false && !value->optionalStateSha
+                && selectedId() == target.id) {
+                QString fresh = "\n\nНовое наблюдение:\n" + optionalReviewText(target, *value);
+                if (value->profileStatus == "absent") {
+                    fresh += "\nПрофиль отсутствовал при этом новом наблюдении; это не доказывает "
+                             "непрерывность состояния профиля и может быть внешним изменением.";
+                }
+                completeAction(historicalReceipt + fresh,
+                    "Историческое уменьшение подтверждено; в новом наблюдении оба маркера отсутствуют. "
+                    "Это не постоянный запрет и не подтверждение прекращения уже использованного доступа. "
+                    "Состояние может измениться после наблюдения.");
+            } else {
+                postOptionalUnknown((observed || nonAction)
+                    ? "\n\nНовое наблюдение:\n" + optionalReviewText(target, *value) : QString());
+            }
+            return;
+        }
+        if (next != Request::OptionalReview)
+            return;
+        if (observed && sameOptionalTarget(target)) {
+            detail->setPlainText(optionalReviewText(target, *value));
+            if (value->revocable == true) {
+                confirmOptional(target, *value);
+            } else {
+                clearEligibility();
+                detailStatus->setText("В свежем наблюдении сохранённая выдача не установлена и отметка запроса отсутствует. "
+                                      "Отзыв не начат; это не постоянный запрет и не проверка действующего доступа. "
+                                      "Для нового действия заново проверьте слот.");
+            }
+        } else {
+            clearEligibility();
+            detail->setPlainText(nonAction ? optionalReviewText(target, *value) : optionalTargetText(target));
+            detailStatus->setText("Текущее необязательное право не подтверждено. Отзыв не начат; "
+                                  "для нового действия заново проверьте слот и право.");
+        }
+    }
+
     void handleResult(Request next, const QString &id, const std::optional<Target> &target,
                       const std::optional<Review> &accepted,
                       const std::optional<RetryReview> &acceptedRetry,
                       const std::optional<GrantReview> &acceptedGrant,
-                      const std::optional<ReaffirmReview> &acceptedReaffirm, bool usable, int exit,
+                      const std::optional<ReaffirmReview> &acceptedReaffirm,
+                      const std::optional<OptionalReview> &acceptedOptional, bool usable, int exit,
                       const QByteArray &wire) {
         if (next == Request::List) {
             if (!usable)
@@ -1210,10 +1466,11 @@ class SystemApps final : public QWidget {
             const auto value = selectedId() == id ? Ops::systemInspect(wire, id) : std::nullopt;
             if (value && (value->status == "observed" ? exit == 0 : exit != 0)) {
                 detail->setPlainText(inspectText(*value));
-                offerRequiredActions(*value);
+                offerPermissionActions(*value);
                 detailStatus->setText(value->status == "observed"
-                    ? (eligible.isEmpty() ? "Проверенный снимок; запуск не подтверждён."
-                                          : "Выберите одно обязательное право и отдельное действие проверки. Запуск не подтверждён.")
+                    ? (eligible.isEmpty() && optionalEligible.isEmpty()
+                        ? "Проверенный снимок; запуск не подтверждён."
+                        : "Выберите одно право в соответствующей строке и отдельное действие проверки. Запуск не подтверждён.")
                     : "Сведения о слоте не подтверждены. Повторите чтение вручную.");
             } else {
                 clearEligibility();
@@ -1225,6 +1482,10 @@ class SystemApps final : public QWidget {
         }
         if (!target)
             return; // Every required-right request has an exact target.
+        if (isOptionalLane(next)) {
+            handleOptionalResult(next, *target, acceptedOptional, usable, exit, wire);
+            return;
+        }
         if (isReaffirmLane(next)) {
             handleReaffirmResult(next, *target, acceptedReaffirm, usable, exit, wire);
             return;
@@ -1294,19 +1555,27 @@ class SystemApps final : public QWidget {
     void start(Request next, const QString &id = {}, std::optional<Target> target = {},
                std::optional<Review> accepted = {}, std::optional<RetryReview> acceptedRetry = {},
                std::optional<GrantReview> acceptedGrant = {},
-               std::optional<ReaffirmReview> acceptedReaffirm = {}) {
+               std::optional<ReaffirmReview> acceptedReaffirm = {},
+               std::optional<OptionalReview> acceptedOptional = {}) {
         if (job || confirmation || acknowledgement)
             return;
         if (next == Request::Inspect && (!Ops::isSystemAppId(id) || selectedId() != id))
             return;
         if ((isReviewRead(next) || isWriter(next))
-            && (!target || !sameTarget(*target) || target->id != id))
+            && (!target || (isOptionalLane(next) ? !sameOptionalTarget(*target) : !sameTarget(*target))
+                || target->id != id))
             return;
         if (isPostRead(next) && (!target || target->id != id))
             return;
+        if (isOptionalLane(next)
+            && (!target || target->preapproved || !Ops::isSystemOptionalReductionScope(target->scope)
+                || !Ops::isSystemAppId(target->id) || !Ops::isSha(target->digest)
+                || !Ops::isSha(target->publisher) || !Ops::isSha(target->policySha)))
+            return;
         if ((accepted && next != Request::Revoke) || (acceptedRetry && next != Request::Retry)
             || (acceptedGrant && next != Request::Grant)
-            || (acceptedReaffirm && next != Request::Reaffirm))
+            || (acceptedReaffirm && next != Request::Reaffirm)
+            || (acceptedOptional && next != Request::OptionalRevoke))
             return;
         QStringList args;
         if (next == Request::List)
@@ -1318,6 +1587,8 @@ class SystemApps final : public QWidget {
                 : next == Request::Retry ? "retry"
                 : next == Request::Grant ? "grant"
                 : next == Request::Reaffirm ? "reaffirm-denied-revision"
+                : next == Request::OptionalRevoke ? "optional-revoke"
+                : isOptionalLane(next) ? "optional-review"
                 : isReaffirmLane(next) ? "reaffirm-denied-review"
                 : isGrantLane(next) ? "grant-review"
                 : isRetryLane(next) ? "retry-review" : "review";
@@ -1366,6 +1637,16 @@ class SystemApps final : public QWidget {
                 args << "--if-reaffirm-state" << *acceptedReaffirm->reaffirmStateSha;
                 // Retain only reviewed metadata for strict receipt parsing.
                 acceptedReaffirm->reaffirmStateSha.reset();
+            } else if (next == Request::OptionalRevoke) {
+                if (!acceptedOptional || !acceptedOptional->optionalStateSha
+                    || !Ops::isSha(*acceptedOptional->optionalStateSha)) {
+                    clearEligibility();
+                    updateButtons();
+                    return;
+                }
+                args << "--if-optional-state" << *acceptedOptional->optionalStateSha;
+                // Keep only the reviewed pair for validating the receipt.
+                acceptedOptional->optionalStateSha.reset();
             }
             args << target->id << target->scope << "--json";
         }
@@ -1390,16 +1671,23 @@ class SystemApps final : public QWidget {
             detailStatus->setText("Проверяется возможность постоянной выдачи права " + target->scope + "…");
         } else if (next == Request::ReaffirmReview) {
             detailStatus->setText("Проверяется отсутствующая ревизия прежнего отказа права " + target->scope + "…");
+        } else if (next == Request::OptionalReview) {
+            detailStatus->setText("Проверяются сохранённая выдача и отметка запроса права " + target->scope + "…");
         } else if (isWriter(next)) {
             clearEligibility();
-            detail->setPlainText(next == Request::Reaffirm
+            detail->setPlainText(next == Request::OptionalRevoke
+                ? "Принятое наблюдение перед командой (не текущая проверка):\n\n"
+                    + optionalReviewText(*target, *acceptedOptional)
+                : next == Request::Reaffirm
                 ? "Принятое наблюдение перед командой (не текущая проверка):\n\n"
                     + reaffirmReviewText(*target, *acceptedReaffirm)
                 : next == Request::Grant
                 ? "Принятое наблюдение перед командой (не текущая проверка):\n\n"
                     + grantReviewText(*target, *acceptedGrant)
                 : targetText(*target));
-            detailStatus->setText(next == Request::Reaffirm
+            detailStatus->setText(next == Request::OptionalRevoke
+                ? "Выполняется один подтверждённый отзыв необязательного права. Не прерывайте операцию."
+                : next == Request::Reaffirm
                 ? "Выполняется одно подтверждённое создание отсутствующей ревизии. Не прерывайте операцию."
                 : next == Request::Grant
                 ? "Выполняется одна явно подтверждённая постоянная выдача. Не прерывайте операцию."
@@ -1407,7 +1695,9 @@ class SystemApps final : public QWidget {
                 ? "Выполняется одна подтверждённая команда разрешения повторного запроса. Не прерывайте операцию."
                 : "Выполняется один подтверждённый пользователем запрос отзыва. Не прерывайте операцию.");
         } else {
-            detailStatus->setText(next == Request::PostReaffirmReview
+            detailStatus->setText(next == Request::PostOptionalReview
+                ? "Контрольное чтение после подтверждённого уменьшения необязательного права…"
+                : next == Request::PostReaffirmReview
                 ? "Контрольное чтение после подтверждённого создания ревизии отказа…"
                 : next == Request::PostGrantReview
                 ? "Контрольное чтение после подтверждённого отчёта о постоянной выдаче…"
@@ -1451,8 +1741,11 @@ class SystemApps final : public QWidget {
             if (writing()) {
                 if (e == QProcess::FailedToStart) {
                     release(p);
-                    completeAction(targetText(*target) + "\n\nCLI не удалось запустить; дочерний процесс не начался.",
-                                   next == Request::Reaffirm
+                    completeAction((next == Request::OptionalRevoke ? optionalTargetText(*target) : targetText(*target))
+                                       + "\n\nCLI не удалось запустить; дочерний процесс не начался.",
+                                   next == Request::OptionalRevoke
+                                       ? "Команда отзыва необязательного права не начата; текущее состояние не проверено."
+                                       : next == Request::Reaffirm
                                        ? "Команда создания ревизии не начата; текущее состояние не проверено."
                                        : next == Request::Grant
                                        ? "Команда постоянной выдачи не начата; текущее состояние не проверено."
@@ -1473,7 +1766,7 @@ class SystemApps final : public QWidget {
             }
         });
         connect(p, &QProcess::finished, this,
-            [this, p, token, next, id, target, accepted, acceptedRetry, acceptedGrant, acceptedReaffirm](int exit, QProcess::ExitStatus how) {
+            [this, p, token, next, id, target, accepted, acceptedRetry, acceptedGrant, acceptedReaffirm, acceptedOptional](int exit, QProcess::ExitStatus how) {
             if (job != p)
                 return;
             drain(p, QProcess::StandardOutput, token);
@@ -1488,14 +1781,18 @@ class SystemApps final : public QWidget {
                 detailStatus->setText("Чтение не подтверждено. Повторите вручную.");
                 return;
             }
-            handleResult(next, id, target, accepted, acceptedRetry, acceptedGrant, acceptedReaffirm, usable, exit, wire);
+            handleResult(next, id, target, accepted, acceptedRetry, acceptedGrant, acceptedReaffirm, acceptedOptional, usable, exit, wire);
             updateButtons();
         });
         QTimer::singleShot(next == Request::List ? 30000 : 120000, this, [this, p, token] {
             if (!current(p, token))
                 return;
             if (writing()) {
-                if (isReaffirmLane(request)) {
+                if (isOptionalLane(request)) {
+                    detailStatus->setText(poisoned
+                        ? "Ответ отзыва необязательного права не подтверждён, операция ещё выполняется. Прервать её нельзя."
+                        : "Отзыв необязательного права ещё выполняется. Прервать его нельзя; ожидается естественное завершение.");
+                } else if (isReaffirmLane(request)) {
                     detailStatus->setText(poisoned
                         ? "Ответ создания ревизии не подтверждён, операция ещё выполняется. Прервать её нельзя."
                         : "Команда создания ревизии ещё выполняется. Прервать её нельзя; ожидается естественное завершение.");
@@ -1524,7 +1821,9 @@ class SystemApps final : public QWidget {
         if (object == QCoreApplication::instance() && event->type() == QEvent::Quit && quitGuard) {
             quitRequested = true;
             if (writing()) {
-                detailStatus->setText(isReaffirmLane(request)
+                detailStatus->setText(isOptionalLane(request)
+                    ? "Завершение приложения отложено до результата отзыва необязательного права. Операция не прерывается."
+                    : isReaffirmLane(request)
                     ? "Завершение приложения отложено до результата создания ревизии. Операция не прерывается."
                     : isGrantLane(request)
                     ? "Завершение приложения отложено до результата постоянной выдачи. Операция не прерывается."
@@ -1544,7 +1843,9 @@ class SystemApps final : public QWidget {
         if (writing()) {
             closeRequested = true;
             event->ignore();
-            detailStatus->setText(isReaffirmLane(request)
+            detailStatus->setText(isOptionalLane(request)
+                ? "Закрытие отложено до результата отзыва необязательного права. Операция не прерывается."
+                : isReaffirmLane(request)
                 ? "Закрытие отложено до результата создания ревизии. Операция не прерывается."
                 : isGrantLane(request)
                 ? "Закрытие отложено до результата постоянной выдачи. Операция не прерывается."
@@ -1582,7 +1883,8 @@ public:
             "повторный запрос либо постоянную выдачу одного ранее запрещённого права после "
             "отдельной строгой проверки и явного подтверждения. Для прежнего отказа без ревизии "
             "отдельно можно создать только отсутствующую ревизию, не меняя права. "
-            "Нет установки или запуска; "
+            "В отдельной строке доступен отзыв сохранённой выдачи или отметки запроса одного "
+            "необязательного права, без постоянного запрета. Нет установки или запуска; "
             "происхождение будущего процесса и фактический доступ не проверяются.",
             "systemAppsDisclaimer"));
         auto *bar = new QHBoxLayout;
@@ -1623,6 +1925,14 @@ public:
         positive->addWidget(retryReviewButton, 1);
         positive->addWidget(grantReviewButton, 1);
         root->addLayout(positive);
+        auto *optional = new QHBoxLayout;
+        optionalScopeChoice->setObjectName("systemAppsOptionalScope");
+        optionalScopeChoice->setAccessibleName("Одно необязательное право");
+        optionalScopeChoice->setPlaceholderText("Выберите необязательное право");
+        optionalReviewButton->setObjectName("systemAppsReviewOptional");
+        optional->addWidget(optionalScopeChoice, 1);
+        optional->addWidget(optionalReviewButton);
+        root->addLayout(optional);
         root->addWidget(detailStatus);
         detail->setObjectName("systemAppsDetail");
         detail->setAccessibleName("Наблюдение пакета, политики и локальных решений");
@@ -1650,6 +1960,24 @@ public:
             if (auto target = selectedTarget())
                 start(Request::ReaffirmReview, target->id, *target);
         });
+        connect(optionalReviewButton, &QPushButton::clicked, this, [this] {
+            if (auto target = selectedOptionalTarget())
+                start(Request::OptionalReview, target->id, *target);
+        });
+        connect(optionalScopeChoice, &QComboBox::currentIndexChanged, this, [this](int) {
+            if (writing()) {
+                // The live writer has no selectable scope; a contradictory
+                // externally changed selection must never retarget it.
+                if (isOptionalLane(request) && optionalScopeChoice->currentIndex() != -1)
+                    poisonWriter();
+                return;
+            }
+            if (confirmation)
+                cancelConfirmation();
+            else if (job && isReviewRead(request))
+                invalidateRead("Выбрано другое право; предыдущее наблюдение отброшено.");
+            updateButtons();
+        });
         connect(scopeChoice, &QComboBox::currentIndexChanged, this, [this](int) {
             if (confirmation)
                 cancelConfirmation();
@@ -1671,6 +1999,14 @@ public:
                 cancelConfirmation();
             if (acknowledgement)
                 return;
+            if (job && request == Request::PostOptionalReview) {
+                // Keep the historical confirmed receipt while a read-only
+                // post observation is cancelled or its selected ID changes.
+                if (selectedId() != requestId)
+                    invalidateRead("Выбран другой слот; текущее состояние неизвестно.");
+                updateButtons();
+                return;
+            }
             clearEligibility();
             detail->clear();
             if (job && request != Request::List && selectedId() != requestId)
