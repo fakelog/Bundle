@@ -1,10 +1,10 @@
 use super::{
-    Policy, ReviewedState, ReviewedStates, batch, digest_key,
+    Policy, ReviewedState, ReviewedStates, SystemProfile, digest_key,
     notify::{Outcome, notify},
-    open_pin, with_publisher_policy,
+    open_pin,
 };
 use bundle_core::{Device, Manifest, Permission, Result};
-use std::{fs::File, os::unix::fs::MetadataExt};
+use std::{fs::File, os::unix::fs::MetadataExt, sync::Arc};
 
 mod access;
 mod folder;
@@ -27,15 +27,36 @@ struct Request<'a> {
 }
 
 impl Policy {
+    #[cfg(test)]
     fn next_request(
         &self,
         manifest: &Manifest,
         once: &ReviewedStates,
     ) -> Result<Option<Request<'_>>> {
+        self.next_request_with_system(manifest, once, None)
+    }
+
+    fn next_request_with_system(
+        &self,
+        manifest: &Manifest,
+        once: &ReviewedStates,
+        system: Option<&SystemApproval>,
+    ) -> Result<Option<Request<'_>>> {
+        if let Some(system) = system {
+            system.check(self)?;
+        } else if self.system.is_some() {
+            return Err("system launch requires its canonical approval proof".into());
+        }
         let mut pending = Vec::new();
         let mut observed = ReviewedStates::new();
         for key in &self.required {
-            let state = batch::inspect(Some(&self.base), key)?;
+            let state = self.reviewed_launch_state(key)?;
+            if system.is_some_and(|approval| approval.scopes.contains_key(key)) {
+                if state != ReviewedState::Undecided || once.contains_key(key) {
+                    return Err("administrator-approved required permission decision changed; reopen the package".into());
+                }
+                continue;
+            }
             if let Some(before) = once.get(key) {
                 if state != *before || !pending_state(state) {
                     return Err("a one-time permission decision changed; reopen the package".into());
@@ -116,6 +137,7 @@ impl Policy {
     }
 
     // Caller serializes publisher -> choices, and has revalidated the publisher stamp.
+    #[cfg(test)]
     fn commit_request(
         &self,
         manifest: &Manifest,
@@ -123,12 +145,24 @@ impl Policy {
         once: &mut ReviewedStates,
         outcome: Outcome,
     ) -> Result<()> {
+        self.commit_request_with_system(manifest, request, once, None, outcome)
+    }
+
+    fn commit_request_with_system(
+        &self,
+        manifest: &Manifest,
+        request: &Request,
+        once: &mut ReviewedStates,
+        system: Option<&SystemApproval>,
+        outcome: Outcome,
+    ) -> Result<()> {
         // Do not make a publisher transaction wait behind slow resource staging.
-        let _choices = self.private_lock_file("permission-choices.lock")?;
-        _choices
+        let choices = self.private_lock_file("permission-choices.lock")?;
+        choices
             .try_lock()
             .map_err(|e| format!("permission choices busy; reopen the package: {e}"))?;
-        if self.next_request(manifest, once)?.as_ref() != Some(request) {
+        self.validate_lock("permission-choices.lock", &choices)?;
+        if self.next_request_with_system(manifest, once, system)?.as_ref() != Some(request) {
             return Err("permission choices changed during notification".into());
         }
         match outcome {
@@ -150,14 +184,52 @@ impl Policy {
         digest: &[u8; 32],
         publisher: Option<&[u8; 32]>,
     ) -> Result<Option<OnceConsent<'p>>> {
+        self.request_required_inner(manifest, digest, publisher, None, true)
+    }
+
+    /// Called only after exact root-slot admission and canonical profile
+    /// acquisition in the embedded runtime. Approval is nonpersistent and
+    /// never replaces an explicit local denial or an armed retry.
+    pub fn request_system_required<'p>(
+        &'p self,
+        manifest: &'p Manifest,
+        digest: &[u8; 32],
+        publisher: &[u8; 32],
+        approved: &[Permission],
+        allow_prompt: bool,
+    ) -> Result<OnceConsent<'p>> {
+        self.request_required_inner(manifest, digest, Some(publisher), Some(approved), allow_prompt)?
+            .ok_or_else(|| "missing canonical system approval proof".into())
+    }
+
+    fn request_required_inner<'p>(
+        &'p self,
+        manifest: &'p Manifest,
+        digest: &[u8; 32],
+        publisher: Option<&[u8; 32]>,
+        approved: Option<&[Permission]>,
+        allow_prompt: bool,
+    ) -> Result<Option<OnceConsent<'p>>> {
         if self.app_id != manifest.id || &self.digest != digest {
             return Err("permission policy does not match verified package".into());
         }
-        if self.check_required().is_ok() {
+        if approved.is_some() != self.system.is_some() {
+            return Err("system approval requires the exact canonical profile".into());
+        }
+        if approved.is_none() && self.check_required().is_ok() {
             return Ok(None);
         }
+        self.revalidate_system_profile()?;
         let prompt = self.private_lock_file("permission-prompt.lock")?;
         prompt.try_lock()?;
+        self.validate_lock("permission-prompt.lock", &prompt)?;
+        let system = match approved {
+            Some(scopes) => {
+                let _choices = self.choices_lock()?;
+                Some(SystemApproval::capture(self, manifest, scopes)?)
+            }
+            None => None,
+        };
         let summary = format!("Bundle: {}", manifest.id);
         let signature = if publisher.is_some() {
             "Доверенный издатель"
@@ -165,17 +237,19 @@ impl Policy {
             "Без подписи"
         };
         let hex_digest = digest_key(digest);
-        let stamp = with_publisher_policy(&manifest.id, publisher, || {
-            PublisherStamp::read(&manifest.id, publisher)
+        let stamp = self.with_launch_publisher(publisher, false, || {
+            PublisherStamp::read(self, publisher)
         })?;
         let mut once = ReviewedStates::new();
         loop {
+            self.revalidate_system_profile()?;
             let request = {
                 let _choices = self.choices_lock()?;
-                self.next_request(manifest, &once)?
+                self.validate_lock("permission-prompt.lock", &prompt)?;
+                self.next_request_with_system(manifest, &once, system.as_ref())?
             };
             let Some(request) = request else {
-                if once.is_empty() {
+                if once.is_empty() && system.is_none() {
                     return Ok(None);
                 }
                 return Ok(Some(OnceConsent {
@@ -187,8 +261,15 @@ impl Policy {
                     _prompt: prompt,
                     stamp,
                     optional: None,
+                    system,
                 }));
             };
+            if !allow_prompt {
+                return Err(format!(
+                    "required permission not granted: {} (no interactive consent in this launch mode)",
+                    request.keys.join(", ")
+                ).into());
+            }
             let body = format!(
                 "Разрешить запрошенный доступ: {}?\n{signature} · SHA-256: {hex_digest}",
                 request.access
@@ -203,9 +284,10 @@ impl Policy {
                 ).into());
             }
             let denied = matches!(outcome, Outcome::Deny);
-            with_publisher_policy(&manifest.id, publisher, || {
-                stamp.validate(&manifest.id, publisher)?;
-                self.commit_request(manifest, &request, &mut once, outcome)
+            self.with_launch_publisher(publisher, false, || {
+                stamp.validate(self, publisher)?;
+                self.validate_lock("permission-prompt.lock", &prompt)?;
+                self.commit_request_with_system(manifest, &request, &mut once, system.as_ref(), outcome)
             })?;
             if denied {
                 return Err(format!(
@@ -225,24 +307,85 @@ fn pending_state(state: ReviewedState) -> bool {
     )
 }
 
+// Administrator approval and user one-shot choices are distinct. Even when
+// every approved right is already saved, retain the verified canonical proof
+// through launch. Only the originally Undecided subset can overlay access.
+struct SystemApproval {
+    proof: Arc<SystemProfile>,
+    scopes: ReviewedStates,
+}
+
+impl SystemApproval {
+    fn capture(policy: &Policy, manifest: &Manifest, scopes: &[Permission]) -> Result<Self> {
+        let proof = policy.system.as_ref().ok_or("missing canonical system profile")?;
+        proof.revalidate_metadata()?;
+        if scopes.is_empty() || manifest.devices().next().is_some() {
+            return Err("invalid system preapproval scopes".into());
+        }
+        let mut declared = std::collections::BTreeSet::new();
+        for p in scopes {
+            if !crate::batch_scope_allowed(p.name())
+                || !manifest.required(*p)
+                || !manifest.builtins().any(|scope| scope == *p)
+                || !declared.insert(p.name())
+            {
+                return Err("system preapproval is not an exact grouped required builtin".into());
+            }
+        }
+        let mut approved = ReviewedStates::new();
+        // Observe every required state before any UI. A prior denial always
+        // wins; a retry remains eligible solely for ordinary user consent.
+        for key in &policy.required {
+            let state = policy.reviewed_launch_state(key)?;
+            if state == ReviewedState::Denied {
+                return Err(format!("required permission previously denied: {key}").into());
+            }
+            if declared.contains(key.as_str()) && state == ReviewedState::Undecided {
+                approved.insert(key.clone(), state);
+            }
+        }
+        Ok(Self {
+            proof: Arc::clone(proof),
+            scopes: approved,
+        })
+    }
+
+    fn check(&self, policy: &Policy) -> Result<()> {
+        if !policy.system.as_ref().is_some_and(|p| Arc::ptr_eq(p, &self.proof)) {
+            return Err("system approval does not match the canonical profile".into());
+        }
+        self.proof.revalidate_metadata()
+    }
+}
+
 // Only read while holding the publisher-policy lock. Do not retain the lock
 // across a dialog, portal call or mount/proxy setup.
-struct PublisherStamp(Option<File>);
+enum PublisherStamp {
+    Ordinary(Option<File>),
+    System(Arc<SystemProfile>),
+}
 impl PublisherStamp {
-    fn read(id: &str, publisher: Option<&[u8; 32]>) -> Result<Self> {
-        let path = Policy::state_home()?.join("bundle/publishers").join(id);
+    fn read(policy: &Policy, publisher: Option<&[u8; 32]>) -> Result<Self> {
+        if let Some(proof) = &policy.system {
+            if !publisher.is_some_and(|key| proof.publisher_matches(&policy.app_id, key)) {
+                return Err("system publisher changed".into());
+            }
+            proof.revalidate_metadata()?;
+            return Ok(Self::System(Arc::clone(proof)));
+        }
+        let path = Policy::state_home()?.join("bundle/publishers").join(&policy.app_id);
         match (open_pin(&path)?, publisher) {
-            (None, None) => Ok(Self(None)),
-            (Some((fd, bytes)), Some(key)) if bytes.as_slice() == key => Ok(Self(Some(fd))),
+            (None, None) => Ok(Self::Ordinary(None)),
+            (Some((fd, bytes)), Some(key)) if bytes.as_slice() == key => Ok(Self::Ordinary(Some(fd))),
             _ => Err("publisher policy changed; reopen the package".into()),
         }
     }
 
-    fn validate(&self, id: &str, publisher: Option<&[u8; 32]>) -> Result<()> {
-        let current = Self::read(id, publisher)?;
-        match (&self.0, current.0) {
-            (None, None) => Ok(()),
-            (Some(original), Some(new)) => {
+    fn validate(&self, policy: &Policy, publisher: Option<&[u8; 32]>) -> Result<()> {
+        let current = Self::read(policy, publisher)?;
+        match (self, current) {
+            (Self::Ordinary(None), Self::Ordinary(None)) => Ok(()),
+            (Self::Ordinary(Some(original)), Self::Ordinary(Some(new))) => {
                 let a = original.metadata()?;
                 let b = new.metadata()?;
                 if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
@@ -250,6 +393,7 @@ impl PublisherStamp {
                 }
                 Ok(())
             }
+            (Self::System(original), Self::System(now)) if Arc::ptr_eq(original, &now) => Ok(()),
             _ => Err("publisher policy changed; reopen the package".into()),
         }
     }
@@ -267,4 +411,5 @@ pub struct OnceConsent<'p> {
     _prompt: File,
     stamp: PublisherStamp,
     optional: Option<optional::Consent>,
+    system: Option<SystemApproval>,
 }

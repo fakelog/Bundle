@@ -356,14 +356,51 @@ fn launch(
         }
         _ => None,
     };
+    // Explicit state-only actions retain their preexisting ordinary local
+    // consent semantics. The legacy choose-file action is refused for a
+    // nonempty system rule rather than falling into an alternate profile.
+    let use_preapproval = admission.is_some()
+        && matches!(&action, Action::Launch(mode) if !matches!(mode, Launch::Run(_) | Launch::ChooseFile));
     let shared = shared::acquire(file, |source, package| {
         if let Some(admission) = admission {
-            admission.admit(source, package)?;
+            let scopes = admission.admit(source, package)?;
+            if !scopes.is_empty() && matches!(&action, Action::Launch(Launch::ChooseFile)) {
+                return Err("legacy --bundle-choose-file is unavailable with system preapproval; use --bundle-open-file or an empty administrator preapproval rule".into());
+            }
+            if !use_preapproval || scopes.is_empty() {
+                require_trust(package)?;
+            } else {
+                // Reject explicit invalid launch arguments/declarations before
+                // creating even the canonical digest directory.
+                if reopen.is_some_and(|(digest, _)| digest != package.key()) {
+                    return Err("document receipt SHA-256 does not match the verified build".into());
+                }
+                if let Some(key) = optional_key {
+                    bundle_permissions::validate_optional_scope(&package.manifest, key)?;
+                }
+                let needed = match &action {
+                    Action::Launch(Launch::OpenFile | Launch::OpenFiles | Launch::OpenFilePath(_) | Launch::ReopenDocument(_)) => Some(Permission::Documents),
+                    Action::Launch(Launch::OpenFolder) => Some(Permission::DocumentFolders),
+                    _ => None,
+                };
+                if let Some(scope) = needed
+                    && (!package.manifest.builtins().any(|p| p == scope)
+                        || package.manifest.required(scope))
+                {
+                    return Err("required document scope for explicit open was not declared optional".into());
+                }
+            }
+            Ok(scopes)
+        } else {
+            Ok(Vec::new())
         }
-        Ok(())
-    })?;
+    }, use_preapproval)?;
     let package = &shared.package;
-    require_trust(package)?;
+    if let Some(proof) = &shared.system {
+        proof.revalidate()?;
+    } else {
+        require_trust(package)?;
+    }
     if expected.is_some_and(|key| key != package.key()) {
         return Err("desktop package changed".into());
     }
@@ -401,12 +438,30 @@ fn launch(
     let check_system = || -> Result<()> {
         if let Some(admission) = admission {
             admission.revalidate(file)?;
-            require_trust(package)?;
+            if let Some(proof) = &shared.system {
+                proof.revalidate()?;
+            } else {
+                require_trust(package)?;
+            }
         }
         Ok(())
     };
     check_system()?;
-    let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
+    let policy = if let Some(proof) = &shared.system {
+        bundle_permissions::Policy::open_system(
+            &package.digest,
+            &package.manifest,
+            package.publisher.as_ref().ok_or("system application must be signed")?,
+            std::sync::Arc::clone(proof),
+        )?
+    } else {
+        bundle_permissions::Policy::open_launch(
+            &package.digest,
+            &package.manifest,
+            std::sync::Arc::clone(&shared.profile),
+            std::sync::Arc::clone(shared.profile_parent.as_ref().ok_or("missing ordinary profile parent")?),
+        )?
+    };
     let action = match action {
         Action::Launch(action) => action,
         Action::GrantRequired => {
@@ -426,22 +481,33 @@ fn launch(
     // Keep this exact executable pinned across desktop interaction; never
     // request permissions or open a picker for an unsupported sandbox.
     let bwrap = CheckedBwrap::qualify()?;
-    let desktop_consent = || -> Result<_> {
+    let launch_consent = |interactive: bool| -> Result<_> {
         check_system()?;
-        if !desktop_session() {
-            return Ok(None);
-        }
-        let once = policy.request_required(
-            &package.manifest,
-            &package.digest,
-            package.publisher.as_ref(),
-        )?;
-        require_trust(package)?;
+        let once = if shared.system.is_some() {
+            Some(policy.request_system_required(
+                &package.manifest,
+                &package.digest,
+                package.publisher.as_ref().ok_or("system application must be signed")?,
+                &shared.preapproved,
+                interactive && desktop_session(),
+            )?)
+        } else if interactive && desktop_session() {
+            let once = policy.request_required(
+                &package.manifest,
+                &package.digest,
+                package.publisher.as_ref(),
+            )?;
+            require_trust(package)?;
+            once
+        } else {
+            None
+        };
         // A root change during required consent must stop the next explicit
         // optional request or document picker as well as the eventual spawn.
         check_system()?;
         Ok(once)
     };
+    let desktop_consent = || launch_consent(true);
     let mut selected = None;
     let mut folder = None;
     let mut existing = None;
@@ -462,18 +528,20 @@ fn launch(
         }
         Launch::ReopenDocument(_) => {
             check_system()?;
-            // This mode cannot prompt or modify permission state. Every
-            // required grant must already be persistently effective.
+            // This mode cannot prompt or modify permission state. Required
+            // access is either saved or an eligible root-approved overlay.
             let (_, id) = reopen.ok_or("missing verified document receipt selection")?;
             let publisher = package
                 .publisher
                 .as_ref()
                 .ok_or("missing verified publisher")?;
-            existing = Some(policy.launch_access_with_existing_document(
+            let consent = launch_consent(false)?;
+            existing = Some(policy.launch_access_with_existing_document_and_consent(
                 &package.manifest,
                 &package.digest,
                 publisher,
                 id,
+                consent,
             )?);
             (&[][..], None)
         }
@@ -562,7 +630,7 @@ fn launch(
         &bwrap,
         (&driver, kind),
         shared.image.try_clone()?,
-        (&shared.profile, &shared.image),
+        (shared.profile.as_ref(), &shared.image),
         (package.offset, package.size),
         access,
         args,

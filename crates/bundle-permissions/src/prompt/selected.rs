@@ -3,8 +3,7 @@
 //! non-cloneable selection carrying the verified source and publisher pins.
 use super::PublisherStamp;
 use crate::{
-    PermissionView, Policy, checked_marker, digest_key, documents::read, try_with_publisher_policy,
-    with_publisher_policy,
+    PermissionView, Policy, digest_key, documents::read,
 };
 use bundle_core::{Manifest, Permission, Result};
 use std::{fmt, fs::File, path::Path};
@@ -175,13 +174,13 @@ impl Policy {
         }
         // Publisher -> nonblocking per-build scope lock. Drop publisher before
         // the dialog; retain the exact scope lock across selection and commit.
-        let (documents, stamp) = with_publisher_policy(&self.app_id, publisher, || {
+        let (documents, stamp) = self.with_launch_publisher(publisher, false, || {
             Ok((
                 self.document_lock(p)?,
-                PublisherStamp::read(&self.app_id, publisher)?,
+                PublisherStamp::read(self, publisher)?,
             ))
         })?;
-        let first = !checked_marker(&self.base, p.name())?;
+        let first = !self.checked_local_marker(p.name())?;
         let identity = match publisher {
             Some(_) => "Доверенный издатель",
             None => "Без подписи",
@@ -204,8 +203,8 @@ impl Policy {
         stamp: &PublisherStamp,
         publisher: Option<&[u8; 32]>,
     ) -> Result<File> {
-        let guard = crate::try_publisher_guard(&self.app_id, publisher)?;
-        stamp.validate(&self.app_id, publisher)?;
+        let guard = self.launch_publisher_guard(publisher, true)?;
+        stamp.validate(self, publisher)?;
         Ok(guard)
     }
 
@@ -215,10 +214,15 @@ impl Policy {
         publisher: Option<&[u8; 32]>,
     ) -> Result<()> {
         let p = guard.permission;
-        try_with_publisher_policy(&self.app_id, publisher, || {
-            guard.stamp.validate(&self.app_id, publisher)?;
+        self.with_launch_publisher(publisher, true, || {
+            guard.stamp.validate(self, publisher)?;
+            self.validate_lock(match p {
+                Permission::Documents => "documents.lock",
+                Permission::DocumentFolders => "document-folders.lock",
+                _ => return Err("invalid selected document scope".into()),
+            }, &guard._documents)?;
             // Never recreate or remove a pre-existing marker to repair the selection.
-            if checked_marker(&self.base, p.name())? == guard.first {
+            if self.checked_local_marker(p.name())? == guard.first {
                 return Err("document permissions changed during selection".into());
             }
             // Under documents.lock, enabling this optional scope finishes with
@@ -310,7 +314,7 @@ impl Policy {
         publisher: Option<&[u8; 32]>,
         exact: Option<&Path>,
     ) -> std::result::Result<ReadDocumentBatch<'p>, BatchFailure> {
-        let marker = || checked_marker(&self.base, Permission::Documents.name()).ok();
+        let marker = || self.checked_local_marker(Permission::Documents.name()).ok();
         let observe = |mut e: BatchFailure| {
             e.local_enabled = marker();
             e

@@ -1,4 +1,5 @@
-//! A distro-owned slot has an additional launch ceiling, never a grant.
+//! A distro-owned slot has an additional launch ceiling and can authorize
+//! a limited required-only in-memory approval, subject to local consent.
 //! Ordinary portable copies and CLI-pinned launches do not acquire this
 //! authority. Keep the origin/policy witnesses alive through actual spawn.
 mod origin;
@@ -33,10 +34,16 @@ impl Admission {
     /// Check both the source observation (before profile acquisition) and the
     /// immutable verified snapshot. The administrator's policy selects exact
     /// signed artifacts and their declarations, not the user's saved rights.
-    pub(super) fn admit(&self, executable: &File, package: &Package) -> Result<()> {
+    /// Canonical local account/trust is verified by the acquisition path for
+    /// any actual preapproved launch. Empty and state-only rules retain the
+    /// phase-one ordinary local trust decision.
+    pub(super) fn admit(
+        &self,
+        executable: &File,
+        package: &Package,
+    ) -> Result<Vec<bundle_core::Permission>> {
         self.revalidate(executable)?;
-        policy::admit(&self.bytes, self.origin.id(), package)?;
-        crate::require_trust(package)
+        policy::admit(&self.bytes, self.origin.id(), package)
     }
 
     /// Repeat the exact-byte root checks after consent and completed resource

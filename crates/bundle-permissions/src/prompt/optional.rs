@@ -2,7 +2,7 @@
 //! only a cancellation rendezvous: by itself it never confers any right.
 //! The actual decision lives in a non-serializable launch token.
 use super::{OnceConsent, Policy, PublisherStamp, ReviewedStates, digest_key, notify};
-use crate::{notify::Outcome, with_publisher_policy};
+use crate::notify::Outcome;
 use bundle_core::{Manifest, Permission, Result};
 use std::{
     fs::{self, File},
@@ -135,7 +135,10 @@ impl Pending {
         let Ok(lock) = policy.private_lock_file("permission-choices.lock") else {
             return;
         };
-        if lock.try_lock().is_ok() && self.validate(&policy.base).is_ok() {
+        if lock.try_lock().is_ok()
+            && policy.validate_lock("permission-choices.lock", &lock).is_ok()
+            && self.validate(&policy.base).is_ok()
+        {
             let _ = cancel_optional_request(&policy.base, self.scope.name());
         }
     }
@@ -216,10 +219,14 @@ impl Policy {
                 token
             }
             None => {
+                if self.system.is_some() {
+                    return Err("missing system required approval before optional request".into());
+                }
                 let prompt = self.private_lock_file("permission-prompt.lock")?;
                 prompt.try_lock()?;
-                let stamp = with_publisher_policy(&manifest.id, publisher, || {
-                    PublisherStamp::read(&manifest.id, publisher)
+                self.validate_lock("permission-prompt.lock", &prompt)?;
+                let stamp = self.with_launch_publisher(publisher, false, || {
+                    PublisherStamp::read(self, publisher)
                 })?;
                 OnceConsent {
                     policy: self,
@@ -230,25 +237,34 @@ impl Policy {
                     _prompt: prompt,
                     stamp,
                     optional: None,
+                    system: None,
                 }
             }
         };
         let check_required = || -> Result<()> {
-            if self.next_request(manifest, &token.scopes)?.is_some() {
+            if self.next_request_with_system(manifest, &token.scopes, token.system.as_ref())?.is_some() {
                 return Err("required permission still awaiting consent".into());
             }
             Ok(())
         };
         // As in the required prompt: publisher -> try choices, never a
         // publisher lock across a dialog or resource staging.
-        let (pending, previous) = with_publisher_policy(&manifest.id, publisher, || {
+        let (pending, previous) = self.with_launch_publisher(publisher, false, || {
             let choices = self.private_lock_file("permission-choices.lock")?;
             choices.try_lock()?;
-            token.stamp.validate(&manifest.id, publisher)?;
+            self.validate_lock("permission-choices.lock", &choices)?;
+            self.validate_lock("permission-prompt.lock", &token._prompt)?;
+            token.stamp.validate(self, publisher)?;
             check_required()?;
             let previous = pin(&self.base.join(scope.name()))?;
+            if self.checked_local_marker(scope.name())? != previous.is_some() {
+                return Err("optional permission marker changed".into());
+            }
             cancel_optional_request(&self.base, scope.name())?;
             let active = create(&active_path(&self.base, scope.name()))?;
+            if !self.checked_local_marker(&format!("optional-request-{}", scope.name()))? {
+                return Err("optional request marker not confirmed".into());
+            }
             Ok((Pending { scope, active }, previous))
         })?;
         let decision = if let Some(grant) = previous {
@@ -287,14 +303,16 @@ impl Policy {
                     ).into());
                 }
             };
-            let committed = with_publisher_policy(&manifest.id, publisher, || {
+            let committed = self.with_launch_publisher(publisher, false, || {
                 let choices = self.private_lock_file("permission-choices.lock")?;
                 choices.try_lock()?;
-                token.stamp.validate(&manifest.id, publisher)?;
+                self.validate_lock("permission-choices.lock", &choices)?;
+                self.validate_lock("permission-prompt.lock", &token._prompt)?;
+                token.stamp.validate(self, publisher)?;
                 check_required()?;
                 pending.validate(&self.base)?;
                 let path = self.base.join(scope.name());
-                if pin(&path)?.is_some() {
+                if pin(&path)?.is_some() || self.checked_local_marker(scope.name())? {
                     return Err("optional permission choice changed; reopen the package".into());
                 }
                 match outcome {

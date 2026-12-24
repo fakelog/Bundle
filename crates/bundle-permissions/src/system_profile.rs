@@ -1,0 +1,1045 @@
+//! Canonical per-account state for an actual root-admitted system launch.
+//! This is not a source of publisher trust or of persistent permission grants.
+//! The profile has exactly one open directory File (shared only by Arc):
+//! opening and closing a duplicate of its inode would lose POSIX snapshot
+//! leases. All subsequent name observations use statx relative to pinned
+//! ancestors; all locks and marker lookups stay beneath the held descriptor.
+use crate::ReviewedState;
+use bundle_core::Result;
+use std::{
+    collections::BTreeMap,
+    env,
+    ffi::{CStr, CString, OsString},
+    fs::File,
+    io::{self, Read},
+    mem::MaybeUninit,
+    os::{
+        fd::{AsRawFd, FromRawFd, RawFd},
+        unix::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::FileExt,
+        },
+    },
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+const UNSAFE: &str = "system preapproval requires verified canonical account state";
+const CHANGED: &str = "canonical system application profile or account state changed";
+const MAX_PASSWD: u64 = 1024 * 1024;
+const MAX_NAME: usize = 255;
+const MAX_PATH: usize = 4096;
+// Linux uapi/linux/magic.h: kernel FUSE superblock type (also fuseblk).
+const FUSE_SUPER_MAGIC: libc::c_long = 0x65735546;
+const ID_MASK: u32 = libc::STATX_INO | libc::STATX_MNT_ID | libc::STATX_TYPE;
+const MODE_MASK: u32 = ID_MASK | libc::STATX_MODE | libc::STATX_UID | libc::STATX_GID;
+const FILE_MASK: u32 =
+    MODE_MASK | libc::STATX_NLINK | libc::STATX_SIZE | libc::STATX_MTIME | libc::STATX_CTIME;
+
+// A userspace filesystem can fabricate root-owned metadata for an entire
+// ancestor chain. Check every actual pinned security directory or file,
+// including the existing profile descriptor, without reopening that inode.
+fn reject_fuse(file: &File) -> Result<()> {
+    let mut info = MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: fstatfs initializes this record for the live file descriptor.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), info.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: fstatfs succeeded.
+    if unsafe { info.assume_init() }.f_type as libc::c_long == FUSE_SUPER_MAGIC {
+        return Err("canonical system application authority paths cannot be backed by FUSE".into());
+    }
+    Ok(())
+}
+
+fn open_at(parent: RawFd, name: &CStr, flags: i32) -> io::Result<File> {
+    // SAFETY: the directory FD is live (or AT_FDCWD), the string terminated,
+    // and mode is supplied for callers which exclusively create a lock.
+    let fd = unsafe {
+        libc::openat(
+            parent,
+            name.as_ptr(),
+            flags | libc::O_CLOEXEC,
+            0o600 as libc::mode_t,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful openat returned a new owned descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn directory(parent: RawFd, name: &CStr) -> io::Result<File> {
+    open_at(
+        parent,
+        name,
+        libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+    )
+}
+
+fn stat(parent: RawFd, name: &CStr, flags: i32, mask: u32) -> io::Result<libc::statx> {
+    let mut info = MaybeUninit::<libc::statx>::zeroed();
+    // SAFETY: the pathname and statx buffer are valid for the call.
+    if unsafe { libc::statx(parent, name.as_ptr(), flags, mask, info.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: statx returned success and initialized the result.
+    let info = unsafe { info.assume_init() };
+    if info.stx_mask & mask != mask {
+        return Err(io::Error::other(UNSAFE));
+    }
+    Ok(info)
+}
+
+fn fd_stat(file: &File, mask: u32) -> Result<libc::statx> {
+    Ok(stat(
+        file.as_raw_fd(),
+        c"",
+        libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,
+        mask,
+    )?)
+}
+
+fn at_stat(parent: &File, name: &CStr, mask: u32) -> Result<Option<libc::statx>> {
+    match stat(parent.as_raw_fd(), name, libc::AT_SYMLINK_NOFOLLOW, mask) {
+        Ok(info) => Ok(Some(info)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Identity {
+    mount: u64,
+    dev: (u32, u32),
+    inode: u64,
+    kind: u32,
+}
+impl Identity {
+    fn from_stat(s: &libc::statx) -> Self {
+        Self {
+            mount: s.stx_mnt_id,
+            dev: (s.stx_dev_major, s.stx_dev_minor),
+            inode: s.stx_ino,
+            kind: u32::from(s.stx_mode) & libc::S_IFMT,
+        }
+    }
+    fn read(file: &File) -> Result<Self> {
+        Ok(Self::from_stat(&fd_stat(file, ID_MASK)?))
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct DirStamp {
+    id: Identity,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+}
+
+impl DirStamp {
+    fn from_stat(s: &libc::statx) -> Self {
+        Self {
+            id: Identity::from_stat(s),
+            uid: s.stx_uid,
+            gid: s.stx_gid,
+            mode: u32::from(s.stx_mode),
+        }
+    }
+    fn read(file: &File) -> Result<Self> {
+        reject_fuse(file)?;
+        Ok(Self::from_stat(&fd_stat(file, MODE_MASK)?))
+    }
+    fn at(parent: &File, name: &CStr) -> Result<Option<Self>> {
+        Ok(at_stat(parent, name, MODE_MASK)?
+            .as_ref()
+            .map(Self::from_stat))
+    }
+    fn require(self, uid: u32, private: bool, mount: Option<u64>) -> Result<Self> {
+        if self.id.kind != libc::S_IFDIR
+            || self.uid != uid
+            || self.mode & 0o022 != 0
+            || (private && self.mode & 0o7777 != 0o700)
+            || mount.is_some_and(|m| self.id.mount != m)
+        {
+            return Err(UNSAFE.into());
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct FileStamp {
+    id: Identity,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    links: u32,
+    bytes: u64,
+    modified: (i64, u32),
+    changed: (i64, u32),
+}
+impl FileStamp {
+    fn from_stat(s: &libc::statx) -> Self {
+        Self {
+            id: Identity::from_stat(s),
+            uid: s.stx_uid,
+            gid: s.stx_gid,
+            mode: u32::from(s.stx_mode),
+            links: s.stx_nlink,
+            bytes: s.stx_size,
+            modified: (s.stx_mtime.tv_sec, s.stx_mtime.tv_nsec),
+            changed: (s.stx_ctime.tv_sec, s.stx_ctime.tv_nsec),
+        }
+    }
+    fn read(file: &File) -> Result<Self> {
+        reject_fuse(file)?;
+        Ok(Self::from_stat(&fd_stat(file, FILE_MASK)?))
+    }
+    fn at(parent: &File, name: &CStr) -> Result<Option<Self>> {
+        Ok(at_stat(parent, name, FILE_MASK)?
+            .as_ref()
+            .map(Self::from_stat))
+    }
+    fn root_file(self) -> Result<Self> {
+        if self.id.kind != libc::S_IFREG
+            || self.uid != 0
+            || self.links != 1
+            || self.mode & (0o022 | libc::S_ISUID | libc::S_ISGID) != 0
+            || self.bytes > MAX_PASSWD
+        {
+            return Err(UNSAFE.into());
+        }
+        Ok(self)
+    }
+    fn private(self, uid: u32, mount: u64) -> Result<Self> {
+        if self.id.kind != libc::S_IFREG
+            || self.uid != uid
+            || self.links != 1
+            || self.id.mount != mount
+            || self.mode & 0o7777 & !0o600 != 0
+        {
+            return Err(UNSAFE.into());
+        }
+        Ok(self)
+    }
+}
+
+fn component(name: &[u8]) -> Result<CString> {
+    if name.is_empty()
+        || name.len() > MAX_NAME
+        || name == b"."
+        || name == b".."
+        || name.contains(&b'/')
+        || name.contains(&0)
+    {
+        return Err(UNSAFE.into());
+    }
+    Ok(CString::new(name)?)
+}
+
+fn read_link(link: &File) -> Result<Vec<u8>> {
+    let mut bytes = vec![0; 64 * 1024];
+    // SAFETY: an empty pathname selects the pinned symlink itself.
+    let n = unsafe {
+        libc::readlinkat(
+            link.as_raw_fd(),
+            c"".as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+        )
+    };
+    if n < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if n == 0 || n as usize >= bytes.len() {
+        return Err(UNSAFE.into());
+    }
+    bytes.truncate(n as usize);
+    Ok(bytes)
+}
+
+fn require_proc(file: &File, mount: Option<u64>, kind: u32) -> Result<Identity> {
+    let mut info = MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: fstatfs initializes the record on success.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), info.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let id = Identity::read(file)?;
+    // SAFETY: fstatfs succeeded.
+    let fs = unsafe { info.assume_init() };
+    if fs.f_type as libc::c_long != libc::PROC_SUPER_MAGIC as libc::c_long
+        || id.kind != kind
+        || mount.is_some_and(|m| id.mount != m)
+    {
+        return Err(UNSAFE.into());
+    }
+    Ok(id)
+}
+
+/// Authenticate the current process in the actual procfs mount. `self` may
+/// render an outer PID namespace's number; do not use a caller's numeric path.
+struct Proc {
+    _root: File,
+    _proc: File,
+    _self_link: File,
+    process: File,
+    mount: u64,
+}
+
+impl Proc {
+    fn open() -> Result<Self> {
+        let root = directory(libc::AT_FDCWD, c"/")?;
+        let proc = directory(root.as_raw_fd(), c"proc")?;
+        let mount = require_proc(&proc, None, libc::S_IFDIR)?.mount;
+        let link = open_at(proc.as_raw_fd(), c"self", libc::O_PATH | libc::O_NOFOLLOW)?;
+        let link_id = require_proc(&link, Some(mount), libc::S_IFLNK)?;
+        let pid = read_link(&link)?;
+        if pid.len() > 10
+            || pid.first() == Some(&b'0')
+            || !pid.iter().all(u8::is_ascii_digit)
+            || std::str::from_utf8(&pid)?
+                .parse::<libc::pid_t>()
+                .ok()
+                .filter(|n| *n > 0)
+                .is_none()
+        {
+            return Err(UNSAFE.into());
+        }
+        let process = directory(proc.as_raw_fd(), &CString::new(pid.as_slice())?)?;
+        let id = require_proc(&process, Some(mount), libc::S_IFDIR)?;
+        let followed = open_at(proc.as_raw_fd(), c"self", libc::O_PATH | libc::O_DIRECTORY)?;
+        let again = open_at(proc.as_raw_fd(), c"self", libc::O_PATH | libc::O_NOFOLLOW)?;
+        if require_proc(&followed, Some(mount), libc::S_IFDIR)? != id
+            || require_proc(&again, Some(mount), libc::S_IFLNK)? != link_id
+            || read_link(&again)? != pid
+            || read_link(&link)? != pid
+        {
+            return Err(CHANGED.into());
+        }
+        Ok(Self {
+            _root: root,
+            _proc: proc,
+            _self_link: link,
+            process,
+            mount,
+        })
+    }
+
+    fn full_maps(&self) -> Result<()> {
+        for name in [c"uid_map", c"gid_map"] {
+            let pin = open_at(
+                self.process.as_raw_fd(),
+                name,
+                libc::O_PATH | libc::O_NOFOLLOW,
+            )?;
+            let id = require_proc(&pin, Some(self.mount), libc::S_IFREG)?;
+            let file = reopen_regular(&pin, FileStamp::read(&pin)?, libc::O_RDONLY)?;
+            if require_proc(&file, Some(self.mount), libc::S_IFREG)? != id {
+                return Err(CHANGED.into());
+            }
+            let mut bytes = vec![];
+            file.take(257).read_to_end(&mut bytes)?;
+            if bytes.len() > 256
+                || std::str::from_utf8(&bytes)?
+                    .split_ascii_whitespace()
+                    .collect::<Vec<_>>()
+                    != ["0", "0", "4294967295"]
+            {
+                return Err(UNSAFE.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn fd_dir(&self) -> Result<File> {
+        let dir = directory(self.process.as_raw_fd(), c"fd")?;
+        require_proc(&dir, Some(self.mount), libc::S_IFDIR)?;
+        Ok(dir)
+    }
+
+    fn link(&self, dir: &File, name: &CStr) -> Result<File> {
+        let link = open_at(dir.as_raw_fd(), name, libc::O_PATH | libc::O_NOFOLLOW)?;
+        require_proc(&link, Some(self.mount), libc::S_IFLNK)?;
+        Ok(link)
+    }
+
+    fn verify_profile_link(&self, profile: &File, stamp: DirStamp, base: &Path) -> Result<()> {
+        let dir = self.fd_dir()?;
+        let name = CString::new(profile.as_raw_fd().to_string())?;
+        let link = self.link(&dir, &name)?;
+        let id = require_proc(&link, Some(self.mount), libc::S_IFLNK)?;
+        // Following the kernel magic link with statx DOES NOT OPEN the digest
+        // inode; opening any extra profile FD would drop the process lease on close.
+        let target = DirStamp::from_stat(&stat(dir.as_raw_fd(), &name, 0, MODE_MASK)?);
+        let again = self.link(&dir, &name)?;
+        if target != stamp
+            || DirStamp::read(profile)? != stamp
+            || require_proc(&again, Some(self.mount), libc::S_IFLNK)? != id
+            || read_link(&link)? != base.as_os_str().as_bytes()
+            || read_link(&again)? != base.as_os_str().as_bytes()
+        {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+}
+
+// Reopen exactly a classified regular file through the live numeric proc FD
+// link. Never open an untrusted leaf by name after checking its metadata.
+fn reopen_regular(pin: &File, stamp: FileStamp, flags: i32) -> Result<File> {
+    if stamp.id.kind != libc::S_IFREG {
+        return Err(UNSAFE.into());
+    }
+    let proc = Proc::open()?;
+    let dir = proc.fd_dir()?;
+    let name = CString::new(pin.as_raw_fd().to_string())?;
+    let link = proc.link(&dir, &name)?;
+    let link_id = require_proc(&link, Some(proc.mount), libc::S_IFLNK)?;
+    if FileStamp::from_stat(&stat(dir.as_raw_fd(), &name, 0, FILE_MASK)?) != stamp {
+        return Err(CHANGED.into());
+    }
+    let file = open_at(dir.as_raw_fd(), &name, flags | libc::O_NONBLOCK)?;
+    let again = proc.link(&dir, &name)?;
+    if require_proc(&again, Some(proc.mount), libc::S_IFLNK)? != link_id
+        || FileStamp::read(&file)? != stamp
+        || FileStamp::read(pin)? != stamp
+    {
+        return Err(CHANGED.into());
+    }
+    Ok(file)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct User {
+    uid: u32,
+    gid: u32,
+}
+impl User {
+    fn read() -> Result<Self> {
+        let (mut u, mut e, mut s) = (0, 0, 0);
+        let (mut g, mut eg, mut sg) = (0, 0, 0);
+        // SAFETY: all argument pointers are live writable ID values.
+        if unsafe { libc::getresuid(&mut u, &mut e, &mut s) } != 0
+            || unsafe { libc::getresgid(&mut g, &mut eg, &mut sg) } != 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        if u == 0 || u != e || u != s || g != eg || g != sg {
+            return Err(UNSAFE.into());
+        }
+        Ok(Self { uid: u, gid: g })
+    }
+}
+
+struct DirPin {
+    file: File,
+    stamp: DirStamp,
+}
+
+/// A fixed chain of real directories. Each directory is pinned through the
+/// traversal; on recheck every name is opened relative to its preceding pin.
+struct Chain {
+    names: Vec<CString>,
+    dirs: Vec<DirPin>,
+}
+impl Chain {
+    fn root() -> Result<Self> {
+        let file = directory(libc::AT_FDCWD, c"/")?;
+        let stamp = DirStamp::read(&file)?.require(0, false, None)?;
+        Ok(Self {
+            names: vec![],
+            dirs: vec![DirPin { file, stamp }],
+        })
+    }
+    fn end(&self) -> &DirPin {
+        // Construction always supplies the root.
+        self.dirs.last().expect("root directory pin")
+    }
+    fn append(&mut self, name: CString, uid: u32, private: bool, mount: Option<u64>) -> Result<()> {
+        let file = directory(self.end().file.as_raw_fd(), &name)?;
+        let stamp = DirStamp::read(&file)?.require(uid, private, mount)?;
+        if DirStamp::at(&self.end().file, &name)? != Some(stamp) {
+            return Err(CHANGED.into());
+        }
+        self.names.push(name);
+        self.dirs.push(DirPin { file, stamp });
+        Ok(())
+    }
+    fn revalidate(&self) -> Result<()> {
+        let root = directory(libc::AT_FDCWD, c"/")?;
+        if DirStamp::read(&root)? != self.dirs[0].stamp {
+            return Err(CHANGED.into());
+        }
+        let mut current = root;
+        for (name, pin) in self.names.iter().zip(&self.dirs[1..]) {
+            let next = directory(current.as_raw_fd(), name)?;
+            if DirStamp::read(&next)? != pin.stamp || DirStamp::read(&pin.file)? != pin.stamp {
+                return Err(CHANGED.into());
+            }
+            current = next;
+        }
+        if DirStamp::read(&self.dirs[0].file)? != self.dirs[0].stamp {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+}
+
+fn pathname(raw: &[u8]) -> Result<PathBuf> {
+    if raw.len() > MAX_PATH || !raw.starts_with(b"/") || raw == b"/" {
+        return Err(UNSAFE.into());
+    }
+    for part in raw[1..].split(|b| *b == b'/') {
+        component(part)?;
+    }
+    Ok(PathBuf::from(OsString::from_vec(raw.to_vec())))
+}
+
+fn decimal(raw: &[u8]) -> Result<u32> {
+    if raw.is_empty() || !raw.iter().all(u8::is_ascii_digit) {
+        return Err(UNSAFE.into());
+    }
+    Ok(std::str::from_utf8(raw)?.parse()?)
+}
+
+/// No NSS helpers, account environment aliases, NIS compatibility entries,
+/// or multiple local entries for the same UID. Preserve literal path bytes.
+fn passwd_home(bytes: &[u8], uid: u32) -> Result<PathBuf> {
+    if bytes.contains(&0) || bytes.contains(&b'\r') {
+        return Err(UNSAFE.into());
+    }
+    let mut home = None;
+    for line in bytes.split(|b| *b == b'\n') {
+        if line.is_empty() || line.starts_with(b"#") {
+            continue;
+        }
+        let parts: Vec<_> = line.split(|b| *b == b':').collect();
+        if parts.len() != 7 || parts[0].is_empty() || matches!(parts[0][0], b'+' | b'-') {
+            return Err(UNSAFE.into());
+        }
+        let id = decimal(parts[2])?;
+        decimal(parts[3])?;
+        if id == uid {
+            if home.is_some() {
+                return Err(UNSAFE.into());
+            }
+            home = Some(pathname(parts[5])?);
+        }
+    }
+    home.ok_or(UNSAFE.into())
+}
+
+fn check_env(home: &Path) -> Result<()> {
+    if env::var_os("HOME").as_deref() != Some(home.as_os_str())
+        || env::var_os("XDG_STATE_HOME")
+            .is_some_and(|state| state != home.join(".local/state").as_os_str())
+    {
+        return Err(
+            "system preapproval requires the literal account HOME and default XDG_STATE_HOME"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+struct Account {
+    user: User,
+    chain: Chain,
+    passwd: File,
+    stamp: FileStamp,
+    bytes: Vec<u8>,
+    home: PathBuf,
+}
+
+impl Account {
+    fn acquire() -> Result<Self> {
+        let user = User::read()?;
+        Proc::open()?.full_maps()?;
+        let mut chain = Chain::root()?;
+        chain.append(CString::new("etc")?, 0, false, None)?;
+        let pin = open_at(
+            chain.end().file.as_raw_fd(),
+            c"passwd",
+            libc::O_PATH | libc::O_NOFOLLOW,
+        )?;
+        let stamp = FileStamp::read(&pin)?.root_file()?;
+        let passwd = reopen_regular(&pin, stamp, libc::O_RDONLY)?;
+        let mut bytes = vec![0; stamp.bytes as usize];
+        passwd.read_exact_at(&mut bytes, 0)?;
+        let home = passwd_home(&bytes, user.uid)?;
+        let account = Self {
+            user,
+            chain,
+            passwd,
+            stamp,
+            bytes,
+            home,
+        };
+        account.revalidate()?;
+        Ok(account)
+    }
+
+    fn revalidate_metadata(&self) -> Result<()> {
+        if User::read()? != self.user {
+            return Err(CHANGED.into());
+        }
+        check_env(&self.home)?;
+        self.chain.revalidate()?;
+        if FileStamp::read(&self.passwd)? != self.stamp
+            || FileStamp::at(&self.chain.end().file, c"passwd")? != Some(self.stamp)
+        {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+
+    fn revalidate(&self) -> Result<()> {
+        self.revalidate_metadata()?;
+        Proc::open()?.full_maps()?;
+        let mut bytes = vec![0; self.bytes.len()];
+        self.passwd.read_exact_at(&mut bytes, 0)?;
+        if bytes != self.bytes {
+            return Err(CHANGED.into());
+        }
+        self.revalidate_metadata()
+    }
+}
+
+fn state_chain(account: &Account) -> Result<Chain> {
+    let mut chain = Chain::root()?;
+    let raw = account.home.as_os_str().as_bytes();
+    let names: Vec<_> = raw[1..].split(|b| *b == b'/').collect();
+    for (i, name) in names.iter().enumerate() {
+        if i + 1 == names.len() {
+            // The final HOME is user-owned, unlike its administrator-owned
+            // ancestors. Do not accept a user-mounted substitute for the
+            // entire profile (for example a FUSE HOME containing a copied
+            // publisher pin but no prior denial). Only root-owned ancestors
+            // can introduce a mount boundary. Keep HOME on its parent's
+            // pinned mount and all state descendants on that same mount.
+            let parent_mount = chain.end().stamp.id.mount;
+            chain
+                .append(component(name)?, account.user.uid, false, Some(parent_mount))
+                .map_err(|e| format!(
+                    "canonical HOME must remain on its administrator-owned parent's mount: {e}"
+                ))?;
+        } else {
+            chain.append(component(name)?, 0, false, None)?;
+        }
+    }
+    let mount = Some(chain.end().stamp.id.mount);
+    for (name, private) in [
+        (b".local".as_slice(), false),
+        (b"state".as_slice(), false),
+        (b"bundle".as_slice(), true),
+    ] {
+        chain.append(component(name)?, account.user.uid, private, mount)?;
+    }
+    chain.revalidate()?;
+    Ok(chain)
+}
+
+fn open_private_dir(parent: &DirPin, name: &CStr, uid: u32, io_open: bool) -> Result<DirPin> {
+    let file = if io_open {
+        open_at(
+            parent.file.as_raw_fd(),
+            name,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )?
+    } else {
+        directory(parent.file.as_raw_fd(), name)?
+    };
+    let stamp = DirStamp::read(&file)?.require(uid, true, Some(parent.stamp.id.mount))?;
+    if DirStamp::at(&parent.file, name)? != Some(stamp) {
+        return Err(CHANGED.into());
+    }
+    Ok(DirPin { file, stamp })
+}
+
+fn mkdir_if_missing(parent: &File, name: &CStr) -> Result<()> {
+    if DirStamp::at(parent, name)?.is_some() {
+        return Ok(());
+    }
+    // SAFETY: the parent is a pinned private directory, the name a single
+    // validated component; mkdirat never overwrites or follows a leaf link.
+    if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::AlreadyExists {
+            return Err(e.into());
+        }
+    }
+    Ok(())
+}
+
+fn recheck_dir(parent: &File, name: &CStr, pin: &DirPin) -> Result<()> {
+    if DirStamp::read(&pin.file)? != pin.stamp || DirStamp::at(parent, name)? != Some(pin.stamp) {
+        return Err(CHANGED.into());
+    }
+    Ok(())
+}
+
+struct Publisher {
+    dir: DirPin,
+    key_name: CString,
+    pin: File,
+    stamp: FileStamp,
+    key: [u8; 32],
+}
+
+impl Publisher {
+    fn acquire(bundle: &DirPin, user: User, id: &str, key: &[u8; 32]) -> Result<Self> {
+        let dir = open_private_dir(bundle, c"publishers", user.uid, true)?;
+        let key_name = component(id.as_bytes())?;
+        let pin = open_at(
+            dir.file.as_raw_fd(),
+            &key_name,
+            libc::O_PATH | libc::O_NOFOLLOW,
+        )?;
+        let stamp = FileStamp::read(&pin)?.private(user.uid, dir.stamp.id.mount)?;
+        if stamp.bytes != 32 {
+            return Err("system preapproval requires the existing exact publisher pin".into());
+        }
+        let pin = reopen_regular(&pin, stamp, libc::O_RDONLY)?;
+        let publisher = Self {
+            dir,
+            key_name,
+            pin,
+            stamp,
+            key: *key,
+        };
+        publisher.revalidate_bytes(bundle)?;
+        Ok(publisher)
+    }
+
+    fn revalidate_metadata(&self, bundle: &DirPin) -> Result<()> {
+        recheck_dir(&bundle.file, c"publishers", &self.dir)?;
+        if FileStamp::read(&self.pin)? != self.stamp
+            || FileStamp::at(&self.dir.file, &self.key_name)? != Some(self.stamp)
+        {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+
+    fn revalidate_bytes(&self, bundle: &DirPin) -> Result<()> {
+        self.revalidate_metadata(bundle)?;
+        let mut key = [0; 32];
+        self.pin.read_exact_at(&mut key, 0)?;
+        if key != self.key {
+            return Err("system preapproval requires the existing exact publisher pin".into());
+        }
+        self.revalidate_metadata(bundle)
+    }
+
+    fn lock(&self, bundle: &DirPin, uid: u32, nonblocking: bool) -> Result<File> {
+        let fresh = open_private_dir(bundle, c"publishers", uid, true)?;
+        if fresh.stamp != self.dir.stamp {
+            return Err(CHANGED.into());
+        }
+        if nonblocking {
+            fresh
+                .file
+                .try_lock_shared()
+                .map_err(|_| "publisher policy busy or unavailable")?;
+        } else {
+            fresh.file.lock_shared()?;
+        }
+        // Re-read only the existing 32 public bytes under the publisher guard.
+        // Account/policy full bytes are checked outside this short lock.
+        self.revalidate_bytes(bundle)?;
+        recheck_dir(&bundle.file, c"publishers", &fresh)?;
+        Ok(fresh.file)
+    }
+}
+
+pub struct SystemProfile {
+    account: Account,
+    state: Chain,
+    publisher: Publisher,
+    digest_name: CString,
+    profile: Arc<File>,
+    profile_stamp: DirStamp,
+    base: PathBuf,
+    fd_path: PathBuf,
+    resources: Mutex<BTreeMap<String, DirPin>>,
+}
+
+impl SystemProfile {
+    /// Only call for a verified, root-admitted signed launch with a nonempty
+    /// preapproval rule. Confirm existing canonical trust before creating
+    /// even the new exact digest directory. No trust / grant writes occur.
+    pub fn acquire(app_id: &str, digest: &[u8; 32], publisher: &[u8; 32]) -> Result<Self> {
+        bundle_core::validate_id(app_id)?;
+        let account = Account::acquire()?;
+        let state = state_chain(&account)?;
+        let bundle = state.end();
+        let publisher = Publisher::acquire(bundle, account.user, app_id, publisher)?;
+        let digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let digest_name = component(digest.as_bytes())?;
+        account.revalidate()?;
+        state.revalidate()?;
+        let guard = publisher.lock(bundle, account.user.uid, false)?;
+        account.revalidate_metadata()?;
+        state.revalidate()?;
+        publisher.revalidate_bytes(bundle)?;
+        mkdir_if_missing(&bundle.file, &digest_name)?;
+        // This is the one and only profile directory FD. It is suitable for
+        // the runtime's flock and process-owned POSIX record lease.
+        let profile = open_private_dir(bundle, &digest_name, account.user.uid, true)?;
+        let base = account.home.join(".local/state/bundle").join(digest);
+        let fd_path = PathBuf::from(format!("/proc/self/fd/{}", profile.file.as_raw_fd()));
+        let result = Self {
+            account,
+            state,
+            publisher,
+            digest_name,
+            profile: Arc::new(profile.file),
+            profile_stamp: profile.stamp,
+            base,
+            fd_path,
+            resources: Mutex::new(BTreeMap::new()),
+        };
+        result.revalidate_metadata()?;
+        drop(guard);
+        // A newly created digest directory must survive before an explicit
+        // user's later durable decision can depend on that directory entry.
+        // The publisher guard is already released; do not hold it over fsync.
+        result.sync_profile_parent()?;
+        result.revalidate()?;
+        Ok(result)
+    }
+
+    pub fn profile(&self) -> &Arc<File> {
+        &self.profile
+    }
+
+    pub(crate) fn base(&self) -> &Path {
+        &self.base
+    }
+
+    pub(crate) fn fd_path(&self) -> &Path {
+        &self.fd_path
+    }
+
+    pub(crate) fn publisher_matches(&self, id: &str, key: &[u8; 32]) -> bool {
+        self.publisher.key_name.as_bytes() == id.as_bytes() && &self.publisher.key == key
+    }
+
+    pub(crate) fn revalidate_metadata(&self) -> Result<()> {
+        self.account.revalidate_metadata()?;
+        self.state.revalidate()?;
+        let bundle = self.state.end();
+        self.publisher.revalidate_metadata(bundle)?;
+        if DirStamp::read(&self.profile)? != self.profile_stamp
+            || DirStamp::at(&bundle.file, &self.digest_name)? != Some(self.profile_stamp)
+        {
+            return Err(CHANGED.into());
+        }
+        Proc::open()?.verify_profile_link(&self.profile, self.profile_stamp, &self.base)?;
+        for (name, pin) in self.resources.lock().map_err(|_| CHANGED)?.iter() {
+            recheck_dir(&self.profile, &component(name.as_bytes())?, pin)?;
+        }
+        Ok(())
+    }
+
+    pub fn revalidate(&self) -> Result<()> {
+        self.revalidate_metadata()?;
+        self.account.revalidate()?;
+        self.publisher.revalidate_bytes(self.state.end())?;
+        self.revalidate_metadata()
+    }
+
+    fn marker_stamp(&self, name: &str) -> Result<Option<FileStamp>> {
+        let name = component(name.as_bytes())?;
+        let stamp = FileStamp::at(&self.profile, &name)?;
+        if let Some(stamp) = stamp {
+            // The profile FD has been pinned and checked non-FUSE; a leaf
+            // must be on that exact kernel mount. A mounted replacement is
+            // not equivalent to a marker even if it reports a matching uid.
+            stamp.private(self.account.user.uid, self.profile_stamp.id.mount)?;
+            if stamp.bytes != 0 {
+                return Err("invalid canonical permission marker".into());
+            }
+        }
+        Ok(stamp)
+    }
+
+    pub(crate) fn marker(&self, name: &str) -> Result<bool> {
+        let a = self.marker_stamp(name)?;
+        if self.marker_stamp(name)? != a {
+            return Err(CHANGED.into());
+        }
+        Ok(a.is_some())
+    }
+
+    /// Persist the digest directory entry in its actual authenticated parent.
+    /// Never reopen the digest inode: it may already carry a POSIX lease.
+    /// Only the distinct, pinned bundle parent is opened for directory I/O.
+    pub(crate) fn sync_profile_parent(&self) -> Result<()> {
+        self.revalidate_metadata()?;
+        let bundle = self.state.end();
+        if bundle.stamp.id == self.profile_stamp.id {
+            return Err(UNSAFE.into());
+        }
+        let parent = open_at(
+            bundle.file.as_raw_fd(),
+            c".",
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )?;
+        if DirStamp::read(&parent)? != bundle.stamp {
+            return Err(CHANGED.into());
+        }
+        parent.sync_all()?;
+        if DirStamp::read(&parent)? != bundle.stamp {
+            return Err(CHANGED.into());
+        }
+        self.revalidate_metadata()
+    }
+
+    pub(crate) fn required_state(&self, key: &str) -> Result<ReviewedState> {
+        let parsed = bundle_core::Permission::parse(key)?;
+        if parsed.name() != key {
+            return Err(UNSAFE.into());
+        }
+        let retry = format!("retry-{key}");
+        let decided = format!("decided-{key}");
+        let observe = || -> Result<_> {
+            Ok((
+                self.marker_stamp(key)?,
+                self.marker_stamp(&retry)?,
+                self.marker_stamp(&decided)?,
+            ))
+        };
+        let first = observe()?;
+        if observe()? != first {
+            return Err(CHANGED.into());
+        }
+        let (grant, retry, decided) = (first.0.is_some(), first.1.is_some(), first.2.is_some());
+        if retry && (!decided || grant) {
+            return Err("contradictory canonical required decision".into());
+        }
+        // Grant-only is a valid older/interrupted explicit grant, never an
+        // undecided state eligible for administrator preapproval.
+        Ok(if grant {
+            ReviewedState::Granted
+        } else if retry {
+            ReviewedState::RetryPending
+        } else if decided {
+            ReviewedState::Denied
+        } else {
+            ReviewedState::Undecided
+        })
+    }
+
+    fn lock_name(name: &str) -> Result<CString> {
+        if !matches!(
+            name,
+            "permission-choices.lock"
+                | "permission-prompt.lock"
+                | "documents.lock"
+                | "document-folders.lock"
+                | "documents-write.lock"
+                | "documents-write-picker.lock"
+        ) {
+            return Err(UNSAFE.into());
+        }
+        component(name.as_bytes())
+    }
+
+    fn checked_lock_stamp(&self, file: &File) -> Result<FileStamp> {
+        let stamp =
+            FileStamp::read(file)?.private(self.account.user.uid, self.profile_stamp.id.mount)?;
+        if stamp.mode & 0o7777 != 0o600 || stamp.bytes != 0 {
+            return Err("invalid canonical permission lock".into());
+        }
+        Ok(stamp)
+    }
+
+    pub(crate) fn lock_file(&self, name: &str) -> Result<File> {
+        let leaf = Self::lock_name(name)?;
+        self.revalidate_metadata()?;
+        let open_existing = || -> Result<File> {
+            let pin = open_at(
+                self.profile.as_raw_fd(),
+                &leaf,
+                libc::O_PATH | libc::O_NOFOLLOW,
+            )?;
+            let stamp = self.checked_lock_stamp(&pin)?;
+            reopen_regular(&pin, stamp, libc::O_RDWR)
+        };
+        let file = match FileStamp::at(&self.profile, &leaf)? {
+            Some(_) => open_existing()?,
+            None => match open_at(
+                self.profile.as_raw_fd(),
+                &leaf,
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            ) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => open_existing()?,
+                Err(e) => return Err(e.into()),
+            },
+        };
+        self.validate_lock(name, &file)?;
+        Ok(file)
+    }
+
+    pub(crate) fn validate_lock(&self, name: &str, lock: &File) -> Result<()> {
+        let leaf = Self::lock_name(name)?;
+        let stamp = self.checked_lock_stamp(lock)?;
+        if FileStamp::at(&self.profile, &leaf)? != Some(stamp) {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn try_publisher_guard(&self) -> Result<File> {
+        self.revalidate_metadata()?;
+        let guard = self
+            .publisher
+            .lock(self.state.end(), self.account.user.uid, true)?;
+        self.revalidate_metadata()?;
+        Ok(guard)
+    }
+
+    pub(crate) fn publisher_guard(&self) -> Result<File> {
+        self.revalidate_metadata()?;
+        let guard = self
+            .publisher
+            .lock(self.state.end(), self.account.user.uid, false)?;
+        self.revalidate_metadata()?;
+        Ok(guard)
+    }
+
+    pub(crate) fn directory(&self, name: &str) -> Result<PathBuf> {
+        if !matches!(name, "data" | "cache" | "config") {
+            return Err(UNSAFE.into());
+        }
+        self.revalidate_metadata()?;
+        let leaf = component(name.as_bytes())?;
+        mkdir_if_missing(&self.profile, &leaf)?;
+        let file = directory(self.profile.as_raw_fd(), &leaf)?;
+        let stamp = DirStamp::read(&file)?.require(
+            self.account.user.uid,
+            true,
+            Some(self.profile_stamp.id.mount),
+        )?;
+        let pin = DirPin { file, stamp };
+        recheck_dir(&self.profile, &leaf, &pin)?;
+        {
+            let mut resources = self.resources.lock().map_err(|_| CHANGED)?;
+            if let Some(old) = resources.get(name) {
+                if old.stamp != stamp {
+                    return Err(CHANGED.into());
+                }
+            } else {
+                resources.insert(name.to_owned(), pin);
+            }
+        }
+        self.revalidate_metadata()?;
+        // A child cannot resolve our procfd path after exec. Return the
+        // verified literal mount source, retaining its pin through staging.
+        Ok(self.base.join(name))
+    }
+}

@@ -1,4 +1,4 @@
-//! Exact per-build admission only. A policy is never a source of consent.
+//! Exact per-build admission and bounded, required-only administrator approval.
 use bundle_core::{Permission, Result, validate_id};
 use bundle_format::Package;
 use serde::Deserialize;
@@ -33,8 +33,9 @@ fn exact_hex(value: &str) -> bool {
 }
 
 /// Admit only an already verified package. Validate the entire file, not
-/// just the selected rule, and never interpret any field as a permission grant.
-pub(super) fn admit(bytes: &[u8], id: &str, package: &Package) -> Result<()> {
+/// just the selected rule. Return only the explicit canonical preapproval
+/// names of the exact admitted signed build; local consent is separate.
+pub(super) fn admit(bytes: &[u8], id: &str, package: &Package) -> Result<Vec<Permission>> {
     validate_id(id)?;
     if id.len() + ".bundle".len() > MAX_COMPONENT || id.len() + ".json".len() > MAX_COMPONENT {
         return Err("system application ID exceeds the filename limit".into());
@@ -76,9 +77,6 @@ pub(super) fn admit(bytes: &[u8], id: &str, package: &Package) -> Result<()> {
         if !digests.insert(build.digest.as_str()) {
             return Err("duplicate system application build digest".into());
         }
-        if !build.preapproved_required.is_empty() {
-            return Err("system application preapproval is not supported in schema 1".into());
-        }
         let mut scopes = BTreeSet::new();
         for scope in &build.allowed_requested_scopes {
             let permission =
@@ -89,12 +87,21 @@ pub(super) fn admit(bytes: &[u8], id: &str, package: &Package) -> Result<()> {
                 return Err("noncanonical or duplicate system application policy scope".into());
             }
         }
+        let mut approved = BTreeSet::new();
+        for scope in &build.preapproved_required {
+            if !bundle_permissions::batch_scope_allowed(scope)
+                || !scopes.contains(scope.as_str())
+                || !approved.insert(scope.as_str())
+            {
+                return Err("invalid, duplicate or outside-ceiling system preapproval".into());
+            }
+        }
         if build.digest == digest {
-            selected = Some((build, scopes));
+            selected = Some((build, scopes, approved));
         }
     }
 
-    let (build, scopes) = selected.ok_or("system application build is not admitted")?;
+    let (build, scopes, approved) = selected.ok_or("system application build is not admitted")?;
     let publisher = package
         .publisher
         .as_ref()
@@ -115,5 +122,17 @@ pub(super) fn admit(bytes: &[u8], id: &str, package: &Package) -> Result<()> {
     {
         return Err("system application requests a scope outside its policy ceiling".into());
     }
-    Ok(())
+    // Legacy flat declarations cannot be preapproved. Inspect the exact
+    // verified manifest's grouped required entries, never optional requests.
+    let mut result = Vec::new();
+    for scope in approved {
+        let permission = Permission::parse(scope)?;
+        if !package.manifest.required(permission)
+            || !package.manifest.builtins().any(|p| p == permission)
+        {
+            return Err("system preapproval must name a declared grouped required builtin".into());
+        }
+        result.push(permission);
+    }
+    Ok(result)
 }

@@ -3,8 +3,7 @@ use super::{
     SelectedFolder,
 };
 use crate::{
-    DeviceGrantMode, Directory, checked_marker, device_grants, documents::read,
-    try_with_publisher_policy,
+    DeviceGrantMode, Directory, device_grants, documents::read,
 };
 use bundle_core::{Manifest, Permission, Result};
 use std::{
@@ -166,6 +165,19 @@ impl Policy {
         publisher: &[u8; 32],
         id: &str,
     ) -> Result<LaunchAccess<'p>> {
+        self.launch_access_with_existing_document_and_consent(manifest, digest, publisher, id, None)
+    }
+
+    /// Reopen may carry a canonical administrator overlay, never a user
+    /// one-shot or an optional consent. All other required grants are saved.
+    pub fn launch_access_with_existing_document_and_consent<'p>(
+        &'p self,
+        manifest: &'p Manifest,
+        digest: &[u8; 32],
+        publisher: &[u8; 32],
+        id: &str,
+        consent: Option<OnceConsent<'p>>,
+    ) -> Result<LaunchAccess<'p>> {
         // SAFETY: credential lookups have no preconditions.
         let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
         let scope = Permission::Documents;
@@ -183,16 +195,25 @@ impl Policy {
             );
         }
         read::validate_existing_document_id(id)?;
+        self.validate_launch_token(manifest, digest, Some(publisher), consent.as_ref())?;
+        if let Some(token) = &consent
+            && (token.system.is_none() || !token.scopes.is_empty() || token.optional.is_some())
+        {
+            return Err("existing document open accepts only saved grants or canonical system approval".into());
+        }
+        self.revalidate_system_profile()?;
         let choices = self.choices_lock()?;
-        self.check_required()?;
+        self.check_launch_required(manifest, consent.as_ref())?;
         let documents = self.document_lock(scope)?;
-        if !crate::withdraw_local::marker_present(&self.base, scope.name())? {
+        if !crate::withdraw_local::marker_present(&self.base, scope.name())?
+            || !self.checked_local_marker(scope.name())?
+        {
             return Err("existing document access is disabled for this build".into());
         }
         // Reverse lock order only with a nonblocking publisher check. Never
         // retain the global policy lock across the portal or FUSE calls.
-        let stamp = try_with_publisher_policy(&self.app_id, Some(publisher), || {
-            PublisherStamp::read(&self.app_id, Some(publisher))
+        let stamp = self.with_launch_publisher(Some(publisher), true, || {
+            PublisherStamp::read(self, Some(publisher))
         })?;
         let observed = read::open_existing(&self.portal_id, id)?;
         let info = ReadDocumentPath::new(
@@ -203,10 +224,12 @@ impl Policy {
             true,
         )?;
         let (view, file) = observed.pins()?;
-        try_with_publisher_policy(&self.app_id, Some(publisher), || {
-            stamp.validate(&self.app_id, Some(publisher))?;
-            self.check_required()?;
-            if !crate::withdraw_local::marker_present(&self.base, scope.name())? {
+        self.with_launch_publisher(Some(publisher), true, || {
+            stamp.validate(self, Some(publisher))?;
+            self.check_launch_required(manifest, consent.as_ref())?;
+            if !crate::withdraw_local::marker_present(&self.base, scope.name())?
+                || !self.checked_local_marker(scope.name())?
+            {
                 return Err("existing document access was disabled".into());
             }
             Ok(())
@@ -222,7 +245,7 @@ impl Policy {
         Ok(LaunchAccess {
             policy: self,
             manifest,
-            once: None,
+            once: consent,
             _choices: Some(choices),
             selected: Some(StagedSelection {
                 receipt,
@@ -233,6 +256,44 @@ impl Policy {
         })
     }
 
+    fn validate_launch_token(
+        &self,
+        manifest: &Manifest,
+        digest: &[u8; 32],
+        publisher: Option<&[u8; 32]>,
+        once: Option<&OnceConsent<'_>>,
+    ) -> Result<()> {
+        if self.app_id != manifest.id || &self.digest != digest {
+            return Err("permission policy does not match verified package".into());
+        }
+        if let Some(t) = once
+            && (!std::ptr::eq(self, t.policy)
+                || !std::ptr::eq(manifest, t.manifest)
+                || &t.digest != digest
+                || t.publisher.as_ref() != publisher)
+        {
+            return Err("one-time consent does not match the verified launch".into());
+        }
+        if self.system.is_some() != once.is_some_and(|t| t.system.is_some()) {
+            return Err("system launch approval proof missing or unexpected".into());
+        }
+        Ok(())
+    }
+
+    fn check_launch_required(&self, manifest: &Manifest, once: Option<&OnceConsent<'_>>) -> Result<()> {
+        if let Some(t) = once {
+            self.validate_lock("permission-prompt.lock", &t._prompt)?;
+            if self.next_request_with_system(manifest, &t.scopes, t.system.as_ref())?.is_some() {
+                return Err("required permission still awaiting consent".into());
+            }
+            Ok(())
+        } else if self.system.is_some() {
+            Err("missing canonical system approval".into())
+        } else {
+            self.check_required()
+        }
+    }
+
     fn launch_access_selected<'p>(
         &'p self,
         manifest: &'p Manifest,
@@ -241,17 +302,8 @@ impl Policy {
         once: Option<OnceConsent<'p>>,
         selected: Option<Receipt<'p>>,
     ) -> Result<LaunchAccess<'p>> {
-        if self.app_id != manifest.id || &self.digest != digest {
-            return Err("permission policy does not match verified package".into());
-        }
-        if let Some(t) = &once
-            && (!std::ptr::eq(self, t.policy)
-                || !std::ptr::eq(manifest, t.manifest)
-                || &t.digest != digest
-                || t.publisher.as_ref() != publisher)
-        {
-            return Err("one-time consent does not match the verified launch".into());
-        }
+        self.validate_launch_token(manifest, digest, publisher, once.as_ref())?;
+        self.revalidate_system_profile()?;
         if let Some(s) = &selected {
             let (policy, declared, key, _) = s.authority();
             if !std::ptr::eq(self, policy) || !std::ptr::eq(manifest, declared) || key != publisher
@@ -279,12 +331,12 @@ impl Policy {
         access.check_required()?;
         access.check_optional()?;
         if let Some(token) = &access.once
-            && token.optional.is_some()
+            && (token.optional.is_some() || token.system.is_some())
         {
-            // Reject trust changes before staging even the first optional
+            // Reject trust changes before staging even the first explicit
             // resource. Lock order is choices -> try publisher only.
-            try_with_publisher_policy(&manifest.id, publisher, || {
-                token.stamp.validate(&manifest.id, publisher)
+            self.with_launch_publisher(publisher, true, || {
+                token.stamp.validate(self, publisher)
             })?;
         }
         if let Some(receipt) = selected {
@@ -307,23 +359,21 @@ impl Policy {
 
 impl LaunchAccess<'_> {
     fn check_required(&self) -> Result<()> {
-        if let Some(t) = &self.once {
-            if self
-                .policy
-                .next_request(self.manifest, &t.scopes)?
-                .is_some()
-            {
-                return Err("required permission still awaiting consent".into());
-            }
-            Ok(())
-        } else {
-            self.policy.check_required()
-        }
+        self.policy.check_launch_required(self.manifest, self.once.as_ref())
     }
 
     fn check_optional(&self) -> Result<()> {
         if let Some(optional) = self.once.as_ref().and_then(|t| t.optional.as_ref()) {
             optional.validate(&self.policy.base)?;
+            // Strict mode observes the selected marker through the held
+            // profile FD, including a cancellation rendezvous if it exists.
+            if self.policy.system.is_some() {
+                if !self.policy.checked_local_marker(&format!("optional-request-{}", optional.scope().name()))?
+                    || self.policy.checked_local_marker(optional.scope().name())? == optional.is_once()
+                {
+                    return Err("optional permission state changed".into());
+                }
+            }
         }
         Ok(())
     }
@@ -335,7 +385,7 @@ impl LaunchAccess<'_> {
     }
 
     fn check_selection_marker(&self, scope: Permission) -> Result<()> {
-        if !checked_marker(&self.policy.base, scope.name())? {
+        if !self.policy.checked_local_marker(scope.name())? {
             return Err("selected read access is disabled; reopen the package".into());
         }
         Ok(())
@@ -346,7 +396,7 @@ impl LaunchAccess<'_> {
             if !crate::withdraw_local::marker_present(
                 &self.policy.base,
                 Permission::Documents.name(),
-            )? {
+            )? || !self.policy.checked_local_marker(Permission::Documents.name())? {
                 return Err("existing document access is disabled".into());
             }
             Ok(())
@@ -400,6 +450,8 @@ impl LaunchAccess<'_> {
 
     pub fn allows(&self, p: Permission) -> Result<bool> {
         if self.once_covers(p.name())
+            || self.once.as_ref().and_then(|t| t.system.as_ref())
+                .is_some_and(|approval| approval.scopes.contains_key(p.name()))
             || self
                 .once
                 .as_ref()
@@ -479,14 +531,27 @@ impl LaunchAccess<'_> {
         if let Some(key) = publisher {
             // Reverse of management's normal order: one nonblocking lock for
             // both decisions, even when a one-shot grant and a file coexist.
-            try_with_publisher_policy(&self.manifest.id, key, || {
+            self.policy.with_launch_publisher(key, true, || {
+                self.policy.validate_system_metadata()?;
+                if self.policy.system.is_some() {
+                    let choices = self._choices.as_ref().ok_or("missing system choices guard")?;
+                    self.policy.validate_lock("permission-choices.lock", choices)?;
+                    if let Some(s) = &self.selected {
+                        let name = match s.receipt.scope() {
+                            Permission::Documents => "documents.lock",
+                            Permission::DocumentFolders => "document-folders.lock",
+                            _ => return Err("invalid system document scope".into()),
+                        };
+                        self.policy.validate_lock(name, &s._documents)?;
+                    }
+                }
                 self.check_required()?;
                 if let Some(t) = &self.once {
-                    t.stamp.validate(&self.manifest.id, key)?;
+                    t.stamp.validate(self.policy, key)?;
                 }
                 self.check_optional()?;
                 if let Some(s) = &self.selected {
-                    s.receipt.authority().3.validate(&self.manifest.id, key)?;
+                    s.receipt.authority().3.validate(self.policy, key)?;
                     self.check_receipt_marker(&s.receipt)?;
                 }
                 if let Some(optional) = self.once.as_ref().and_then(|t| t.optional.as_ref()) {

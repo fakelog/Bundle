@@ -3,9 +3,9 @@
 //! is independent of these record locks and serializes lookup and publication.
 //! Neither mechanism leaves stale records after SIGKILL.
 use super::{snapshot, verify};
-use bundle_core::Result;
+use bundle_core::{Permission, Result};
 use bundle_format::Package;
-use bundle_permissions::Policy;
+use bundle_permissions::{Policy, SystemProfile};
 use std::{
     fs::{File, OpenOptions},
     io::{self, Seek},
@@ -13,11 +13,15 @@ use std::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
+    sync::Arc,
 };
 
 pub(super) struct Shared {
     // Closing this fd releases our record before the image fd can be reused.
-    pub profile: File,
+    pub profile: Arc<File>,
+    pub profile_parent: Option<Arc<File>>,
+    pub system: Option<Arc<SystemProfile>>,
+    pub preapproved: Vec<Permission>,
     pub image: File,
     pub package: Package,
 }
@@ -91,19 +95,38 @@ pub(super) fn validated_snapshot(pin: &File, expected_len: Option<u64>) -> Resul
 
 pub(super) fn acquire(
     source: &mut File,
-    check: impl Fn(&File, &Package) -> Result<()>,
+    check: impl Fn(&File, &Package) -> Result<Vec<Permission>>,
+    use_preapproval: bool,
 ) -> Result<Shared> {
     let meta = source.metadata()?;
     if !meta.is_file() {
         return Err("expected regular bundle".into());
     }
     // Never select a running image by an unverified footer or pathname.
-    let digest = {
+    let (digest, signer, preapproved, system) = {
         let observed = verify(source)?;
-        check(source, &observed)?;
-        observed.digest
+        let preapproved = check(source, &observed)?;
+        let system = if use_preapproval && !preapproved.is_empty() {
+            let publisher = observed.publisher.as_ref().ok_or("system application must be signed")?;
+            // Validate canonical account and existing publisher pin before
+            // creating only this actual launch's digest directory.
+            Some(Arc::new(SystemProfile::acquire(
+                &observed.manifest.id, &observed.digest, publisher,
+            )?))
+        } else {
+            None
+        };
+        (observed.digest, observed.publisher, preapproved, system)
     };
-    let profile = File::open(Policy::profile_dir(&digest)?)?;
+    // Arc clones share the *same* descriptor; no dup/open/close of this
+    // directory after publishing its POSIX snapshot lease.
+    let (profile, profile_parent) = match &system {
+        Some(proof) => (Arc::clone(proof.profile()), None),
+        None => {
+            let (profile, root) = Policy::ordinary_profile_files(&digest)?;
+            (profile, Some(root))
+        }
+    };
     profile.lock()?;
     let mut image = match existing(&profile, meta.len())? {
         Some(image) => image,
@@ -111,10 +134,15 @@ pub(super) fn acquire(
     };
     // Parse permissions and entry only from the pinned, verified image.
     let package = verify(&mut image)?;
-    if package.digest != digest {
-        return Err("bundle changed during snapshot".into());
+    if package.digest != digest || package.publisher != signer {
+        return Err("bundle or publisher changed during snapshot".into());
     }
-    check(source, &package)?;
+    if check(source, &package)? != preapproved {
+        return Err("system application preapproval changed during snapshot".into());
+    }
+    if let Some(proof) = &system {
+        proof.revalidate()?;
+    }
     image.rewind()?;
     record(
         &profile,
@@ -126,6 +154,9 @@ pub(super) fn acquire(
     profile.unlock()?;
     Ok(Shared {
         profile,
+        profile_parent,
+        system,
+        preapproved,
         image,
         package,
     })

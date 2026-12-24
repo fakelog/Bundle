@@ -9,6 +9,7 @@ use std::{
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 mod withdraw;
@@ -29,6 +30,8 @@ mod bus;
 pub use bus::consent_address_available;
 /// Canonical home directory of an OS account, independent of the process environment.
 mod account;
+mod system_profile;
+pub use system_profile::SystemProfile;
 mod documents;
 pub use documents::read::{validate_exact_read_path, validate_existing_document_id};
 mod folder_source;
@@ -43,6 +46,15 @@ pub use prompt::{
     SelectedDocument, SelectedFolder, validate_optional_scope,
 };
 
+#[derive(Debug)]
+struct MarkerDurabilityUnknown(String);
+impl std::fmt::Display for MarkerDurabilityUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "required permission decision durability not confirmed: {}; inspect saved rights", self.0)
+    }
+}
+impl std::error::Error for MarkerDurabilityUnknown {}
+
 pub struct Policy {
     digest: [u8; 32],
     app_id: String,
@@ -51,6 +63,9 @@ pub struct Policy {
     devices: Vec<String>,
     required: Vec<String>,
     portal_id: String,
+    system: Option<Arc<SystemProfile>>,
+    profile: Option<Arc<fs::File>>,
+    profile_parent: Option<Arc<fs::File>>,
 }
 
 /// Effective grant and eligibility for a *future* desktop consent request
@@ -208,12 +223,64 @@ impl Policy {
         Ok(base)
     }
 
+    /// Open the ordinary profile and its distinct parent *before* any POSIX
+    /// lease. Keep both descriptors; required decisions can sync the parent
+    /// entry without opening a directory anew during a live launch.
+    pub fn ordinary_profile_files(
+        digest: &[u8; 32],
+    ) -> Result<(Arc<fs::File>, Arc<fs::File>)> {
+        let base = Self::profile_dir(digest)?;
+        let parent = base.parent().ok_or("missing profile parent")?;
+        let root = Arc::new(fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(parent)?);
+        let profile = Arc::new(fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&base)?);
+        Self::check_ordinary_profile(&base, &profile, &root)?;
+        Ok((profile, root))
+    }
+
     pub fn open(digest: &[u8; 32], manifest: &Manifest) -> Result<Self> {
-        Ok(Self::from_profile(
-            Self::profile_dir(digest)?,
-            digest,
-            manifest,
-        ))
+        let (profile, root) = Self::ordinary_profile_files(digest)?;
+        Self::open_launch(digest, manifest, profile, root)
+    }
+
+    /// The runtime passes the original snapshot lease directory, not a dup
+    /// or a second open of that inode. Management callers have no such lease.
+    pub fn open_launch(
+        digest: &[u8; 32],
+        manifest: &Manifest,
+        profile: Arc<fs::File>,
+        root: Arc<fs::File>,
+    ) -> Result<Self> {
+        let base = Self::root()?.join(digest_key(digest));
+        Self::check_ordinary_profile(&base, &profile, &root)?;
+        let mut policy = Self::from_profile(base, digest, manifest);
+        policy.profile = Some(profile);
+        policy.profile_parent = Some(root);
+        Ok(policy)
+    }
+
+    fn check_ordinary_profile(base: &Path, profile: &fs::File, root: &fs::File) -> Result<()> {
+        let parent = base.parent().ok_or("missing profile parent")?;
+        let a = profile.metadata()?;
+        let b = base.symlink_metadata()?;
+        let r = root.metadata()?;
+        let s = parent.symlink_metadata()?;
+        check_private(base, a.clone())?;
+        check_private(base, b.clone())?;
+        check_private(parent, r.clone())?;
+        check_private(parent, s.clone())?;
+        if (a.dev(), a.ino()) != (b.dev(), b.ino())
+            || (r.dev(), r.ino()) != (s.dev(), s.ino())
+            || (a.dev(), a.ino()) == (r.dev(), r.ino())
+        {
+            return Err("permission profile or its distinct parent changed".into());
+        }
+        Ok(())
     }
 
     fn from_profile(base: PathBuf, digest: &[u8; 32], manifest: &Manifest) -> Self {
@@ -228,15 +295,120 @@ impl Policy {
                 .map(|(name, _, _)| format!("device={name}"))
                 .collect(),
             portal_id: document_portal_id(digest),
+            system: None,
+            profile: None,
+            profile_parent: None,
         }
     }
 
+    /// Use the already acquired canonical profile; the Arc contains the very
+    /// same directory FD on which the runtime has acquired its snapshot lease.
+    pub fn open_system(
+        digest: &[u8; 32],
+        manifest: &Manifest,
+        publisher: &[u8; 32],
+        proof: Arc<SystemProfile>,
+    ) -> Result<Self> {
+        if proof.base().file_name().and_then(|n| n.to_str()) != Some(digest_key(digest).as_str())
+            || !proof.publisher_matches(&manifest.id, publisher)
+        {
+            return Err("canonical profile does not match the verified system build".into());
+        }
+        proof.revalidate()?;
+        let mut policy = Self::from_profile(proof.fd_path().to_owned(), digest, manifest);
+        policy.profile = Some(Arc::clone(proof.profile()));
+        policy.system = Some(proof);
+        Ok(policy)
+    }
+
+    pub fn revalidate_system_profile(&self) -> Result<()> {
+        if let Some(proof) = &self.system {
+            proof.revalidate()?;
+        }
+        Ok(())
+    }
+
+    fn validate_system_metadata(&self) -> Result<()> {
+        if let Some(proof) = &self.system {
+            proof.revalidate_metadata()?;
+        }
+        Ok(())
+    }
+
+    fn validate_lock(&self, name: &str, lock: &fs::File) -> Result<()> {
+        if let Some(proof) = &self.system {
+            proof.validate_lock(name, lock)?;
+        }
+        Ok(())
+    }
+
+    fn checked_local_marker(&self, name: &str) -> Result<bool> {
+        if let Some(proof) = &self.system {
+            proof.marker(name)
+        } else {
+            checked_marker(&self.base, name)
+        }
+    }
+
+    fn reviewed_launch_state(&self, scope: &str) -> Result<ReviewedState> {
+        let ordinary = batch::inspect(Some(&self.base), scope)?;
+        if let Some(proof) = &self.system {
+            let observed = proof.required_state(scope)?;
+            if ordinary != observed {
+                return Err("anchored system permission state disagrees with local decisions".into());
+            }
+        }
+        Ok(ordinary)
+    }
+
+    // Host launch transactions lock the authenticated publishers inode for
+    // system mode. Full account/passwd reads always precede that lock.
+    fn launch_publisher_guard(
+        &self,
+        publisher: Option<&[u8; 32]>,
+        try_only: bool,
+    ) -> Result<fs::File> {
+        if let Some(proof) = &self.system {
+            let key = publisher.ok_or("system application must be signed")?;
+            if !proof.publisher_matches(&self.app_id, key) {
+                return Err("system publisher does not match canonical profile proof".into());
+            }
+            proof.revalidate()?;
+            if try_only {
+                proof.try_publisher_guard()
+            } else {
+                proof.publisher_guard()
+            }
+        } else if try_only {
+            try_publisher_guard(&self.app_id, publisher)
+        } else {
+            let lock = publisher_policy_lock(&self.app_id, publisher)?;
+            lock.lock_shared()?;
+            require_publisher(&self.app_id, publisher)?;
+            Ok(lock)
+        }
+    }
+
+    fn with_launch_publisher<T>(
+        &self,
+        publisher: Option<&[u8; 32]>,
+        try_only: bool,
+        commit: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let _guard = self.launch_publisher_guard(publisher, try_only)?;
+        commit()
+    }
+
     pub fn directory(&self, name: Directory) -> Result<PathBuf> {
-        let path = self.base.join(match name {
+        let name = match name {
             Directory::Data => "data",
             Directory::Cache => "cache",
             Directory::Config => "config",
-        });
+        };
+        if let Some(proof) = &self.system {
+            return proof.directory(name);
+        }
+        let path = self.base.join(name);
         private_dir(&path)?;
         Ok(path)
     }
@@ -350,7 +522,11 @@ impl Policy {
     }
 
     fn marker(&self, name: &str) -> Result<bool> {
-        marker(&self.base, name)
+        if let Some(proof) = &self.system {
+            proof.marker(name)
+        } else {
+            marker(&self.base, name)
+        }
     }
 
     fn portal(&self, operation: &str, p: Permission) -> Result<()> {
@@ -415,7 +591,8 @@ impl Policy {
             self.write_marker(ACTIVE, true)?;
         }
         let result = (|| {
-            let state_root = self.base.parent().ok_or("missing profile root")?.to_owned();
+            let literal = self.system.as_ref().map_or(self.base.as_path(), |proof| proof.base());
+            let state_root = literal.parent().ok_or("missing profile root")?.to_owned();
             let selected = documents::select_writable(&self.app_id, state_root, reserve)?;
             with_publisher_policy(&self.app_id, publisher, || {
                 let _lock = self.document_lock(p)?;
@@ -481,6 +658,12 @@ impl Policy {
         })?;
         lock.try_lock()
             .map_err(|e| format!("cannot lock document permissions: {e}"))?;
+        self.validate_lock(match p {
+            Permission::Documents => "documents.lock",
+            Permission::DocumentFolders => "document-folders.lock",
+            Permission::DocumentsWrite => "documents-write.lock",
+            _ => return Err("expected file or folder permission".into()),
+        }, &lock)?;
         Ok(lock)
     }
 
@@ -535,10 +718,14 @@ impl Policy {
     fn choices_lock(&self) -> Result<fs::File> {
         let file = self.private_lock_file("permission-choices.lock")?;
         file.lock()?;
+        self.validate_lock("permission-choices.lock", &file)?;
         Ok(file)
     }
 
     fn private_lock_file(&self, name: &str) -> Result<fs::File> {
+        if let Some(proof) = &self.system {
+            return proof.lock_file(name);
+        }
         let file = fs::File::options()
             .read(true)
             .write(true)
@@ -580,37 +767,114 @@ impl Policy {
             let existing = self.marker(key)?;
             self.write_marker(key, true)?;
             if let Err(error) = self.write_marker(&decided, true) {
-                // Preserve any old grant. Reject a failed first decision
-                // without leaving a newly granted right after a normal error.
-                if !existing {
+                // An fsync failure has an uncertain persistent outcome. Do
+                // not pretend to undo an acknowledged explicit user choice.
+                // Preserve earlier behavior on a normal, definite failure.
+                if !existing && !error.is::<MarkerDurabilityUnknown>() {
                     self.write_marker(key, false)?;
                 }
                 return Err(error);
             }
             Ok(())
         } else {
-            self.write_marker(&decided, true)?;
-            // Even if retry cleanup fails, still withdraw the effective grant.
+            let tombstone = self.write_marker(&decided, true);
+            if tombstone.as_ref().is_err_and(|e| !e.is::<MarkerDurabilityUnknown>()) {
+                return tombstone;
+            }
+            // If the tombstone is visible but its fsync was uncertain, still
+            // withdraw the effective grant. Do not report a durable denial.
             let cleanup = self.write_marker(&retry, false);
-            self.write_marker(key, false)?;
-            cleanup
+            let grant = self.write_marker(key, false);
+            tombstone?;
+            cleanup?;
+            grant
         }
+    }
+
+    fn validate_held_profile(&self, profile: &fs::File) -> Result<()> {
+        if let Some(proof) = &self.system {
+            return proof.revalidate_metadata();
+        }
+        let root = self.profile_parent.as_ref().ok_or("missing held profile parent")?;
+        Self::check_ordinary_profile(&self.base, profile, root)
+    }
+
+    fn sync_required_directory(&self, profile: &fs::File) -> Result<()> {
+        profile.sync_all()?;
+        if let Some(proof) = &self.system {
+            proof.sync_profile_parent()?;
+        } else {
+            self.profile_parent.as_ref().ok_or("missing held profile parent")?.sync_all()?;
+        }
+        self.validate_held_profile(profile)
     }
 
     fn write_marker(&self, name: &str, grant: bool) -> Result<()> {
         let marker = self.base.join(name);
+        // Required consent/denial/retry must survive a successful operation.
+        // In a live runtime sync the *held* lease descriptor; never open and
+        // close the digest directory for this purpose. Portal marker publication
+        // keeps its prior semantics (no new fallible step after publication).
+        let durable = self.profile.as_ref().filter(|_| self.required.iter().any(|key| {
+            name == key || name == format!("decided-{key}") || name == format!("retry-{key}")
+        }));
+        if let Some(dir) = durable {
+            self.validate_held_profile(dir)?;
+        }
+        let uncertain = |e: std::io::Error| MarkerDurabilityUnknown(e.to_string());
         if grant {
-            if !self.marker(name)? {
-                fs::OpenOptions::new()
+            let file = if !self.marker(name)? {
+                Some(fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
                     .mode(0o600)
-                    .open(marker)?;
+                    .open(&marker)?)
+            } else if durable.is_some() {
+                let pin = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+                    .open(&marker)?;
+                let meta = pin.metadata()?;
+                if !meta.is_file() || meta.len() != 0
+                    // SAFETY: geteuid has no preconditions.
+                    || meta.uid() != unsafe { libc::geteuid() }
+                    || meta.nlink() != 1 || meta.mode() & 0o077 != 0
+                {
+                    return Err("invalid required permission marker".into());
+                }
+                // Reopen the checked regular inode, not a possibly replaced
+                // leaf which could be a device. In system mode the procfd
+                // namespace was independently authenticated.
+                let file = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(format!("/proc/self/fd/{}", pin.as_raw_fd()))?;
+                let current = file.metadata()?;
+                let named = marker.symlink_metadata()?;
+                if (meta.dev(), meta.ino()) != (current.dev(), current.ino())
+                    || (meta.dev(), meta.ino()) != (named.dev(), named.ino())
+                {
+                    return Err("required permission marker changed".into());
+                }
+                Some(file)
+            } else {
+                None
+            };
+            if let Some(dir) = durable {
+                if let Some(file) = file {
+                    file.sync_all().map_err(uncertain)?;
+                }
+                self.sync_required_directory(dir).map_err(|e| MarkerDurabilityUnknown(e.to_string()))?;
             }
-        } else if let Err(e) = fs::remove_file(marker)
-            && e.kind() != ErrorKind::NotFound
-        {
-            return Err(e.into());
+        } else {
+            if let Err(e) = fs::remove_file(marker)
+                && e.kind() != ErrorKind::NotFound
+            {
+                return Err(e.into());
+            }
+            if let Some(dir) = durable {
+                self.sync_required_directory(dir).map_err(|e| MarkerDurabilityUnknown(e.to_string()))?;
+            }
         }
         Ok(())
     }
@@ -990,6 +1254,9 @@ mod decision_tests {
             devices: vec!["device=reader".into()],
             required: vec!["network".into(), "device=reader".into()],
             portal_id: String::new(),
+            system: None,
+            profile: None,
+            profile_parent: None,
         }
     }
 
