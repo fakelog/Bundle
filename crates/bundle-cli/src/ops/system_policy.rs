@@ -1,5 +1,6 @@
-//! Offline candidate generation only. All new artifacts are explicitly
-//! selected, verified from immutable snapshots and currently locally trusted.
+//! Offline candidate generation only. Additions verify explicitly selected
+//! artifacts from immutable snapshots and current local trust. Reductions
+//! touch only an independently SHA-pinned existing policy, without artifacts.
 //! No administrator path is opened for writing; stdout is a review document.
 use super::{DiagnosticScratch, deploy::hash, kit::FileStamp};
 use crate::app::store::is_digest;
@@ -20,6 +21,8 @@ use std::{
 const MAX_FILES: usize = 32;
 const MEMFD_LIMIT: u64 = 64 * 1024 * 1024;
 const USAGE: &str = "bundle ops system-policy candidate [--base-policy FILE --expected-base-sha256 SHA] [--preapprove DIGEST:SCOPE ...] --json -- FILE...";
+const REDUCE_USAGE: &str = "bundle ops system-policy reduce --base-policy FILE --expected-base-sha256 SHA [--retire DIGEST ...] [--unapprove DIGEST:SCOPE ...] --json";
+const MAX_UNAPPROVALS: usize = MAX_FILES * 5;
 
 struct Selection<'a> {
     base: Option<(&'a Path, &'a str)>,
@@ -103,6 +106,201 @@ fn load_base(path: &Path, approved_sha: &str) -> Result<SystemPolicy> {
     parse_system_policy(&bytes)
 }
 
+// Reduction is deliberately a separate parser/operation: no artifact
+// arguments, new rules, new approval, replacement ceiling, or apply path.
+struct Reduction<'a> {
+    base: (&'a Path, &'a str),
+    retire: BTreeSet<String>,
+    unapprove: BTreeMap<String, BTreeSet<String>>,
+}
+
+fn reduction(args: &[OsString]) -> Result<Reduction<'_>> {
+    let (mut base, mut expected, mut json) = (None, None, false);
+    let mut retire = BTreeSet::new();
+    let mut unapprove = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut count = 0usize;
+    let mut flags = args.iter();
+    while let Some(flag) = flags.next() {
+        match flag.to_str() {
+            Some("--base-policy") if base.is_none() => {
+                let path = flags.next().ok_or(REDUCE_USAGE)?;
+                // A flag-looking filename must be spelled as a path, e.g.
+                // ./--json. Never consume a second control flag as input.
+                if path.is_empty() || path.as_encoded_bytes().starts_with(b"--") {
+                    return Err(REDUCE_USAGE.into());
+                }
+                base = Some(Path::new(path));
+            }
+            Some("--expected-base-sha256") if expected.is_none() => {
+                let value = flags.next().and_then(|s| s.to_str()).ok_or(REDUCE_USAGE)?;
+                if !is_digest(value) {
+                    return Err("expected exact lowercase SHA-256 of reviewed base bytes".into());
+                }
+                expected = Some(value);
+            }
+            Some("--retire") => {
+                let digest = flags.next().and_then(|s| s.to_str()).ok_or(REDUCE_USAGE)?;
+                if !is_digest(digest) {
+                    return Err("expected exact lowercase Bundle digest to retire".into());
+                }
+                if !retire.insert(digest.to_owned()) {
+                    return Err("duplicate explicit retirement".into());
+                }
+                if retire.len() > MAX_FILES {
+                    return Err("too many explicit retirement digests".into());
+                }
+            }
+            Some("--unapprove") => {
+                let value = flags.next().and_then(|s| s.to_str()).ok_or(REDUCE_USAGE)?;
+                let (digest, scope) = value.split_once(':').ok_or("expected DIGEST:SCOPE")?;
+                if !is_digest(digest) || !batch_scope_allowed(scope) {
+                    return Err("expected exact digest and canonical required builtin preapproval scope".into());
+                }
+                if !unapprove.entry(digest.to_owned()).or_default().insert(scope.to_owned()) {
+                    return Err("duplicate explicit preapproval removal".into());
+                }
+                count += 1;
+                if unapprove.len() > MAX_FILES || count > MAX_UNAPPROVALS {
+                    return Err("too many explicit preapproval removals".into());
+                }
+            }
+            Some("--json") if !json => json = true,
+            _ => return Err(REDUCE_USAGE.into()),
+        }
+    }
+    if !json || (retire.is_empty() && unapprove.is_empty()) {
+        return Err(REDUCE_USAGE.into());
+    }
+    if retire.iter().any(|digest| unapprove.contains_key(digest)) {
+        return Err("cannot retire and unapprove the same build".into());
+    }
+    if retire.len() + unapprove.len() > MAX_FILES {
+        return Err("too many distinct explicit reduction digests".into());
+    }
+    let base = base.zip(expected).ok_or(REDUCE_USAGE)?;
+    Ok(Reduction { base, retire, unapprove })
+}
+
+fn validate_removals(base: &SystemPolicy, choice: &Reduction<'_>) -> Result<()> {
+    // Validate every requested action against the full strict base before
+    // editing a clone. Nothing unknown, already absent or overlapping is
+    // treated as a successful no-op.
+    let originals: BTreeMap<_, _> = base.builds.iter()
+        .map(|build| (build.digest.as_str(), build)).collect();
+    for digest in &choice.retire {
+        if !originals.contains_key(digest.as_str()) {
+            return Err("retirement digest is not in the reviewed base policy".into());
+        }
+    }
+    if choice.retire.len() == originals.len() {
+        return Err("schema 1 requires at least one retained build; withdraw the system policy separately through the administrator".into());
+    }
+    for (digest, scopes) in &choice.unapprove {
+        if choice.retire.contains(digest) {
+            return Err("cannot retire and unapprove the same build".into());
+        }
+        let original = originals.get(digest.as_str())
+            .ok_or("preapproval removal digest is not in the reviewed base policy")?;
+        for scope in scopes {
+            if !original.preapproved_required.contains(scope) {
+                return Err("preapproval removal must name an existing approval on the retained build".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+// Independent semantic postcondition against the ORIGINAL base and exact
+// requested removals, after reparsing the actual bytes with the launch
+// policy parser. No trust/artifact lookup is involved in this proof.
+fn prove_reduction(base: &SystemPolicy, output: &SystemPolicy, choice: &Reduction<'_>) -> Result<()> {
+    const NOT_REDUCED: &str = "candidate is not the exact monotonic system policy reduction";
+    if output.schema != base.schema || output.id != base.id {
+        return Err(NOT_REDUCED.into());
+    }
+    let expected: BTreeSet<_> = base.builds.iter()
+        .filter(|build| !choice.retire.contains(&build.digest))
+        .map(|build| build.digest.as_str()).collect();
+    let actual: BTreeSet<_> = output.builds.iter().map(|build| build.digest.as_str()).collect();
+    if expected != actual || output.builds.len() != expected.len() {
+        return Err(NOT_REDUCED.into());
+    }
+    for retained in &output.builds {
+        let original = base.builds.iter().find(|old| old.digest == retained.digest)
+            .ok_or(NOT_REDUCED)?;
+        let old_allowed: BTreeSet<_> = original.allowed_requested_scopes.iter().collect();
+        let new_allowed: BTreeSet<_> = retained.allowed_requested_scopes.iter().collect();
+        if retained.publisher != original.publisher || old_allowed != new_allowed {
+            return Err(NOT_REDUCED.into());
+        }
+        let explicitly_removed = choice.unapprove.get(&original.digest);
+        let expected_approval: BTreeSet<_> = original.preapproved_required.iter()
+            .filter(|scope| !explicitly_removed.is_some_and(|scopes| scopes.contains(*scope)))
+            .collect();
+        let actual_approval: BTreeSet<_> = retained.preapproved_required.iter().collect();
+        if expected_approval != actual_approval {
+            return Err(NOT_REDUCED.into());
+        }
+    }
+    Ok(())
+}
+
+fn reduce(args: &[OsString]) -> Result<()> {
+    let choice = reduction(args)?;
+    // SAFETY: credential queries take no arguments. Never read the selected
+    // policy as root or a different effective account; no write is needed.
+    let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+    if uid == 0 || uid != euid {
+        return Err("system policy reduction requires the target non-root user".into());
+    }
+    let base = load_base(choice.base.0, choice.base.1)?;
+    validate_removals(&base, &choice)?;
+    let mut candidate = base.clone();
+    candidate.builds.retain(|build| !choice.retire.contains(&build.digest));
+    for build in &mut candidate.builds {
+        if let Some(remove) = choice.unapprove.get(&build.digest) {
+            build.preapproved_required.retain(|scope| !remove.contains(scope));
+        }
+        // Canonical ordering only: retained ceilings, identities and all
+        // unselected preapprovals keep exactly their existing semantics.
+        build.allowed_requested_scopes.sort_unstable();
+        build.preapproved_required.sort_unstable();
+    }
+    candidate.builds.sort_unstable_by(|a, b| a.digest.cmp(&b.digest));
+    let mut bytes = serde_json::to_vec(&candidate)?;
+    bytes.push(b'\n');
+    if bytes.len() > MAX_SYSTEM_POLICY_BYTES {
+        return Err("candidate policy exceeds 128 KiB including final newline".into());
+    }
+    let parsed = parse_system_policy(&bytes)?;
+    prove_reduction(&base, &parsed, &choice)?;
+
+    // Only the complete validated JSON is written to stdout. This is an
+    // unapproved review artifact, not a policy installed or applied by us.
+    let mut stderr = io::stderr().lock();
+    writeln!(stderr, "Unapproved system policy reduction candidate; no artifact, current trust or installed-state verification; no actual permissions or policy changed.")?;
+    writeln!(stderr, "base_sha256={}", choice.base.1)?;
+    writeln!(stderr, "candidate_sha256={}", hash(&bytes))?;
+    writeln!(stderr, "retained_builds={}", parsed.builds.len())?;
+    for digest in &choice.retire {
+        writeln!(stderr, "retired_digest={digest}")?;
+    }
+    for (digest, scopes) in &choice.unapprove {
+        for scope in scopes {
+            writeln!(stderr, "unapproved={digest}:{scope}")?;
+        }
+    }
+    if !choice.retire.is_empty() {
+        writeln!(stderr, "Retiring an active or rollback build blocks its future supported system-slot launches only after an administrator deploys the reviewed policy.")?;
+    }
+    writeln!(stderr, "Independently review and approve these exact bytes before administrator placement. No saved grant, portal right or running process was changed.")?;
+    stderr.flush()?;
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(&bytes)?;
+    stdout.flush()?;
+    Ok(())
+}
+
 fn package(path: &Path, scratch: &mut Option<DiagnosticScratch>) -> Result<Package> {
     let mut file = open_system_policy_candidate_input(path)
         .map_err(|_| "cannot safely open explicit Bundle input")?;
@@ -168,12 +366,19 @@ fn select_rule(
 
 pub(super) fn command(args: &[OsString]) -> Result<()> {
     if args.is_empty() || matches!(args, [flag] if flag == "--help" || flag == "-h") {
-        println!("{USAGE}");
+        println!("{USAGE}\n{REDUCE_USAGE}");
         return Ok(());
     }
     let [verb, args @ ..] = args else {
         return Err(USAGE.into());
     };
+    if verb == "reduce" {
+        if matches!(args, [flag] if flag == "--help" || flag == "-h") {
+            println!("{REDUCE_USAGE}");
+            return Ok(());
+        }
+        return reduce(args);
+    }
     if verb != "candidate" {
         return Err(USAGE.into());
     }

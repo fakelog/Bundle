@@ -29,6 +29,7 @@ bundle ops permissions baseline --policy POLICY --expected-policy-sha256 SHA --o
 bundle ops permissions plan FILE --policy POLICY --json\n\
 bundle ops permissions grant FILE --policy POLICY --plan PLAN --expected-plan-sha256 SHA\n\
 bundle ops system-policy candidate [--base-policy FILE --expected-base-sha256 SHA] [--preapprove DIGEST:SCOPE ...] --json -- FILE...\n\
+bundle ops system-policy reduce --base-policy FILE --expected-base-sha256 SHA [--retire DIGEST ...] [--unapprove DIGEST:SCOPE ...] --json\n\
 bundle ops kit build OUT --policy POLICY -- FILE...\n\
 bundle ops kit inspect KIT --policy POLICY --json\n\
 bundle ops kit export-installed OUT --policy POLICY --selection SELECTION\n\
