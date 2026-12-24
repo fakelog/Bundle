@@ -44,7 +44,11 @@ mod account;
 mod system_profile;
 mod private_home;
 pub use private_home::PrivateHome;
-pub use system_profile::{CanonicalInspection, SystemProfile, inspect_system_profile};
+pub use system_profile::{
+    CanonicalInspection, CanonicalReductionBinding, CanonicalReductionReceipt,
+    CanonicalReductionReview, SystemProfile, inspect_system_profile,
+    review_required_reduction, revoke_required_reduction,
+};
 mod documents;
 pub use documents::read::{validate_exact_read_path, validate_existing_document_id};
 mod folder_source;

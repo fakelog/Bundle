@@ -5,6 +5,10 @@
 pub(super) mod diagnosis;
 mod origin;
 mod inventory;
+mod reduction;
+pub use reduction::{SystemRequiredReductionRequest, SystemRequiredPermissionReview,
+    SystemRequiredPermissionRevoke, review_system_required_permission,
+    revoke_system_required_permission, validate_system_reduction_scope};
 pub(crate) use origin::{open_inspection_input, reopen_anonymous_inspection_snapshot};
 pub use origin::{SlotList, SlotRow};
 pub use inventory::{DeclaredBuiltin, InspectedArtifact, SystemSlotInspection, inspect_system_slot_with_scratch, list_system_slots, validate_system_slot_id};
