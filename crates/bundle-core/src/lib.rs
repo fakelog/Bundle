@@ -1,5 +1,5 @@
 mod devices;
-pub use devices::{Device, Requests};
+pub use devices::{Device, Requests, serial_node};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

@@ -24,6 +24,7 @@ enum Selector {
         vendor: String,
         product: String,
     },
+    Serial { serial: bool },
 }
 
 impl Selector {
@@ -44,6 +45,8 @@ impl Selector {
                 vendor: vendor.to_ascii_lowercase(),
                 product: product.to_ascii_lowercase(),
             },
+            Device::Serial { serial: true } => Self::Serial { serial: true },
+            Device::Serial { serial: false } => return Err("invalid typed serial selector".into()),
             Device::Dri(_) => return Err("expected a named device selector".into()),
         })
     }

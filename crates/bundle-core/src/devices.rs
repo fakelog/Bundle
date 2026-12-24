@@ -48,6 +48,37 @@ pub enum Device {
         vendor: String,
         product: String,
     },
+    Serial {
+        serial: bool,
+    },
+}
+
+impl Device {
+    /// Whether the selector is typed serial. Validation separately requires
+    /// exactly `serial: true` and the exclusive optional-device contract.
+    pub fn is_serial(&self) -> bool {
+        matches!(self, Self::Serial { .. })
+    }
+}
+
+/// Decode only a canonical, exact path for a supported serial character
+/// device. The result is the expected Linux major/minor, not evidence that
+/// the node exists or that it is associated with a particular physical unit.
+pub fn serial_node(path: &str) -> Option<(u32, u32)> {
+    let (major, suffix) = if let Some(number) = path.strip_prefix("/dev/ttyUSB") {
+        (188, number)
+    } else {
+        (166, path.strip_prefix("/dev/ttyACM")?)
+    };
+    if suffix.is_empty()
+        || suffix.len() > 3
+        || !suffix.bytes().all(|b| b.is_ascii_digit())
+        || (suffix.len() > 1 && suffix.starts_with('0'))
+    {
+        return None;
+    }
+    let minor = suffix.parse::<u32>().ok()?;
+    (minor <= 255).then_some((major, minor))
 }
 
 fn is_false(value: &bool) -> bool {
@@ -93,6 +124,35 @@ impl Requests {
             })
     }
     pub fn validate(&self) -> Result<()> {
+        let typed_serial = self
+            .required
+            .device
+            .values()
+            .chain(self.optional.device.values())
+            .any(Device::is_serial);
+        if typed_serial
+            && (self
+                .required
+                .device
+                .iter()
+                .any(|(name, device)| name != "dri" || !matches!(device, Device::Dri(false)))
+                || self
+                    .optional
+                    .device
+                    .iter()
+                    .filter(|(name, device)| {
+                        name.as_str() != "dri" || !matches!(device, Device::Dri(false))
+                    })
+                    .count()
+                    != 1
+                || !self
+                    .optional
+                    .device
+                    .values()
+                    .any(|device| matches!(device, Device::Serial { serial: true })))
+        {
+            return Err("typed serial must be optional and the only active device declaration".into());
+        }
         if (self.required.x11 || self.optional.x11)
             && (self.required.wayland || self.optional.wayland)
         {
@@ -132,6 +192,7 @@ impl Requests {
                 }
                 let valid = match device {
                     Device::Dri(_) => name == "dri",
+                    Device::Serial { serial } => name != "dri" && *serial,
                     Device::Paths { paths } => {
                         name != "dri"
                             && (1..=32).contains(&paths.len())

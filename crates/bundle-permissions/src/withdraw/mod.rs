@@ -8,7 +8,7 @@ use crate::{
 use bundle_core::{Manifest, Permission, Result};
 use profile::{Chain, Guard, LockResult};
 use serde::Serialize;
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 
 const CHOICES: &str = "permission-choices.lock";
 const PORTALS: [(Permission, &str); 3] = [
@@ -95,8 +95,20 @@ impl WithdrawalReport {
     }
 }
 
-fn observe(base: Option<&Path>, row: &WithdrawalRow) -> Result<&'static str> {
+fn observe(base: Option<&Path>, row: &WithdrawalRow, serial_keys: &BTreeSet<String>) -> Result<&'static str> {
     if row.group() == CHOICES {
+        if serial_keys.contains(&row.scope) {
+            // Do not describe an invalid legacy broad marker as effective
+            // access in a typed withdrawal plan. The actual exact unlink
+            // path remains usable even when the initial state is unknown.
+            let seen = device_grants::observe_serial(base, &row.scope)?;
+            return match seen.mode {
+                device_grants::DeviceGrantMode::SelectedPaths(_) => Ok("selected_paths"),
+                device_grants::DeviceGrantMode::None if seen.decided => Ok("disabled"),
+                device_grants::DeviceGrantMode::None => Ok("not_granted"),
+                device_grants::DeviceGrantMode::AllMatching => Err("invalid typed serial state".into()),
+            };
+        }
         return local::observe(base, &row.scope, row.required());
     }
     let Some(base) = base else {
@@ -116,7 +128,7 @@ fn observe(base: Option<&Path>, row: &WithdrawalRow) -> Result<&'static str> {
 // A double sample catches unlocked historical optional writers. Locks (even
 // absent ones) and the anchored chain are checked again before returning. No
 // entry is created or repaired. Busy groups don't hide independent rows.
-fn snapshot(chain: &Chain, rows: &[WithdrawalRow]) -> Vec<LockResult<&'static str>> {
+fn snapshot(chain: &Chain, rows: &[WithdrawalRow], serial_keys: &BTreeSet<String>) -> Vec<LockResult<&'static str>> {
     let base = chain.profile.as_ref().map(profile::at);
     let mut guards = BTreeMap::new();
     for group in std::iter::once(CHOICES).chain(PORTALS.iter().map(|(_, g)| *g)) {
@@ -128,7 +140,7 @@ fn snapshot(chain: &Chain, rows: &[WithdrawalRow]) -> Vec<LockResult<&'static st
         rows.iter()
             .map(|row| {
                 guards[row.group()].as_ref().map_err(|s| *s)?;
-                observe(base.as_deref(), row).map_err(|_| "unknown")
+                observe(base.as_deref(), row, serial_keys).map_err(|_| "unknown")
             })
             .collect::<Vec<_>>()
     };
@@ -288,6 +300,7 @@ pub fn revoke_all_permissions(
         return Err("expected the target non-root user".into());
     }
     manifest.validate()?;
+    let serial_keys = device_grants::serial_keys(manifest);
     let mut report = WithdrawalReport {
         schema: 1,
         operation: "revoke_all_permissions",
@@ -329,7 +342,7 @@ pub fn revoke_all_permissions(
         }
         return Ok(report);
     };
-    let initial = snapshot(&chain, &report.scopes);
+    let initial = snapshot(&chain, &report.scopes, &serial_keys);
     for (row, seen) in report.scopes.iter_mut().zip(initial) {
         match seen {
             Ok(state) => row.before = state,
@@ -374,7 +387,7 @@ pub fn revoke_all_permissions(
     // writer or vanished lock makes the completed picture uncertain.
     let made_progress =
         touched || portal_consulted || report.scopes.iter().any(|r| r.local_result == "confirmed");
-    let final_state = snapshot(&chain, &report.scopes);
+    let final_state = snapshot(&chain, &report.scopes, &serial_keys);
     for (row, seen) in report.scopes.iter_mut().zip(final_state) {
         match seen {
             Ok(state) => {

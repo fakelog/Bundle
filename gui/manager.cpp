@@ -116,6 +116,33 @@ bool validDeviceAccess(const QJsonObject &permission)
     return true;
 }
 
+bool serialSelector(const QJsonObject &selector)
+{
+    return selector.size() == 1 && selector["serial"].isBool() && selector["serial"].toBool();
+}
+
+// A bad saved serial marker is not an empty or broad grant. Classify it as
+// unknown so the one safe UI action (withdrawal) remains available.
+QString serialAccessMode(const QJsonObject &permission)
+{
+    if (!permission["granted"].isBool() || permission.contains("decision")
+        || !validDeviceAccess(permission))
+        return "unknown";
+    const QString mode = permission["device_access"].toString();
+    if (mode == "none")
+        return mode;
+    const auto paths = permission["selected_paths"].toArray();
+    if (mode != "selected_paths" || paths.isEmpty() || paths.size() > 16)
+        return "unknown";
+    static const QRegularExpression exactSerial(R"(\A/dev/tty(?:USB|ACM)(0|[1-9][0-9]{0,2})\z)");
+    for (const auto &item : paths) {
+        const auto match = exactSerial.match(item.toString());
+        if (!match.hasMatch() || match.captured(1).toInt() > 255)
+            return "unknown";
+    }
+    return mode;
+}
+
 bool validPackage(const QJsonObject &data)
 {
     static const QRegularExpression digest("\\A[0-9a-fA-F]{64}\\z");
@@ -128,32 +155,45 @@ bool validPackage(const QJsonObject &data)
         return false;
 
     QSet<QString> seen;
+    bool hasSerial = false;
+    int activeDeviceRows = 0;
     for (const auto &item : data["permissions"].toArray()) {
         const QJsonObject permission = item.toObject();
         const QString name = permission["name"].toString();
+        const auto selector = permission["selector"].toObject();
+        const bool serial = customDevice(name) && serialSelector(selector);
         if (customDevice(name)) {
-            if (!permission["selector"].isObject() || permission["selector"].toObject().isEmpty())
+            if (!permission["selector"].isObject() || selector.isEmpty())
                 return false;
+            if (selector.contains("serial") && !serial)
+                return false;
+            if (serial && (!permission["required"].isBool() || permission["required"].toBool()))
+                return false;
+            ++activeDeviceRows;
         } else if (!scopes.contains(name)) {
             return false;
+        } else if (name == "device=dri") {
+            ++activeDeviceRows;
         }
+        hasSerial |= serial;
         if ((name == "x11" || name == "cups" || name == "pcsc") && !permission["required"].isBool())
             return false;
         if ((name == "x11" && seen.contains("wayland"))
             || (name == "wayland" && seen.contains("x11")))
             return false;
-        if (seen.contains(name) || !permission["granted"].isBool()
+        if (seen.contains(name)
+            || (!permission["granted"].isBool() && !(serial && permission["granted"].isNull()))
             || (permission.contains("required") && !permission["required"].isBool()))
             return false;
         if (customDevice(name)) {
-            if (!validDeviceAccess(permission))
+            if (!serial && !validDeviceAccess(permission))
                 return false;
         } else if (permission.contains("device_access") || permission.contains("selected_paths")) {
             return false;
         }
         // Older CLIs do not report a decision. Never infer a denial from
         // granted:false: a pending first request has the same grant bit.
-        if (permission.contains("decision")) {
+        if (!serial && permission.contains("decision")) {
             const QString decision = permission["decision"].toString();
             if (!permission["required"].toBool()
                 || (decision != "granted" && decision != "denied" && decision != "pending")
@@ -162,7 +202,7 @@ bool validPackage(const QJsonObject &data)
         }
         seen.insert(name);
     }
-    return true;
+    return !hasSerial || activeDeviceRows == 1;
 }
 
 QLabel *label(const QString &text, bool bold = false)
@@ -704,11 +744,21 @@ private:
             const QString name = permission["name"].toString();
             Scope scope = scopes.value(name);
             const bool named = customDevice(name);
-            const QString deviceMode = permission["device_access"].toString();
+            const bool serial = named && serialSelector(permission["selector"].toObject());
+            const QString deviceMode = serial ? serialAccessMode(permission)
+                                              : permission["device_access"].toString();
             if (named) {
-                const auto selector = QJsonDocument(permission["selector"].toObject());
-                scope = {"preferences-devices", name,
-                         "Устройства вне DRM разрешают почти все команды ioctl для всех дескрипторов приложения. " + QString::fromUtf8(selector.toJson(QJsonDocument::Compact))};
+                if (serial) {
+                    scope = {"preferences-devices", "Последовательный порт (" + name + ")",
+                             "Доступ к сырым данным порта и управлению оборудованием (termios, модемные сигналы, break). "
+                             "Разрешённые ioctl действуют для всех дескрипторов приложения. Имена узлов не идентифицируют физическое устройство. "
+                             "Только подписанная доверенная сборка и от 1 до 16 явно выбранных путей. "
+                             "Сетевая выдача или действующее разрешение X11 исключают передачу порта."};
+                } else {
+                    const auto selector = QJsonDocument(permission["selector"].toObject());
+                    scope = {"preferences-devices", name,
+                             "Устройства вне DRM разрешают почти все команды ioctl для всех дескрипторов приложения. " + QString::fromUtf8(selector.toJson(QJsonDocument::Compact))};
+                }
                 if (deviceMode == "selected_paths") {
                     QStringList paths;
                     for (const auto &item : permission["selected_paths"].toArray())
@@ -716,7 +766,17 @@ private:
                     scope.description += "\nСохранённые пути (доступность проверяется при запуске): "
                         + paths.join(", ");
                 }
-                scope.description += "\nВыбор отдельных путей: bundle devices grant-paths.";
+                if (serial) {
+                    const QString label = name.mid(7); // strip "device="
+                    scope.description += "\nПроверьте список: bundle devices list FILE " + label
+                        + "\nВведите точные выбранные пути: bundle devices grant-paths --sha256 " + digest
+                        + " FILE " + label
+                        + " -- /dev/ttyUSB0";
+                    if (deviceMode == "unknown")
+                        scope.description += "\nСостояние записи не удалось подтвердить; отзовите право, затем при необходимости задайте новый проверенный набор путей.";
+                } else {
+                    scope.description += "\nВыбор отдельных путей: bundle devices grant-paths.";
+                }
             }
             if (permission.contains("required"))
                 scope.description.prepend(permission["required"].toBool()
@@ -734,7 +794,14 @@ private:
                 state = granted ? "Разрешено" : "Не выдано";
             else if (name == "cups" || name == "pcsc")
                 state = granted ? "Разрешение сохранено" : "Не выдано";
-            if (named) {
+            if (serial) {
+                if (deviceMode == "selected_paths")
+                    state = QString("Сохранено путей: %1").arg(permission["selected_paths"].toArray().size());
+                else if (deviceMode == "none")
+                    state = "Не выдано";
+                else
+                    state = "Состояние неизвестно";
+            } else if (named) {
                 if (deviceMode == "all_matching")
                     state = "Все совпадающие";
                 else if (deviceMode == "selected_paths")
@@ -742,9 +809,9 @@ private:
                 else if (deviceMode.isEmpty())
                     state = "Объём не сообщён";
             }
-            if (decision == "denied")
+            if (!serial && decision == "denied")
                 state = "Запрещено";
-            else if (decision == "pending")
+            else if (!serial && decision == "pending")
                 state = "Ожидает решения";
             grid->addWidget(label(state), row, 2);
             auto *actions = new QVBoxLayout;
@@ -752,7 +819,7 @@ private:
                 actions->addWidget(action("grant", folders ? (granted ? "Добавить папку…" : "Выбрать папку…")
                                                        : editable ? "Выбрать файл для изменения…"
                                                        : (granted ? "Добавить файл…" : "Выбрать файл…"), name));
-            else if (named && deviceMode != "all_matching")
+            else if (named && !serial && deviceMode != "all_matching")
                 actions->addWidget(action("grant", "Разрешить все совпадения…", name));
             else if (!named && !granted)
                 actions->addWidget(action("grant", "Разрешить", name));
@@ -760,9 +827,11 @@ private:
                 actions->addWidget(action("choose-many", "Выбрать несколько файлов…"));
             if (editable)
                 actions->addWidget(action("reserve", "Выбрать новое имя…"));
-            if (allowed && decision == "denied")
+            if (!serial && allowed && decision == "denied")
                 actions->addWidget(action("retry", "Спросить при следующем открытии", name));
-            if (decision == "pending")
+            if (serial)
+                actions->addWidget(action("revoke", "Отозвать", name));
+            else if (decision == "pending")
                 actions->addWidget(action("revoke", "Запретить", name));
             else if (granted || documents || (named && deviceMode.isEmpty()))
                 actions->addWidget(action("revoke", documents ? "Отозвать всё" : "Отозвать", name));

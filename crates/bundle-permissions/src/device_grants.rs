@@ -2,7 +2,7 @@
 //! Earlier runtimes cannot interpret a nonempty marker as a grant, and their
 //! revoke operation still removes this exact directory entry.
 use super::{Policy, RequiredDecision, checked_marker};
-use bundle_core::Result;
+use bundle_core::{Manifest, Result, serial_node};
 use std::{
     collections::BTreeSet,
     fs,
@@ -40,6 +40,15 @@ impl DeviceGrantMode {
 
 pub(super) fn named(key: &str) -> bool {
     key.starts_with("device=") && key != "device=dri"
+}
+
+pub(super) fn serial_keys(manifest: &Manifest) -> BTreeSet<String> {
+    manifest.devices().filter(|(_, selector, _)| selector.is_serial())
+        .map(|(name, _, _)| format!("device={name}")).collect()
+}
+
+fn valid_serial_paths(paths: &BTreeSet<String>) -> bool {
+    (1..=16).contains(&paths.len()) && paths.iter().all(|path| serial_node(path).is_some())
 }
 
 /// Canonical exact path syntax used by storage and host selection. This is not
@@ -198,12 +207,32 @@ pub(super) fn observe(base: Option<&Path>, key: &str) -> Result<Observation> {
     })
 }
 
+/// A typed manifest can never make a legacy broad marker or an invalid
+/// selected record effective. Keep malformed state distinct from absence.
+pub(super) fn observe_serial(base: Option<&Path>, key: &str) -> Result<Observation> {
+    let observed = observe(base, key)?;
+    let valid = match &observed.mode {
+        DeviceGrantMode::None => true,
+        DeviceGrantMode::SelectedPaths(paths) => valid_serial_paths(paths),
+        DeviceGrantMode::AllMatching => false,
+    };
+    if !valid || observed.retry {
+        return Err("invalid typed serial state; select exact paths or revoke".into());
+    }
+    Ok(observed)
+}
+
 impl Policy {
     pub fn device_mode(&self, key: &str) -> Result<DeviceGrantMode> {
         if !self.devices.iter().any(|d| d == key) {
             return Err("device not requested".into());
         }
-        Ok(observe(Some(&self.base), key)?.mode)
+        let observed = if self.serial_devices.contains(key) {
+            observe_serial(Some(&self.base), key)?
+        } else {
+            observe(Some(&self.base), key)?
+        };
+        Ok(observed.mode)
     }
 
     /// Explicit narrow grant only. Caller holds the verified publisher lock
@@ -217,14 +246,56 @@ impl Policy {
         if !self.devices.iter().any(|d| d == key) {
             return Err("device not requested".into());
         }
+        if self.serial_devices.contains(key) {
+            return Err("typed serial requires signed exact path selection".into());
+        }
         let bytes = encode(paths)?;
         let _choices = self.choices_lock()?;
         self.replace_device_grant(key, &bytes, validate)
     }
 
+    /// Explicit typed serial replacement. The caller has verified the exact
+    /// package and prepared pinned host metadata. Recheck all sysfs data
+    /// outside the publisher guard; only a short pin check and the durable
+    /// marker transaction run under the existing nonblocking trust guard.
+    pub fn grant_serial_paths(
+        &self,
+        key: &str,
+        paths: &BTreeSet<String>,
+        publisher: &[u8; 32],
+        recheck: impl FnOnce() -> Result<()>,
+        recheck_metadata: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        // SAFETY: credential queries take no arguments.
+        let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+        if uid == 0 || uid != euid || !self.serial_devices.contains(key)
+            || self.required.iter().any(|name| name == key)
+            || !valid_serial_paths(paths)
+        {
+            return Err("expected a non-root, optional typed serial selection of 1..16 exact nodes".into());
+        }
+        let bytes = encode(paths)?;
+        let choices = self.choices_lock()?;
+        recheck()?;
+        self.with_launch_publisher(Some(publisher), true, || {
+            self.validate_lock("permission-choices.lock", &choices)?;
+            // Generic observe in the exact replacement transaction accepts
+            // a legacy zero-byte broad record ONLY for this explicit repair;
+            // the typed reader never authorizes that record for a launch.
+            self.replace_device_grant(key, &bytes, recheck_metadata)?;
+            if observe_serial(Some(&self.base), key)?.mode != DeviceGrantMode::SelectedPaths(paths.clone()) {
+                return Err("typed serial replacement not confirmed".into());
+            }
+            Ok(())
+        })
+    }
+
     /// Explicit all-matching grant or revocation. Prompt/default writes use
     /// the existing pending-only marker transition instead of replacement.
     pub(super) fn change_device(&self, key: &str, grant: bool) -> Result<()> {
+        if grant && self.serial_devices.contains(key) {
+            return Err("typed serial does not permit all-matching grants; select 1..16 exact paths".into());
+        }
         let _choices = self.choices_lock()?;
         if grant {
             self.replace_device_grant(key, &[], || Ok(()))

@@ -2,10 +2,64 @@ use bundle_core::{Manifest, Permission, Result};
 use bundle_permissions::{Directory, LaunchAccess};
 use std::{
     fs::File,
+    io::Write,
     os::fd::AsRawFd,
     os::unix::process::{CommandExt, ExitStatusExt},
     path::Path,
+    process::{Command, Stdio},
 };
+
+/// Early witness of the caller's original output descriptors. Capturing
+/// duplicates before package/profile setup avoids inheriting a newly opened
+/// internal descriptor if an original standard stream was closed. Only a
+/// typed serial launch uses this witness; no relay or device ioctl is used.
+pub struct SerialStdio {
+    stdout: Option<File>,
+    stderr: Option<File>,
+}
+impl SerialStdio {
+    pub fn capture() -> Self {
+        Self {
+            stdout: super::serial::capture_fd(libc::STDOUT_FILENO),
+            stderr: super::serial::capture_fd(libc::STDERR_FILENO),
+        }
+    }
+    fn qualify(self) -> QualifiedSerialStdio {
+        let stdout = self.stdout.as_ref().and_then(|f| super::serial::safe_output(f.as_raw_fd()));
+        let stderr = self.stderr.as_ref().and_then(|f| super::serial::safe_output(f.as_raw_fd()));
+        let warning_tty = if stderr.is_none() {
+            self.stderr.as_ref().and_then(|f| super::serial::safe_warning_tty(f.as_raw_fd()))
+        } else {
+            None
+        };
+        // Drop both unqualified original duplicates before staging any app.
+        QualifiedSerialStdio { stdout, stderr, warning_tty }
+    }
+}
+#[derive(Default)]
+struct QualifiedSerialStdio {
+    stdout: Option<File>,
+    stderr: Option<File>,
+    warning_tty: Option<File>,
+}
+impl QualifiedSerialStdio {
+    fn warn(&self, message: &str) {
+        // Never write a host warning to an arbitrary inherited character
+        // device (e.g. a real serial port) or socket. If no safe stderr
+        // sink exists, suppress the warning rather than invent a relay.
+        if let Some(mut sink) = self.stderr.as_ref().or(self.warning_tty.as_ref()) {
+            let _ = writeln!(sink, "{message}");
+        }
+    }
+    fn apply(self, command: &mut Command) {
+        if self.stdout.is_none() || self.stderr.is_none() {
+            self.warn("serial: unsafe or missing output stream redirected to null; use an ordinary local log file or pipe");
+        }
+        command.stdout(self.stdout.map(Stdio::from).unwrap_or_else(Stdio::null));
+        command.stderr(self.stderr.map(Stdio::from).unwrap_or_else(Stdio::null));
+        // warning_tty is host-only and drops here before any spawn.
+    }
+}
 
 fn available<T>(result: Result<T>, optional: bool) -> Result<Option<T>> {
     match result {
@@ -140,6 +194,31 @@ pub fn launch_checked(
     before_publisher: impl FnOnce() -> Result<()>,
     before_spawn: impl FnOnce() -> Result<()>,
 ) -> Result<i32> {
+    launch_checked_with_serial_stdio(
+        bwrap, driver, image, original, bounds, access, args, required_signer,
+        // A compatibility wrapper cannot know when its caller acquired
+        // this access token or reused a previously closed output FD. Do not
+        // capture late; typed serial outputs fail closed to null.
+        None, before_publisher, before_spawn,
+    )
+}
+
+/// Runtime entry can supply the early output witness, taken before the
+/// package/profile setup. An absent witness fails closed to null if a typed
+/// serial stage is actually selected.
+pub fn launch_checked_with_serial_stdio(
+    bwrap: &super::CheckedBwrap,
+    driver: (&Path, super::FuseKind),
+    image: File,
+    original: (&File, &File),
+    bounds: (u64, u64),
+    access: LaunchAccess<'_>,
+    args: &[std::ffi::OsString],
+    required_signer: Option<&[u8; 32]>,
+    serial_stdio: Option<SerialStdio>,
+    before_publisher: impl FnOnce() -> Result<()>,
+    before_spawn: impl FnOnce() -> Result<()>,
+) -> Result<i32> {
     // SAFETY: identity queries have no preconditions. Map these IDs in a
     // fresh user namespace so D-Bus EXTERNAL uses the actual peer identity.
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
@@ -151,6 +230,65 @@ pub fn launch_checked(
     let explicit = access.explicit_optional_scope();
     let optional = |p| resource_optional(manifest, p) && explicit != Some(p);
     let network = access.allows(Permission::Network)?;
+    let serial_declaration = manifest.devices().find(|(_, selector, _)| selector.is_serial());
+    // Merely capturing the original FDs earlier did not inspect any
+    // filesystem or device. Qualify outputs only for typed declarations.
+    let serial_stdio = if serial_declaration.is_some() {
+        serial_stdio.map(SerialStdio::qualify)
+    } else {
+        drop(serial_stdio);
+        None
+    };
+    let serial = if let Some((name, _, required)) = serial_declaration {
+        if required || manifest.devices().count() != 1
+            || manifest.builtins().any(|p| p == Permission::DeviceDri)
+        {
+            return Err("typed serial cannot be required or mixed with another hardware selector".into());
+        }
+        let key = format!("device={name}");
+        match access.device_mode(&key) {
+            Ok(bundle_permissions::DeviceGrantMode::None) => None,
+            Ok(bundle_permissions::DeviceGrantMode::SelectedPaths(paths)) => {
+                let candidate: Result<super::serial::Selection> = if !access.serial_has_signed_publisher() {
+                    Err("serial_signed_publisher_required: typed serial needs a signed, locally trusted publisher".into())
+                } else if network {
+                    Err("serial_network_conflict: effective host networking conflicts with typed serial".into())
+                } else if access.allows(Permission::X11)? {
+                    Err("serial_x11_conflict: effective X11 access conflicts with typed serial".into())
+                } else {
+                    super::serial::Selection::open(&paths)
+                        .map_err(|_| "serial_selected_paths_unavailable: complete typed serial selection cannot be authenticated".into())
+                };
+                // Serial is exclusively an optional exact saved selection;
+                // no fallback to a broad profile or individual substitutes.
+                match candidate {
+                    Ok(selection) => Some(selection),
+                    Err(error) => {
+                        if let Some(stdio) = &serial_stdio {
+                            stdio.warn(&format!("optional serial omitted: {error}"));
+                        }
+                        None
+                    }
+                }
+            }
+            Ok(bundle_permissions::DeviceGrantMode::AllMatching) | Err(_) => {
+                if let Some(stdio) = &serial_stdio {
+                    stdio.warn("serial_selection_invalid: optional typed serial omitted; select exact paths or revoke");
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+    // Release original-stream duplicates for every launch not using the
+    // typed profile. No changes to ordinary app stdio are made.
+    let serial_stdio = if serial.is_some() {
+        serial_stdio
+    } else {
+        drop(serial_stdio);
+        None
+    };
     // A host network grant would also expose the host's abstract AF_UNIX
     // sockets, defeating the exact filesystem X11 socket boundary. Preserve
     // both saved choices; never silently turn off network or use Wayland.
@@ -354,7 +492,22 @@ pub fn launch_checked(
         }
     }
     let (nodes, device_pins) = super::devices::collect(&access)?;
-    super::devices::bind(&mut command, &nodes, true);
+    if let Some(selection) = &serial {
+        if !nodes.is_empty() || !device_pins.is_empty() || network || x11.is_some() {
+            return Err("typed serial stage must not share another hardware or host-session profile".into());
+        }
+        command.args(["--dir", "/run/bundle-serial"]);
+        for (path, _, _) in selection.nodes() {
+            let leaf = path.strip_prefix("/dev/").ok_or("invalid typed serial path")?;
+            // bwrap has no dev-bind-fd. Retain each O_PATH inode pin and
+            // require the exact staged dev/ino/rdev and class plan in the
+            // trusted outer helper before mounting any application image.
+            command.args(["--dev-bind", path, &format!("/run/bundle-serial/{leaf}")]);
+        }
+        serial_stdio.unwrap_or_default().apply(&mut command);
+    } else {
+        super::devices::bind(&mut command, &nodes, true);
+    }
     let audio = if access.allows(Permission::Audio)? {
         available(super::audio::socket(), optional(Permission::Audio))?
     } else {
@@ -412,7 +565,7 @@ pub fn launch_checked(
     command
         .arg(bwrap.identity().encode())
         .arg(network.to_string())
-        .arg(super::devices::identities(&nodes))
+        .arg(serial.as_ref().map_or_else(|| super::devices::identities(&nodes), |selection| selection.plan()))
         .arg(kind.key())
         .arg(bounds.0.to_string())
         .arg(bounds.1.to_string())
@@ -456,7 +609,14 @@ pub fn launch_checked(
         &runtime,
     ]);
     super::gpu::bind_metadata(&mut command, &nodes);
-    super::devices::bind(&mut command, &nodes, false);
+    if let Some(selection) = &serial {
+        for (path, _, _) in selection.nodes() {
+            let leaf = path.strip_prefix("/dev/").ok_or("invalid typed serial path")?;
+            command.args(["--dev-bind", &format!("/run/bundle-serial/{leaf}"), path]);
+        }
+    } else {
+        super::devices::bind(&mut command, &nodes, false);
+    }
     if let Some(view) = fonts {
         view.bind(&mut command);
     }
@@ -684,6 +844,9 @@ pub fn launch_checked(
         if let Some(view) = &pcsc {
             view.recheck()?;
         }
+        if let Some(selection) = &serial {
+            selection.recheck()?;
+        }
         Ok(())
     }, || {
         bwrap.recheck()?;
@@ -696,6 +859,9 @@ pub fn launch_checked(
         }
         if let Some(view) = &pcsc {
             view.recheck_metadata()?;
+        }
+        if let Some(selection) = &serial {
+            selection.recheck_metadata()?;
         }
         Ok(command.spawn()?)
     })?;
@@ -720,6 +886,7 @@ pub fn launch_checked(
     // the application. Keep the host pins through supervision (there is no
     // separate staged-ready acknowledgement); they have never been inherited.
     drop(device_pins);
+    drop(serial);
     Ok(status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))

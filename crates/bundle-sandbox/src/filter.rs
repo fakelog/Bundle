@@ -49,6 +49,7 @@ fn allow_values(out: &mut Vec<sock_filter>, nr: c_long, index: u32, values: &[u3
 pub(super) enum DeviceAccess {
     None,
     Drm,
+    Serial,
     Custom,
 }
 
@@ -155,6 +156,37 @@ fn compile(profile: Profile) -> Vec<sock_filter> {
                     instruction(b, RET, 0, 0, ALLOW);
                     instruction(b, LOAD, 0, 0, 0); // restore syscall for the base rules
                 }),
+                DeviceAccess::Serial => {
+                    // Exact Linux x86_64 UAPI commands for termios/termios2,
+                    // modem bits, break, flow/flush and queue status. These
+                    // are application-wide, not per-FD, and never fall back
+                    // to the broad Custom or DRM ioctl family.
+                    requests.extend([
+                        0x5402, // TCSETS
+                        0x5403, // TCSETSW
+                        0x5404, // TCSETSF
+                        0x802c542a, // TCGETS2
+                        0x402c542b, // TCSETS2
+                        0x402c542c, // TCSETSW2
+                        0x402c542d, // TCSETSF2
+                        0x5409, // TCSBRK
+                        0x540a, // TCXONC
+                        0x540b, // TCFLSH
+                        0x540c, // TIOCEXCL
+                        0x540d, // TIOCNXCL
+                        0x5411, // TIOCOUTQ
+                        0x5415, // TIOCMGET
+                        0x5416, // TIOCMBIS
+                        0x5417, // TIOCMBIC
+                        0x5418, // TIOCMSET
+                        0x5425, // TCSBRKP
+                        0x5427, // TIOCSBRK
+                        0x5428, // TIOCCBRK
+                        0x80045440, // TIOCGEXCL
+                        0x545c, // TIOCMIWAIT
+                        0x545d, // TIOCGICOUNT
+                    ]);
+                }
                 DeviceAccess::Custom => rule(&mut out, SYS_ioctl, |b| {
                     instruction(b, LOAD, 0, 0, arg(1));
                     // Never allow terminal input injection via inherited terminals.
@@ -392,6 +424,9 @@ pub fn restrict_driver(command: &mut Command, check: bool) -> Result<()> {
 }
 
 pub fn application(network: bool, access: DeviceAccess) -> Result<File> {
+    if network && access == DeviceAccess::Serial {
+        return Err("typed serial profile cannot share host networking".into());
+    }
     let mut out = Vec::new();
     for rule in compile(Profile::Application { network, access }) {
         out.extend(rule.code.to_le_bytes());

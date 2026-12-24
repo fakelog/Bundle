@@ -4,7 +4,13 @@ use std::{collections::BTreeSet, ffi::OsString};
 
 const HELP: &str = "bundle devices list FILE NAME [--json]
 bundle devices grant-paths [--sha256 DIGEST] FILE NAME -- /dev/node [...]
-The grant is the entire replacement set. It never identifies a physical device.";
+The grant is the entire replacement set. It never identifies a physical device.
+For a typed serial selector (serial=true), select 1..16 unique exact eligible
+/dev/ttyUSB<N> or /dev/ttyACM<N> paths from list, using a signed, locally trusted
+build and mandatory --sha256 DIGEST from the reviewed list. This permits raw
+serial data, termios/modem/break operations and hardware
+control. No all-matching grant, automatic reselection or one-shot serial prompt.
+Withdraw with bundle revoke FILE --device=NAME even when stored access is unknown.";
 
 pub(super) fn command(args: &[OsString]) -> Result<()> {
     match args {
@@ -38,7 +44,7 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
             }
             let name = super::text(name)?;
             bundle_runtime::grant_device_paths(
-                &mut super::open_regular_bundle(file.as_ref())?,
+                &mut bundle_runtime::open_explain_input(file.as_ref())?,
                 expected.as_deref(),
                 name,
                 &paths,
@@ -52,7 +58,7 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
 
 fn list(file: &OsString, name: &OsString, json: bool) -> Result<()> {
     let report = bundle_runtime::device_inventory(
-        &mut super::open_regular_bundle(file.as_ref())?,
+        &mut bundle_runtime::open_explain_input(file.as_ref())?,
         super::text(name)?,
     )?;
     if json {

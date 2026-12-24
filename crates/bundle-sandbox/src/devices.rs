@@ -192,7 +192,7 @@ fn resolve_matching(selector: &Device, complete: bool) -> Nodes {
         } => {
             nodes = hardware_nodes(Path::new("/sys/dev/char"), subsystem, vendor, product);
         }
-        Device::Dri(_) => {}
+        Device::Dri(_) | Device::Serial { .. } => {}
     }
     nodes
 }
@@ -283,7 +283,7 @@ pub(super) fn resolve_restricted(selector: &Device, paths: &BTreeSet<String>) ->
                 nodes.insert(path.to_owned(), meta);
             }
         }
-        Device::Dri(_) => return None,
+        Device::Dri(_) | Device::Serial { .. } => return None,
     }
     // No partial grant, wildcard replacement or fallback to the broad mode.
     (nodes.len() == paths.len()).then_some(nodes)
@@ -292,6 +292,9 @@ pub(super) fn resolve_restricted(selector: &Device, paths: &BTreeSet<String>) ->
 /// Exact eligible host node paths, sorted and deduplicated. No device IO and
 /// no identity tokens; inventory alone does not prove selector coverage.
 pub fn device_candidates(selector: &Device) -> Vec<String> {
+    if selector.is_serial() {
+        return super::serial::candidates();
+    }
     let mut paths: Vec<String> = resolve_matching(selector, false)
         .into_keys()
         .filter_map(|path| path.into_os_string().into_string().ok())
@@ -304,6 +307,9 @@ pub fn device_candidates(selector: &Device) -> Vec<String> {
 /// launch. Only validated exact device paths and their required selector
 /// metadata are inspected; no caller-supplied arbitrary path or device IO.
 pub fn validate_device_paths(selector: &Device, paths: &BTreeSet<String>) -> Result<()> {
+    if selector.is_serial() {
+        return super::SerialSelection::open(paths).map(|_| ());
+    }
     resolve_restricted(selector, paths)
         .map(|_| ())
         .ok_or("selected device paths must all be eligible and cover every declared pattern".into())
@@ -380,6 +386,11 @@ pub(super) fn collect(access: &LaunchAccess<'_>) -> Result<(Nodes, Pins)> {
         }
     }
     for (name, selector, required) in manifest.devices() {
+        if selector.is_serial() {
+            // Typed serial is prepared independently with exact pins,
+            // an explicit stage grammar and its own restricted profile.
+            continue;
+        }
         let key = format!("device={name}");
         let mode = match access.device_mode(&key) {
             Ok(mode) => mode,

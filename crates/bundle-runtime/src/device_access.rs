@@ -36,23 +36,32 @@ pub fn device_inventory(file: &mut File, name: &str) -> Result<DeviceInventory> 
     let package = super::verify_snapshot(file)?;
     super::require_trust(&package)?;
     let (selector, required) = declaration(&package.manifest, name)?;
+    if selector.is_serial() && package.publisher.is_none() {
+        return Err("typed serial inventory requires a signed, locally trusted publisher".into());
+    }
     let key = format!("device={name}");
     let view = PermissionView::open(&package.digest, &package.manifest)?;
-    let mode = view.device_mode(&key)?;
+    let mode = match view.device_mode(&key) {
+        Ok(mode) => Some(mode),
+        // A malformed/broad typed record is unknown, never an all-matching
+        // grant. An explicit trusted inventory can still prepare its repair.
+        Err(_) if selector.is_serial() => None,
+        Err(error) => return Err(error),
+    };
     let eligible: BTreeSet<_> = bundle_sandbox::device_candidates(selector)
         .into_iter()
         .collect();
     let stored_absent_paths = match &mode {
-        DeviceGrantMode::SelectedPaths(stored) => stored.difference(&eligible).cloned().collect(),
+        Some(DeviceGrantMode::SelectedPaths(stored)) => stored.difference(&eligible).cloned().collect(),
         _ => Vec::new(),
     };
     let candidates = eligible
         .into_iter()
         .map(|path| DeviceCandidate {
             selected: match &mode {
-                DeviceGrantMode::AllMatching => true,
-                DeviceGrantMode::None => false,
-                DeviceGrantMode::SelectedPaths(stored) => stored.contains(&path),
+                Some(DeviceGrantMode::AllMatching) => true,
+                Some(DeviceGrantMode::SelectedPaths(stored)) => stored.contains(&path),
+                Some(DeviceGrantMode::None) | None => false,
             },
             path,
         })
@@ -64,7 +73,7 @@ pub fn device_inventory(file: &mut File, name: &str) -> Result<DeviceInventory> 
         name: name.to_owned(),
         selector: serde_json::to_value(selector)?,
         required,
-        access_mode: mode.as_str(),
+        access_mode: mode.as_ref().map_or("unknown", DeviceGrantMode::as_str),
         candidates,
         stored_absent_paths,
     })
@@ -87,6 +96,26 @@ pub fn grant_device_paths(
     let package = verified(file, expected)?;
     let (selector, _) = declaration(&package.manifest, name)?;
     super::require_trust(&package)?;
+    if selector.is_serial() {
+        if expected.is_none() {
+            return Err("typed serial grant-paths requires the reviewed --sha256 DIGEST".into());
+        }
+        let publisher = package.publisher.as_ref()
+            .ok_or("typed serial requires a signed, locally trusted publisher")?;
+        // SAFETY: credential queries take no arguments.
+        let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+        if uid == 0 || uid != euid {
+            return Err("typed serial grants require the target non-root user".into());
+        }
+        // Verify the complete exact typed selection BEFORE any profile write.
+        // Retain its pins through the full recheck and short final commit.
+        let selection = bundle_sandbox::SerialSelection::open(paths)?;
+        let policy = Policy::open(&package.digest, &package.manifest)?;
+        return policy.grant_serial_paths(
+            &format!("device={name}"), paths, publisher,
+            || selection.recheck(), || selection.recheck_metadata(),
+        );
+    }
     // Reject incomplete, stale or non-matching choices before creating a
     // profile. The launcher rechecks the entire set independently.
     bundle_sandbox::validate_device_paths(selector, paths)?;
@@ -107,7 +136,10 @@ pub fn change_named_device(
     grant: bool,
 ) -> Result<()> {
     let package = verified(file, expected)?;
-    declaration(&package.manifest, name)?;
+    let (selector, _) = declaration(&package.manifest, name)?;
+    if grant && selector.is_serial() {
+        return Err("typed serial requires exact selected paths; broad grant rejected".into());
+    }
     let key = format!("device={name}");
     let change = || Policy::open(&package.digest, &package.manifest)?.change(&key, grant);
     if grant {

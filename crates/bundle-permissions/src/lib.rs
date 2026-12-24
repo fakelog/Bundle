@@ -1,7 +1,7 @@
 //! Per-content grants and separate publisher pins for validated application IDs.
 use bundle_core::{Manifest, Permission, Result};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::ErrorKind,
     os::{
@@ -62,6 +62,9 @@ pub struct Policy {
     base: PathBuf,
     requested: Vec<Permission>,
     devices: Vec<String>,
+    // Exact typed declaration comes from the verified manifest, never from
+    // the spelling or contents of a historical named-device marker.
+    serial_devices: BTreeSet<String>,
     required: Vec<String>,
     portal_id: String,
     system: Option<Arc<SystemProfile>>,
@@ -257,6 +260,11 @@ impl Policy {
         profile: Arc<fs::File>,
         root: Arc<fs::File>,
     ) -> Result<Self> {
+        // The typed variant must never be interpreted as an ordinary named
+        // selector by a direct library caller with an unvalidated manifest.
+        if manifest.devices().any(|(_, selector, _)| selector.is_serial()) {
+            manifest.validate()?;
+        }
         let base = Self::root()?.join(digest_key(digest));
         Self::check_ordinary_profile(&base, &profile, &root)?;
         let mut policy = Self::from_profile(base, digest, manifest);
@@ -295,6 +303,7 @@ impl Policy {
                 .devices()
                 .map(|(name, _, _)| format!("device={name}"))
                 .collect(),
+            serial_devices: device_grants::serial_keys(manifest),
             portal_id: document_portal_id(digest),
             system: None,
             profile: None,
@@ -468,6 +477,9 @@ impl Policy {
         }
         if self.required.iter().any(|key| key == Permission::Pcsc.name()) {
             return Err("required PC/SC must be granted individually or through its own consent prompt".into());
+        }
+        if self.required.iter().any(|key| self.serial_devices.contains(key)) {
+            return Err("typed serial may only be optional and selected explicitly".into());
         }
         if self.required.is_empty() {
             return Ok(());
@@ -827,6 +839,9 @@ impl Policy {
     // During revoke, persist the tombstone before removing the effective
     // grant. A process interruption therefore leaves a valid old/new choice.
     fn store_required(&self, key: &str, grant: bool) -> Result<()> {
+        if self.serial_devices.contains(key) && grant {
+            return Err("typed serial requires explicit signed path selection".into());
+        }
         let decided = format!("decided-{key}");
         let retry = format!("retry-{key}");
         if grant {
@@ -1025,10 +1040,14 @@ impl PermissionView {
         let capture = |base: Option<&Path>| {
             manifest
                 .devices()
-                .map(|(name, _, _)| {
+                .map(|(name, selector, _)| {
                     let key = format!("device={name}");
-                    let state = device_grants::observe(base, &key).map_err(|e| e.to_string());
-                    (key, state)
+                    let observed = if selector.is_serial() {
+                        device_grants::observe_serial(base, &key)
+                    } else {
+                        device_grants::observe(base, &key)
+                    };
+                    (key, observed.map_err(|e| e.to_string()))
                 })
                 .collect()
         };
@@ -1327,6 +1346,7 @@ mod decision_tests {
             base: base.to_path_buf(),
             requested: vec![Permission::Network, Permission::Audio],
             devices: vec!["device=reader".into()],
+            serial_devices: BTreeSet::new(),
             required: vec!["network".into(), "device=reader".into()],
             portal_id: String::new(),
             system: None,

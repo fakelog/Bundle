@@ -158,6 +158,7 @@ impl Policy {
             } => format!("{} {vendor}:{product}", subsystem.to_ascii_uppercase()),
             Device::Paths { paths } => paths.join(", "),
             Device::Dri(_) => return Err("unexpected named DRI selector".into()),
+            Device::Serial { .. } => return Err("typed serial must be optional and selected explicitly".into()),
         };
         observed.retain(|k, _| k == key);
         Ok(Some(Request {

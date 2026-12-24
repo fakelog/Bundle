@@ -6,7 +6,7 @@ use crate::{
 };
 use bundle_core::Manifest;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{File, Metadata, TryLockError},
     io::{ErrorKind, Read},
     os::{
@@ -206,12 +206,17 @@ pub(super) fn declarations(m: &Manifest) -> BTreeMap<String, &'static str> {
 fn capture(
     base: Option<&Path>,
     scopes: &BTreeMap<String, &'static str>,
+    serial_keys: &BTreeSet<String>,
 ) -> Result<Vec<PersistentAuditRow>> {
     let optional = |on| if on { "granted" } else { "not_granted" };
     let mut rows = Vec::with_capacity(scopes.len());
     for (key, &kind) in scopes {
         let (state, device) = if device_grants::named(key) {
-            let seen = device_grants::observe(base, key).map_err(|_| AuditError::InvalidState)?;
+            let seen = if serial_keys.contains(key) {
+                device_grants::observe_serial(base, key)
+            } else {
+                device_grants::observe(base, key)
+            }.map_err(|_| AuditError::InvalidState)?;
             let state = if kind == "required" {
                 required_state(batch::device_state(&seen))
             } else {
@@ -244,14 +249,15 @@ fn capture(
 fn profile_rows(
     profile: Option<&File>,
     scopes: &BTreeMap<String, &'static str>,
+    serial_keys: &BTreeSet<String>,
 ) -> Result<(Vec<PersistentAuditRow>, Option<File>)> {
     let base = profile.map(at);
     let path = child(profile, CHOICES);
     let mut lock = regular(path.as_deref())?;
     for attempt in 0..2 {
         try_shared(lock.as_ref())?;
-        let first = capture(base.as_deref(), scopes);
-        let second = capture(base.as_deref(), scopes);
+        let first = capture(base.as_deref(), scopes, serial_keys);
+        let second = capture(base.as_deref(), scopes, serial_keys);
         let again = regular(path.as_deref())?;
         if lock.is_none() && again.is_some() && attempt == 0 {
             // Keep the just-appeared inode pinned throughout recapture.
@@ -317,6 +323,7 @@ pub fn persistent_permission_snapshot(
     // names before using them anywhere below the state directory.
     manifest.validate().map_err(|_| AuditError::InvalidState)?;
     let scopes = declarations(manifest);
+    let serial_keys = device_grants::serial_keys(manifest);
     let root_path = Policy::state_home()
         .map_err(|_| AuditError::Unavailable)?
         .join("bundle");
@@ -329,7 +336,7 @@ pub fn persistent_permission_snapshot(
     let before = publisher_pin(pin_path.as_deref())?;
     let profile_path = child(root.as_ref(), &digest);
     let profile = directory(profile_path.as_deref())?;
-    let (rows, _choices_guard) = profile_rows(profile.as_ref(), &scopes)?;
+    let (rows, _choices_guard) = profile_rows(profile.as_ref(), &scopes, &serial_keys)?;
     let after = publisher_pin(pin_path.as_deref())?;
     if !equal_files(
         before.as_ref().map(|(f, _)| f),

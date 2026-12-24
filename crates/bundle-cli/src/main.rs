@@ -122,7 +122,7 @@ fn change_permissions(path: &Path, expected: Option<&str>, name: &str, grant: bo
         && name != "dri"
     {
         return bundle_runtime::change_named_device(
-            &mut open_regular_bundle(path)?, digest.as_deref(), name, grant,
+            &mut bundle_runtime::open_explain_input(path)?, digest.as_deref(), name, grant,
         );
     }
     if name == "pcsc" {
@@ -189,6 +189,23 @@ fn retry_permission(path: &Path, expected: Option<&str>, scope: &str) -> Result<
     Ok(())
 }
 
+// Typed serial has no valid wide state. Keep a damaged/old broad record
+// visible for withdrawal, without treating it as an empty or selected grant.
+fn serial_access_observation(
+    mode: Result<bundle_runtime::DeviceGrantMode>,
+) -> (Option<bool>, &'static str, Vec<String>) {
+    match mode {
+        Ok(bundle_runtime::DeviceGrantMode::None) => (Some(false), "none", Vec::new()),
+        Ok(bundle_runtime::DeviceGrantMode::SelectedPaths(paths))
+            if (1..=16).contains(&paths.len())
+                && paths.iter().all(|path| bundle_core::serial_node(path).is_some()) =>
+        {
+            (Some(true), "selected_paths", paths.into_iter().collect())
+        }
+        _ => (None, "unknown", Vec::new()),
+    }
+}
+
 fn report_permissions(path: &Path) -> Result<()> {
     let (package, policy) = bundle_runtime::inspect_permissions(&mut File::open(path)?)?;
     let allowed = bundle_runtime::require_trust(&package).is_ok();
@@ -231,6 +248,18 @@ fn report_permissions(path: &Path) -> Result<()> {
     }
     for (name, selector, required) in package.manifest.devices() {
         let key = format!("device={name}");
+        if selector.is_serial() {
+            let (granted, mode, paths) = serial_access_observation(policy.device_mode(&key));
+            permissions.push(serde_json::json!({
+                "name": key,
+                "granted": granted,
+                "required": required,
+                "selector": selector,
+                "device_access": mode,
+                "selected_paths": paths,
+            }));
+            continue;
+        }
         let mut row = scope_row(&key)?;
         row["required"] = required.into();
         row["selector"] = serde_json::to_value(selector)?;
@@ -412,6 +441,10 @@ pcsc requires a signed, locally trusted build and an explicit grouped manifest.
 pcsc exposes the shared local smart-card service, including daemon-authorized
 authentication, signing, reader control, card writes and PIN attempts.
 Use --device=dri for DRI, or grant/revoke --device=NAME declared in a JSON or TOML manifest.
+A typed serial selector requires a signed, locally trusted build. Select 1..16 exact
+eligible /dev/ttyUSB<N> or /dev/ttyACM<N> paths with devices grant-paths and the
+reviewed --sha256 DIGEST; no wide grant.
+Raw serial data and hardware control can be exposed; see bundle devices --help.
 Open an application via its own executable or registered application entry.
 Only directly execute a portable .bundle from a source you trust.";
 
@@ -517,6 +550,16 @@ fn main() -> Result<()> {
             }
             for (name, selector, required) in package.manifest.devices() {
                 let key = format!("device={name}");
+                if selector.is_serial() {
+                    let (granted, mode, _) = serial_access_observation(policy.device_mode(&key));
+                    let observed = match granted {
+                        Some(true) => "true",
+                        Some(false) => "false",
+                        None => "unknown",
+                    };
+                    println!("{key}: {observed} (optional, {mode}) {}", serde_json::to_string(selector)?);
+                    continue;
+                }
                 let (granted, decision) = policy.scope_status(&key)?;
                 let suffix = decision.map_or(String::new(), |d| format!(" [{}]", d.as_str()));
                 println!(

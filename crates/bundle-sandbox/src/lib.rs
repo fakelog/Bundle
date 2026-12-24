@@ -7,9 +7,27 @@ mod bwrap;
 pub use bwrap::{BwrapError, CheckedBwrap, passive_bwrap_metadata};
 mod proxy_binary;
 mod regional;
+mod serial;
 pub use proxy_binary::{PROXY_PATH, proxy_version};
 mod devices;
 pub use devices::{device_candidates, validate_device_paths};
+
+/// Pinned host metadata for one explicit typed serial selection. This is
+/// not a grant or a physical hardware identity, and never opens a device
+/// node for data. The host management path can recheck it around its short
+/// publisher-checked state transaction.
+pub struct SerialSelection(serial::Selection);
+impl SerialSelection {
+    pub fn open(paths: &std::collections::BTreeSet<String>) -> Result<Self> {
+        Ok(Self(serial::Selection::open(paths)?))
+    }
+    pub fn recheck(&self) -> Result<()> {
+        Ok(self.0.recheck()?)
+    }
+    pub fn recheck_metadata(&self) -> Result<()> {
+        Ok(self.0.recheck_metadata()?)
+    }
+}
 pub mod explain;
 mod filter;
 mod fonts;
@@ -20,7 +38,7 @@ mod mount;
 mod supervisor;
 mod x11;
 use bundle_core::Result;
-pub use launch::{launch, launch_checked};
+pub use launch::{SerialStdio, launch, launch_checked, launch_checked_with_serial_stdio};
 pub use mount::enter_if_helper;
 use std::{
     fs::File,

@@ -24,6 +24,7 @@ pub struct LaunchAccess<'p> {
     x11_network: Option<X11Choices>,
     cups_choice: Option<CupsChoice>,
     pcsc_choice: Option<PcscChoice>,
+    serial_choice: Option<SerialChoice>,
     selected: Option<StagedSelection<'p>>,
 }
 
@@ -45,6 +46,15 @@ struct CupsChoice {
 struct PcscChoice {
     granted: bool,
     // The exact verified signing key must still be locally trusted at spawn.
+    publisher: Option<[u8; 32]>,
+}
+
+struct SerialChoice {
+    key: String,
+    // None is invalid/unknown storage; Some(None-mode) is a confirmed absence.
+    mode: Option<DeviceGrantMode>,
+    network: bool,
+    x11: bool,
     publisher: Option<[u8; 32]>,
 }
 
@@ -276,6 +286,7 @@ impl Policy {
             x11_network: None,
             cups_choice: None,
             pcsc_choice: None,
+            serial_choice: None,
             selected: Some(StagedSelection {
                 receipt,
                 view,
@@ -350,6 +361,7 @@ impl Policy {
                 x11_network: None,
                 cups_choice: None,
                 pcsc_choice: None,
+                serial_choice: None,
                 selected: None,
             }
             .capture_desktop_choices(publisher);
@@ -363,6 +375,7 @@ impl Policy {
             x11_network: None,
             cups_choice: None,
             pcsc_choice: None,
+            serial_choice: None,
             selected: None,
         };
         access.check_required()?;
@@ -421,6 +434,21 @@ impl LaunchAccess<'_> {
                 publisher: publisher.copied(),
             });
         }
+        if let Some((name, _, _)) = self.manifest.devices().find(|(_, selector, _)| selector.is_serial()) {
+            let choices = self._choices.as_ref().ok_or("missing serial choices guard")?;
+            self.policy.validate_lock("permission-choices.lock", choices)?;
+            let key = format!("device={name}");
+            if !self.policy.serial_devices.contains(&key) {
+                return Err("typed serial declaration does not match the verified profile".into());
+            }
+            self.serial_choice = Some(SerialChoice {
+                mode: self.policy.device_mode(&key).ok(),
+                key,
+                network: self.effective_allows(Permission::Network)?,
+                x11: self.effective_allows(Permission::X11)?,
+                publisher: publisher.copied(),
+            });
+        }
         Ok(self)
     }
 
@@ -446,6 +474,16 @@ impl LaunchAccess<'_> {
             self.policy.validate_lock("permission-choices.lock", choices)?;
             if observed.granted != self.effective_allows(Permission::Pcsc)? {
                 return Err("PC/SC decision changed during launch".into());
+            }
+        }
+        if let Some(observed) = &self.serial_choice {
+            let choices = self._choices.as_ref().ok_or("missing serial choices guard")?;
+            self.policy.validate_lock("permission-choices.lock", choices)?;
+            if observed.mode != self.policy.device_mode(&observed.key).ok()
+                || observed.network != self.effective_allows(Permission::Network)?
+                || observed.x11 != self.effective_allows(Permission::X11)?
+            {
+                return Err("serial, network or X11 decision changed during launch".into());
             }
         }
         Ok(())
@@ -559,6 +597,12 @@ impl LaunchAccess<'_> {
         self.pcsc_choice.as_ref().is_some_and(|rights| rights.publisher.is_some())
     }
 
+    /// A signed verified build was supplied for this typed serial selector.
+    /// The spawn transaction still checks current local publisher trust.
+    pub fn serial_has_signed_publisher(&self) -> bool {
+        self.serial_choice.as_ref().is_some_and(|choice| choice.publisher.is_some())
+    }
+
     pub fn allows(&self, p: Permission) -> Result<bool> {
         if p == Permission::Pcsc
             && let Some(observed) = &self.pcsc_choice
@@ -574,6 +618,13 @@ impl LaunchAccess<'_> {
             match p {
                 Permission::X11 => return Ok(observed.x11),
                 Permission::Network => return Ok(observed.network),
+                _ => {}
+            }
+        }
+        if let Some(observed) = &self.serial_choice {
+            match p {
+                Permission::Network => return Ok(observed.network),
+                Permission::X11 => return Ok(observed.x11),
                 _ => {}
             }
         }
@@ -597,6 +648,14 @@ impl LaunchAccess<'_> {
     }
 
     pub fn device_mode(&self, key: &str) -> Result<DeviceGrantMode> {
+        if self.policy.serial_devices.contains(key) {
+            // No one-time broad mode or generic all-matching fallback,
+            // including when the typed marker is invalid or missing.
+            return self.serial_choice.as_ref()
+                .filter(|choice| choice.key == key)
+                .and_then(|choice| choice.mode.clone())
+                .ok_or_else(|| "typed serial selection invalid or unobserved".into());
+        }
         if device_grants::named(key) && self.once_covers(key) {
             Ok(DeviceGrantMode::AllMatching)
         } else {
@@ -701,6 +760,18 @@ impl LaunchAccess<'_> {
         }
         // No saved PC/SC launch bypasses the final exact publisher guard.
         let publisher = publisher.or(pcsc_publisher);
+        let serial_publisher = self.serial_choice.as_ref()
+            .filter(|choice| matches!(choice.mode.as_ref(), Some(DeviceGrantMode::SelectedPaths(_))))
+            .and_then(|choice| choice.publisher.as_ref())
+            .map(Some);
+        if let Some(key) = serial_publisher
+            && publisher.is_some_and(|current| current != key)
+        {
+            return Err("serial launch authority does not match required publisher".into());
+        }
+        // Typed serial, like X11/CUPS/PC/SC, requires the final exact signed local
+        // trust guard even if only saved choices authorize this launch.
+        let publisher = publisher.or(serial_publisher);
         before_publisher()?;
         if let Some(key) = publisher {
             // Reverse of management's normal order: one nonblocking lock for

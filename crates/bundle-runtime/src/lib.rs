@@ -373,6 +373,10 @@ fn launch(
     expected: Option<&str>,
     admission: Option<&system_apps::Admission>,
 ) -> Result<i32> {
+    // Capture genuine existing output before opening any snapshot/profile or
+    // resource descriptors. Only a later actual typed serial stage uses it.
+    let mut serial_stdio = matches!(&action, Action::Launch(_))
+        .then(bundle_sandbox::SerialStdio::capture);
     // An argv pathname is a proposed selection, never proof of user consent.
     // Reject malformed explicit modes before acquiring a profile or prompting.
     if let Action::Launch(Launch::OpenFilePath(path)) = &action {
@@ -453,6 +457,9 @@ fn launch(
         }
     }, use_preapproval)?;
     let package = &shared.package;
+    if !package.manifest.devices().any(|(_, selector, _)| selector.is_serial()) {
+        drop(serial_stdio.take());
+    }
     if let Some(proof) = &shared.system {
         proof.revalidate()?;
     } else {
@@ -710,7 +717,7 @@ fn launch(
     } else {
         None
     };
-    bundle_sandbox::launch_checked(
+    bundle_sandbox::launch_checked_with_serial_stdio(
         &bwrap,
         (&driver, kind),
         shared.image.try_clone()?,
@@ -719,6 +726,7 @@ fn launch(
         access,
         args,
         required_signer,
+        serial_stdio,
         check_system,
         || {
             if let Some(admission) = admission {

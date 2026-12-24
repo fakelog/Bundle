@@ -97,7 +97,7 @@ fn finish(
 }
 
 /// Open a regular input through its authenticated procfd pin for the CLI
-/// inspector. Other entrypoints retain their existing opening semantics.
+/// inspector and explicit operations that require the same regular-file proof.
 pub fn open_explain_input(path: &std::path::Path) -> Result<File> {
     super::system_apps::open_inspection_input(path)
 }
@@ -315,7 +315,12 @@ pub fn explain_permissions_with_scratch(
         "managed_registration_and_pin",
     ]);
     let resources = if outside {
-        explain::observe(manifest, &granted, &device_modes, package.publisher.is_some())
+        let publisher_trusted = match publisher_status {
+            "trusted" => Some(true),
+            "revoked" | "untrusted" | "signature_required" | "unsigned_allowed" => Some(false),
+            _ => None,
+        };
+        explain::observe(manifest, &granted, &device_modes, package.publisher.is_some(), publisher_trusted)
     } else {
         // Possible system input deserves a static policy/decision diagnosis,
         // not live device enumeration or inspection of granted host resources.

@@ -64,10 +64,19 @@ pub fn enter_if_helper() -> Result<()> {
             let identity = BwrapIdentity::decode(control_text(identity)?)?;
             let bwrap = HelperBwrap::open(&identity)?;
             let network = control_text(network)?.parse::<bool>()?;
-            let access = super::devices::verify_staged(
-                control_text(devices)?,
-                std::path::Path::new("/run/bundle-devices"),
-            )?;
+            let device_plan = control_text(devices)?;
+            let access = if device_plan.starts_with("serial-v1;") {
+                check_serial_stage(device_plan, network)?;
+                filter::DeviceAccess::Serial
+            } else {
+                if !absent("/run/bundle-serial")? {
+                    return Err("unexpected typed serial stage without typed plan".into());
+                }
+                super::devices::verify_staged(
+                    device_plan,
+                    std::path::Path::new("/run/bundle-devices"),
+                )?
+            };
             let _mount = Mount::start(
                 FuseKind::parse(control_text(kind)?)?,
                 control_text(offset)?.parse()?,
@@ -75,11 +84,33 @@ pub fn enter_if_helper() -> Result<()> {
                 false,
             )?;
             check_entry(control_text(entry)?, false)?;
+            if access == filter::DeviceAccess::Serial {
+                // Check again after startup of the trusted host FUSE driver,
+                // immediately before passing these paths into the inner sandbox.
+                // This is a checkpoint, not a boundary against a malicious driver.
+                check_serial_stage(device_plan, network)?;
+            }
             run_inner(&bwrap, rest, network, access)?
         }
         _ => return Err("invalid mount helper arguments".into()),
     };
     process::exit(code)
+}
+
+fn check_serial_stage(plan: &str, network: bool) -> Result<()> {
+    if network || !absent("/run/bundle-devices")? || !absent("/bundle-x11-socket")? {
+        return Err("typed serial stage conflicts with another hardware or host-session resource".into());
+    }
+    super::serial::verify_staged(plan, std::path::Path::new("/run/bundle-serial"))?;
+    Ok(())
+}
+
+fn absent(path: &str) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn control_text(value: &OsStr) -> Result<&str> {
