@@ -317,6 +317,26 @@ void observedGrantReview(const SystemPermissionGrantReview &review,
     need(!requireToken || review.grantStateSha.has_value());
     need(!review.grantStateSha || isSha(*review.grantStateSha));
 }
+bool knownRequiredRevision(const QString &state) {
+    return oneOf(state, {"missing", "valid", "unknown"});
+}
+std::optional<QString> nullableRequiredRevision(const QVariant &v) {
+    if (!v.isValid()) return {};
+    const auto state = str(v);
+    need(knownRequiredRevision(state));
+    return state;
+}
+void observedReaffirmReview(const SystemPermissionReaffirmReview &review,
+                            const SystemReductionTarget &target, bool requireToken) {
+    need(review.status == "observed" && review.preapprovedByRule == target.preapproved
+        && review.savedDecision == "denied" && review.profileStatus == "existing"
+        && review.choicesLockStatus == "existing"
+        && oneOf(review.promptLockStatus, {"existing", "absent"})
+        && review.revisionStatus == "missing" && review.localTrust == "not_checked_for_reaffirm"
+        && !review.reason);
+    need(!requireToken || review.reaffirmStateSha.has_value());
+    need(!review.reaffirmStateSha || isSha(*review.reaffirmStateSha));
+}
 quint32 u32(const QVariant &v) {
     const auto n = number(v);
     need(n <= std::numeric_limits<quint32>::max());
@@ -997,6 +1017,110 @@ std::optional<SystemPermissionGrantReceipt> systemPermissionGrant(
             // the accepted denial; an outer root/scratch invalidation may
             // also preserve that historical before value. It is never a
             // statement that state stayed unchanged or a basis for grant.
+        }
+        return out;
+    } catch (const Invalid &) { return {}; }
+}
+
+std::optional<SystemPermissionReaffirmReview> systemPermissionReaffirmReview(
+    const QByteArray &wire, const SystemReductionTarget &target)
+{
+    try {
+        const auto m = fields(Reader(wire, systemReductionLimit, 20).read(),
+            {"schema","operation","id","sha256","publisher_sha256","policy_sha256","scope",
+             "status","preapproved_by_rule","saved_decision","profile_status","choices_lock_status",
+             "prompt_lock_status","revision_status","local_trust","reaffirm_state_sha256","reason_code","execution_origin"});
+        systemPermissionAuthority(m, "required_permission_reaffirm_denied_review", target);
+        SystemPermissionReaffirmReview out{
+            str(m["status"]), str(m["saved_decision"]), str(m["profile_status"]),
+            str(m["choices_lock_status"]), str(m["prompt_lock_status"]), str(m["revision_status"]),
+            str(m["local_trust"]), nullableSha(m["reaffirm_state_sha256"]),
+            nullableCode(m["reason_code"]), nullableBoolean(m["preapproved_by_rule"])};
+        // Unlike the positive routes, reaffirmation never observes or
+        // requires a local publisher pin. Do not interpret its report as trust.
+        need(out.localTrust == "not_checked_for_reaffirm");
+        if (out.status == "observed") {
+            observedReaffirmReview(out, target, true);
+        } else {
+            need(oneOf(out.status, {"blocked", "stale", "unknown"})
+                && !out.reaffirmStateSha && out.reason
+                && (!out.preapprovedByRule || *out.preapprovedByRule == target.preapproved));
+            if (out.status == "blocked" && out.profileStatus == "existing"
+                && out.choicesLockStatus == "existing") {
+                // A complete noneligible observation may retain exact
+                // saved facts, but never allow initialization of a valid,
+                // unreadable, or otherwise ineligible decision revision.
+                need(out.preapprovedByRule == target.preapproved
+                    && savedReductionDecision(out.savedDecision)
+                    && oneOf(out.promptLockStatus, {"existing", "absent"})
+                    && knownRequiredRevision(out.revisionStatus));
+                need((out.savedDecision != "denied"
+                        && out.reason == QString("canonical_reaffirm_denial_required"))
+                    || (out.savedDecision == "denied" && out.revisionStatus == "valid"
+                        && out.reason == QString("canonical_reaffirm_revision_present"))
+                    || (out.savedDecision == "denied" && out.revisionStatus == "unknown"
+                        && out.reason == QString("canonical_reaffirm_revision_unverified")));
+            } else if (out.status == "blocked" && out.profileStatus == "absent") {
+                need(out.preapprovedByRule == target.preapproved && out.savedDecision == "unknown"
+                    && out.choicesLockStatus == "not_checked" && out.promptLockStatus == "not_checked"
+                    && out.revisionStatus == "not_checked"
+                    && out.reason == QString("canonical_reaffirm_profile_missing"));
+            } else if (out.status == "blocked" && out.profileStatus == "existing"
+                && out.choicesLockStatus == "absent") {
+                need(out.preapprovedByRule == target.preapproved && out.savedDecision == "unknown"
+                    && out.promptLockStatus == "not_checked" && out.revisionStatus == "not_checked"
+                    && out.reason == QString("canonical_reaffirm_choices_missing"));
+            } else {
+                // A busy, malformed or changed observation cannot carry
+                // previously observed local states or a usable token.
+                need(out.savedDecision == "unknown" && out.profileStatus == "unknown"
+                    && out.choicesLockStatus == "unknown" && out.promptLockStatus == "unknown"
+                    && out.revisionStatus == "unknown");
+            }
+        }
+        return out;
+    } catch (const Invalid &) { return {}; }
+}
+
+std::optional<SystemPermissionReaffirmReceipt> systemPermissionReaffirm(
+    const QByteArray &wire, const SystemReductionTarget &target,
+    const SystemPermissionReaffirmReview &accepted)
+{
+    try {
+        const auto m = fields(Reader(wire, systemReductionLimit, 20).read(),
+            {"schema","operation","id","sha256","publisher_sha256","policy_sha256","scope",
+             "status","preapproved_by_rule","before","revision_before","after","revision_after",
+             "revision_initialization","permission_marker_mutation_attempted","local_trust","reason_code","execution_origin"});
+        systemPermissionAuthority(m, "required_permission_reaffirm_denied_revision", target);
+        observedReaffirmReview(accepted, target, false);
+        SystemPermissionReaffirmReceipt out{
+            str(m["status"]), str(m["revision_initialization"]), str(m["local_trust"]),
+            nullableReductionDecision(m["before"]), nullableRequiredRevision(m["revision_before"]),
+            nullableReductionDecision(m["after"]), nullableRequiredRevision(m["revision_after"]),
+            nullableCode(m["reason_code"]), nullableBoolean(m["preapproved_by_rule"]),
+            boolean(m["permission_marker_mutation_attempted"])};
+        need(out.localTrust == "not_checked_for_reaffirm" && !out.permissionMarkerMutationAttempted
+            && oneOf(out.revisionInitialization, {"not_attempted", "initialized", "unconfirmed"})
+            && (!out.preapprovedByRule || *out.preapprovedByRule == target.preapproved));
+        const bool attempted = out.revisionInitialization != "not_attempted";
+        if (out.status == "confirmed") {
+            need(out.preapprovedByRule == target.preapproved
+                && out.before == QString("denied") && out.revisionBefore == QString("missing")
+                && out.after == QString("denied") && out.revisionAfter == QString("valid")
+                && out.revisionInitialization == "initialized" && !out.reason);
+        } else {
+            need(oneOf(out.status, {"blocked", "stale", "error", "unconfirmed"})
+                && !out.after && !out.revisionAfter && out.reason
+                && (out.status == "unconfirmed") == attempted);
+            if (attempted) {
+                need(out.before == QString("denied") && out.revisionBefore == QString("missing"));
+            } else {
+                // Both historic facts must be absent or both independently
+                // observed, even if an outer failure invalidated the result.
+                need(out.before.has_value() == out.revisionBefore.has_value());
+            }
+            // Initialized is a historical auxiliary publication flag when
+            // unconfirmed; it is not proof the denial/revision is still current.
         }
         return out;
     } catch (const Invalid &) { return {}; }

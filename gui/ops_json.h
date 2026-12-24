@@ -191,6 +191,20 @@ struct SystemPermissionGrantReceipt {
     bool grantMarkerAttempted;
 };
 
+// Reaffirmation initializes only the previously missing non-authority
+// revision of an existing denial. Its token is not a positive grant/retry.
+struct SystemPermissionReaffirmReview {
+    QString status, savedDecision, profileStatus, choicesLockStatus, promptLockStatus, revisionStatus, localTrust;
+    std::optional<QString> reaffirmStateSha, reason;
+    std::optional<bool> preapprovedByRule;
+};
+struct SystemPermissionReaffirmReceipt {
+    QString status, revisionInitialization, localTrust;
+    std::optional<QString> before, revisionBefore, after, revisionAfter, reason;
+    std::optional<bool> preapprovedByRule;
+    bool permissionMarkerMutationAttempted;
+};
+
 bool isSystemAppId(const QString &id);
 bool isSystemReductionScope(const QString &scope);
 std::optional<SystemPermissionReview> systemPermissionReview(
@@ -208,6 +222,11 @@ std::optional<SystemPermissionGrantReview> systemPermissionGrantReview(
 std::optional<SystemPermissionGrantReceipt> systemPermissionGrant(
     const QByteArray &wire, const SystemReductionTarget &target,
     const SystemPermissionGrantReview &accepted);
+std::optional<SystemPermissionReaffirmReview> systemPermissionReaffirmReview(
+    const QByteArray &wire, const SystemReductionTarget &target);
+std::optional<SystemPermissionReaffirmReceipt> systemPermissionReaffirm(
+    const QByteArray &wire, const SystemReductionTarget &target,
+    const SystemPermissionReaffirmReview &accepted);
 std::optional<SystemSlots> systemSlots(const QByteArray &wire);
 std::optional<SystemInspection> systemInspect(const QByteArray &wire, const QString &expectedId);
 

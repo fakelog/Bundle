@@ -764,7 +764,7 @@ public:
         toolbar->addWidget(refresh);
         auto *systems = new QPushButton("Системные приложения…");
         systems->setObjectName("systemApps");
-        systems->setAccessibleName("Системные приложения Bundle: проверка, явный отзыв, разрешение повторного запроса или постоянная выдача одного обязательного права");
+        systems->setAccessibleName("Системные приложения Bundle: проверка, явный отзыв, разрешение повторного запроса, постоянная выдача или создание отсутствующей ревизии прежнего отказа");
         toolbar->addWidget(systems);
         root->addLayout(toolbar);
         connect(systems, &QPushButton::clicked, this, [this] {
