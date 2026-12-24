@@ -65,7 +65,9 @@ mod folder_source;
 pub mod protected_paths;
 pub use account::{account_home, account_home_path, managed_data_home};
 pub mod instances;
-mod notify;
+mod portal;
+#[cfg(feature = "portal-service")]
+pub use portal::{confirm_publisher, serve_portal};
 mod prompt;
 pub use prompt::{
     BatchFailure, LaunchAccess, OnceConsent, ReadDocumentBatch, ReadDocumentPath, ReadFolderPath,
@@ -1444,6 +1446,34 @@ fn publisher_policy_lock(id: &str, publisher: Option<&[u8; 32]>) -> Result<fs::F
         .open(&dir)?;
     check_private(&dir, lock.metadata()?)?;
     Ok(lock)
+}
+
+/// Enroll a previously unpinned publisher only after an explicit graphical
+/// decision. Unlike the CLI's deliberate key-replacement flow, this cannot
+/// overwrite an existing pin or revive a revoked publisher.
+pub fn enroll_publisher_if_absent(id: &str, publisher: &[u8; 32]) -> Result<()> {
+    let dir = Policy::root()?.join("publishers");
+    private_dir(&dir)?;
+    enroll_publisher_in(&dir, id, publisher)
+}
+
+fn enroll_publisher_in(dir: &Path, id: &str, publisher: &[u8; 32]) -> Result<()> {
+    use std::io::Write;
+    bundle_core::validate_id(id)?;
+    let lock = fs::File::options().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(dir)?;
+    check_private(dir, lock.metadata()?)?;
+    lock.lock()?;
+    let path = dir.join(id);
+    if pin(&path)?.is_some() {
+        return Err("publisher decision already exists; reopen the verified package".into());
+    }
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(publisher)?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(path)?;
+    lock.sync_all()?;
+    Ok(())
 }
 
 // A zero-length pin is a revocation, never a return to unsigned mode.

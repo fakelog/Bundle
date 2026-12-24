@@ -492,12 +492,12 @@ fn main() -> Result<()> {
         // Internal desktop ABI. These are generated entrypoints, not user launch
         // commands. Opaque application arguments are never parsed as policy options.
         [cmd, path] if cmd == "--internal-open-v1" => {
-            std::process::exit(bundle_runtime::run_desktop(&mut File::open(path)?)?)
+            std::process::exit(bundle_runtime::run_desktop(&mut open_regular_bundle(path.as_ref())?)?)
         }
         [cmd, key, path, rest @ ..] if cmd == "--internal-pinned-v1" => {
             let digest = expected_digest(text(key)?)?;
             std::process::exit(bundle_runtime::run_pinned(
-                &mut File::open(path)?,
+                &mut open_regular_bundle(path.as_ref())?,
                 rest,
                 Some(&digest),
             )?)

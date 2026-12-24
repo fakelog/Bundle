@@ -136,6 +136,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bundle-portal"
+version = "0.4.0-rc2"
+dependencies = [
+ "bundle-core",
+ "bundle-permissions",
+ "bundle-runtime",
+ "libc",
+]
+
+[[package]]
 name = "bundle-runtime"
 version = "0.4.0-rc2"
 dependencies = [

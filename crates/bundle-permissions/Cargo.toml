@@ -3,6 +3,9 @@ name = "bundle-permissions"
 version.workspace = true
 edition.workspace = true
 
+[features]
+portal-service = ["zbus/service"]
+
 [dependencies]
 bundle-core.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
@@ -12,5 +15,5 @@ percent-encoding = "2"
 serde.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
-tokio = { version = "1", features = ["rt", "time", "net"] }
+tokio = { version = "1", features = ["rt", "time", "net", "sync"] }
 zbus = { version = "6.6", default-features = false, features = ["tokio"] }

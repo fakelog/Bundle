@@ -84,6 +84,8 @@ In the development version, desktop integration registers `application/vnd.bundl
 
 ## Permissions and signing
 
+In the development version, [Bundle Portal](docs/bundle-portal.md) provides native permission dialogs and the trusted host opener `bundle-portal open FILE.bundle`; it does not execute the ELF embedded in the opened package. Desktop association belongs to the distribution. Publisher enrollment requires explicit fingerprint confirmation.
+
 Permissions are associated with an exact build. Requests can be required or optional and are not granted merely because the application declares them. Available resources include Wayland, network, selected documents, notifications, audio and DRM render devices. Audio access can include microphone and system audio capture. Direct device access should only be granted to trusted applications.
 
 Sign with a privately held Ed25519 key:

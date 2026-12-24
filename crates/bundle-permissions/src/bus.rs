@@ -69,6 +69,13 @@ pub(super) async fn recheck_pinned(proof: &Arc<SessionBusProof>) -> Result<()> {
 /// peer check precedes the D-Bus SASL exchange: same local UID and a real
 /// peer PID are required, not a claim about the daemon executable.
 pub(super) async fn connect_pinned(proof: &Arc<SessionBusProof>) -> Result<Connection> {
+    connect_pinned_with_timeout(proof, Duration::from_secs(25)).await
+}
+
+pub(super) async fn connect_pinned_with_timeout(
+    proof: &Arc<SessionBusProof>,
+    method_timeout: Duration,
+) -> Result<Connection> {
     let held = Arc::clone(proof);
     let target = tokio::task::spawn_blocking(move || held.native_connect_path())
         .await
@@ -86,13 +93,13 @@ pub(super) async fn connect_pinned(proof: &Arc<SessionBusProof>) -> Result<Conne
     let stream = stream.into_std().map_err(|_| "cannot prepare local session-bus stream")?;
     let conn = zbus::connection::Builder::unix_stream(stream)
         .auth_mechanism(zbus::connection::AuthMechanism::External)
-        .method_timeout(Duration::from_secs(25))
+        .method_timeout(method_timeout)
         .build()
         .await
         .map_err(|_| "cannot authenticate the local session-bus connection")?;
     // The stream builder performs SASL/Hello without an address GUID
     // parameter. Check an explicitly supplied canonical GUID before any
-    // notification or portal method can use the connection.
+    // portal method can use the connection.
     if proof.expected_guid().is_some_and(|guid| conn.server_guid().as_str() != guid) {
         return Err("local session-bus GUID mismatch".into());
     }

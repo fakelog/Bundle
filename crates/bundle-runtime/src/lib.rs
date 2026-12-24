@@ -309,6 +309,12 @@ pub fn run_desktop(file: &mut std::fs::File) -> Result<i32> {
     launch(file, Action::Launch(Launch::Desktop(&[])), None, None)
 }
 
+/// Open the reviewed exact artifact through the trusted installed runtime.
+/// A changed file must not silently replace the verified build.
+pub fn run_desktop_expected(file: &mut std::fs::File, digest: &str) -> Result<i32> {
+    launch(file, Action::Launch(Launch::Desktop(&[])), Some(digest), None)
+}
+
 fn desktop_session() -> bool {
     let present = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
     // The consent transport resolves and validates the local session bus itself.

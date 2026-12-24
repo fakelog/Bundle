@@ -1,0 +1,10 @@
+[package]
+name = "bundle-portal"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bundle-core.workspace = true
+bundle-permissions = { workspace = true, features = ["portal-service"] }
+bundle-runtime.workspace = true
+libc.workspace = true

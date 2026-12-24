@@ -1,8 +1,8 @@
 //! Explicit user-initiated optional consent. The per-scope active marker is
 //! only a cancellation rendezvous: by itself it never confers any right.
 //! The actual decision lives in a non-serializable launch token.
-use super::{OnceConsent, Policy, PublisherStamp, ReviewedStates, digest_key, notify};
-use crate::notify::Outcome;
+use super::{OnceConsent, Policy, PublisherStamp, ReviewedStates, digest_key, request_consent};
+use crate::portal::Outcome;
 use bundle_core::{Manifest, Permission, Result};
 use std::{
     fs::{self, File},
@@ -297,7 +297,6 @@ impl Policy {
         let decision = if let Some(grant) = previous {
             Grant::Persistent(grant)
         } else {
-            let summary = format!("Bundle: {}", manifest.id);
             let signature = if publisher.is_some() {
                 "Доверенный издатель"
             } else {
@@ -308,7 +307,7 @@ impl Policy {
             let body = format!(
                 "Запрошено необязательное разрешение: {access}. Разрешить, если ресурс доступен?\n{signature} · SHA-256: {hex}"
             );
-            let outcome = match notify(&summary, &body) {
+            let outcome = match request_consent(&manifest.id, &body) {
                 Ok(Outcome::Allow) => Outcome::Allow,
                 Ok(Outcome::AllowOnce) => Outcome::AllowOnce,
                 Ok(Outcome::Deny) => {

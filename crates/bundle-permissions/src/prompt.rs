@@ -1,6 +1,6 @@
 use super::{
     Policy, ReviewedState, ReviewedStates, SystemProfile, digest_key,
-    notify::{Outcome, notify},
+    portal::{Outcome, request_consent},
     open_pin,
 };
 use bundle_core::{Device, Manifest, Permission, Result};
@@ -363,7 +363,6 @@ impl Policy {
             }
             None => None,
         };
-        let summary = format!("Bundle: {}", manifest.id);
         let signature = if publisher.is_some() {
             "Доверенный издатель"
         } else {
@@ -407,8 +406,8 @@ impl Policy {
                 "Разрешить запрошенный доступ: {}?\n{signature} · SHA-256: {hex_digest}",
                 request.access
             );
-            let outcome = notify(&summary, &body).map_err(|e| {
-                format!("could not complete permission prompt: {e}; no decision recorded for this request; check desktop notifications and reopen the package")
+            let outcome = request_consent(&manifest.id, &body).map_err(|e| {
+                format!("could not complete permission prompt: {e}; no decision recorded for this request; check bundle-portal and reopen the package")
             })?;
             if let Outcome::Unanswered(reason) = outcome {
                 return Err(format!(
