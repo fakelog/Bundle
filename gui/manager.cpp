@@ -1,9 +1,12 @@
 #include "manager.h"
+#include "ops_json.h"
 
 #include <unistd.h>
 
 #include <QApplication>
 #include <QCloseEvent>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QFileDialog>
 #include <QFontDatabase>
 #include <QFrame>
@@ -16,6 +19,7 @@
 #include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMap>
 #include <QMessageBox>
 #include <QProcess>
@@ -26,6 +30,7 @@
 #include <QScrollBar>
 #include <QSet>
 #include <QStyle>
+#include <QTimer>
 #include <QVBoxLayout>
 
 QString choosePackage(QWidget *parent)
@@ -136,12 +141,9 @@ QString serialAccessMode(const QJsonObject &permission)
     const auto paths = permission["selected_paths"].toArray();
     if (mode != "selected_paths" || paths.isEmpty() || paths.size() > 16)
         return "unknown";
-    static const QRegularExpression exactSerial(R"(\A/dev/tty(?:USB|ACM)(0|[1-9][0-9]{0,2})\z)");
-    for (const auto &item : paths) {
-        const auto match = exactSerial.match(item.toString());
-        if (!match.hasMatch() || match.captured(1).toInt() > 255)
+    for (const auto &item : paths)
+        if (!Ops::isSerialPath(item.toString()))
             return "unknown";
-    }
     return mode;
 }
 
@@ -309,6 +311,27 @@ public:
             complete(detail);
         });
         cli.setProgram(QCoreApplication::applicationDirPath() + "/bundle");
+        serialCli.setProgram(cli.program());
+        serialCli.setStandardInputFile(QProcess::nullDevice());
+        serialCli.setProcessChannelMode(QProcess::SeparateChannels);
+        connect(&serialCli, &QProcess::readyReadStandardOutput, this,
+                [this] { drainSerial(QProcess::StandardOutput); });
+        connect(&serialCli, &QProcess::readyReadStandardError, this,
+                [this] { drainSerial(QProcess::StandardError); });
+        connect(&serialCli, &QProcess::started, this, [this] {
+            if (serialTimedOut && (serialStage == SerialStage::Inventory || serialStage == SerialStage::Verify))
+                serialCli.kill();
+        });
+        connect(&serialCli, &QProcess::errorOccurred, this, [this](QProcess::ProcessError reason) {
+            if (serialStage == SerialStage::Idle || serialStage == SerialStage::Choosing)
+                return;
+            serialInvalid = true;
+            if (reason == QProcess::FailedToStart)
+                completeSerial(false);
+        });
+        connect(&serialCli, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
+            completeSerial(status == QProcess::NormalExit && code == 0);
+        });
         refresh->setEnabled(!initialPath.isEmpty());
         if (!initialPath.isEmpty())
             load(initialPath);
@@ -317,10 +340,33 @@ public:
     ~Manager() override
     {
         cli.disconnect(this);
+        serialCli.disconnect(this);
     }
 
 private:
+    enum class SerialStage { Idle, Inventory, Choosing, Apply, Verify };
+    struct SerialTarget {
+        QString file, id, digest, publisher, name;
+    };
+
     QProcess cli;
+    QProcess serialCli;
+    SerialStage serialStage = SerialStage::Idle;
+    std::optional<SerialTarget> serialTarget;
+    QStringList serialChosen;
+    QString serialToken;
+    QByteArray serialOutput;
+    qsizetype serialErrorSize = 0;
+    qsizetype serialOutputLimit = 0;
+    quint64 serialGeneration = 0;
+    bool serialInvalid = false;
+    bool serialTimedOut = false;
+    bool serialCloseRequested = false;
+    QDialog *serialDialog = nullptr;
+    QPushButton *serialPicker = nullptr;
+    QLabel *serialState = nullptr;
+    QString publisherSha;
+    QJsonObject shownPackage;
     QPushButton *open;
     QPushButton *refresh;
     QLineEdit *file = new QLineEdit;
@@ -343,6 +389,17 @@ private:
 
     void closeEvent(QCloseEvent *event) override
     {
+        if (serialStage != SerialStage::Idle) {
+            event->ignore();
+            serialCloseRequested = true;
+            if (serialStage == SerialStage::Choosing && serialDialog)
+                serialDialog->reject();
+            else if (serialStage == SerialStage::Inventory)
+                message->setText("Дождитесь завершения чтения: выдача не начнётся.");
+            else
+                message->setText("Окно закроется после подтверждённого результата. При ошибке останется открытым.");
+            return;
+        }
         if (!mutating) {
             QWidget::closeEvent(event);
             return;
@@ -426,6 +483,9 @@ private:
 
     void clearDetails()
     {
+        serialPicker = nullptr;
+        serialState = nullptr;
+        shownPackage = QJsonObject{};
         delete details;
         details = nullptr;
         permissions = nullptr;
@@ -448,6 +508,8 @@ private:
 
     void run(const QStringList &args = {})
     {
+        if (serialStage != SerialStage::Idle)
+            return;
         receiptLabel->hide();
         reservedPath.clear();
         confirmedReadCount = 0;
@@ -540,6 +602,402 @@ private:
             if (error->isHidden())
                 close();
         }
+    }
+
+    bool serialTargetStillShown(const SerialTarget &target) const
+    {
+        return details && allowed && signedPublisher && target.file == path
+            && target.id == appId && target.digest == digest && target.publisher == publisherSha
+            && Ops::isSha(target.digest) && Ops::isSha(target.publisher)
+            && customDevice("device=" + target.name);
+    }
+
+    void drainSerial(QProcess::ProcessChannel channel)
+    {
+        if (serialStage == SerialStage::Idle || serialStage == SerialStage::Choosing)
+            return;
+        serialCli.setReadChannel(channel);
+        char buffer[8192];
+        while (serialCli.bytesAvailable() > 0) {
+            const qint64 n = serialCli.read(buffer, sizeof buffer);
+            if (n <= 0)
+                break;
+            // Never retain unlimited child output, including stderr. In an
+            // applying stage keep draining on error but never kill the writer.
+            if (serialInvalid)
+                continue;
+            if (channel == QProcess::StandardError) {
+                if (n > 65536 - serialErrorSize)
+                    serialInvalid = true;
+                else
+                    serialErrorSize += n;
+            } else if (n > serialOutputLimit - serialOutput.size()) {
+                serialInvalid = true;
+            } else {
+                serialOutput.append(buffer, n);
+            }
+            if (serialInvalid) {
+                serialOutput.clear();
+                if ((serialStage == SerialStage::Inventory || serialStage == SerialStage::Verify)
+                    && serialCli.state() != QProcess::NotRunning)
+                    serialCli.kill(); // bounded, read-only response
+            }
+        }
+    }
+
+    void startSerialProcess(SerialStage stage, const QStringList &args, qsizetype limit)
+    {
+        serialStage = stage;
+        serialOutput.clear();
+        serialErrorSize = 0;
+        serialOutputLimit = limit;
+        serialInvalid = false;
+        serialTimedOut = false;
+        const quint64 generation = ++serialGeneration;
+        // Read-only discovery/re-observation can be discarded on timeout.
+        // Applying a grant can have changed disk already. Never kill that
+        // process or permit another mutation until its result is known.
+        QTimer::singleShot(60000, this, [this, generation] {
+            if (generation != serialGeneration || serialCli.state() == QProcess::NotRunning)
+                return;
+            if (serialStage == SerialStage::Apply) {
+                message->setText("Выдача ещё выполняется. Не закрывайте окно; ожидаем результат.");
+                return;
+            }
+            if (serialStage == SerialStage::Inventory || serialStage == SerialStage::Verify) {
+                serialTimedOut = true;
+                serialInvalid = true;
+                serialCli.kill(); // only a read-only child
+            }
+        });
+        serialCli.setArguments(args);
+        serialCli.start();
+    }
+
+    std::optional<QJsonObject> unconfirmedSerialPackage(const SerialTarget &target) const
+    {
+        if (!serialTargetStillShown(target) || !validPackage(shownPackage)
+            || shownPackage["id"].toString() != target.id
+            || shownPackage["sha256"].toString() != target.digest
+            || shownPackage["publisher_sha256"].toString() != target.publisher)
+            return {};
+        QJsonObject data = shownPackage;
+        auto rows = data["permissions"].toArray();
+        for (qsizetype i = 0; i < rows.size(); ++i) {
+            auto row = rows.at(i).toObject();
+            if (row["name"].toString() != "device=" + target.name)
+                continue;
+            if (!serialSelector(row["selector"].toObject()) || !row["required"].isBool()
+                || row["required"].toBool())
+                return {};
+            row["granted"] = QJsonValue(QJsonValue::Null);
+            row["device_access"] = "unknown";
+            row["selected_paths"] = QJsonArray{};
+            rows[i] = row;
+            data["permissions"] = rows;
+            if (!validPackage(data))
+                return {};
+            // This is a local display invalidation, never a permission write
+            // or a claim that another scope was freshly observed.
+            return data;
+        }
+        return {};
+    }
+
+    void finishSerial(const QString &problem = {}, bool verified = false)
+    {
+        const bool closeAfter = serialCloseRequested && problem.isEmpty();
+        const auto unconfirmed = !problem.isEmpty() && serialTarget
+            ? unconfirmedSerialPackage(*serialTarget) : std::nullopt;
+        serialStage = SerialStage::Idle;
+        serialTarget.reset();
+        serialChosen.clear();
+        serialToken.clear();
+        serialOutput.clear();
+        ++serialGeneration;
+        serialCloseRequested = false;
+
+        activity->hide();
+        open->setEnabled(true);
+        refresh->setEnabled(true);
+        if (details)
+            details->setEnabled(true);
+        if (!problem.isEmpty()) {
+            // A stale or ambiguous result is not evidence of the previous
+            // state. Do not render a grant as confirmed or offer a stale
+            // selection again; leave the explicit digest-pinned revoke.
+            if (unconfirmed) {
+                const auto offset = permissions ? permissions->verticalScrollBar()->value() : 0;
+                clearDetails();
+                showPackage(*unconfirmed);
+                permissions->verticalScrollBar()->setValue(offset);
+            }
+            if (serialState)
+                serialState->setText("Состояние не подтверждено");
+            if (serialPicker) {
+                serialPicker->setEnabled(false);
+                serialPicker->setToolTip("Обновите сведения о пакете или явно отзовите право.");
+            }
+            showError(problem);
+            if (!unconfirmed && serialState)
+                showError("Показанные ранее пути относятся к прежнему снимку; их текущее состояние не подтверждено.");
+        } else if (verified) {
+            receiptLabel->setText("Сохранённый выбор последовательных портов подтверждён для этой сборки. "
+                                  "Остальные сведения — из предыдущего снимка; для полного перечитывания нажмите «Обновить».");
+            receiptLabel->show();
+        }
+        if (closeAfter)
+            close();
+    }
+
+    void beginSerialPicker(const SerialTarget &target)
+    {
+        if (serialStage != SerialStage::Idle || mutating || cli.state() != QProcess::NotRunning
+            || !serialTargetStillShown(target) || !serialPicker || !serialPicker->isEnabled())
+            return;
+        serialTarget = target;
+        serialCloseRequested = false;
+        receiptLabel->hide();
+        reservedPath.clear();
+        confirmedReadCount = 0;
+        error->clear();
+        error->hide();
+        open->setEnabled(false);
+        refresh->setEnabled(false);
+        details->setEnabled(false);
+        activity->show();
+        message->setText("Чтение проверенного списка последовательных портов…");
+        startSerialProcess(SerialStage::Inventory,
+            {"devices", "list", "--sha256", target.digest, target.file, target.name, "--json"},
+            Ops::serialInventoryLimit);
+    }
+
+    QStringList chooseSerialPaths(const SerialTarget &target, const Ops::SerialInventory &inventory)
+    {
+        QDialog dialog(this);
+        serialDialog = &dialog;
+        dialog.setWindowTitle("Выбор точных последовательных портов");
+        dialog.setWindowModality(Qt::WindowModal);
+        dialog.resize(610, 530);
+        auto *layout = new QVBoxLayout(&dialog);
+        layout->addWidget(valueLabel("serialTarget", target.id + " · device=" + target.name
+            + "\nSHA-256 сборки: " + target.digest + "\nИздатель (SHA-256): " + target.publisher));
+        auto *warning = label("Приложение сможет читать и отправлять сырые данные портов, "
+            "управлять линией, модемными сигналами и break. Ограниченный список ioctl действует "
+            "для всех дескрипторов приложения. Имена узлов не закрепляют физический прибор; "
+            "переподключение может изменить устройство. При действующем network или x11 "
+            "необязательный Serial пропускается без автоматического отзыва. Изменения и отзыв "
+            "действуют при следующем запуске, не закрывая уже открытые порты.", true);
+        warning->setWordWrap(true);
+        layout->addWidget(warning);
+        auto *hint = label("Отметьте заново от 1 до 16 точных путей. Ничего не выбрано автоматически. "
+            "Сохранённые ранее отметки — только справка; новый выбор целиком заменит прежний набор.");
+        hint->setWordWrap(true);
+        layout->addWidget(hint);
+        if (!inventory.absent.isEmpty()) {
+            auto *missing = label("Ранее сохранены, но сейчас не подходят (будут исключены при замене):\n"
+                                  + inventory.absent.join(", "));
+            missing->setWordWrap(true);
+            layout->addWidget(missing);
+        }
+
+        auto *list = new QListWidget;
+        list->setObjectName("serialCandidates");
+        list->setAccessibleName("Подходящие последовательные порты");
+        for (const auto &candidate : inventory.candidates) {
+            auto *item = new QListWidgetItem(candidate.path
+                + (candidate.previouslySelected ? " · сохранён ранее" : ""), list);
+            item->setData(Qt::UserRole, candidate.path);
+            item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable);
+            item->setCheckState(Qt::Unchecked);
+        }
+        layout->addWidget(list, 1);
+        auto *count = label("Выбрано: 0 (максимум 16)");
+        count->setObjectName("serialSelectedCount");
+        layout->addWidget(count);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        auto *replace = buttons->button(QDialogButtonBox::Ok);
+        replace->setObjectName("serialReplace");
+        replace->setText("Заменить выбор…");
+        replace->setAutoDefault(false);
+        replace->setEnabled(false);
+        buttons->button(QDialogButtonBox::Cancel)->setDefault(true);
+        layout->addWidget(buttons);
+
+        const auto checked = [list] {
+            QStringList paths;
+            for (int i = 0; i < list->count(); ++i) {
+                const auto *item = list->item(i);
+                if (item->checkState() == Qt::Checked)
+                    paths.append(item->data(Qt::UserRole).toString());
+            }
+            return paths;
+        };
+        connect(list, &QListWidget::itemChanged, &dialog, [=](QListWidgetItem *) {
+            const auto n = checked().size();
+            replace->setEnabled(n >= 1 && n <= 16);
+            count->setText(n > 16 ? QString("Выбрано: %1. Оставьте не более 16.").arg(n)
+                                  : QString("Выбрано: %1 (максимум 16)").arg(n));
+        });
+        QStringList selected;
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+            const auto paths = checked();
+            if (paths.isEmpty() || paths.size() > 16 || serialCloseRequested)
+                return;
+            QMessageBox confirm(QMessageBox::Warning, "Заменить сохранённый набор?",
+                "ID приложения: " + target.id + "\nСелектор: device=" + target.name
+                + "\nSHA-256 сборки: " + target.digest + "\nИздатель (SHA-256): " + target.publisher
+                + "\n\nДля этой сборки останутся только следующие порты:\n"
+                + paths.join("\n") + "\n\nВсе ранее выданные порты вне списка, включая сейчас отсутствующие, "
+                  "будут исключены. Это разрешение на сырые данные и управление оборудованием, "
+                  "не на физически идентифицированные устройства. Ограниченный список ioctl действует "
+                  "для всех дескрипторов приложения. При действующем network или x11 необязательный "
+                  "Serial пропускается без автоматического отзыва. Изменения и отзыв действуют при "
+                  "следующем запуске, не закрывая уже открытые порты. Применить весь набор?",
+                QMessageBox::Yes | QMessageBox::Cancel, &dialog);
+            confirm.setTextFormat(Qt::PlainText);
+            confirm.setDefaultButton(QMessageBox::Cancel);
+            confirm.setEscapeButton(QMessageBox::Cancel);
+            if (confirm.exec() != QMessageBox::Yes || serialCloseRequested)
+                return;
+            selected = paths;
+            dialog.accept();
+        });
+        const int result = dialog.exec();
+        serialDialog = nullptr;
+        return result == QDialog::Accepted ? selected : QStringList{};
+    }
+
+    std::optional<QJsonObject> confirmedSerialPackage(const Ops::SerialInventory &observed,
+                                                       const SerialTarget &target) const
+    {
+        // The second strict, digest-pinned inventory confirmed the original
+        // signed package, optional selector and current trust. Its selected
+        // flags and absent saved paths together describe the stored set,
+        // even if a port disappeared after the commit.
+        QStringList paths = observed.absent;
+        for (const auto &candidate : observed.candidates)
+            if (candidate.previouslySelected)
+                paths.append(candidate.path);
+        paths.sort(Qt::CaseSensitive);
+        if (observed.accessMode != "selected_paths" || paths != serialChosen
+            || !serialTargetStillShown(target) || !validPackage(shownPackage))
+            return {};
+        QJsonObject data = shownPackage;
+        auto rows = data["permissions"].toArray();
+        for (qsizetype i = 0; i < rows.size(); ++i) {
+            auto row = rows.at(i).toObject();
+            if (row["name"].toString() != "device=" + target.name)
+                continue;
+            if (!serialSelector(row["selector"].toObject()) || !row["required"].isBool()
+                || row["required"].toBool() || serialAccessMode(row) == "unknown")
+                return {};
+            row["granted"] = true;
+            row["device_access"] = "selected_paths";
+            row["selected_paths"] = QJsonArray::fromStringList(paths);
+            rows[i] = row;
+            data["permissions"] = rows;
+            // Refresh just the verified Serial row. Other information stays
+            // the previous package observation, not a fresh global snapshot.
+            if (!validPackage(data))
+                return {};
+            return data;
+        }
+        return {};
+    }
+
+    void completeSerial(bool success)
+    {
+        if (serialStage == SerialStage::Idle || serialStage == SerialStage::Choosing || !serialTarget)
+            return;
+        drainSerial(QProcess::StandardOutput);
+        drainSerial(QProcess::StandardError);
+        success = success && !serialInvalid;
+        const SerialTarget target = *serialTarget;
+        const auto stage = serialStage;
+        const QByteArray output = serialOutput;
+        ++serialGeneration;
+        if (stage == SerialStage::Inventory) {
+            if (serialCloseRequested) {
+                finishSerial(); // no mutation attempted
+                return;
+            }
+            const auto snapshot = success ? Ops::serialInventory(output, target.id, target.digest,
+                                      target.publisher, target.name) : std::nullopt;
+            if (!snapshot || !serialTargetStillShown(target)) {
+                finishSerial("Список портов или состояние разрешения не подтверждены. "
+                             "Выдача не выполнялась. Обновите сведения перед новым выбором.");
+                return;
+            }
+            if (snapshot->candidates.isEmpty()) {
+                finishSerial("Сейчас нет подходящих портов. Выдача не выполнялась. "
+                             "При необходимости отзовите старый набор или обновите список.");
+                return;
+            }
+            serialStage = SerialStage::Choosing;
+            message->setText("Выберите порты в отдельном окне.");
+            serialToken = snapshot->stateSha;
+            serialChosen = chooseSerialPaths(target, *snapshot);
+            if (serialChosen.isEmpty() || serialCloseRequested) {
+                finishSerial(); // cancellation never writes
+                return;
+            }
+            if (!serialTargetStillShown(target) || !Ops::isSha(serialToken)) {
+                finishSerial("Выбранные данные устарели. Выдача не выполнялась. Обновите сведения.");
+                return;
+            }
+            QStringList args{"devices", "grant-paths", "--sha256", target.digest, "--if-state",
+                             serialToken, target.file, target.name, "--"};
+            args.append(serialChosen);
+            message->setText("Применение точного набора портов…");
+            startSerialProcess(SerialStage::Apply, args, 4096);
+            return;
+        }
+        if (stage == SerialStage::Apply) {
+            const QByteArray expected = ("device=" + target.name + ": selected_paths ("
+                                         + QString::number(serialChosen.size()) + ")\n").toLatin1();
+            if (!success || output != expected) {
+                finishSerial("Результат замены не подтверждён. Текущее состояние неизвестно: запись могла измениться. "
+                             "Обновите сведения вручную перед новым выбором или явно отзовите право.");
+                return;
+            }
+            // The command's acknowledgement is not a fresh state snapshot.
+            // Observe the exact selected set again, without any further write.
+            message->setText("Проверка сохранённого выбора…");
+            startSerialProcess(SerialStage::Verify,
+                {"devices", "list", "--sha256", target.digest, target.file, target.name, "--json"},
+                Ops::serialInventoryLimit);
+            return;
+        }
+        const auto observed = success ? Ops::serialInventory(output, target.id, target.digest,
+                                      target.publisher, target.name) : std::nullopt;
+        const auto confirmed = observed ? confirmedSerialPackage(*observed, target) : std::nullopt;
+        if (!confirmed) {
+            finishSerial("Не удалось подтвердить состояние после замены прав. "
+                         "Обновите сведения вручную перед новым выбором или явно отзовите право.");
+            return;
+        }
+        const auto offset = permissions ? permissions->verticalScrollBar()->value() : 0;
+        clearDetails();
+        showPackage(*confirmed);
+        permissions->verticalScrollBar()->setValue(offset);
+        finishSerial({}, true);
+    }
+
+    QPushButton *serialPickerAction(const QString &name, const QString &mode)
+    {
+        auto *button = new QPushButton("Выбрать порты…");
+        button->setObjectName("select-serial-" + name);
+        button->setAccessibleName("Выбрать порты для " + name);
+        SerialTarget target{path, appId, digest, publisherSha, name.mid(7)};
+        button->setEnabled(mode != "unknown" && serialTargetStillShown(target));
+        if (!button->isEnabled())
+            button->setToolTip("Нужны доверенная подписанная сборка и подтверждённое состояние права. "
+                               "Обновите сведения или явно отзовите неизвестную запись.");
+        connect(button, &QPushButton::clicked, this, [this, target] { beginSerialPicker(target); });
+        serialPicker = button;
+        return button;
     }
 
     QPushButton *action(const QString &verb, const QString &caption, const QString &name = {})
@@ -646,6 +1104,8 @@ private:
         appId = data["id"].toString();
         allowed = data["allowed"].toBool();
         signedPublisher = !data["publisher_sha256"].isNull();
+        publisherSha = data["publisher_sha256"].toString();
+        shownPackage = data;
         details = new QWidget;
         auto *panel = new QVBoxLayout(details);
         panel->setContentsMargins(0, 0, 0, 0);
@@ -765,17 +1225,15 @@ private:
                     QStringList paths;
                     for (const auto &item : permission["selected_paths"].toArray())
                         paths.append(item.toString());
-                    scope.description += "\nСохранённые пути (доступность проверяется при запуске): "
+                    scope.description += (serial ? "\nПути из последнего показанного снимка (доступность проверяется при запуске): "
+                                                 : "\nСохранённые пути (доступность проверяется при запуске): ")
                         + paths.join(", ");
                 }
                 if (serial) {
-                    const QString label = name.mid(7); // strip "device="
-                    scope.description += "\nПроверьте список: bundle devices list FILE " + label
-                        + "\nВведите точные выбранные пути: bundle devices grant-paths --sha256 " + digest
-                        + " FILE " + label
-                        + " -- /dev/ttyUSB0";
+                    scope.description += "\nКнопка «Выбрать порты…» проверяет свежий список и позволяет явно заменить набор. "
+                                         "Сохранённые пути не выбираются автоматически.";
                     if (deviceMode == "unknown")
-                        scope.description += "\nСостояние записи не удалось подтвердить; отзовите право, затем при необходимости задайте новый проверенный набор путей.";
+                        scope.description += "\nСостояние записи не удалось подтвердить. Обновите сведения вручную или явно отзовите право. Отзыв может уменьшить доступ, но не гарантирует восстановление проверяемого состояния. Новый выбор возможен только после подтверждённого наблюдения.";
                 } else {
                     scope.description += "\nВыбор отдельных путей: bundle devices grant-paths.";
                 }
@@ -815,12 +1273,19 @@ private:
                 state = "Запрещено";
             else if (!serial && decision == "pending")
                 state = "Ожидает решения";
-            grid->addWidget(label(state), row, 2);
+            auto *stateLabel = label(state);
+            if (serial) {
+                stateLabel->setObjectName("serialState");
+                serialState = stateLabel;
+            }
+            grid->addWidget(stateLabel, row, 2);
             auto *actions = new QVBoxLayout;
             if (documents)
                 actions->addWidget(action("grant", folders ? (granted ? "Добавить папку…" : "Выбрать папку…")
                                                        : editable ? "Выбрать файл для изменения…"
                                                        : (granted ? "Добавить файл…" : "Выбрать файл…"), name));
+            else if (serial)
+                actions->addWidget(serialPickerAction(name, deviceMode));
             else if (named && !serial && deviceMode != "all_matching")
                 actions->addWidget(action("grant", "Разрешить все совпадения…", name));
             else if (!named && !granted)

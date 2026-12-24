@@ -1,6 +1,7 @@
 #include "ops_json.h"
 
 #include <QVariant>
+#include <QSet>
 #include <algorithm>
 #include <charconv>
 #include <limits>
@@ -18,6 +19,7 @@ class Reader {
     const QByteArray &b;
     qsizetype pos = 0;
     int nodesLeft;
+    int fieldLimit;
     char peek() const { return pos < b.size() ? b[pos] : '\0'; }
     bool take(char c) { if (peek() != c) return false; ++pos; return true; }
     void space() {
@@ -52,7 +54,7 @@ class Reader {
                 do {
                     space();
                     const auto k = string();
-                    need(m.size() < 10 && !m.contains(k));
+                    need(m.size() < fieldLimit && !m.contains(k));
                     space(); need(take(':'));
                     m.insert(k, value(depth + 1));
                     space();
@@ -88,7 +90,11 @@ class Reader {
         return QVariant::fromValue(n);
     }
 public:
-    Reader(const QByteArray &bytes, qsizetype cap) : b(bytes), nodesLeft(cap == inventoryLimit ? 160000 : 8000) { need(b.size() <= cap); }
+    Reader(const QByteArray &bytes, qsizetype cap, int maxFields = 10)
+        : b(bytes), nodesLeft(cap == inventoryLimit ? 160000 : 8000), fieldLimit(maxFields)
+    {
+        need(b.size() <= cap);
+    }
     QVariant read() {
         auto v = value(0); space(); need(pos == b.size()); return v;
     }
@@ -170,6 +176,70 @@ bool isSha(const QString &s) {
         return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
     });
 }
+bool isSerialPath(const QString &s) {
+    const auto usb = QStringLiteral("/dev/ttyUSB"), acm = QStringLiteral("/dev/ttyACM");
+    QString suffix;
+    if (s.startsWith(usb)) suffix = s.mid(usb.size());
+    else if (s.startsWith(acm)) suffix = s.mid(acm.size());
+    else return false;
+    if (suffix.isEmpty() || suffix.size() > 3 || (suffix.size() > 1 && suffix.startsWith('0')))
+        return false;
+    if (!std::all_of(suffix.begin(), suffix.end(), [](QChar c) { return c >= '0' && c <= '9'; }))
+        return false;
+    bool ok = false;
+    const auto number = suffix.toUInt(&ok);
+    return ok && number <= 255;
+}
+
+std::optional<SerialInventory> serialInventory(
+    const QByteArray &wire, const QString &expectedId, const QString &expectedDigest,
+    const QString &expectedPublisher, const QString &expectedName)
+{
+    try {
+        const auto m = fields(Reader(wire, serialInventoryLimit, 11).read(),
+            {"schema", "id", "sha256", "publisher_sha256", "name", "selector", "required",
+             "access_mode", "candidates", "stored_absent_paths", "serial_state_sha256"});
+        need(number(m["schema"]) == 1 && idAfter(m["id"], {}) == expectedId
+            && sha(m["sha256"]) == expectedDigest
+            && sha(m["publisher_sha256"]) == expectedPublisher);
+        const auto name = str(m["name"]);
+        need(name == expectedName && !name.isEmpty() && name.size() <= 64 && name != "dri");
+        for (QChar c : name)
+            need((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9') || c == '-' || c == '_');
+        const auto selector = fields(m["selector"], {"serial"});
+        need(selector["serial"].typeId() == QMetaType::Bool && selector["serial"].toBool());
+        need(m["required"].typeId() == QMetaType::Bool && !m["required"].toBool());
+
+        SerialInventory out{str(m["access_mode"]), sha(m["serial_state_sha256"]), {}, {}};
+        need(oneOf(out.accessMode, {"none", "selected_paths"}));
+        QString previous;
+        QSet<QString> eligible;
+        int selectedCount = 0;
+        for (const auto &v : array(m["candidates"], 512)) {
+            const auto item = fields(v, {"path", "selected"});
+            const auto path = str(item["path"]);
+            need(isSerialPath(path) && path > previous && item["selected"].typeId() == QMetaType::Bool);
+            const bool selected = item["selected"].toBool();
+            if (selected) ++selectedCount;
+            need(selectedCount <= 16);
+            eligible.insert(path);
+            out.candidates.append(SerialCandidate{path, selected});
+            previous = path;
+        }
+        previous.clear();
+        for (const auto &v : array(m["stored_absent_paths"], 16)) {
+            const auto path = str(v);
+            need(isSerialPath(path) && path > previous && !eligible.contains(path));
+            need(++selectedCount <= 16);
+            out.absent.append(path);
+            previous = path;
+        }
+        need(out.accessMode == "none" ? selectedCount == 0 : selectedCount >= 1);
+        return out;
+    } catch (const Invalid &) { return {}; }
+}
+
 std::optional<Inventory> inventory(const QByteArray &wire, bool verificationRequested) {
     try {
         const auto m = fields(Reader(wire, inventoryLimit).read(), {"schema","scope","verified","registry","apps"});

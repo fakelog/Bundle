@@ -197,6 +197,11 @@ impl Guard {
         guard.current(c)?;
         Ok(guard)
     }
+    /// Borrow the already-held choice lock for an additional typed metadata
+    /// proof; never open a second profile directory or transfer authority.
+    pub(super) fn held_file(&self) -> Option<&File> {
+        self.file.as_ref()
+    }
     pub(super) fn current(&self, c: &Chain) -> LockResult<()> {
         c.current().map_err(|_| "changed")?;
         let now =

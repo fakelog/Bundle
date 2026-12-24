@@ -4,7 +4,8 @@ pub use bundle_permissions::{
     check_candidate_publisher, valid_device_path,
 };
 pub use device_access::{
-    DeviceCandidate, DeviceInventory, change_named_device, device_inventory, grant_device_paths,
+    DeviceCandidate, DeviceInventory, change_named_device, device_inventory, device_inventory_pinned,
+    grant_device_paths, grant_device_paths_conditional,
 };
 mod explain;
 mod system_apps;

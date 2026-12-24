@@ -25,7 +25,12 @@ mod batch;
 pub use batch::{BatchOutcome, ReviewedState, ReviewedStates, batch_scope_allowed};
 
 mod device_grants;
-pub use device_grants::{DeviceGrantMode, valid_device_path};
+pub use device_grants::{DeviceGrantMode, revoke_serial_paths, valid_device_path};
+mod serial_state;
+pub use serial_state::{
+    SerialObservation, check_trusted_publisher as check_serial_publisher,
+    observe as observe_serial_state,
+};
 
 mod bus;
 pub mod session_bus;

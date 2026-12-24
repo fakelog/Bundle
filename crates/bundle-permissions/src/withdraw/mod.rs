@@ -95,16 +95,16 @@ impl WithdrawalReport {
     }
 }
 
-fn observe(base: Option<&Path>, row: &WithdrawalRow, serial_keys: &BTreeSet<String>) -> Result<&'static str> {
+fn observe(base: Option<&Path>, profile: Option<&std::fs::File>, row: &WithdrawalRow, serial_keys: &BTreeSet<String>) -> Result<&'static str> {
     if row.group() == CHOICES {
         if serial_keys.contains(&row.scope) {
             // Do not describe an invalid legacy broad marker as effective
             // access in a typed withdrawal plan. The actual exact unlink
             // path remains usable even when the initial state is unknown.
-            let seen = device_grants::observe_serial(base, &row.scope)?;
-            return match seen.mode {
+            let (mode, decided) = crate::serial_state::observe_serial_access(profile, &row.scope)?;
+            return match mode {
                 device_grants::DeviceGrantMode::SelectedPaths(_) => Ok("selected_paths"),
-                device_grants::DeviceGrantMode::None if seen.decided => Ok("disabled"),
+                device_grants::DeviceGrantMode::None if decided => Ok("disabled"),
                 device_grants::DeviceGrantMode::None => Ok("not_granted"),
                 device_grants::DeviceGrantMode::AllMatching => Err("invalid typed serial state".into()),
             };
@@ -139,8 +139,14 @@ fn snapshot(chain: &Chain, rows: &[WithdrawalRow], serial_keys: &BTreeSet<String
     let sample = || {
         rows.iter()
             .map(|row| {
-                guards[row.group()].as_ref().map_err(|s| *s)?;
-                observe(base.as_deref(), row, serial_keys).map_err(|_| "unknown")
+                let guard = guards[row.group()].as_ref().map_err(|s| *s)?;
+                if serial_keys.contains(&row.scope)
+                    && let Some(dir) = chain.profile.as_ref()
+                    && let Some(choices) = guard.held_file()
+                {
+                    crate::serial_state::authenticate_reduction_choice(dir, choices).map_err(|_| "unknown")?;
+                }
+                observe(base.as_deref(), chain.profile.as_ref(), row, serial_keys).map_err(|_| "unknown")
             })
             .collect::<Vec<_>>()
     };
@@ -171,7 +177,7 @@ fn snapshot(chain: &Chain, rows: &[WithdrawalRow], serial_keys: &BTreeSet<String
         .collect()
 }
 
-fn apply_local(chain: &Chain, rows: &mut [WithdrawalRow], touched: &mut bool) {
+fn apply_local(chain: &Chain, rows: &mut [WithdrawalRow], serial_keys: &BTreeSet<String>, touched: &mut bool) {
     if !rows.iter().any(|r| r.group() == CHOICES) {
         return;
     }
@@ -182,7 +188,31 @@ fn apply_local(chain: &Chain, rows: &mut [WithdrawalRow], touched: &mut bool) {
             let g = group.as_ref().map_err(|s| *s)?;
             g.current(chain)?;
             let base = base.as_deref().ok_or("unknown")?;
-            local::withdraw(base, &row.scope, row.required(), touched).map_err(|_| "unknown")?;
+            if serial_keys.contains(&row.scope) {
+                let dir = chain.profile.as_ref().ok_or("unknown")?;
+                crate::serial_state::authenticate_reduction_fd(dir).map_err(|_| "unknown")?;
+                let choices = g.held_file().ok_or("unknown")?;
+                let exact_choices = crate::serial_state::authenticate_reduction_choice(dir, choices).is_ok();
+                // A legacy private lock may be usable by the existing exact
+                // withdrawal guard yet fail the strict typed metadata proof.
+                // Confirm that original guard again before reducing access,
+                // but never publish/claim CAS invalidation from such a lock.
+                g.current(chain)?;
+                *touched = true;
+                let revision = if exact_choices {
+                    crate::serial_state::bump_revision(dir, &row.scope)
+                } else {
+                    Err("serial choice lock metadata unconfirmed".into())
+                };
+                let withdrawal = crate::serial_state::withdraw_serial(dir, &row.scope);
+                let final_lock = crate::serial_state::authenticate_reduction_choice(dir, choices);
+                g.current(chain)?;
+                withdrawal.map_err(|_| "unknown")?;
+                revision.map_err(|_| "unknown")?;
+                final_lock.map_err(|_| "unknown")?;
+            } else {
+                local::withdraw(base, &row.scope, row.required(), touched).map_err(|_| "unknown")?;
+            }
             g.current(chain)?;
             Ok(())
         })();
@@ -380,7 +410,7 @@ pub fn revoke_all_permissions(
         report.status = if touched { "partial" } else { "blocked" };
         return Ok(report);
     } else {
-        apply_local(&chain, &mut report.scopes, &mut touched);
+        apply_local(&chain, &mut report.scopes, &serial_keys, &mut touched);
         portal_consulted = apply_portals(&chain, &mut report.scopes, digest, &mut touched);
     }
     // A new state directory, renamed profile, changed local decision, busy

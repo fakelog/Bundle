@@ -417,8 +417,9 @@ const HELP: &str = "Bundle — Linux application containers
   bundle verify|check FILE
   bundle data --help
   bundle documents --help
-  bundle devices list FILE NAME [--json]
+  bundle devices list [--sha256 DIGEST] FILE NAME [--json]
   bundle devices grant-paths [--sha256 DIGEST] FILE NAME -- /dev/node [...]
+  bundle devices grant-paths --sha256 DIGEST --if-state TOKEN FILE NAME -- /dev/node [...]
   bundle permissions [--json] FILE
   bundle permissions diff OLD NEW [--json]
   bundle permissions explain FILE [--json]

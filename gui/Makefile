@@ -13,7 +13,7 @@ bundle-release-sources:
 	@printf '%s\n' $(manager_cpp)
 
 $(out)/bundle-manager: $(manager_cpp) manager.h operations.h ops_json.h
-$(out)/manager-test: ../tests/gui/manager.cpp manager.cpp manager.h
+$(out)/manager-test: ../tests/gui/manager.cpp manager.cpp manager.h ops_json.cpp ops_json.h
 $(out)/operations-test: ../tests/gui/operations.cpp operations.cpp operations.h ops_json.cpp ops_json.h
 $(out)/manager-test $(out)/operations-test: extra_qt := Qt6Test
 

@@ -128,6 +128,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "serde",
+ "sha2",
  "tempfile",
  "tokio",
  "zbus",

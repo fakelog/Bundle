@@ -8,6 +8,7 @@
 namespace Ops {
 constexpr qsizetype inventoryLimit = 4 * 1024 * 1024;
 constexpr qsizetype planLimit = 1024 * 1024;
+constexpr qsizetype serialInventoryLimit = 64 * 1024;
 constexpr int maxApps = 4096;
 constexpr int maxActions = 128;
 
@@ -48,7 +49,22 @@ struct Plan {
     QVector<Action> actions;
 };
 
+struct SerialCandidate {
+    QString path;
+    bool previouslySelected;
+};
+struct SerialInventory {
+    QString accessMode;
+    QString stateSha;
+    QVector<SerialCandidate> candidates;
+    QStringList absent;
+};
+
 bool isSha(const QString &s);
+bool isSerialPath(const QString &s);
+std::optional<SerialInventory> serialInventory(
+    const QByteArray &wire, const QString &expectedId, const QString &expectedDigest,
+    const QString &expectedPublisher, const QString &expectedName);
 std::optional<Inventory> inventory(const QByteArray &wire, bool verificationRequested);
 std::optional<Plan> plan(const QByteArray &wire);
 } // namespace Ops

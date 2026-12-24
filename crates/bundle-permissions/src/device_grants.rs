@@ -1,7 +1,7 @@
 //! Named-device decisions deliberately share the historical marker pathname.
 //! Earlier runtimes cannot interpret a nonempty marker as a grant, and their
 //! revoke operation still removes this exact directory entry.
-use super::{Policy, RequiredDecision, checked_marker};
+use super::{Policy, RequiredDecision, checked_marker, serial_state};
 use bundle_core::{Manifest, Result, serial_node};
 use std::{
     collections::BTreeSet,
@@ -222,6 +222,18 @@ pub(super) fn observe_serial(base: Option<&Path>, key: &str) -> Result<Observati
     Ok(observed)
 }
 
+/// Exact typed withdrawal from a verified manifest and digest, independent
+/// of publisher trust. Provision only through the strict native authority;
+/// the older canonical-profile route is existing-state reduction only.
+pub fn revoke_serial_paths(digest: &[u8; 32], manifest: &Manifest, key: &str) -> Result<()> {
+    manifest.validate()?;
+    if !serial_keys(manifest).contains(key) {
+        return Err("expected a declared typed serial scope".into());
+    }
+    let (policy, legacy) = serial_state::open_reduction_policy(digest, manifest)?;
+    policy.revoke_serial_device(key, legacy)
+}
+
 impl Policy {
     pub fn device_mode(&self, key: &str) -> Result<DeviceGrantMode> {
         if !self.devices.iter().any(|d| d == key) {
@@ -254,10 +266,7 @@ impl Policy {
         self.replace_device_grant(key, &bytes, validate)
     }
 
-    /// Explicit typed serial replacement. The caller has verified the exact
-    /// package and prepared pinned host metadata. Recheck all sysfs data
-    /// outside the publisher guard; only a short pin check and the durable
-    /// marker transaction run under the existing nonblocking trust guard.
+    /// Explicit typed serial replacement (the existing direct CLI contract).
     pub fn grant_serial_paths(
         &self,
         key: &str,
@@ -266,35 +275,108 @@ impl Policy {
         recheck: impl FnOnce() -> Result<()>,
         recheck_metadata: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        self.grant_serial_paths_conditional(key, paths, publisher, None, recheck, recheck_metadata)
+    }
+
+    /// Conditional typed Serial replacement. The token is only a local
+    /// compare-and-swap precondition, never consent or publisher authority.
+    /// CLI callers must compare the read-only snapshot before provisioning an
+    /// empty profile, then this transaction checks it again under the actual
+    /// choices and exact publisher guards before touching the decision.
+    pub fn grant_serial_paths_conditional(
+        &self,
+        key: &str,
+        paths: &BTreeSet<String>,
+        publisher: &[u8; 32],
+        expected_state: Option<&str>,
+        recheck: impl FnOnce() -> Result<()>,
+        recheck_metadata: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         // SAFETY: credential queries take no arguments.
         let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
-        if uid == 0 || uid != euid || !self.serial_devices.contains(key)
+        if uid == 0 || uid != euid || self.system.is_some() || !self.serial_devices.contains(key)
             || self.required.iter().any(|name| name == key)
             || !valid_serial_paths(paths)
         {
             return Err("expected a non-root, optional typed serial selection of 1..16 exact nodes".into());
         }
+        if expected_state.is_some_and(|token| token.len() != 64
+            || !token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        {
+            return Err("invalid typed serial state token".into());
+        }
         let bytes = encode(paths)?;
-        let choices = self.choices_lock()?;
+        // Use the one held ordinary profile; do not open and close another
+        // digest-directory descriptor to take a choice lock or sync it.
+        let dir = self.profile.as_deref().ok_or("missing held serial profile")?;
+        let choices = serial_state::lock_choices(self)?;
         recheck()?;
-        self.with_launch_publisher(Some(publisher), true, || {
-            self.validate_lock("permission-choices.lock", &choices)?;
-            // Generic observe in the exact replacement transaction accepts
-            // a legacy zero-byte broad record ONLY for this explicit repair;
-            // the typed reader never authorizes that record for a launch.
-            self.replace_device_grant(key, &bytes, recheck_metadata)?;
-            if observe_serial(Some(&self.base), key)?.mode != DeviceGrantMode::SelectedPaths(paths.clone()) {
-                return Err("typed serial replacement not confirmed".into());
+        // Choices -> try-only publisher, matching existing launch ordering.
+        let publisher_guard = serial_state::lock_trusted_publisher(self, key, publisher, &choices)?;
+        let compare = || -> Result<()> {
+            if let Some(token) = expected_state {
+                serial_state::compare_locked(self, key, publisher, token, &publisher_guard, &choices)
+                    .map_err(|_| "typed serial state changed or unavailable; reload current inventory")?;
+            } else {
+                // Direct explicit CLI replacement may repair a legacy broad
+                // record, never from a conditional/GUI stale observation.
+                serial_state::validate_locked_publisher(self, key, publisher, &publisher_guard, &choices)?;
             }
             Ok(())
+        };
+        compare()?;
+        // The comparison authenticated this held directory and its procfd
+        // link. All actual replacements now target that same directory,
+        // not a fresh lookup of the user-configured profile pathname.
+        let base = std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        let result = (|| -> Result<()> {
+            // Same native anchored marker proof even for the direct repair
+            // of a legacy broad record. Conditional comparison above never
+            // accepts that broad state. Do not parse data through legacy
+            // path readers here, including mounted/replaced marker leaves.
+            serial_state::validate_repair_state(dir, key, expected_state.is_none())?;
+            let retry = format!("retry-{key}");
+            let mut tmp = tempfile::NamedTempFile::new_in(&base)?;
+            tmp.as_file().set_permissions(fs::Permissions::from_mode(0o600))?;
+            tmp.write_all(&bytes)?;
+            tmp.as_file().sync_all()?;
+            recheck_metadata()?;
+            compare()?;
+            serial_state::validate_repair_state(dir, key, expected_state.is_none())?;
+            // Make a newly provisioned profile durable before publishing
+            // the independent revision. A failed revision cannot grant.
+            self.profile_parent.as_ref().ok_or("missing held serial profile parent")?.sync_all()?;
+            serial_state::bump_revision(dir, key)?;
+            // Revision publication is a separate durable operation. Check
+            // that this is still the same linked authority before granting.
+            serial_state::validate_locked_publisher(self, key, publisher, &publisher_guard, &choices)?;
+            serial_state::persist_serial_tombstone(dir, key)?;
+            match fs::remove_file(base.join(retry)) {
+                Ok(()) => {},
+                Err(error) if error.kind() == ErrorKind::NotFound => {},
+                Err(error) => return Err(error.into()),
+            }
+            dir.sync_all()?;
+            tmp.persist(base.join(key))?;
+            dir.sync_all()?;
+            serial_state::validate_locked_publisher(self, key, publisher, &publisher_guard, &choices)?;
+            serial_state::confirm_selected(dir, key, paths)?;
+            Ok(())
+        })();
+        result.map_err(|error| {
+            format!("typed serial grant not confirmed ({error}); reload current inventory").into()
         })
     }
 
     /// Explicit all-matching grant or revocation. Prompt/default writes use
     /// the existing pending-only marker transition instead of replacement.
     pub(super) fn change_device(&self, key: &str, grant: bool) -> Result<()> {
-        if grant && self.serial_devices.contains(key) {
+        let serial = self.serial_devices.contains(key);
+        if grant && serial {
             return Err("typed serial does not permit all-matching grants; select 1..16 exact paths".into());
+        }
+        if serial {
+            return self.revoke_serial_device(key, false);
         }
         let _choices = self.choices_lock()?;
         if grant {
@@ -315,6 +397,44 @@ impl Policy {
                     .into()
             })
         }
+    }
+
+    /// Host-only exact reduction. A separately preflighted legacy canonical
+    /// profile may use only its already existing authentic choices lock;
+    /// such a route is never authority for grant or conditional mutation.
+    fn revoke_serial_device(&self, key: &str, legacy: bool) -> Result<()> {
+        if self.system.is_some() || !self.serial_devices.contains(key) {
+            return Err("expected an ordinary typed serial scope".into());
+        }
+        let choices = if legacy {
+            serial_state::lock_reduction_choices(self)?
+        } else {
+            serial_state::lock_choices(self)?
+        };
+        let dir = self.profile.as_deref().ok_or("missing held serial profile")?;
+        if legacy {
+            serial_state::authenticate_reduction_fd(dir)?;
+        } else {
+            serial_state::authenticate_profile_fd(dir)?;
+        }
+        let parent = self.profile_parent.as_deref().ok_or("missing held serial profile parent")?.sync_all();
+        let revision = if legacy {
+            // This older canonical profile route is only for reducing rights.
+            // Never issue a token or claim auxiliary CAS invalidation here.
+            Err("serial picker revision unavailable in legacy profile route".into())
+        } else {
+            serial_state::bump_revision(dir, key)
+        };
+        // This is an exact fd-relative removal. Even malformed legacy broad
+        // data or uncertain revision/tombstone must not be read as authority
+        // or keep an otherwise safely removable effective grant alive.
+        let withdrawal = serial_state::withdraw_serial(dir, key);
+        let linked = serial_state::validate_reduction_locked(self, &choices, legacy);
+        withdrawal.map_err(|_| "serial withdrawal not confirmed; inspect current permissions")?;
+        if parent.is_err() || revision.is_err() || linked.is_err() {
+            return Err("serial access withdrawal attempted; picker revision, durability or current state not confirmed; inspect current permissions".into());
+        }
+        Ok(())
     }
 
     // Only explicit host management enters here. Prompt/default/launch must

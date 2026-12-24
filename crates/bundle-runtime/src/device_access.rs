@@ -1,7 +1,10 @@
 //! Host-side controls for named manifest selectors. A selection authorizes
 //! paths intersected with the verified selector, never physical identities.
 use bundle_core::{Device, Manifest, Result};
-use bundle_permissions::{DeviceGrantMode, PermissionView, Policy, with_publisher_policy};
+use bundle_permissions::{
+    DeviceGrantMode, PermissionView, Policy, check_serial_publisher, observe_serial_state,
+    with_publisher_policy,
+};
 use serde::Serialize;
 use std::{collections::BTreeSet, fs::File};
 
@@ -22,6 +25,12 @@ pub struct DeviceInventory {
     pub access_mode: &'static str,
     pub candidates: Vec<DeviceCandidate>,
     pub stored_absent_paths: Vec<String>,
+    // Typed-only fields; generic device schema remains byte-compatible.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publisher_sha256: Option<String>,
+    // Some(None) is an explicit unknown typed choice, not a usable token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serial_state_sha256: Option<Option<String>>,
 }
 
 fn declaration<'a>(manifest: &'a Manifest, name: &str) -> Result<(&'a Device, bool)> {
@@ -33,20 +42,39 @@ fn declaration<'a>(manifest: &'a Manifest, name: &str) -> Result<(&'a Device, bo
 }
 
 pub fn device_inventory(file: &mut File, name: &str) -> Result<DeviceInventory> {
-    let package = super::verify_snapshot(file)?;
-    super::require_trust(&package)?;
+    device_inventory_pinned(file, None, name)
+}
+
+pub fn device_inventory_pinned(
+    file: &mut File,
+    expected: Option<&str>,
+    name: &str,
+) -> Result<DeviceInventory> {
+    // Verify the exact input digest before observing any device metadata.
+    let package = verified(file, expected)?;
     let (selector, required) = declaration(&package.manifest, name)?;
-    if selector.is_serial() && package.publisher.is_none() {
-        return Err("typed serial inventory requires a signed, locally trusted publisher".into());
-    }
     let key = format!("device={name}");
-    let view = PermissionView::open(&package.digest, &package.manifest)?;
-    let mode = match view.device_mode(&key) {
-        Ok(mode) => Some(mode),
-        // A malformed/broad typed record is unknown, never an all-matching
-        // grant. An explicit trusted inventory can still prepare its repair.
-        Err(_) if selector.is_serial() => None,
-        Err(error) => return Err(error),
+    let (mode, publisher_sha256, serial_state_sha256) = if selector.is_serial() {
+        let publisher = package.publisher.as_ref()
+            .ok_or("typed serial inventory requires a signed, locally trusted publisher")?;
+        check_serial_publisher(&package.manifest.id, publisher)?;
+        let state = observe_serial_state(&package.digest, &package.manifest, publisher, &key).ok();
+        // A busy, malformed or changed typed state is not an empty grant.
+        // Only give a read-only unknown result after a strict trust check;
+        // never fabricate a token or interpret broad access as selected.
+        if state.is_none() {
+            check_serial_publisher(&package.manifest.id, publisher)?;
+        }
+        let fingerprint = publisher.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let (mode, token) = match state {
+            Some(seen) => (Some(seen.mode), Some(seen.token)),
+            None => (None, None),
+        };
+        (mode, Some(fingerprint), Some(token))
+    } else {
+        super::require_trust(&package)?;
+        let view = PermissionView::open(&package.digest, &package.manifest)?;
+        (Some(view.device_mode(&key)?), None, None)
     };
     let eligible: BTreeSet<_> = bundle_sandbox::device_candidates(selector)
         .into_iter()
@@ -76,6 +104,8 @@ pub fn device_inventory(file: &mut File, name: &str) -> Result<DeviceInventory> 
         access_mode: mode.as_ref().map_or("unknown", DeviceGrantMode::as_str),
         candidates,
         stored_absent_paths,
+        publisher_sha256,
+        serial_state_sha256,
     })
 }
 
@@ -93,9 +123,26 @@ pub fn grant_device_paths(
     name: &str,
     paths: &BTreeSet<String>,
 ) -> Result<()> {
+    grant_device_paths_conditional(file, expected, None, name, paths)
+}
+
+pub fn grant_device_paths_conditional(
+    file: &mut File,
+    expected: Option<&str>,
+    if_state: Option<&str>,
+    name: &str,
+    paths: &BTreeSet<String>,
+) -> Result<()> {
+    if let Some(token) = if_state && (expected.is_none() || token.len() != 64
+        || !token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    {
+        return Err("expected --sha256 DIGEST and a canonical --if-state token".into());
+    }
     let package = verified(file, expected)?;
     let (selector, _) = declaration(&package.manifest, name)?;
-    super::require_trust(&package)?;
+    if if_state.is_some() && !selector.is_serial() {
+        return Err("--if-state is supported only for typed serial path selection".into());
+    }
     if selector.is_serial() {
         if expected.is_none() {
             return Err("typed serial grant-paths requires the reviewed --sha256 DIGEST".into());
@@ -107,15 +154,29 @@ pub fn grant_device_paths(
         if uid == 0 || uid != euid {
             return Err("typed serial grants require the target non-root user".into());
         }
+        check_serial_publisher(&package.manifest.id, publisher)?;
         // Verify the complete exact typed selection BEFORE any profile write.
         // Retain its pins through the full recheck and short final commit.
         let selection = bundle_sandbox::SerialSelection::open(paths)?;
+        let key = format!("device={name}");
+        if let Some(expected_state) = if_state {
+            // Reject a stale/unknown comparison BEFORE provisioning a fresh
+            // empty profile or choices lock. The CAS is repeated under the
+            // actual grant transaction's locks; this first sample is not
+            // permission authority and never creates state.
+            let observation = observe_serial_state(&package.digest, &package.manifest, publisher, &key)
+                .map_err(|_| "typed serial state unavailable; reload current inventory")?;
+            if observation.token != expected_state {
+                return Err("typed serial state changed; reload current inventory".into());
+            }
+        }
         let policy = Policy::open(&package.digest, &package.manifest)?;
-        return policy.grant_serial_paths(
-            &format!("device={name}"), paths, publisher,
+        return policy.grant_serial_paths_conditional(
+            &key, paths, publisher, if_state,
             || selection.recheck(), || selection.recheck_metadata(),
         );
     }
+    super::require_trust(&package)?;
     // Reject incomplete, stale or non-matching choices before creating a
     // profile. The launcher rechecks the entire set independently.
     bundle_sandbox::validate_device_paths(selector, paths)?;
@@ -141,6 +202,11 @@ pub fn change_named_device(
         return Err("typed serial requires exact selected paths; broad grant rejected".into());
     }
     let key = format!("device={name}");
+    if selector.is_serial() {
+        // No general Policy::open before checking the reduction route: an
+        // unsupported legacy XDG path may only reduce an existing profile.
+        return bundle_permissions::revoke_serial_paths(&package.digest, &package.manifest, &key);
+    }
     let change = || Policy::open(&package.digest, &package.manifest)?.change(&key, grant);
     if grant {
         with_publisher_policy(&package.manifest.id, package.publisher.as_ref(), change)

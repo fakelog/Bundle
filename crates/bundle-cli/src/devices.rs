@@ -2,12 +2,16 @@
 use bundle_core::Result;
 use std::{collections::BTreeSet, ffi::OsString};
 
-const HELP: &str = "bundle devices list FILE NAME [--json]
+const HELP: &str = "bundle devices list [--sha256 DIGEST] FILE NAME [--json]
 bundle devices grant-paths [--sha256 DIGEST] FILE NAME -- /dev/node [...]
+bundle devices grant-paths --sha256 DIGEST --if-state TOKEN FILE NAME -- /dev/node [...]
 The grant is the entire replacement set. It never identifies a physical device.
 For a typed serial selector (serial=true), select 1..16 unique exact eligible
 /dev/ttyUSB<N> or /dev/ttyACM<N> paths from list, using a signed, locally trusted
-build and mandatory --sha256 DIGEST from the reviewed list. This permits raw
+build and mandatory --sha256 DIGEST from the reviewed list. For a conditional
+replacement, pass the typed serial_state_sha256 token from a fresh exact-digest
+JSON inventory with --if-state TOKEN. Unknown or changed state must be reloaded;
+no automatic retry. The token is not authorization. This permits raw
 serial data, termios/modem/break operations and hardware
 control. No all-matching grant, automatic reselection or one-shot serial prompt.
 Withdraw with bundle revoke FILE --device=NAME even when stored access is unknown.";
@@ -18,12 +22,35 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
             println!("{HELP}");
             Ok(())
         }
-        [verb, file, name] if verb == "list" => list(file, name, false),
-        [verb, file, name, flag] if verb == "list" && flag == "--json" => list(file, name, true),
+        [verb, args @ ..] if verb == "list" => {
+            let (expected, args) = match args {
+                [flag, key, rest @ ..] if flag == "--sha256" => {
+                    (Some(super::expected_digest(super::text(key)?)?), rest)
+                }
+                _ => (None, args),
+            };
+            match args {
+                [file, name] => list(file, name, expected.as_deref(), false),
+                [file, name, flag] if flag == "--json" => list(file, name, expected.as_deref(), true),
+                _ => Err(HELP.into()),
+            }
+        }
         [verb, args @ ..] if verb == "grant-paths" => {
             let (expected, args) = match args {
                 [flag, key, rest @ ..] if flag == "--sha256" => {
                     (Some(super::expected_digest(super::text(key)?)?), rest)
+                }
+                _ => (None, args),
+            };
+            let (if_state, args) = match args {
+                [flag, token, rest @ ..] if flag == "--if-state" => {
+                    let token = super::text(token)?;
+                    if expected.is_none() || token.len() != 64
+                        || !token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    {
+                        return Err("expected --sha256 DIGEST and a canonical --if-state TOKEN".into());
+                    }
+                    (Some(token), rest)
                 }
                 _ => (None, args),
             };
@@ -43,9 +70,10 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
                 return Err("duplicate device path".into());
             }
             let name = super::text(name)?;
-            bundle_runtime::grant_device_paths(
+            bundle_runtime::grant_device_paths_conditional(
                 &mut bundle_runtime::open_explain_input(file.as_ref())?,
                 expected.as_deref(),
+                if_state,
                 name,
                 &paths,
             )?;
@@ -56,9 +84,10 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
     }
 }
 
-fn list(file: &OsString, name: &OsString, json: bool) -> Result<()> {
-    let report = bundle_runtime::device_inventory(
+fn list(file: &OsString, name: &OsString, expected: Option<&str>, json: bool) -> Result<()> {
+    let report = bundle_runtime::device_inventory_pinned(
         &mut bundle_runtime::open_explain_input(file.as_ref())?,
+        expected,
         super::text(name)?,
     )?;
     if json {
@@ -77,6 +106,12 @@ fn list(file: &OsString, name: &OsString, json: bool) -> Result<()> {
             report.access_mode
         );
         println!("Selector: {}", report.selector);
+        if let Some(publisher) = &report.publisher_sha256 {
+            println!("Publisher SHA-256: {publisher}");
+        }
+        if let Some(token) = &report.serial_state_sha256 {
+            println!("Serial state: {}", token.as_deref().unwrap_or("unknown"));
+        }
         for node in &report.candidates {
             println!(
                 "{}: {}",
