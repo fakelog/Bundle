@@ -445,6 +445,9 @@ A typed serial selector requires a signed, locally trusted build. Select 1..16 e
 eligible /dev/ttyUSB<N> or /dev/ttyACM<N> paths with devices grant-paths and the
 reviewed --sha256 DIGEST; no wide grant.
 Raw serial data and hardware control can be exposed; see bundle devices --help.
+notifications and desktop-settings use a filtered local session bus.
+The addressed service calls are restricted; outgoing destinationless broadcast
+signals may pass. This is not a read-only or all-message D-Bus filter.
 Open an application via its own executable or registered application entry.
 Only directly execute a portable .bundle from a source you trust.";
 

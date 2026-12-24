@@ -450,13 +450,16 @@ impl Policy {
     pub fn lock_required_for_launch(&self) -> Result<Option<fs::File>> {
         // X11 is incompatible with effective host networking; CUPS exposes
         // the local scheduler and an account projection; PC/SC exposes the
-        // local smart-card service. Even optional
-        // saved decisions need the choices guard throughout staging/spawn.
+        // local smart-card service. Notifications/desktop-settings share a
+        // filtered session proxy. Even optional saved decisions for these
+        // resources need the choices guard throughout staging/spawn.
         if self.required.is_empty()
             && self.devices.is_empty()
             && !self.requested.contains(&Permission::X11)
             && !self.requested.contains(&Permission::Cups)
             && !self.requested.contains(&Permission::Pcsc)
+            && !self.requested.contains(&Permission::Notifications)
+            && !self.requested.contains(&Permission::DesktopSettings)
         {
             return Ok(None);
         }

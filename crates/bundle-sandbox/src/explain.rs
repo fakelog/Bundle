@@ -1,6 +1,6 @@
 //! Passive observations only. Callers supply the effective grants read once
 //! for the verified build. Never bind, open device nodes, connect or run helpers.
-use super::{bus, devices, launch, proxy_binary::ProxyBinary};
+use super::{devices, launch, proxy_binary::ProxyBinary};
 use bundle_core::{Manifest, Permission};
 use bundle_permissions::DeviceGrantMode;
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,12 +58,9 @@ pub struct Resources {
 }
 
 fn filtered_bus() -> Observation {
-    if bus::session_address().is_err() {
-        Observation::new(
-            Evidence::Unavailable,
-            "proxy_address_unavailable",
-            "No session bus address accepted by the proxy setup.",
-        )
+    if let Err(error) = bundle_permissions::session_bus::SessionBusProof::open() {
+        let (code, detail) = error.diagnostic();
+        Observation::new(Evidence::Unavailable, code, detail)
     } else if ProxyBinary::open().is_err() {
         Observation::new(
             Evidence::Unavailable,
@@ -74,7 +71,7 @@ fn filtered_bus() -> Observation {
         Observation::new(
             Evidence::Candidate,
             "proxy_candidate_present",
-            "Proxy candidate only; minimum version, startup, filters and desktop service responses unchecked.",
+            "Canonical upstream socket and fixed proxy executable metadata only; minimum version, startup, actual later peer, filters and desktop service responses unchecked.",
         )
     }
 }

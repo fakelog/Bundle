@@ -91,7 +91,7 @@ impl Policy {
                 Permission::Wayland => "окна Wayland",
                 Permission::DeviceDri => "графика DRI (все узлы рендеринга)",
                 Permission::Audio => "звук, микрофон и запись системного звука",
-                Permission::Notifications => "показ и закрытие уведомлений",
+                Permission::Notifications => "показ и закрытие уведомлений через фильтрованную шину D-Bus, возможны исходящие широковещательные сигналы без адресата",
                 Permission::UserFonts => {
                     return Err("user-fonts must be optional".into());
                 }

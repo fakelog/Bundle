@@ -214,7 +214,7 @@ fn checks(p: Profile) -> Vec<Check> {
                 Status::Ok,
                 false,
                 format!("{} {version}", bundle_runtime::PROXY_PATH),
-                "Version check only; the desktop services were not contacted.",
+                "Version check only; no session bus or desktop service was contacted. This does not prove proxy readiness or message confinement.",
             ),
             Err(e) => Check::new(
                 "xdg-dbus-proxy",

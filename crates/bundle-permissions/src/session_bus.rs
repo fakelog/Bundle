@@ -19,6 +19,9 @@ use std::{
     path::PathBuf,
 };
 
+mod executable;
+pub use executable::{PROXY_PATH, ProxyExecutableProof};
+
 const PIN: libc::c_int = libc::O_PATH | libc::O_CLOEXEC;
 const SAFE: u64 = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS;
 
@@ -333,5 +336,366 @@ impl SessionBusProof {
     pub(crate) fn native_connect_path(&self) -> Result<PathBuf> {
         self.recheck()?;
         Ok(PathBuf::from(format!("/proc/self/fd/{}", self.chain.socket.as_raw_fd())))
+    }
+}
+
+// The output endpoint is not the upstream bus. Only a fresh private child of
+// the already authenticated runtime directory is allowed; no TMPDIR, HOME,
+// arbitrary address, existing directory adoption or service connection.
+struct OutputLink {
+    proc_dir: File,
+    proc_id: Identity,
+    link: File,
+    link_id: Identity,
+}
+
+impl OutputLink {
+    fn open(proc: &Proc, file: &File, path: &str) -> InternalResult<Self> {
+        proc.revalidate_proc()?;
+        let identity = Identity::read(file)?;
+        let mount = Some(proc.mount_id());
+        let proc_dir = proc.fd_dir()?;
+        let proc_id = require_proc(&proc_dir, mount, libc::S_IFDIR)?;
+        let name = CString::new(file.as_raw_fd().to_string())?;
+        let link = proc.link(&proc_dir, &name)?;
+        let link_id = require_proc(&link, mount, libc::S_IFLNK)?;
+        if read_link(&link)? != path.as_bytes() {
+            return Err(invalid().into());
+        }
+        // Follow only this authenticated kernel FD magic link with O_PATH.
+        let actual = open_at(proc_dir.as_raw_fd(), &name, PIN)?;
+        let again = proc.link(&proc_dir, &name)?;
+        if Identity::read(&actual)? != identity
+            || Identity::read(file)? != identity
+            || require_proc(&again, mount, libc::S_IFLNK)? != link_id
+            || read_link(&again)? != path.as_bytes()
+            || read_link(&link)? != path.as_bytes()
+            || require_proc(&proc.fd_dir()?, mount, libc::S_IFDIR)? != proc_id
+        {
+            return Err(invalid().into());
+        }
+        proc.revalidate_proc()?;
+        Ok(Self {
+            proc_dir,
+            proc_id,
+            link,
+            link_id,
+        })
+    }
+
+    fn revalidate(&self, proc: &Proc, file: &File, path: &str) -> InternalResult<()> {
+        let fresh = Self::open(proc, file, path)?;
+        let mount = Some(proc.mount_id());
+        if fresh.proc_id != self.proc_id
+            || fresh.link_id != self.link_id
+            || require_proc(&self.proc_dir, mount, libc::S_IFDIR)? != self.proc_id
+            || require_proc(&self.link, mount, libc::S_IFLNK)? != self.link_id
+            || read_link(&self.link)? != path.as_bytes()
+        {
+            return Err(invalid().into());
+        }
+        Ok(())
+    }
+}
+
+fn setup_fd(file: File) -> InternalResult<File> {
+    if file.as_raw_fd() >= 3 {
+        return Ok(file);
+    }
+    // SAFETY: duplicate the live descriptor; successful F_DUPFD_CLOEXEC
+    // returns a new independently owned descriptor outside stdio.
+    let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// A new private output directory on the verified session runtime mount.
+/// Only trusted launcher code may pass its literal socket name to the proxy.
+/// The application receives only a separately pinned endpoint for staging.
+pub struct ProxyOutputDir {
+    name: CString,
+    path: String,
+    socket_path: String,
+    runtime_stamp: DirStamp,
+    dir: File,
+    stamp: DirStamp,
+    link: OutputLink,
+}
+
+/// A verified proxy-owned filesystem endpoint. This is not a connected FD.
+pub struct ProxyOutputSocket {
+    file: File,
+    stamp: FileStamp,
+    link: OutputLink,
+}
+
+impl ProxyOutputSocket {
+    pub fn socket(&self) -> &File {
+        &self.file
+    }
+}
+
+impl SessionBusProof {
+    /// Allocate only beneath the held standard /run/user/UID directory.
+    /// A collision is never adopted. Ambiguous creation errors leave the
+    /// candidate untouched; no pathname-based cleanup or fallback is used.
+    pub fn allocate_proxy_output(&self) -> InternalResult<ProxyOutputDir> {
+        self.recheck()?;
+        let (runtime, runtime_stamp) = self.chain.dirs.last().ok_or_else(invalid)?;
+        for _ in 0..8 {
+            let mut random = [0u8; 16];
+            getrandom::fill(&mut random).map_err(|_| "cannot allocate private proxy directory")?;
+            let name_text = format!("bundle-bus-{:032x}", u128::from_be_bytes(random));
+            let path = format!("{}/{}", self.runtime, name_text);
+            let socket_path = format!("{path}/bus");
+            // Linux AF_UNIX pathname socket sun_path[108] needs a final NUL.
+            if socket_path.len() >= 108 {
+                return Err(invalid().into());
+            }
+            let name = CString::new(name_text)?;
+            // SAFETY: one fresh bounded name, pinned directory FD, explicit
+            // private creation mode. Never reuse an existing entry.
+            let rc =
+                unsafe { libc::mkdirat(runtime.as_raw_fd(), name.as_ptr(), 0o700 as libc::mode_t) };
+            if rc != 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    continue;
+                }
+                return Err(error.into());
+            }
+            let dir = setup_fd(down(runtime, &name, libc::O_DIRECTORY, false)?)?;
+            let stamp =
+                DirStamp::read(&dir)?.require(self.user.uid, true, Some(runtime_stamp.id.mount))?;
+            let link = OutputLink::open(&self.proc, &dir, &path)?;
+            let result = ProxyOutputDir {
+                name,
+                path,
+                socket_path,
+                runtime_stamp: *runtime_stamp,
+                dir,
+                stamp,
+                link,
+            };
+            result.recheck_empty(self)?;
+            return Ok(result);
+        }
+        Err("cannot allocate unique private proxy output".into())
+    }
+}
+
+impl ProxyOutputDir {
+    pub fn socket_path(&self) -> &str {
+        &self.socket_path
+    }
+
+    // Verify the original runtime ancestry even during cleanup, when the
+    // upstream bus may have been restarted. The live bus's identity is not
+    // authority for deleting output; compare only its securely opened dirs.
+    // If any check fails (including an absent runtime/bus), preserve artifacts.
+    fn current_directory(&self, proof: &SessionBusProof) -> InternalResult<()> {
+        if User::read()? != proof.user {
+            return Err(invalid().into());
+        }
+        let fresh = SocketChain::open(proof.user.uid)?;
+        if fresh.dirs.len() != proof.chain.dirs.len() {
+            return Err(invalid().into());
+        }
+        for ((old, before), (new, after)) in proof.chain.dirs.iter().zip(&fresh.dirs) {
+            if before != after || DirStamp::read(old)? != *before || DirStamp::read(new)? != *before
+            {
+                return Err(invalid().into());
+            }
+        }
+        let (runtime, runtime_stamp) = proof.chain.dirs.last().ok_or_else(invalid)?;
+        if *runtime_stamp != self.runtime_stamp {
+            return Err(invalid().into());
+        }
+        let dir = down(runtime, &self.name, libc::O_DIRECTORY, false)?;
+        if DirStamp::read(&dir)? != self.stamp || DirStamp::read(&self.dir)? != self.stamp {
+            return Err(invalid().into());
+        }
+        self.link.revalidate(&proof.proc, &self.dir, &self.path)?;
+        Ok(())
+    }
+
+    fn current_socket(&self) -> InternalResult<Option<(File, FileStamp)>> {
+        match down(&self.dir, c"bus", 0, false) {
+            Ok(file) => {
+                let stamp = FileStamp::read(&file)?;
+                Ok(Some((file, stamp)))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Recheck a new output name before launching the child. An unexpected
+    /// entry is never removed or replaced, even if it appears abandoned.
+    pub fn recheck_empty(&self, proof: &SessionBusProof) -> InternalResult<()> {
+        proof.recheck_metadata()?;
+        self.current_directory(proof)?;
+        if self.current_socket()?.is_some() || !self.is_empty()? {
+            return Err(invalid().into());
+        }
+        self.current_directory(proof)?;
+        proof.recheck_metadata()?;
+        Ok(())
+    }
+
+    /// After the child's readiness byte, pin the exact filesystem socket.
+    /// Merely observing it proves no upstream connection or authentication.
+    pub fn pin_socket(&self, proof: &SessionBusProof) -> InternalResult<ProxyOutputSocket> {
+        proof.recheck_metadata()?;
+        self.current_directory(proof)?;
+        let (file, stamp) = self.current_socket()?.ok_or_else(invalid)?;
+        if stamp.id.kind != libc::S_IFSOCK
+            || stamp.id.mount != self.stamp.id.mount
+            || stamp.uid != proof.user.uid
+            || stamp.links != 1
+        {
+            return Err(invalid().into());
+        }
+        let file = setup_fd(file)?;
+        let link = OutputLink::open(&proof.proc, &file, &self.socket_path)?;
+        let socket = ProxyOutputSocket { file, stamp, link };
+        self.recheck_socket(proof, &socket)?;
+        Ok(socket)
+    }
+
+    pub fn recheck_socket(
+        &self,
+        proof: &SessionBusProof,
+        socket: &ProxyOutputSocket,
+    ) -> InternalResult<()> {
+        proof.recheck_metadata()?;
+        self.current_directory(proof)?;
+        let (_, stamp) = self.current_socket()?.ok_or_else(invalid)?;
+        if stamp != socket.stamp || FileStamp::read(&socket.file)? != socket.stamp {
+            return Err(invalid().into());
+        }
+        socket
+            .link
+            .revalidate(&proof.proc, &socket.file, &self.socket_path)?;
+        if FileStamp::read(&socket.file)? != socket.stamp {
+            return Err(invalid().into());
+        }
+        self.current_directory(proof)?;
+        proof.recheck_metadata()?;
+        Ok(())
+    }
+
+    fn is_empty(&self) -> InternalResult<bool> {
+        // Inspect only this private directory via its own pinned FD. No
+        // recursive deletion, host runtime listing or proc path traversal.
+        let reader = open_at(
+            self.dir.as_raw_fd(),
+            c".",
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )?;
+        if DirStamp::read(&reader)? != self.stamp {
+            return Err(invalid().into());
+        }
+        let mut buf = [0u8; 512];
+        let mut seen = 0;
+        loop {
+            // SAFETY: a live directory descriptor and writable byte buffer.
+            let n = unsafe {
+                libc::syscall(
+                    libc::SYS_getdents64,
+                    reader.as_raw_fd(),
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                )
+            };
+            if n < 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            if n == 0 {
+                break;
+            }
+            let end = n as usize;
+            if end > buf.len() {
+                return Err(invalid().into());
+            }
+            let mut offset = 0;
+            while offset < end {
+                // Linux dirent64: ino(8), off(8), reclen(2), type(1), name.
+                if end - offset < 20 {
+                    return Err(invalid().into());
+                }
+                let len = u16::from_ne_bytes([buf[offset + 16], buf[offset + 17]]) as usize;
+                if len < 20 || len > end - offset {
+                    return Err(invalid().into());
+                }
+                let text = &buf[offset + 19..offset + len];
+                let name = &text[..text.iter().position(|b| *b == 0).ok_or_else(invalid)?];
+                if name != b"." && name != b".." {
+                    return Ok(false);
+                }
+                seen += 1;
+                if seen > 2 {
+                    return Err(invalid().into());
+                }
+                offset += len;
+            }
+        }
+        if DirStamp::read(&reader)? != self.stamp {
+            return Err(invalid().into());
+        }
+        Ok(true)
+    }
+
+    /// Best-effort, nonrecursive cleanup only after the owner has confirmed
+    /// its child has exited (or was definitely never started). No retry on
+    /// ambiguous errors. The same-UID trust model does not make the separate
+    /// identity observation and unlink atomic against a hostile local peer;
+    /// observed unknown/replaced names are always left untouched.
+    pub fn cleanup_after_exit(&self, proof: &SessionBusProof, socket: Option<&ProxyOutputSocket>) {
+        let clean = || -> InternalResult<()> {
+            proof.proc.revalidate_proc()?;
+            proof.proc.full_maps()?;
+            self.current_directory(proof)?;
+            if let Some((_, current)) = self.current_socket()? {
+                let Some(saved) = socket else {
+                    return Err(invalid().into());
+                };
+                if current != saved.stamp || FileStamp::read(&saved.file)? != saved.stamp {
+                    return Err(invalid().into());
+                }
+                saved
+                    .link
+                    .revalidate(&proof.proc, &saved.file, &self.socket_path)?;
+                self.current_directory(proof)?;
+                let (_, last) = self.current_socket()?.ok_or_else(invalid)?;
+                if last != saved.stamp || FileStamp::read(&saved.file)? != saved.stamp {
+                    return Err(invalid().into());
+                }
+                // SAFETY: one exact name within the pinned private directory;
+                // no symlink following, no recursion, no retry on failure.
+                if unsafe { libc::unlinkat(self.dir.as_raw_fd(), c"bus".as_ptr(), 0) } != 0 {
+                    return Err(io::Error::last_os_error().into());
+                }
+            }
+            // The socket may have been removed by the child itself. Never
+            // remove any other entry. rmdir also atomically requires emptiness.
+            if self.current_socket()?.is_some() || !self.is_empty()? {
+                return Err(invalid().into());
+            }
+            self.current_directory(proof)?;
+            let (runtime, _) = proof.chain.dirs.last().ok_or_else(invalid)?;
+            // SAFETY: exact observed directory name under its pinned runtime
+            // parent; AT_REMOVEDIR will not remove a nonempty directory or file.
+            if unsafe {
+                libc::unlinkat(runtime.as_raw_fd(), self.name.as_ptr(), libc::AT_REMOVEDIR)
+            } != 0
+            {
+                return Err(io::Error::last_os_error().into());
+            }
+            Ok(())
+        };
+        let _ = clean();
     }
 }

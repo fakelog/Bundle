@@ -25,6 +25,7 @@ pub struct LaunchAccess<'p> {
     cups_choice: Option<CupsChoice>,
     pcsc_choice: Option<PcscChoice>,
     serial_choice: Option<SerialChoice>,
+    proxy_choices: Option<ProxyChoices>,
     selected: Option<StagedSelection<'p>>,
 }
 
@@ -56,6 +57,11 @@ struct SerialChoice {
     network: bool,
     x11: bool,
     publisher: Option<[u8; 32]>,
+}
+
+struct ProxyChoices {
+    notifications: bool,
+    settings: bool,
 }
 
 struct StagedSelection<'p> {
@@ -287,6 +293,7 @@ impl Policy {
             cups_choice: None,
             pcsc_choice: None,
             serial_choice: None,
+            proxy_choices: None,
             selected: Some(StagedSelection {
                 receipt,
                 view,
@@ -362,6 +369,7 @@ impl Policy {
                 cups_choice: None,
                 pcsc_choice: None,
                 serial_choice: None,
+                proxy_choices: None,
                 selected: None,
             }
             .capture_desktop_choices(publisher);
@@ -376,6 +384,7 @@ impl Policy {
             cups_choice: None,
             pcsc_choice: None,
             serial_choice: None,
+            proxy_choices: None,
             selected: None,
         };
         access.check_required()?;
@@ -449,6 +458,16 @@ impl LaunchAccess<'_> {
                 publisher: publisher.copied(),
             });
         }
+        if self.manifest.builtins().any(|p| matches!(p,
+            Permission::Notifications | Permission::DesktopSettings))
+        {
+            let choices = self._choices.as_ref().ok_or("missing session proxy choices guard")?;
+            self.policy.validate_lock("permission-choices.lock", choices)?;
+            self.proxy_choices = Some(ProxyChoices {
+                notifications: self.effective_allows(Permission::Notifications)?,
+                settings: self.effective_allows(Permission::DesktopSettings)?,
+            });
+        }
         Ok(self)
     }
 
@@ -484,6 +503,15 @@ impl LaunchAccess<'_> {
                 || observed.x11 != self.effective_allows(Permission::X11)?
             {
                 return Err("serial, network or X11 decision changed during launch".into());
+            }
+        }
+        if let Some(observed) = &self.proxy_choices {
+            let choices = self._choices.as_ref().ok_or("missing session proxy choices guard")?;
+            self.policy.validate_lock("permission-choices.lock", choices)?;
+            if observed.notifications != self.effective_allows(Permission::Notifications)?
+                || observed.settings != self.effective_allows(Permission::DesktopSettings)?
+            {
+                return Err("filtered session proxy decisions changed during launch".into());
             }
         }
         Ok(())
@@ -625,6 +653,13 @@ impl LaunchAccess<'_> {
             match p {
                 Permission::Network => return Ok(observed.network),
                 Permission::X11 => return Ok(observed.x11),
+                _ => {}
+            }
+        }
+        if let Some(observed) = &self.proxy_choices {
+            match p {
+                Permission::Notifications => return Ok(observed.notifications),
+                Permission::DesktopSettings => return Ok(observed.settings),
                 _ => {}
             }
         }

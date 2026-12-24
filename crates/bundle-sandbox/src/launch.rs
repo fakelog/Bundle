@@ -341,6 +341,24 @@ pub fn launch_checked_with_serial_stdio(
     } else {
         None
     };
+    // A single shared proxy implements both narrowly addressed scopes.
+    // Stage and pin the output and its setup-only duplicate BEFORE adding
+    // any proxy mount/environment arguments. A required failure blocks;
+    // when all requested resources are optional, omit the entire proxy.
+    let notifications = access.allows(Permission::Notifications)?;
+    let settings = access.allows(Permission::DesktopSettings)?;
+    let proxy = if notifications || settings {
+        let prepare = || -> Result<_> {
+            let view = super::bus::Proxy::start(notifications, settings)?;
+            let socket = super::bwrap::dup_setup(view.socket()?)
+                .map_err(|_| "filtered session proxy setup descriptor unavailable")?;
+            Ok((view, socket))
+        };
+        available(prepare(), (!notifications || optional(Permission::Notifications))
+            && (!settings || optional(Permission::DesktopSettings)))?
+    } else {
+        None
+    };
     let (path, kind) = driver;
     let mut command = super::mount_command(bwrap, path)?;
     // This setup-only duplicate is consumed by Bubblewrap after it verifies
@@ -411,20 +429,15 @@ pub fn launch_checked_with_serial_stdio(
     } else {
         None
     };
-    let notifications = access.allows(Permission::Notifications)?;
-    let settings = access.allows(Permission::DesktopSettings)?;
-    let proxy = if notifications || settings {
-        available(
-            super::bus::Proxy::start(notifications, settings),
-            (!notifications || optional(Permission::Notifications))
-                && (!settings || optional(Permission::DesktopSettings)),
-        )?
+    let proxy = if let Some((view, socket)) = proxy {
+        // Only the checked output socket, not the upstream bus, its parent,
+        // runtime directory or a host pathname, crosses the setup boundary.
+        command.args(["--ro-bind-fd", &socket.as_raw_fd().to_string(), "/bus"]);
+        super::mount::inherit(&mut command, socket);
+        Some(view)
     } else {
         None
     };
-    if let Some(bus) = &proxy {
-        command.arg("--ro-bind").arg(&bus.socket).arg("/bus");
-    }
     let selected = access.selected_document_view();
     let documents = if let Some(view) = selected {
         // Bind the single verified FUSE view for the entire selection. Explicit
@@ -847,6 +860,9 @@ pub fn launch_checked_with_serial_stdio(
         if let Some(selection) = &serial {
             selection.recheck()?;
         }
+        if let Some(view) = &proxy {
+            view.recheck()?;
+        }
         Ok(())
     }, || {
         bwrap.recheck()?;
@@ -862,6 +878,9 @@ pub fn launch_checked_with_serial_stdio(
         }
         if let Some(selection) = &serial {
             selection.recheck_metadata()?;
+        }
+        if let Some(view) = &proxy {
+            view.recheck_metadata()?;
         }
         Ok(command.spawn()?)
     })?;
@@ -882,6 +901,9 @@ pub fn launch_checked_with_serial_stdio(
             }
         };
     let status = signals.wait(&mut child, lease)?;
+    // Hold proxy control, child, canonical upstream and exact output pins
+    // for this application lifetime; Drop terminates the trusted proxy.
+    drop(proxy);
     // The outer helper checks the staged mount identities before starting
     // the application. Keep the host pins through supervision (there is no
     // separate staged-ready acknowledgement); they have never been inherited.
