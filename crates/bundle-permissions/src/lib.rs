@@ -1613,7 +1613,12 @@ mod decision_tests {
         let p = policy(temp.path());
         // Grant-only is both an older explicit choice and the intermediate
         // point reached by an interrupted new first grant.
-        fs::File::create(p.base.join("network")).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(p.base.join("network"))
+            .unwrap();
         p.grant_required_defaults().unwrap();
         p.grant_required_defaults().unwrap();
         p.check_required().unwrap();
@@ -1648,7 +1653,12 @@ mod decision_tests {
         fs::create_dir(&decided).unwrap();
         assert!(p.change("network", true).is_err());
         assert!(!p.marker("network").unwrap());
-        fs::File::create(&key).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&key)
+            .unwrap();
         assert!(p.change("network", true).is_err());
         assert!(p.marker("network").unwrap());
         fs::remove_dir(&decided).unwrap();

@@ -4,8 +4,13 @@
 #include <QApplication>
 #include <QFile>
 #include <QLabel>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMessageBox>
 #include <QProcess>
 #include <QTest>
+#include <QTimer>
 
 #include <cstdio>
 #include <memory>
@@ -62,10 +67,57 @@ int main(int argc, char **argv) try
         require(error->isVisible() == expectError, "Unexpected error state: " + error->text());
     };
     const auto click = [&](const QString &name, bool expectError = false) {
+        std::fprintf(stderr, "Manager test action: %s\n", qPrintable(name));
         auto *action = button(name);
         require(action->isEnabled(), "Unexpected disabled action: " + name);
         action->click();
         ready(expectError);
+    };
+
+    // Named-device grants now require an explicit modal confirmation. Exercise
+    // both cancellation and the exact synthetic device decision. Do not
+    // auto-accept unrelated dialogs or modify the production confirmation.
+    const auto deviceGrant = [&](const QString &scope, QMessageBox::StandardButton choice) {
+        auto *action = button("grant-" + scope);
+        require(action->isEnabled(), "Unexpected disabled device grant: " + scope);
+        std::fprintf(stderr, "Manager test confirmation: %s\n", qPrintable(scope));
+        bool matched = false;
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, [&] {
+            auto *modal = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (!modal)
+                return;
+            matched = modal->windowTitle() == "Разрешить все совпадающие устройства?"
+                      && modal->text().contains(scope) && modal->button(choice);
+            if (matched)
+                modal->button(choice)->click();
+            else
+                modal->reject();
+        });
+        timer.start(0);
+        action->click(); // the dialog's nested event loop runs the above timer
+        timer.stop();
+        require(matched, "Missing or unexpected confirmation: " + scope);
+        ready();
+    };
+    const auto deviceState = [&](const QString &scope, bool granted, bool required) {
+        QJsonParseError error;
+        const auto data = QJsonDocument::fromJson(cli({"permissions", "--json", file}), &error);
+        require(error.error == QJsonParseError::NoError && data.isObject(),
+                "Invalid permission JSON");
+        for (const auto &value : data.object()["permissions"].toArray()) {
+            const auto row = value.toObject();
+            if (row["name"].toString() != scope)
+                continue;
+            require(row["granted"].isBool() && row["granted"].toBool() == granted
+                    && row["required"].isBool() && row["required"].toBool() == required
+                    && row["device_access"].toString() == (granted ? "all_matching" : "none")
+                    && (!required || row["decision"].toString() == (granted ? "granted" : "pending")),
+                    "Incorrect named device state: " + scope);
+            return;
+        }
+        require(false, "Missing named device state: " + scope);
     };
 
     ready();
@@ -73,11 +125,13 @@ int main(int argc, char **argv) try
             && label("publisher") == publisher, "Incorrect identity");
     require(window->findChildren<QAbstractButton *>("grant-network").size() == 1,
             "Expected one network row");
-    click("grant-device=serial");
-    require(rights().contains("device=serial: true (required)"), "Missing serial grant");
+    deviceGrant("device=serial", QMessageBox::Cancel);
+    deviceState("device=serial", false, true);
+    deviceGrant("device=serial", QMessageBox::Yes);
+    deviceState("device=serial", true, true);
     click("revoke-device=serial");
-    click("grant-device=scanner");
-    require(rights().contains("device=scanner: true (optional)"), "Missing scanner grant");
+    deviceGrant("device=scanner", QMessageBox::Yes);
+    deviceState("device=scanner", true, false);
     click("revoke-device=scanner");
     click("grant-audio");
     require(rights().contains("audio: true\n"), "Missing audio grant");

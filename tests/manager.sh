@@ -43,4 +43,4 @@ for build in original update; do
 done
 mv original.bundle 'Заметки 1.bundle'
 publisher=$(openssl pkey -pubin -in editor.pem -outform DER | sha256sum | cut -d' ' -f1)
-"${cli%/*}/manager-test" 'Заметки 1.bundle' "$publisher"
+timeout --kill-after=10s 180s "${cli%/*}/manager-test" 'Заметки 1.bundle' "$publisher"
