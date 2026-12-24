@@ -30,8 +30,10 @@ pub(crate) struct Withdrawal {
     pub(crate) epoch: Option<(String, String)>,
 }
 
-fn recipient(app: &str) -> bool {
-    crate::DocumentScope::valid_any_recipient(app)
+fn recipient(app: &str, ctx: bus::Context) -> bool {
+    crate::DocumentScope::ALL
+        .into_iter()
+        .any(|scope| scope.matches_mode(app, ctx.is_profile_v2()))
 }
 
 struct OnlyIds(BTreeSet<String>);
@@ -79,14 +81,54 @@ async fn list(conn: &Connection, epoch: &PortalEpoch, app: &str) -> Result<OnlyI
     Ok(body.deserialize::<OnlyIds>()?)
 }
 
-async fn current(conn: &Connection, epoch: &PortalEpoch) -> Result<()> {
-    if bus_id(conn).await? != epoch.bus_id || bus::owner(conn, DOCUMENTS).await? != epoch.owner {
+async fn current(
+    conn: &Connection,
+    epoch: &PortalEpoch,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    check()?;
+    if let Some(endpoint) = &epoch.endpoint {
+        endpoint.current(conn).await?;
+        return check();
+    }
+    if bus_id(conn).await? != epoch.bus_id {
         return Err("documents portal epoch changed".into());
     }
-    Ok(())
+    check()?;
+    if bus::owner(conn, DOCUMENTS).await? != epoch.owner {
+        return Err("documents portal epoch changed".into());
+    }
+    check()
 }
 
 pub(crate) fn withdraw_recipient(app: &str) -> Withdrawal {
+    withdraw_inner(app, &|| Ok(()), bus::Context::host(), false)
+}
+
+pub(crate) fn withdraw_recipient_guarded(
+    app: &str,
+    local_current: &dyn Fn() -> Result<()>,
+) -> Withdrawal {
+    withdraw_recipient_guarded_in(app, local_current, bus::Context::profile_v2_host())
+}
+
+/// Scope reduction can also run from a leased embedded loader. Keep the
+/// context's authenticated exclusion in the one retained session proof,
+/// never reconnect through the ordinary host proof on failure.
+pub(crate) fn withdraw_recipient_guarded_in(
+    app: &str,
+    local_current: &dyn Fn() -> Result<()>,
+    ctx: bus::Context,
+) -> Withdrawal {
+    withdraw_inner(app, local_current, ctx, true)
+}
+
+fn withdraw_inner(
+    app: &str,
+    local_current: &dyn Fn() -> Result<()>,
+    ctx: bus::Context,
+    strict: bool,
+) -> Withdrawal {
     let mut progress = Withdrawal {
         status: "unknown",
         listed: None,
@@ -95,19 +137,50 @@ pub(crate) fn withdraw_recipient(app: &str) -> Withdrawal {
         epoch: None,
     };
     // SAFETY: geteuid has no preconditions. Never use the host/root identity.
-    if !recipient(app) || unsafe { libc::geteuid() } == 0 {
+    if ctx.is_profile_v2() != strict || !recipient(app, ctx) || unsafe { libc::geteuid() } == 0 {
         return progress;
     }
+    let deadline = std::time::Instant::now() + LIMIT;
     let observed = bus::run(LIMIT, async {
-        let conn = bus::connect().await?;
-        let epoch = PortalEpoch {
-            owner: activate(&conn, DOCUMENTS).await?,
-            bus_id: bus_id(&conn).await?,
+        local_current()?;
+        let proof = bus::session_proof_in(ctx).await?;
+        let check = || -> Result<()> {
+            local_current()?;
+            if strict {
+                proof.recheck_held_metadata()?;
+            }
+            Ok(())
         };
+        check()?;
+        let conn = bus::connect_pinned(&proof).await?;
+        check()?;
+        let owner = activate(&conn, DOCUMENTS).await?;
+        check()?;
+        let endpoint = if strict {
+            Some(std::sync::Arc::new(
+                bus::EndpointEpoch::capture(
+                    std::sync::Arc::clone(&proof),
+                    &conn,
+                    DOCUMENTS,
+                    &owner,
+                )
+                .await?,
+            ))
+        } else {
+            None
+        };
+        let epoch = PortalEpoch {
+            owner,
+            bus_id: bus_id(&conn).await?,
+            ctx,
+            endpoint,
+        };
+        check()?;
         if epoch.bus_id.len() != 32 || !epoch.bus_id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid bus identity".into());
         }
         // Only trust the portal of this local, unprivileged session.
+        check()?;
         let uid: u32 = bus::call(
             &conn,
             bus::DBUS,
@@ -123,15 +196,19 @@ pub(crate) fn withdraw_recipient(app: &str) -> Withdrawal {
         if uid != unsafe { libc::geteuid() } {
             return Err("unexpected portal account".into());
         }
-        current(&conn, &epoch).await?;
+        current(&conn, &epoch, &check).await?;
         let ids = list(&conn, &epoch, app).await?.0;
-        current(&conn, &epoch).await?;
+        check()?;
+        current(&conn, &epoch, &check).await?;
         progress.listed = Some(ids.len());
         progress.acknowledged = Some(0);
         let mut acknowledged = 0;
         let mut ambiguous = false;
         for id in &ids {
-            current(&conn, &epoch).await?;
+            current(&conn, &epoch, &check).await?;
+            if strict && std::time::Instant::now() >= deadline {
+                return Err("document withdrawal deadline expired before mutation".into());
+            }
             let reply = bus::call(
                 &conn,
                 &epoch.owner,
@@ -157,10 +234,12 @@ pub(crate) fn withdraw_recipient(app: &str) -> Withdrawal {
                     break;
                 }
             }
+            check()?;
         }
-        current(&conn, &epoch).await?;
+        current(&conn, &epoch, &check).await?;
         let remaining = list(&conn, &epoch, app).await?.0.len();
-        current(&conn, &epoch).await?;
+        check()?;
+        current(&conn, &epoch, &check).await?;
         Ok((remaining, ambiguous, (epoch.bus_id, epoch.owner)))
     });
     // Preserve counts learned before an error or timeout, but only expose a

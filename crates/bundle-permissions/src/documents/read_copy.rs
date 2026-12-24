@@ -29,6 +29,7 @@ pub(crate) struct PickedCopy {
     path: PathBuf,
     user: User,
     profile: (u64, u64),
+    ctx: bus::Context,
 }
 
 /// One accepted ordered chooser response. Paths remain private and no
@@ -37,6 +38,7 @@ pub(crate) struct PickedCopies {
     paths: Vec<PathBuf>,
     user: User,
     profile: (u64, u64),
+    ctx: bus::Context,
 }
 
 /// Complete metadata-only batch proof; all original O_PATH source and
@@ -65,13 +67,18 @@ pub(crate) struct PreparedCopy {
     source: copy_source::CopySource,
 }
 
-pub(crate) fn select(label: &str, profile_inode: (u64, u64)) -> Result<PickedCopy> {
-    let (path, user) = bus::run(PICK, copy_source::pick_once(label, profile_inode))
+pub(crate) fn select(
+    label: &str,
+    profile_inode: (u64, u64),
+    ctx: bus::Context,
+) -> Result<PickedCopy> {
+    let (path, user) = bus::run(PICK, copy_source::pick_once(label, profile_inode, ctx))
         .map_err(|_| "file copy selection cancelled, unavailable or unsafe; no source opened")?;
     Ok(PickedCopy {
         path,
         user,
         profile: profile_inode,
+        ctx,
     })
 }
 
@@ -79,7 +86,13 @@ pub(crate) fn prepare(picked: PickedCopy, state_root: PathBuf) -> Result<Prepare
     let source = bus::run(
         PREPARE,
         filesystem(move || {
-            copy_source::CopySource::prepare(picked.path, state_root, picked.profile, picked.user)
+            copy_source::CopySource::prepare(
+                picked.path,
+                state_root,
+                picked.profile,
+                picked.user,
+                picked.ctx,
+            )
         }),
     )
     .map_err(
@@ -95,12 +108,13 @@ pub(crate) fn prepare_proposed(
     path: &Path,
     state_root: PathBuf,
     profile_inode: (u64, u64),
+    ctx: bus::Context,
 ) -> Result<ProposedCopy> {
     validate_exact_copy_path(path)?;
     let path = path.to_owned();
     let source = bus::run(PREPARE, filesystem(move || {
         let user = User::read()?;
-        copy_source::CopySource::prepare(path, state_root, profile_inode, user)
+        copy_source::CopySource::prepare(path, state_root, profile_inode, user,ctx)
     })).map_err(|_| "proposed copy source is unavailable, unsafe, changed or exceeds 64 MiB; no source read")?;
     Ok(ProposedCopy { source })
 }
@@ -108,8 +122,12 @@ pub(crate) fn prepare_proposed(
 /// Preserve the exact originally held proof across a fresh chooser. The
 /// picker parent/response are not authority to reopen a different file.
 /// A second bounded metadata worker only rechecks the original proof.
-pub(crate) fn confirm_proposed(label: &str, proposed: ProposedCopy) -> Result<PreparedCopy> {
-    let accepted = bus::run(PICK, proposed.source.confirm(label))
+pub(crate) fn confirm_proposed(
+    label: &str,
+    proposed: ProposedCopy,
+    ctx: bus::Context,
+) -> Result<PreparedCopy> {
+    let accepted = bus::run(PICK, proposed.source.confirm(label, ctx))
         .map_err(|_| "file copy confirmation cancelled, unavailable or did not match the proposal; no source read")?;
     let source = bus::run(PREPARE, filesystem(move || accepted.recheck_proposed()))
         .map_err(|_| "proposed copy source changed after confirmation; no source read")?;
@@ -131,6 +149,7 @@ pub(crate) struct PickedMediaCopy {
     path: PathBuf,
     user: User,
     profile: (u64, u64),
+    ctx: bus::Context,
 }
 pub(crate) struct ProposedMediaCopy {
     source: MediaCopySource,
@@ -147,14 +166,22 @@ pub(crate) fn validate_exact_media_copy_path(path: &Path) -> Result<()> {
     })
 }
 
-pub(crate) fn select_media(label: &str, profile_inode: (u64, u64)) -> Result<PickedMediaCopy> {
-    let (path, user) = bus::run(PICK, copy_source::pick_media_once(label, profile_inode))
-        .map_err(|_| "media copy selection cancelled, unavailable or unsafe; no source opened")?;
+pub(crate) fn select_media(
+    label: &str,
+    profile_inode: (u64, u64),
+    ctx: bus::Context,
+) -> Result<PickedMediaCopy> {
+    let (path, user) = bus::run(
+        PICK,
+        copy_source::pick_media_once(label, profile_inode, ctx),
+    )
+    .map_err(|_| "media copy selection cancelled, unavailable or unsafe; no source opened")?;
     validate_exact_media_copy_path(&path)?;
     Ok(PickedMediaCopy {
         path,
         user,
         profile: profile_inode,
+        ctx,
     })
 }
 
@@ -165,7 +192,13 @@ pub(crate) fn prepare_media(
     let source = bus::run(
         PREPARE,
         filesystem(move || {
-            MediaCopySource::prepare(picked.path, state_root, picked.profile, picked.user)
+            MediaCopySource::prepare(
+                picked.path,
+                state_root,
+                picked.profile,
+                picked.user,
+                picked.ctx,
+            )
         }),
     )
     .map_err(
@@ -178,12 +211,13 @@ pub(crate) fn prepare_proposed_media(
     path: &Path,
     state_root: PathBuf,
     profile_inode: (u64, u64),
+    ctx: bus::Context,
 ) -> Result<ProposedMediaCopy> {
     validate_exact_media_copy_path(path)?;
     let path = path.to_owned();
     let source = bus::run(PREPARE, filesystem(move || {
         let user = User::read()?;
-        MediaCopySource::prepare(path, state_root, profile_inode, user)
+        MediaCopySource::prepare(path, state_root, profile_inode, user,ctx)
     })).map_err(|_| "proposed media source is unavailable, unsafe, changed or exceeds 64 MiB; no source read")?;
     Ok(ProposedMediaCopy { source })
 }
@@ -191,10 +225,11 @@ pub(crate) fn prepare_proposed_media(
 pub(crate) fn confirm_proposed_media(
     label: &str,
     proposed: ProposedMediaCopy,
+    ctx: bus::Context,
 ) -> Result<PreparedMediaCopy> {
     // The exact proposed proof survives the chooser. The backend matches
     // the accepted raw path and user before any alternate source lookup.
-    let accepted = bus::run(PICK, proposed.source.confirm(label))
+    let accepted = bus::run(PICK, proposed.source.confirm(label, ctx))
         .map_err(|_| "media copy confirmation cancelled, unavailable or did not match the proposal; no source read")?;
     // A different blocking worker is possible. The media proof authenticates
     // the current worker and original pinned namespace/topology, not a TID
@@ -214,13 +249,18 @@ pub(crate) fn seal_media(prepared: PreparedMediaCopy) -> Result<CopySnapshot> {
 
 /// One independent host chooser with multiple selection, not a sequence of
 /// per-file approvals or an existing Documents Portal recipient.
-pub(crate) fn select_many(label: &str, profile_inode: (u64, u64)) -> Result<PickedCopies> {
-    let (paths, user) = bus::run(PICK, copy_source::pick_many(label, profile_inode))
+pub(crate) fn select_many(
+    label: &str,
+    profile_inode: (u64, u64),
+    ctx: bus::Context,
+) -> Result<PickedCopies> {
+    let (paths, user) = bus::run(PICK, copy_source::pick_many(label, profile_inode, ctx))
         .map_err(|_| "file copy selection cancelled, unavailable or unsafe; no sources opened")?;
     Ok(PickedCopies {
         paths,
         user,
         profile: profile_inode,
+        ctx,
     })
 }
 
@@ -228,7 +268,7 @@ pub(crate) fn select_many(label: &str, profile_inode: (u64, u64)) -> Result<Pick
 pub(crate) fn prepare_many(picked: PickedCopies, state_root: PathBuf) -> Result<PreparedCopies> {
     let deadline = Instant::now() + PREPARE;
     let sources = bus::run(PREPARE, filesystem(move || {
-        copy_source::prepare_many(picked.paths, state_root, picked.profile, picked.user, deadline)
+        copy_source::prepare_many(picked.paths, state_root, picked.profile, picked.user, deadline,picked.ctx)
     })).map_err(|_| "file copy selection unavailable, unsafe, changed, duplicated or exceeds the batch limits; no source read")?;
     Ok(PreparedCopies { sources })
 }

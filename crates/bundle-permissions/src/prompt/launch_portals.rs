@@ -22,6 +22,7 @@ const CHANGED: &str = "local document permissions changed; reopen the applicatio
 pub(super) enum SelectionKind {
     None,
     ReadBatch,
+    ChosenRead,
     ExistingRead,
     Folder,
     Edit,
@@ -33,7 +34,7 @@ impl SelectionKind {
     pub(super) fn scope(self) -> Option<Permission> {
         match self {
             Self::None => None,
-            Self::ReadBatch | Self::ExistingRead | Self::Copy | Self::Copies => {
+            Self::ReadBatch | Self::ChosenRead | Self::ExistingRead | Self::Copy | Self::Copies => {
                 Some(Permission::Documents)
             }
             Self::Folder => Some(Permission::DocumentFolders),
@@ -54,6 +55,7 @@ struct Row {
     scope: Permission,
     guard: ChoicesGuard,
     marker: LaunchLeaf,
+    recipient_id: String,
     // A saved choice and its launch effect are not interchangeable. A copy
     // deliberately has no live h-recipient even when saved is true; edit
     // deliberately substitutes only the selected writable ID directory.
@@ -69,7 +71,14 @@ fn profile(policy: &Policy) -> Result<&File> {
 }
 
 fn local_saved(policy: &Policy, scope: Permission, marker: &LaunchLeaf) -> Result<bool> {
-    let saved = marker.empty_regular();
+    let saved = if policy.document_binding.is_profile_v2() {
+        if marker.exists() && !marker.strict_regular() {
+            return Err("invalid profile-v2 document marker".into());
+        }
+        marker.strict_regular()
+    } else {
+        marker.empty_regular()
+    };
     // Preserve canonical mode's stricter local record contract. Ordinary
     // legacy markers still have the historical plain regular/zero semantics,
     // but nested mounts, malformed nonempty or nonregular leaves never grant.
@@ -105,6 +114,7 @@ fn local_mode(
             Ok(Mode::SuppressedCopy)
         }
         SelectionKind::ReadBatch
+        | SelectionKind::ChosenRead
         | SelectionKind::ExistingRead
         | SelectionKind::Folder
         | SelectionKind::Edit => {
@@ -142,6 +152,7 @@ impl PortalDecisions {
         {
             return Err("selected portal scope is not declared by the verified package".into());
         }
+        policy.validate_document_root()?;
         let dir = profile(policy)?;
         let mut guards = Vec::new();
         for scope in SCOPES {
@@ -170,6 +181,7 @@ impl PortalDecisions {
                 scope,
                 guard,
                 marker,
+                recipient_id: recipient.id().to_owned(),
                 saved,
                 mode,
             });
@@ -184,6 +196,7 @@ impl PortalDecisions {
     // must additionally match at every public constructor return/pre-stage
     // and final spawn checkpoint.
     pub(super) fn validate(&self, policy: &Policy) -> Result<()> {
+        policy.validate_document_root()?;
         let dir = profile(policy)?;
         if !SCOPES
             .into_iter()
@@ -194,6 +207,9 @@ impl PortalDecisions {
         }
         for row in &self.rows {
             row.guard.validate(policy)?;
+            if policy.document_binding.for_permission(row.scope)?.id() != row.recipient_id {
+                return Err(CHANGED.into());
+            }
             row.marker.validate(dir)?;
             let saved = local_saved(policy, row.scope, &row.marker)?;
             if saved != row.saved
@@ -203,7 +219,7 @@ impl PortalDecisions {
             }
             row.marker.validate(dir)?;
         }
-        Ok(())
+        policy.validate_document_root()
     }
 
     // A missing/mismatched receipt cannot become a best-effort aggregate

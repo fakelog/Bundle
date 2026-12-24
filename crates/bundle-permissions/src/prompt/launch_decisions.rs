@@ -18,9 +18,16 @@ fn profile(policy: &Policy) -> Result<&File> {
 struct Markers {
     grant: LaunchLeaf,
     details: Option<(LaunchLeaf, LaunchLeaf)>, // retry, decided
+    profile_v2: bool,
 }
 impl Markers {
-    fn capture(dir: &File, key: &str, named: bool, details: bool) -> Result<Self> {
+    fn capture(
+        dir: &File,
+        key: &str,
+        named: bool,
+        details: bool,
+        profile_v2: bool,
+    ) -> Result<Self> {
         let grant = LaunchLeaf::capture(dir, key, if named { 64 * 1024 } else { 0 })?;
         let details = if details {
             Some((
@@ -30,7 +37,11 @@ impl Markers {
         } else {
             None
         };
-        let m = Self { grant, details };
+        let m = Self {
+            grant,
+            details,
+            profile_v2,
+        };
         m.validate(dir)?;
         Ok(m)
     }
@@ -43,10 +54,27 @@ impl Markers {
         Ok(())
     }
 
+    // A v2 marker is an exact private zero-byte regular file on this
+    // profile's mount, with one link and this account's ownership. The
+    // LaunchLeaf limit is zero for markers, not for named device records.
+    fn empty_marker(&self, leaf: &LaunchLeaf) -> bool {
+        if self.profile_v2 {
+            leaf.strict_regular()
+        } else {
+            leaf.empty_regular()
+        }
+    }
+
+    fn valid_details(&self) -> bool {
+        self.details.as_ref().is_none_or(|(retry, decided)| {
+            (!retry.exists() || self.empty_marker(retry))
+                && (!decided.exists() || self.empty_marker(decided))
+        })
+    }
+
     fn state(&self, granted: bool, selected_paths: bool, serial: bool) -> Option<ReviewedState> {
         let (retry, decided) = self.details.as_ref()?;
-        if (retry.exists() && !retry.empty_regular())
-            || (decided.exists() && !decided.empty_regular())
+        if !self.valid_details()
             || (retry.exists() && (!decided.exists() || serial))
             || (selected_paths && (retry.exists() || !decided.strict_regular()))
         {
@@ -189,6 +217,7 @@ impl Decisions {
             return Err("permission declarations do not match the verified launch".into());
         }
         if let Some(token) = once {
+            token.validate_native_choices(policy)?;
             if let Some(approval) = &token.system {
                 approval.check(policy)?;
             }
@@ -204,6 +233,7 @@ impl Decisions {
                 super::validate_optional_scope(manifest, optional.scope().name())?;
             }
         }
+        let profile_v2 = policy.document_binding.is_profile_v2();
         let mut builtins = BTreeMap::new();
         for p in manifest.builtins() {
             if !optional_request_key(p.name()) {
@@ -213,15 +243,22 @@ impl Decisions {
                 continue;
             }
             let required = manifest.required(p);
-            let markers = Markers::capture(dir, p.name(), false, required)?;
-            let saved = markers.grant.empty_regular();
+            let markers =
+                Markers::capture(dir, p.name(), false, required || profile_v2, profile_v2)?;
+            let marker_granted = markers.empty_marker(&markers.grant);
+            let malformed = profile_v2
+                && ((markers.grant.exists() && !marker_granted) || !markers.valid_details());
+            // A malformed optional marker is not permission to fall back
+            // to a once-grant. It is disabled for this launch, and its
+            // precise metadata still participates in the final cutover.
+            let saved = marker_granted && !malformed;
             if let Some(system) = &policy.system
                 && system.marker(p.name())? != saved
             {
                 return Err(CHANGED.into());
             }
             let state = if required {
-                if markers.grant.exists() && !saved {
+                if malformed || (markers.grant.exists() && !saved) {
                     return Err("invalid required permission marker".into());
                 }
                 let state = markers
@@ -241,9 +278,10 @@ impl Decisions {
             } else {
                 false
             };
-            let optional_once = once
-                .and_then(|c| c.optional.as_ref())
-                .is_some_and(|o| o.scope() == p && o.is_once());
+            let optional_once = !malformed
+                && once
+                    .and_then(|c| c.optional.as_ref())
+                    .is_some_and(|o| o.scope() == p && o.is_once());
             let effective = saved || required_once || optional_once;
             builtins.insert(
                 p.name(),
@@ -258,7 +296,7 @@ impl Decisions {
         let mut named = BTreeMap::new();
         for (name, selector, required) in manifest.devices() {
             let key = format!("device={name}");
-            let markers = Markers::capture(dir, &key, true, true)?;
+            let markers = Markers::capture(dir, &key, true, true, profile_v2)?;
             let serial = selector.is_serial();
             let known = observe_named(&markers, dir, &key, serial, required, once)?;
             if required && known.is_none() {
@@ -306,12 +344,16 @@ impl Decisions {
     ) -> Result<()> {
         let dir = profile(policy)?;
         if let Some(token) = once {
+            token.validate_native_choices(policy)?;
             super::launch_authority::check_prompt(policy, &token._prompt)?;
             if let Some(approval) = &token.system {
                 approval.check(policy)?;
             }
         }
         for (key, b) in &self.builtins {
+            if b.markers.profile_v2 != policy.document_binding.is_profile_v2() {
+                return Err(CHANGED.into());
+            }
             b.markers.validate(dir)?;
             if let Some(system) = &policy.system {
                 if system.marker(key)? != b.saved {
@@ -325,6 +367,9 @@ impl Decisions {
             }
         }
         for n in self.named.values() {
+            if n.markers.profile_v2 != policy.document_binding.is_profile_v2() {
+                return Err(CHANGED.into());
+            }
             n.markers.validate(dir)?;
         }
         Ok(())

@@ -28,6 +28,7 @@ pub struct SelectedCopy<'p> {
     pub(super) stamp: PublisherStamp,
     digest: [u8; 32],
     marker: Option<File>,
+    native_marker: Option<crate::document_markers::MarkerWitness>,
     snapshot: read_copy::CopySnapshot,
     sandbox_path: PathBuf,
 }
@@ -38,6 +39,12 @@ impl SelectedCopy<'_> {
     }
 
     pub(super) fn check_receipt(&self) -> Result<()> {
+        if self.policy.document_binding.is_profile_v2() {
+            self.native_marker
+                .as_ref()
+                .ok_or("missing exact copy marker witness")?
+                .validate(self.policy)?;
+        }
         if self.digest != self.policy.digest
             || self.manifest.id != self.policy.app_id
             || !self
@@ -82,6 +89,7 @@ pub struct SelectedCopies<'p> {
     pub(super) stamp: PublisherStamp,
     digest: [u8; 32],
     marker: Option<File>,
+    native_marker: Option<crate::document_markers::MarkerWitness>,
     snapshots: Vec<read_copy::CopySnapshot>,
     sandbox_paths: Vec<PathBuf>,
 }
@@ -92,6 +100,12 @@ impl SelectedCopies<'_> {
     }
 
     pub(super) fn check_receipts(&self) -> Result<()> {
+        if self.policy.document_binding.is_profile_v2() {
+            self.native_marker
+                .as_ref()
+                .ok_or("missing exact copy marker witness")?
+                .validate(self.policy)?;
+        }
         if self.digest != self.policy.digest
             || self.manifest.id != self.policy.app_id
             || !self
@@ -254,6 +268,7 @@ fn numbered_virtual_path(index: usize, snapshot: &read_copy::CopySnapshot) -> Re
 struct SelectionGuard {
     lock: File,
     marker: Option<File>,
+    native_marker: Option<crate::document_markers::MarkerWitness>,
     stamp: PublisherStamp,
 }
 
@@ -261,16 +276,32 @@ impl SelectionGuard {
     fn acquire(policy: &Policy, publisher: &[u8; 32]) -> Result<Self> {
         // Publisher -> try exact documents scope. Retain the scope over the
         // interaction and source copy, not the publisher guard.
-        policy.with_launch_publisher(Some(publisher), false, || {
+        let acquire = |stamp| -> Result<Self> {
             let lock = native::lock_copy_documents(policy)?;
             let marker = native::copy_marker_pin(policy)?;
-            let stamp = PublisherStamp::read(policy, Some(publisher))?;
+            let native_marker = if policy.document_binding.is_profile_v2() {
+                Some(crate::document_markers::MarkerWitness::capture(
+                    policy,
+                    policy.document_binding.for_permission(SCOPE)?.marker(),
+                )?)
+            } else {
+                None
+            };
             Ok(Self {
                 lock,
                 marker,
+                native_marker,
                 stamp,
             })
-        })
+        };
+        if policy.document_binding.is_profile_v2() {
+            let stamp = policy.with_captured_publisher(Some(publisher), Ok)?;
+            let guard = acquire(stamp)?;
+            drop(guard.authorize(policy, publisher)?);
+            Ok(guard)
+        } else {
+            policy.with_captured_publisher(Some(publisher), acquire)
+        }
     }
 
     fn authorize(&self, policy: &Policy, publisher: &[u8; 32]) -> Result<File> {
@@ -278,6 +309,12 @@ impl SelectionGuard {
         // on trust while retaining the document selection lock.
         let guard = policy.selection_publisher_guard(&self.stamp, Some(publisher))?;
         native::check_copy_marker(policy, &self.lock, self.marker.as_ref())?;
+        if policy.document_binding.is_profile_v2() {
+            self.native_marker
+                .as_ref()
+                .ok_or("missing exact copy marker witness")?
+                .validate(policy)?;
+        }
         Ok(guard)
     }
 }
@@ -377,14 +414,15 @@ impl Policy {
             // The backend's next step checks that the accepted URI names
             // this very path and the same original verified source, without
             // opening for data or looking up an alternative selected file.
-            let proposed = read_copy::prepare_proposed(path, state_root, profile_inode)?;
+            let proposed =
+                read_copy::prepare_proposed(path, state_root, profile_inode, self.bus_context()?)?;
             before_commit()?;
             drop(guard.authorize(self, publisher)?);
             // The backend uses distinct explicit confirmation wording for
             // the proposed path, in addition to the same build identity.
-            read_copy::confirm_proposed(&label, proposed)?
+            read_copy::confirm_proposed(&label, proposed, self.bus_context()?)?
         } else {
-            let picked = read_copy::select(&label, profile_inode)?;
+            let picked = read_copy::select(&label, profile_inode, self.bus_context()?)?;
             read_copy::prepare(picked, state_root)?
         };
 
@@ -409,6 +447,7 @@ impl Policy {
             stamp: guard.stamp,
             digest: *digest,
             marker: guard.marker,
+            native_marker: guard.native_marker,
             snapshot,
             sandbox_path,
         })
@@ -477,12 +516,17 @@ impl Policy {
         let prepared = if let Some(path) = exact {
             // Metadata-only pin of the original native mount/source before
             // the chooser. The selected path must be the same raw path.
-            let proposed = read_copy::prepare_proposed_media(path, state_root, profile_inode)?;
+            let proposed = read_copy::prepare_proposed_media(
+                path,
+                state_root,
+                profile_inode,
+                self.bus_context()?,
+            )?;
             before_commit()?;
             drop(guard.authorize(self, publisher)?);
-            read_copy::confirm_proposed_media(&label, proposed)?
+            read_copy::confirm_proposed_media(&label, proposed, self.bus_context()?)?
         } else {
-            let picked = read_copy::select_media(&label, profile_inode)?;
+            let picked = read_copy::select_media(&label, profile_inode, self.bus_context()?)?;
             read_copy::prepare_media(picked, state_root)?
         };
 
@@ -507,6 +551,7 @@ impl Policy {
             stamp: guard.stamp,
             digest: *digest,
             marker: guard.marker,
+            native_marker: guard.native_marker,
             snapshot,
             sandbox_path,
         })
@@ -535,7 +580,7 @@ impl Policy {
         );
         before_commit()?;
         drop(guard.authorize(self, publisher)?);
-        let picked = read_copy::select_many(&label, profile_inode)?;
+        let picked = read_copy::select_many(&label, profile_inode, self.bus_context()?)?;
         let prepared = read_copy::prepare_many(picked, state_root)?;
 
         // The entire selection is now metadata-pinned and bounded before
@@ -565,6 +610,7 @@ impl Policy {
             stamp: guard.stamp,
             digest: *digest,
             marker: guard.marker,
+            native_marker: guard.native_marker,
             snapshots,
             sandbox_paths,
         })

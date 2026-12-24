@@ -3,26 +3,21 @@
 use super::{Policy, PublisherStamp, SystemProfile};
 use crate::{
     digest_key,
+    profile_route::{Route, components},
     system_profile::{
-        DirStamp, FileStamp, Identity, launch_directory_at, launch_symlink_at, read_link,
-        reopen_launch_regular, require_launch_mkdir_mode,
+        DirStamp, FileStamp, Identity, reopen_launch_regular, require_launch_mkdir_mode,
     },
 };
 use bundle_core::{Permission, Result};
 use std::{
-    collections::VecDeque,
-    ffi::{CStr, CString, OsStr},
+    ffi::{CStr, CString},
     fs::File,
     io,
     ops::Deref,
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::{
-            ffi::OsStrExt,
-            fs::{FileExt, PermissionsExt},
-        },
+        unix::fs::{FileExt, PermissionsExt},
     },
-    path::{Component, Path},
     sync::Arc,
 };
 
@@ -75,239 +70,13 @@ fn disjoint(file: File, leased: Identity) -> Result<File> {
     }
 }
 
-// Capture the current management spelling and canonical runtime spelling
-// outside publisher. Bounded literal symlink expansion deliberately uses
-// O_PATH and native held parents, not canonicalize or raw traversal under
-// the global guard. Final checks are exact edges and pinned identities.
-#[derive(Clone, PartialEq, Eq)]
-enum Part {
-    Root,
-    Up,
-    Name(CString),
-}
-fn components(path: &Path) -> Result<Vec<Part>> {
-    if path.as_os_str().as_bytes().len() > 4096 {
-        return Err("launch state route too long".into());
-    }
-    let mut names = Vec::new();
-    for part in path.components() {
-        match part {
-            Component::RootDir => names.push(Part::Root),
-            Component::ParentDir => names.push(Part::Up),
-            Component::CurDir => {}
-            Component::Normal(name) if name.as_bytes().len() <= 255 => {
-                names.push(Part::Name(CString::new(name.as_bytes())?))
-            }
-            _ => return Err("unsupported launch state route".into()),
-        }
-    }
-    if names.len() > 128 {
-        return Err("launch state route too deep".into());
-    }
-    Ok(names)
-}
-
-enum Edge {
-    Directory {
-        parent: usize,
-        name: CString,
-        child: usize,
-    },
-    Symlink {
-        parent: usize,
-        name: CString,
-        pin: File,
-        stamp: FileStamp,
-        target: Vec<u8>,
-    },
-}
-
-struct Route {
-    spelling: Vec<Part>,
-    dirs: Vec<(File, DirStamp)>,
-    edges: Vec<Edge>,
-    endpoint: usize,
-}
-
-impl Route {
-    fn capture(
-        path: &Path,
-        parent: &File,
-        parent_mark: DirStamp,
-        leased: Identity,
-    ) -> Result<Self> {
-        let spelling = components(path)?;
-        if !matches!(spelling.first(), Some(Part::Root))
-            || !matches!(spelling.last(), Some(Part::Name(name)) if name.as_c_str() == c"bundle")
-        {
-            return Err(CHANGED.into());
-        }
-        let mut todo = VecDeque::from(spelling.clone());
-        let root = launch_directory_at(libc::AT_FDCWD, c"/", leased)?;
-        let root_mark = DirStamp::read_launch(&root)?;
-        let mut dirs = vec![(root, root_mark)];
-        let mut stack = vec![0usize];
-        let mut edges = Vec::new();
-        let mut steps = 0;
-        let mut links = 0;
-        while let Some(part) = todo.pop_front() {
-            steps += 1;
-            if steps > 256 || todo.len() > 256 {
-                return Err("launch state route too complex".into());
-            }
-            let current = *stack.last().ok_or(CHANGED)?;
-            match part {
-                Part::Root => stack.truncate(1),
-                Part::Up => {
-                    if stack.len() > 1 {
-                        stack.pop();
-                    }
-                }
-                Part::Name(name) => {
-                    let (dir, _) = &dirs[current];
-                    let named = DirStamp::at(dir, &name)?.ok_or(CHANGED)?;
-                    if named.id.same_inode(leased) {
-                        return Err(CHANGED.into());
-                    }
-                    match named.id.kind {
-                        libc::S_IFDIR => {
-                            let pin = launch_directory_at(dir.as_raw_fd(), &name, leased)?;
-                            if DirStamp::read_launch(&pin)? != named
-                                || DirStamp::at(dir, &name)? != Some(named)
-                            {
-                                return Err(CHANGED.into());
-                            }
-                            let child = dirs.len();
-                            dirs.push((pin, named));
-                            edges.push(Edge::Directory {
-                                parent: current,
-                                name,
-                                child,
-                            });
-                            stack.push(child);
-                        }
-                        libc::S_IFLNK => {
-                            // Policy::root creates/checks the literal private
-                            // bundle child with nofollow metadata. HOME/XDG
-                            // ancestors may be symlinks, that final child may not.
-                            if todo.is_empty() {
-                                return Err(
-                                    "launch state bundle directory must not be a symlink".into()
-                                );
-                            }
-                            links += 1;
-                            if links > 40 {
-                                return Err("too many symlinks in launch state route".into());
-                            }
-                            let before = FileStamp::at(dir, &name)?.ok_or(CHANGED)?;
-                            if before.id != named.id || before.id.same_inode(leased) {
-                                return Err(CHANGED.into());
-                            }
-                            let pin = launch_symlink_at(dir.as_raw_fd(), &name, leased)?;
-                            if FileStamp::read(&pin)? != before
-                                || FileStamp::at(dir, &name)? != Some(before)
-                            {
-                                return Err(CHANGED.into());
-                            }
-                            // Genuine native ordinary symlinks only. Proc
-                            // magic links are not lexical path components.
-                            let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
-                            // SAFETY: live descriptor and writable statfs struct.
-                            if unsafe { libc::fstatfs(pin.as_raw_fd(), fs.as_mut_ptr()) } != 0 {
-                                return Err(io::Error::last_os_error().into());
-                            }
-                            // SAFETY: successful statfs initialized the result.
-                            if unsafe { fs.assume_init() }.f_type as libc::c_long
-                                == libc::PROC_SUPER_MAGIC as libc::c_long
-                            {
-                                return Err("proc magic links cannot name launch state".into());
-                            }
-                            let target = read_link(&pin)?;
-                            let expanded = components(Path::new(OsStr::from_bytes(&target)))?;
-                            for child in expanded.into_iter().rev() {
-                                todo.push_front(child);
-                            }
-                            if FileStamp::read(&pin)? != before
-                                || FileStamp::at(dir, &name)? != Some(before)
-                            {
-                                return Err(CHANGED.into());
-                            }
-                            edges.push(Edge::Symlink {
-                                parent: current,
-                                name,
-                                pin,
-                                stamp: before,
-                                target,
-                            });
-                        }
-                        _ => return Err("unsupported launch state route component".into()),
-                    }
-                }
-            }
-        }
-        let route = Self {
-            spelling,
-            dirs,
-            edges,
-            endpoint: *stack.last().ok_or(CHANGED)?,
-        };
-        route.validate(path, parent, parent_mark)?;
-        Ok(route)
-    }
-
-    fn validate(&self, path: &Path, parent: &File, parent_mark: DirStamp) -> Result<()> {
-        if components(path)? != self.spelling
-            || DirStamp::read_launch(parent)? != parent_mark
-            || self.dirs[self.endpoint].1 != parent_mark
-        {
-            return Err(CHANGED.into());
-        }
-        let (root, mark) = &self.dirs[0];
-        if DirStamp::at(root, c"/")? != Some(*mark) {
-            return Err(CHANGED.into());
-        }
-        for (dir, stamp) in &self.dirs {
-            if DirStamp::read_launch(dir)? != *stamp {
-                return Err(CHANGED.into());
-            }
-        }
-        for edge in &self.edges {
-            match edge {
-                Edge::Directory {
-                    parent,
-                    name,
-                    child,
-                } => {
-                    if DirStamp::at(&self.dirs[*parent].0, name)? != Some(self.dirs[*child].1) {
-                        return Err(CHANGED.into());
-                    }
-                }
-                Edge::Symlink {
-                    parent,
-                    name,
-                    pin,
-                    stamp,
-                    target,
-                } => {
-                    if FileStamp::at(&self.dirs[*parent].0, name)? != Some(*stamp)
-                        || FileStamp::read(pin)? != *stamp
-                        || read_link(pin)? != *target
-                    {
-                        return Err(CHANGED.into());
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 pub(super) struct Profile {
     user: u32,
     digest: DirStamp,
     parent: Option<DirStamp>,
     route: Option<Route>,
     canonical: Option<Route>,
+    profile_v2: bool,
 }
 
 impl Profile {
@@ -318,7 +87,15 @@ impl Profile {
             .as_deref()
             .ok_or("missing held launch profile")?;
         let stamp = DirStamp::read_launch(held)?;
-        let (digest, parent, route, canonical) = if let Some(system) = &policy.system {
+        let profile_v2 = policy.document_binding.is_profile_v2();
+        let (digest, parent, route, canonical) = if profile_v2 && policy.system.is_none() {
+            policy.validate_document_root()?;
+            let digest = stamp.launch_private(user, None)?;
+            let root = policy.profile_parent.as_deref().ok_or(CHANGED)?;
+            let parent =
+                DirStamp::read_profile_route(root)?.launch_private(user, Some(digest.id.mount))?;
+            (digest, Some(parent), None, None)
+        } else if let Some(system) = &policy.system {
             if !std::ptr::eq(held, system.profile().as_ref()) {
                 return Err(CHANGED.into());
             }
@@ -353,6 +130,7 @@ impl Profile {
             parent,
             route,
             canonical,
+            profile_v2,
         };
         profile.validate(policy)?;
         Ok(profile)
@@ -362,8 +140,14 @@ impl Profile {
     // children. No fresh ancestry opens or raw HOME lookups under publisher.
     pub(super) fn validate(&self, policy: &Policy) -> Result<()> {
         let held = policy.profile.as_deref().ok_or(CHANGED)?;
-        if uid() != self.user || DirStamp::read_launch(held)? != self.digest {
+        if uid() != self.user
+            || DirStamp::read_launch(held)? != self.digest
+            || self.profile_v2 != policy.document_binding.is_profile_v2()
+        {
             return Err(CHANGED.into());
+        }
+        if self.profile_v2 {
+            return policy.validate_document_root();
         }
         match (&policy.system, self.parent, &self.route) {
             (Some(system), None, None) if std::ptr::eq(held, system.profile().as_ref()) => {
@@ -413,7 +197,11 @@ pub(super) fn check_selection_marker(
     let name = recipient.marker_leaf();
     let mount = DirStamp::read_launch(dir)?.id.mount;
     let stamp = FileStamp::at(dir, name)?.ok_or("selected document access is disabled")?;
-    stamp.launch_empty_marker(uid(), mount, strict)?;
+    stamp.launch_empty_marker(
+        uid(),
+        mount,
+        strict || policy.document_binding.is_profile_v2(),
+    )?;
     if let Some(system) = &policy.system
         && !system.marker(recipient.marker())?
     {
@@ -425,9 +213,31 @@ pub(super) fn check_selection_marker(
     Ok(())
 }
 
+enum ChoiceFd {
+    Owned(File),
+    // Same open-file description retained from the original prompt, not
+    // another open/dup. Release its flock when the launch guard is dropped.
+    FromConsent(Arc<super::native_request::Choices>),
+}
+impl Deref for ChoiceFd {
+    type Target = File;
+    fn deref(&self) -> &File {
+        match self {
+            Self::Owned(f) => f,
+            Self::FromConsent(c) => c.file(),
+        }
+    }
+}
+impl Drop for ChoiceFd {
+    fn drop(&mut self) {
+        if let Self::FromConsent(c) = self {
+            let _ = c.file().unlock();
+        }
+    }
+}
 pub(super) struct ChoicesGuard {
     name: &'static CStr,
-    file: File,
+    file: ChoiceFd,
     stamp: FileStamp,
     profile: Arc<Profile>,
 }
@@ -437,6 +247,32 @@ impl ChoicesGuard {
         Self::lock(policy, profile, CHOICES, false)
     }
 
+    pub(super) fn acquire_for_consent(
+        policy: &Policy,
+        profile: Arc<Profile>,
+        once: Option<&super::OnceConsent<'_>>,
+    ) -> Result<Self> {
+        let Some(token) = once.filter(|_| policy.document_binding.is_profile_v2()) else {
+            return Self::acquire(policy, profile);
+        };
+        let native = token.native.as_ref().ok_or(CHANGED)?;
+        profile.validate(policy)?;
+        native.choices.current(policy)?;
+        native
+            .choices
+            .file()
+            .try_lock()
+            .map_err(|_| "permission choices busy; reopen the package")?;
+        let guard = Self {
+            name: CHOICES,
+            file: ChoiceFd::FromConsent(Arc::clone(&native.choices)),
+            stamp: native.choices.original(),
+            profile,
+        };
+        guard.validate(policy)?;
+        token.validate_native_choices(policy)?;
+        Ok(guard)
+    }
     /// One actual recipient guard per declared portal scope, selected or
     /// aggregate (including disabled). Acquire in h/f/w order without wait.
     pub(super) fn acquire_recipient(
@@ -497,7 +333,7 @@ impl ChoicesGuard {
         let stamp = validate_stamp(FileStamp::read(&file)?)?;
         let guard = Self {
             name,
-            file,
+            file: ChoiceFd::Owned(file),
             stamp,
             profile,
         };
@@ -539,7 +375,7 @@ impl Deref for ChoicesGuard {
     }
 }
 
-struct Ordinary {
+pub(crate) struct Ordinary {
     profile: Arc<Profile>,
     // This FD has a dedicated open-file description and is not used as the
     // flock. Each short transaction takes a fresh descriptor for the SAME
@@ -572,6 +408,35 @@ fn publisher_dir(root: &File, profile: &Profile, expected: DirStamp, flags: i32)
 }
 
 impl Ordinary {
+    /// A profile-v2 prompt/chooser retains the very same native publisher
+    /// directory and exact key pin through user input. Build that witness
+    /// outside the short global guard and never resolve another XDG root.
+    pub(super) fn capture_bound(policy: &Policy, key: Option<&[u8; 32]>) -> Result<Self> {
+        if !policy.document_binding.is_profile_v2() || policy.system.is_some() {
+            return Err(CHANGED.into());
+        }
+        policy.revalidate_document_root()?;
+        Self::capture(policy, Arc::new(Profile::read(policy)?), key)
+    }
+
+    /// Obtain the exact lock of this original witness before a mutation.
+    /// No recapture of a different directory followed by validation of an
+    /// older stamp. The long native proof stays outside the acquired lock.
+    pub(super) fn bound_guard(&self, policy: &Policy, key: Option<&[u8; 32]>) -> Result<File> {
+        policy.revalidate_document_root()?;
+        let guard = self.guard(policy)?;
+        self.validate_bound(policy, key)?;
+        Ok(guard)
+    }
+
+    /// The same pinned publisher is validated *under its own* short lock.
+    pub(super) fn validate_bound(&self, policy: &Policy, key: Option<&[u8; 32]>) -> Result<()> {
+        if !self.profile.profile_v2 || self.key.as_ref() != key || policy.system.is_some() {
+            return Err(CHANGED.into());
+        }
+        self.validate(policy, &[])
+    }
+
     fn capture(policy: &Policy, profile: Arc<Profile>, key: Option<&[u8; 32]>) -> Result<Self> {
         bundle_core::validate_id(&policy.app_id)?;
         profile.validate(policy)?;
@@ -676,8 +541,18 @@ impl Ordinary {
         }
         for prior in previous {
             match (prior, stamp) {
-                (PublisherStamp::Ordinary(None), None) => {}
-                (PublisherStamp::Ordinary(Some(fd)), Some(s)) if FileStamp::read(fd)? == s => {}
+                (PublisherStamp::Ordinary(None), None) if !self.profile.profile_v2 => {}
+                (PublisherStamp::Ordinary(Some(fd)), Some(s))
+                    if !self.profile.profile_v2 && FileStamp::read(fd)? == s => {}
+                (PublisherStamp::ProfileBound(original), _)
+                    if self.profile.profile_v2
+                        && original.dir_stamp == self.dir_stamp
+                        && original.name == self.name
+                        && original.key == self.key
+                        && original.pin.as_ref().map(|(_, mark)| *mark) == stamp =>
+                {
+                    original.validate_bound(policy, self.key.as_ref())?;
+                }
                 _ => return Err("publisher changed after consent or selection".into()),
             }
         }
@@ -689,7 +564,7 @@ impl Ordinary {
 }
 
 enum Authority {
-    Ordinary(Ordinary),
+    Ordinary(Arc<Ordinary>),
     System(Arc<SystemProfile>),
 }
 
@@ -712,7 +587,17 @@ impl LaunchPublisher {
             let _guard = system.try_publisher_guard()?;
             Authority::System(Arc::clone(system))
         } else {
-            Authority::Ordinary(Ordinary::capture(policy, profile, key)?)
+            let ordinary = if policy.document_binding.is_profile_v2() && policy.document_runtime {
+                let original = policy
+                    .runtime_publisher
+                    .as_ref()
+                    .ok_or("missing pre-lease publisher witness")?;
+                original.validate_bound(policy, key)?;
+                Arc::clone(original)
+            } else {
+                Arc::new(Ordinary::capture(policy, profile, key)?)
+            };
+            Authority::Ordinary(ordinary)
         };
         Ok(Self(authority))
     }

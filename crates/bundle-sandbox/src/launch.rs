@@ -524,10 +524,21 @@ pub fn launch_checked_with_serial_stdio(
     let notifications = access.allows(Permission::Notifications)?;
     let settings = access.allows(Permission::DesktopSettings)?;
     let proxy = if notifications || settings {
+        // A failed profile/lease witness is never an ordinary optional
+        // service failure, and must not trigger a host-context fallback.
+        let exclusion = access.bus_exclusion()?;
         let prepare = || -> Result<_> {
-            let view = super::bus::Proxy::start(notifications, settings)?;
-            let socket = super::bwrap::dup_setup(view.socket()?)
-                .map_err(|_| "filtered session proxy setup descriptor unavailable")?;
+            let view = if let Some(x) = exclusion {
+                super::bus::Proxy::start_with_exclusion(notifications, settings, Some(x))?
+            } else {
+                super::bus::Proxy::start(notifications, settings)?
+            };
+            let socket = if let Some(x) = exclusion {
+                x.duplicate_setup(view.socket()?)?
+            } else {
+                super::bwrap::dup_setup(view.socket()?)
+                    .map_err(|_| "filtered session proxy setup descriptor unavailable")?
+            };
             Ok((view, socket))
         };
         available(
@@ -655,10 +666,28 @@ pub fn launch_checked_with_serial_stdio(
         if !args.is_empty() {
             return Err("selected-file launch does not take extra application arguments".into());
         }
-        let pin = view.try_clone()?;
+        let pin = if access.document_recipient_profile_v2() {
+            super::bwrap::dup_setup(view)?
+        } else {
+            view.try_clone()?
+        };
         command.args(["--ro-bind-fd", &pin.as_raw_fd().to_string(), "/documents"]);
         super::mount::inherit(&mut command, pin);
         true
+    } else if access.document_recipient_profile_v2() {
+        if let Some(view) = available(
+            access.pinned_read_portal_view(Permission::Documents),
+            optional(Permission::Documents),
+        )?
+        .flatten()
+        {
+            let pin = super::bwrap::dup_setup(&view)?;
+            command.args(["--ro-bind-fd", &pin.as_raw_fd().to_string(), "/documents"]);
+            super::mount::inherit(&mut command, pin);
+            true
+        } else {
+            false
+        }
     } else if let Some(dir) =
         available(access.documents(), optional(Permission::Documents))?.flatten()
     {
@@ -737,7 +766,11 @@ pub fn launch_checked_with_serial_stdio(
         }
         // Explicit selection is mandatory, never best-effort. Stage the
         // validated recipient directory, not the host source or its parent.
-        let pin = view.try_clone()?;
+        let pin = if access.document_recipient_profile_v2() {
+            super::bwrap::dup_setup(view)?
+        } else {
+            view.try_clone()?
+        };
         command.args([
             "--ro-bind-fd",
             &pin.as_raw_fd().to_string(),
@@ -745,6 +778,24 @@ pub fn launch_checked_with_serial_stdio(
         ]);
         super::mount::inherit(&mut command, pin);
         true
+    } else if access.document_recipient_profile_v2() {
+        if let Some(view) = available(
+            access.pinned_read_portal_view(Permission::DocumentFolders),
+            optional(Permission::DocumentFolders),
+        )?
+        .flatten()
+        {
+            let pin = super::bwrap::dup_setup(&view)?;
+            command.args([
+                "--ro-bind-fd",
+                &pin.as_raw_fd().to_string(),
+                "/bundle-folder-view",
+            ]);
+            super::mount::inherit(&mut command, pin);
+            true
+        } else {
+            false
+        }
     } else if let Some(view) =
         available(access.folder_view(), optional(Permission::DocumentFolders))?.flatten()
     {
@@ -877,18 +928,33 @@ pub fn launch_checked_with_serial_stdio(
             command.args(["--ro-bind-try", path, path]);
         }
     }
-    // This is an opt-in layout of the SAME private digest directories,
-    // never a host HOME permission. The typed proof prepares only those
-    // fixed native children after consent and retains their exact identities.
-    // Older manifests keep their existing directory acquisition/bind path.
+    // The SAME fixed private digest directories, never a host HOME grant.
+    // Profile-v2 always uses retained pins; XDG aliases are an independent
+    // opt-in. Legacy unset keeps its existing directory/path bind contract.
     let private_home = access.private_home()?;
+    let storage_exclusion = if access.document_recipient_profile_v2() {
+        if private_home.is_none() {
+            return Err("missing profile-v2 private storage pins".into());
+        }
+        Some(
+            access
+                .bus_exclusion()?
+                .ok_or("missing private storage lease")?,
+        )
+    } else {
+        None
+    };
     for (name, path) in [
         (Directory::Config, "/config"),
         (Directory::Data, "/data"),
         (Directory::Cache, "/cache"),
     ] {
         if let Some(home) = &private_home {
-            let pin = super::bwrap::dup_setup(home.directory(name))?;
+            let pin = if let Some(exclusion) = storage_exclusion {
+                exclusion.duplicate_setup(home.directory(name))?
+            } else {
+                super::bwrap::dup_setup(home.directory(name))?
+            };
             command.args(["--bind-fd", &pin.as_raw_fd().to_string(), path]);
             super::mount::inherit(&mut command, pin);
         } else {
@@ -1042,7 +1108,7 @@ pub fn launch_checked_with_serial_stdio(
     for name in ["data", "config", "cache"] {
         command.args(["--bind", &format!("/{name}"), &format!("/home/app/{name}")]);
     }
-    if private_home.is_some() {
+    if private_home.as_ref().is_some_and(|home| home.xdg_v1()) {
         // Fixed relative links in the fresh PRIVATE sandbox HOME. Never
         // create an alias inside a host-mounted directory. The state target
         // is already part of the exact existing data mount, not a fourth
@@ -1224,7 +1290,15 @@ pub fn launch_checked_with_serial_stdio(
         if paths.peek().is_none() {
             return Err("document selection has no confirmed paths".into());
         }
-        command.args(paths);
+        if access.selected_document_without_args() {
+            // Same exact mandatory view and one confirmed receipt, but the
+            // legacy --bundle-choose-file action appends no path to argv.
+            if paths.next().is_none() || paths.next().is_some() || !args.is_empty() {
+                return Err("legacy document chooser requires one receipt and no arguments".into());
+            }
+        } else {
+            command.args(paths);
+        }
     } else if let Some((_, virtual_path)) = selected_folder {
         command.arg(virtual_path);
     } else if let Some((_, _, virtual_path)) = selected_writable {

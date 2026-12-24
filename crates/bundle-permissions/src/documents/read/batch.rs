@@ -51,12 +51,20 @@ pub(super) fn batch_local_uri(uri: &str) -> Result<PathBuf> {
     local_uri(uri)
 }
 
-pub(crate) fn select_many(label: &str) -> BatchResult<Vec<Source>> {
+pub(crate) fn select_many(
+    label: &str,
+    leased: Option<crate::protected_paths::Inode>,
+    ctx: bus::Context,
+    state_root: Option<PathBuf>,
+    host: Option<HostSourceWitness>,
+) -> BatchResult<Vec<Source>> {
+    validate_source_context(leased, ctx, state_root.as_deref(), host.as_ref())
+        .map_err(|_| BatchFailure::new("failed", "invalid document source context", None))?;
     let mut count = None;
     let mut epoch = None;
     let paths = bus::run(
         Duration::from_secs(300),
-        choose_paths(label, Selection::MultipleRead, &mut count, &mut epoch),
+        choose_paths(label, Selection::MultipleRead, &mut count, &mut epoch, ctx),
     )
     .map_err(|e| {
         if e.is::<PickerCancelled>() {
@@ -80,7 +88,8 @@ pub(crate) fn select_many(label: &str) -> BatchResult<Vec<Source>> {
             paths
                 .into_iter()
                 .map(|path| {
-                    let mut source = selected_source(path)?;
+                    let mut source =
+                        selected_source(path, leased, ctx, state_root.clone(), host.clone())?;
                     source.picker_epoch = epoch.clone();
                     let meta = source.file.metadata()?;
                     if !inodes.insert((meta.dev(), meta.ino())) {
@@ -125,12 +134,43 @@ async fn verify_view(
     app: &str,
     entries: &[Entry<'_>],
     before: Option<&HashMap<String, Vec<u8>>>,
+    current: &dyn Fn() -> Result<()>,
 ) -> Result<(File, Vec<File>)> {
     if !valid_count(entries.len()) {
         return Err("invalid document count".into());
     }
+    let leased = entries.first().and_then(|entry| entry.source.leased);
+    let ctx = entries.first().ok_or("missing source")?.source.ctx;
+    let host = entries
+        .first()
+        .and_then(|entry| entry.source.host_witness());
+    bind_host_recipient(ctx, host.as_ref(), app)?;
+    let current_policy = current;
+    let current = || -> Result<()> {
+        bind_host_recipient(ctx, host.as_ref(), app)?;
+        current_policy()
+    };
+    if entries
+        .iter()
+        .any(|entry| match (&host, entry.source.host_witness()) {
+            (Some(a), Some(b)) => !a.same(&b),
+            (None, None) => false,
+            _ => true,
+        })
+    {
+        return Err("inconsistent native host source proof".into());
+    }
+    if ctx.lease_inode() != leased
+        || entries
+            .iter()
+            .any(|entry| entry.source.leased != leased || entry.source.ctx != ctx)
+    {
+        return Err("inconsistent document source lease".into());
+    }
+    current()?;
     session.current().await?;
-    let listed = session.list(app).await?;
+    let listed = session.list(app, &current).await?;
+    current()?;
     if let Some(prior) = before {
         let returned: HashSet<_> = entries.iter().map(|entry| entry.id).collect();
         // Enabling the marker exposes the whole recipient view, not only the
@@ -147,10 +187,12 @@ async fn verify_view(
         }
         for (id, value) in prior {
             if !returned.contains(id.as_str()) {
+                current()?;
                 let (_, rights) = session
-                    .info(app, id, value)
+                    .info(app, id, value, &current)
                     .await
                     .map_err(|_| InventoryChanged)?;
+                current()?;
                 read_only(&rights).map_err(|_| InventoryChanged)?;
             }
         }
@@ -161,52 +203,86 @@ async fn verify_view(
         if !printable_id(entry.id) || !unique.insert(entry.id) {
             return Err("invalid or repeated export ID".into());
         }
-        let (host, relative) = session.read_location(app, entry.id, &listed).await?;
+        current()?;
+        let (host, relative) = session
+            .read_location(app, entry.id, &listed, &current)
+            .await?;
+        current()?;
         if host.as_os_str() != entry.source.path.as_os_str() {
             return Err("export does not correspond to selected file in response order".into());
         }
         let previous = match entry.previous {
-            Some((view, file)) => Some((Arc::clone(view), file.try_clone()?)),
+            Some((view, file)) => Some((
+                Arc::clone(view),
+                crate::protected_paths::duplicate_guarded(file, leased)?,
+            )),
             None => None,
         };
         records.push((relative, entry.source.duplicate()?, previous));
     }
-    let mount = verified_mount(&session.conn, &session.owner).await?;
+    let mount = session.mount().await?;
     let recipient = app.to_owned();
     let checked = filesystem(move || {
-        let view = pin_recipient_view(&mount, &recipient)?;
+        let view = pin_recipient_view_for_context(&mount, &recipient, ctx)?;
         let mut pins = Vec::with_capacity(records.len());
         for (relative, source, previous) in &records {
             source.check()?;
-            let file = pin_entry(&view, relative)?;
+            let file = pin_entry(&view, relative, leased, source.ctx)?;
             if let Some((old_view, old_file)) = previous {
                 let a = view.metadata()?;
                 let b = old_view.metadata()?;
-                if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+                if (a.dev(), a.ino()) != (b.dev(), b.ino())
+                    || (ctx.is_profile_v2()
+                        && crate::system_profile::Identity::read(old_view)?
+                            != crate::system_profile::Identity::read(&view)?)
+                {
                     return Err("recipient view changed".into());
                 }
                 same_file(old_file, &file)?;
+                if ctx.is_profile_v2()
+                    && crate::system_profile::Identity::read(old_file)?
+                        != crate::system_profile::Identity::read(&file)?
+                {
+                    return Err("recipient file mount changed".into());
+                }
             }
             pins.push(file);
         }
         for ((relative, source, _), file) in records.iter().zip(&pins) {
             source.check()?;
-            same_file(
-                file,
-                &open_beneath(&view, relative, libc::O_PATH | libc::O_NOFOLLOW)?,
-            )?;
+            if ctx.is_profile_v2() {
+                let confirmed = pin_entry(&view, relative, leased, ctx)?;
+                same_file(file, &confirmed)?;
+                if crate::system_profile::Identity::read(file)?
+                    != crate::system_profile::Identity::read(&confirmed)?
+                {
+                    return Err("recipient file mount changed".into());
+                }
+            } else {
+                same_file(
+                    file,
+                    &crate::protected_paths::lease_disjoint(
+                        open_beneath(&view, relative, libc::O_PATH | libc::O_NOFOLLOW)?,
+                        leased,
+                    )?,
+                )?;
+            }
         }
         Ok((view, pins))
     })
     .await?;
-    if before.is_some() && session.list(app).await? != listed {
+    if before.is_some() && session.list(app, &current).await? != listed {
         return Err(InventoryChanged.into());
     }
     session.current().await?;
+    current()?;
     Ok(checked)
 }
 
-pub(crate) fn launch_views(exports: &[Export]) -> Result<(File, Vec<File>)> {
+pub(crate) fn launch_views(
+    exports: &[Export],
+    current: &dyn Fn() -> Result<()>,
+) -> Result<(File, Vec<File>)> {
     bus::run(SHORT, async {
         let first = exports.first().ok_or("missing selection")?;
         let session = first.session().await?;
@@ -225,7 +301,7 @@ pub(crate) fn launch_views(exports: &[Export]) -> Result<(File, Vec<File>)> {
                 previous: e.virtual_pins.as_ref(),
             });
         }
-        verify_view(&session, &first.app, &entries, None).await
+        verify_view(&session, &first.app, &entries, None, current).await
     })
     .map_err(|_| "selected documents no longer confirmed in this build's portal view".into())
 }
@@ -243,22 +319,43 @@ enum Undo {
 
 // An ID alone is never enough to compensate a grant. No List diff or retry
 // is performed; authenticate the owner and compare both Info and the source.
-async fn undo(session: &Session, app: &str, id: &str, source: &Source) -> Result<Undo> {
+async fn undo(
+    session: &Session,
+    app: &str,
+    id: &str,
+    source: &Source,
+    current: &impl Fn() -> Result<()>,
+    authorize_reduction: &impl Fn() -> Result<Option<File>>,
+    deadline: Instant,
+) -> Result<Undo> {
+    source.bind_recipient(app)?;
+    current()?;
     session.current().await?;
-    let listed = session.list(app).await?;
+    let listed = session.list(app, current).await?;
     if !listed.contains_key(id) {
         session.current().await?;
         return Ok(Undo::AlreadyAbsent);
     }
-    let (host, _) = session.read_location(app, id, &listed).await?;
+    let (host, _) = session.read_location(app, id, &listed, current).await?;
     if host.as_os_str() != source.path.as_os_str() {
         return Err("recipient file identity changed".into());
     }
     let source = source.duplicate()?;
     filesystem(move || source.check()).await?;
     session.current().await?;
-    session.revoke(app, id, &["read".to_owned()]).await?;
-    if session.list(app).await?.contains_key(id) {
+    current()?;
+    session
+        .revoke_guarded(
+            app,
+            id,
+            &["read".to_owned()],
+            current,
+            authorize_reduction,
+            deadline,
+        )
+        .await?;
+    current()?;
+    if session.list(app, current).await?.contains_key(id) {
         return Err("recipient grant removal not confirmed".into());
     }
     session.current().await?;
@@ -279,18 +376,68 @@ fn compensate(
     bus_id: &str,
     candidates: &[Candidate<'_>],
     report: &mut BatchFailure,
+    current: &impl Fn() -> Result<()>,
+    ctx: bus::Context,
+    authorize_reduction: &impl Fn() -> Result<Option<File>>,
 ) {
+    let deadline = Instant::now() + SHORT;
     report.unconfirmed = candidates.iter().map(|c| c.id.to_owned()).collect();
     let _ = bus::run(SHORT, async {
-        let session = Session::open().await?;
+        let host = candidates
+            .iter()
+            .find_map(|candidate| candidate.source)
+            .and_then(Source::host_witness);
+        if candidates
+            .iter()
+            .filter_map(|candidate| candidate.source)
+            .any(|source| {
+                source.ctx != ctx
+                    || match (&host, source.host_witness()) {
+                        (Some(a), Some(b)) => !a.same(&b),
+                        (None, None) => false,
+                        _ => true,
+                    }
+            })
+        {
+            return Err("inconsistent exact compensation source".into());
+        }
+        let current_policy = current;
+        let current = || -> Result<()> {
+            bind_host_recipient(ctx, host.as_ref(), app)?;
+            current_policy()
+        };
+        current()?;
+        let session = if ctx.is_profile_v2() {
+            let source = candidates
+                .iter()
+                .find_map(|candidate| candidate.source)
+                .ok_or("missing exact compensation epoch")?;
+            if source.ctx != ctx {
+                return Err("compensation document context changed".into());
+            }
+            source.open_session().await?
+        } else {
+            Session::open(ctx).await?
+        };
         if session.owner != owner || session.bus_id != bus_id {
             return Err("documents portal session changed".into());
         }
         for candidate in candidates {
+            current()?;
             let Some(source) = candidate.source else {
                 continue;
             };
-            if let Ok(result) = undo(&session, app, candidate.id, source).await {
+            if let Ok(result) = undo(
+                &session,
+                app,
+                candidate.id,
+                source,
+                &current,
+                authorize_reduction,
+                deadline,
+            )
+            .await
+            {
                 if matches!(result, Undo::Removed) {
                     report.rolled_back.push(candidate.id.to_owned());
                 }
@@ -306,7 +453,11 @@ fn compensate(
     }
 }
 
-pub(crate) fn rollback_many(exports: &[Export]) -> BatchFailure {
+pub(crate) fn rollback_many(
+    exports: &[Export],
+    current: impl Fn() -> Result<()>,
+    authorize_reduction: impl Fn() -> Result<Option<File>>,
+) -> BatchFailure {
     let mut report = BatchFailure::new(
         "failed",
         "selection not committed; no new read grants remain",
@@ -328,6 +479,9 @@ pub(crate) fn rollback_many(exports: &[Export]) -> BatchFailure {
                 &first.bus_id,
                 &candidates,
                 &mut report,
+                &current,
+                first.source.ctx,
+                &authorize_reduction,
             );
         }
     }
@@ -338,13 +492,42 @@ pub(crate) fn commit_many(
     app: &str,
     first: bool,
     sources: Vec<Source>,
-    authorize: impl FnOnce() -> Result<File>,
+    authorize: impl Fn() -> Result<File>,
+    current: impl Fn() -> Result<()>,
+    authorize_reduction: impl Fn() -> Result<Option<File>>,
 ) -> BatchResult<Vec<Export>> {
     let n = sources.len();
     let failed = |message| BatchFailure::new("failed", message, Some(n));
-    if !valid_count(n) || check_recipient(app).is_err() {
+    if !valid_count(n) {
         return Err(failed("invalid read recipient or selection count"));
     }
+    let ctx = sources
+        .first()
+        .ok_or_else(|| failed("missing document source"))?
+        .ctx;
+    if check_recipient(app, ctx).is_err() {
+        return Err(failed("invalid read recipient for this profile mode"));
+    }
+    if sources.iter().any(|source| source.ctx != ctx) {
+        return Err(failed("inconsistent document source context"));
+    }
+    let host = sources.first().and_then(Source::host_witness);
+    if sources
+        .iter()
+        .any(|source| match (&host, source.host_witness()) {
+            (Some(a), Some(b)) => !a.same(&b),
+            (None, None) => false,
+            _ => true,
+        })
+        || bind_host_recipient(ctx, host.as_ref(), app).is_err()
+    {
+        return Err(failed("inconsistent native host selection authority"));
+    }
+    let current_policy = current;
+    let current = || -> Result<()> {
+        bind_host_recipient(ctx, host.as_ref(), app)?;
+        current_policy()
+    };
     let names = sources
         .iter()
         .map(|source| safe_basename(&source.path).map(str::to_owned))
@@ -353,17 +536,50 @@ pub(crate) fn commit_many(
     let mut cleanup_pending = false;
     let mut snapshot = None;
     let mut response: Option<Vec<String>> = None;
+    let deadline = Instant::now() + SHORT;
     let result = bus::run(SHORT, async {
-        let session = Session::open().await?;
-        if sources.iter().any(|source| {
-            source
+        current()?;
+        let session = sources
+            .first()
+            .ok_or("missing exact document selection")?
+            .open_session()
+            .await?;
+        if ctx.is_profile_v2() {
+            let epoch = sources[0]
                 .picker_epoch
                 .as_ref()
-                .is_none_or(|e| e.owner != session.owner || e.bus_id != session.bus_id)
+                .ok_or("missing exact batch epoch")?;
+            if sources.iter().any(|source| {
+                source
+                    .picker_epoch
+                    .as_ref()
+                    .is_none_or(|other| !Arc::ptr_eq(other, epoch))
+            }) {
+                return Err("batch document picker epoch changed".into());
+            }
+        }
+        if sources.iter().any(|source| {
+            source.picker_epoch.as_ref().is_none_or(|e| {
+                e.owner != session.owner || e.bus_id != session.bus_id || e.ctx != ctx
+            })
         }) {
             return Err("documents portal session changed since selection".into());
         }
-        let before = session.prepare(app, first, &mut cleanup_pending).await?;
+        let leased = sources.first().and_then(|source| source.leased);
+        if sources.iter().any(|source| source.leased != leased) {
+            return Err("inconsistent document source lease".into());
+        }
+        let before = session
+            .prepare(
+                app,
+                first,
+                &mut cleanup_pending,
+                &current,
+                leased,
+                &authorize_reduction,
+                deadline,
+            )
+            .await?;
         if first {
             session.current().await?;
             cleanup_pending = false;
@@ -383,6 +599,16 @@ pub(crate) fn commit_many(
         let args = export_args_many(sources.iter().map(|s| &s.file), app);
         let reply = {
             let _publisher = authorize()?;
+            if ctx.is_profile_v2() {
+                current()?;
+                session
+                    .endpoint()
+                    .ok_or("missing exact portal endpoint")?
+                    .recheck_short()?;
+                if Instant::now() >= deadline {
+                    return Err("document operation deadline expired before mutation".into());
+                }
+            }
             // The transaction may have reached the service even if no reply is
             // returned. Don't infer IDs from whatever appears in a later List.
             snapshot = Some(Snapshot {
@@ -415,7 +641,9 @@ pub(crate) fn commit_many(
             })
             .collect();
         let prior = snapshot.as_ref().ok_or("missing inventory snapshot")?;
-        verify_view(&session, app, &entries, Some(&prior.before)).await
+        let verified = verify_view(&session, app, &entries, Some(&prior.before), &current).await?;
+        current()?;
+        Ok(verified)
     });
 
     // Everything after confirmation is infallible: names were validated before
@@ -499,7 +727,16 @@ pub(crate) fn commit_many(
                 };
                 candidates.push(Candidate { id, source });
             }
-            compensate(app, &state.owner, &state.bus_id, &candidates, &mut report);
+            compensate(
+                app,
+                &state.owner,
+                &state.bus_id,
+                &candidates,
+                &mut report,
+                &current,
+                ctx,
+                &authorize_reduction,
+            );
             Err(report)
         }
     }

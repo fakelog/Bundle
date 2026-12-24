@@ -8,9 +8,10 @@ use std::{fs::File, os::unix::fs::MetadataExt, sync::Arc};
 mod access;
 mod copy_selected;
 mod folder;
-mod launch_authority;
+pub(super) mod launch_authority;
 mod launch_decisions;
 mod launch_portals;
+mod native_request;
 mod optional;
 mod selected;
 mod writable_selected;
@@ -187,7 +188,7 @@ impl Policy {
         once: &mut ReviewedStates,
         outcome: Outcome,
     ) -> Result<()> {
-        self.commit_request_with_system(manifest, request, once, None, outcome, || Ok(()))
+        self.commit_request_with_system(manifest, request, once, None, outcome, None, || Ok(()))
     }
 
     // An ordinary historical lock may still be safe for reduction even if
@@ -200,7 +201,7 @@ impl Policy {
             .as_deref()
             .ok_or("missing held permission profile")?;
         self.validate_held_profile(profile)?;
-        if self.system.is_some() {
+        if self.system.is_some() || self.document_binding.is_profile_v2() {
             self.validate_lock(name, lock)?;
         } else {
             let held = lock.metadata()?;
@@ -230,99 +231,170 @@ impl Policy {
         once: &mut ReviewedStates,
         system: Option<&SystemApproval>,
         outcome: Outcome,
+        native: Option<(
+            &PublisherStamp,
+            Option<&[u8; 32]>,
+            &File,
+            &native_request::NativeConsent,
+            &native_request::Rows,
+        )>,
         check_denial_authority: impl Fn() -> Result<()>,
     ) -> Result<()> {
-        // Do not make a publisher transaction wait behind slow resource staging.
-        let choices = self.private_lock_file("permission-choices.lock")?;
-        choices
-            .try_lock()
-            .map_err(|e| format!("permission choices busy; reopen the package: {e}"))?;
-        self.validate_lock("permission-choices.lock", &choices)?;
-        // Positive/once consent still requires the whole original request.
-        // An explicit denial is reduction-only: one malformed or changed
-        // selected row must not suppress another independently safe row.
-        if !matches!(&outcome, Outcome::Deny)
-            && self
-                .next_request_with_system(manifest, once, system)?
-                .as_ref()
-                != Some(request)
-        {
-            return Err("permission choices changed during consent".into());
-        }
-        match outcome {
-            Outcome::AllowOnce => once.extend(request.pending.clone()),
-            Outcome::Allow => {
-                // Positive decisions still stop at the first failure.
+        let mut run = |choices: &File| -> Result<()> {
+            self.validate_lock("permission-choices.lock", choices)?;
+            let native_guard = || -> Result<File> {
+                let (stamp, publisher, prompt, retained, _) =
+                    native.ok_or("missing native consent authority")?;
+                let held = self.native_choice_guard(stamp, publisher, choices)?;
+                if matches!(outcome, Outcome::Deny) {
+                    retained.choices.current(self)?;
+                } else {
+                    retained.validate(self)?;
+                }
+                self.validate_lock("permission-prompt.lock", prompt)?;
+                if let Some(system) = system {
+                    system.check(self)?;
+                }
+                Ok(held)
+            };
+            if native.is_some() {
+                drop(native_guard()?);
+            }
+            // Positive/once consent still requires the whole original request.
+            // An explicit denial is reduction-only: one malformed or changed
+            // selected row must not suppress another independently safe row.
+            if !matches!(&outcome, Outcome::Deny)
+                && self
+                    .next_request_with_system(manifest, once, system)?
+                    .as_ref()
+                    != Some(request)
+            {
+                return Err("permission choices changed during consent".into());
+            }
+            if !matches!(outcome, Outcome::Deny)
+                && let Some((_, _, _, _, rows)) = native
+            {
+                let _guard = native_guard()?;
+                if rows.len() != request.pending.len() {
+                    return Err("unexpected consent scope".into());
+                }
                 for key in &request.keys {
-                    self.store_required(key, true, &choices)?;
+                    rows.get(*key).ok_or("missing consent row")?.current(self)?;
                 }
             }
-            Outcome::Deny => {
-                let shared = || -> Result<()> {
-                    check_denial_authority()?;
-                    self.validate_denial_lock("permission-choices.lock", &choices)?;
-                    if let Some(system) = system {
-                        system.check(self)?;
-                    } else if self.system.is_some() {
-                        return Err("system approval proof changed".into());
+            match outcome {
+                Outcome::AllowOnce => {
+                    let _held = native.map(|_| native_guard()).transpose()?;
+                    if let Some((_, _, _, _, rows)) = native {
+                        for row in rows.values() {
+                            row.current(self)?;
+                        }
                     }
-                    Ok(())
-                };
-                let mut failures = Vec::new();
-                for (index, key) in request.keys.iter().enumerate() {
-                    // The user explicitly denied all these original rows.
-                    // Keep the same choices/prompt/publisher/canonical
-                    // authority through the group. A shared drift stops
-                    // further writes rather than re-adopting another lock.
-                    if let Err(error) = shared() {
-                        failures.push(format!(
+                    once.extend(request.pending.clone())
+                }
+                Outcome::Allow => {
+                    // Positive decisions still stop at the first failure.
+                    for key in &request.keys {
+                        if let Some((_, _, _, _, rows)) = native {
+                            rows.get(*key).ok_or("missing consent row")?.run(
+                                self,
+                                &native_guard,
+                                |cutover| super::native_choice::grant(self, key, cutover),
+                            )?;
+                        } else {
+                            self.store_required(key, true, &choices)?;
+                        }
+                    }
+                }
+                Outcome::Deny => {
+                    let shared = || -> Result<()> {
+                        let _held = native.map(|_| native_guard()).transpose()?;
+                        check_denial_authority()?;
+                        self.validate_denial_lock("permission-choices.lock", &choices)?;
+                        if let Some(system) = system {
+                            system.check(self)?;
+                        } else if self.system.is_some() {
+                            return Err("system approval proof changed".into());
+                        }
+                        Ok(())
+                    };
+                    let mut failures = Vec::new();
+                    for (index, key) in request.keys.iter().enumerate() {
+                        // The user explicitly denied all these original rows.
+                        // Keep the same choices/prompt/publisher/canonical
+                        // authority through the group. A shared drift stops
+                        // further writes rather than re-adopting another lock.
+                        if let Err(error) = shared() {
+                            failures.push(format!(
                             "shared permission authority no longer confirmed ({error}); not attempted: {}",
                             request.keys[index..].join(", ")
                         ));
-                        break;
-                    }
-                    let result = (|| -> Result<()> {
-                        // Do not rebuild the whole request after a prior
-                        // denial: it would reject every remaining row.
-                        // Confirm this exact originally displayed pending
-                        // decision independently instead.
-                        let expected = request
-                            .pending
-                            .get(*key)
-                            .ok_or("missing reviewed required scope")?;
-                        if self.reviewed_launch_state(key)? != *expected
-                            || !pending_state(*expected)
-                        {
-                            return Err("selected pending decision changed".into());
+                            break;
                         }
-                        self.store_required(key, false, &choices)?;
-                        if self.reviewed_launch_state(key)? != ReviewedState::Denied {
-                            return Err("selected denial not confirmed".into());
+                        let result = (|| -> Result<()> {
+                            // Do not rebuild the whole request after a prior
+                            // denial: it would reject every remaining row.
+                            // Confirm this exact originally displayed pending
+                            // decision independently instead.
+                            let expected = request
+                                .pending
+                                .get(*key)
+                                .ok_or("missing reviewed required scope")?;
+                            if let Some((_, _, _, _, rows)) = native {
+                                rows.get(*key).ok_or("missing consent row")?.current(self)?;
+                            }
+                            if self.reviewed_launch_state(key)? != *expected
+                                || !pending_state(*expected)
+                            {
+                                return Err("selected pending decision changed".into());
+                            }
+                            if let Some((_, _, _, _, rows)) = native {
+                                rows.get(*key).ok_or("missing consent row")?.run(
+                                    self,
+                                    &native_guard,
+                                    |cutover| super::native_choice::deny(self, key, cutover),
+                                )?;
+                            } else {
+                                self.store_required(key, false, &choices)?;
+                            }
+                            if self.reviewed_launch_state(key)? != ReviewedState::Denied {
+                                return Err("selected denial not confirmed".into());
+                            }
+                            Ok(())
+                        })();
+                        if let Err(error) = result {
+                            // A malformed marker, I/O failure, or failed revision
+                            // for this one scope may leave uncertainty, but must
+                            // not starve the other independently safe denials.
+                            failures.push(format!("{key}: {error}"));
                         }
-                        Ok(())
-                    })();
-                    if let Err(error) = result {
-                        // A malformed marker, I/O failure, or failed revision
-                        // for this one scope may leave uncertainty, but must
-                        // not starve the other independently safe denials.
-                        failures.push(format!("{key}: {error}"));
                     }
-                }
-                if let Err(error) = shared() {
-                    failures.push(format!(
-                        "final shared permission authority not confirmed ({error})"
-                    ));
-                }
-                if !failures.is_empty() {
-                    return Err(format!(
+                    if let Err(error) = shared() {
+                        failures.push(format!(
+                            "final shared permission authority not confirmed ({error})"
+                        ));
+                    }
+                    if !failures.is_empty() {
+                        return Err(format!(
                         "required permission denial not fully confirmed: {}; inspect current permissions",
                         failures.join("; ")
                     ).into());
+                    }
                 }
+                Outcome::Unanswered(_) => return Err("permission request not answered".into()),
             }
-            Outcome::Unanswered(_) => return Err("permission request not answered".into()),
+            Ok(())
+        };
+        match native {
+            Some((_, _, _, retained, _)) => retained.choices.locked(self, run),
+            None => {
+                let choices = self.private_lock_file("permission-choices.lock")?;
+                choices
+                    .try_lock()
+                    .map_err(|e| format!("permission choices busy; reopen the package: {e}"))?;
+                run(&choices)
+            }
         }
-        Ok(())
     }
 
     pub fn request_required<'p>(
@@ -382,39 +454,61 @@ impl Policy {
         let prompt = self.private_lock_file("permission-prompt.lock")?;
         prompt.try_lock()?;
         self.validate_lock("permission-prompt.lock", &prompt)?;
-        let system = match approved {
-            Some(scopes) => {
-                let _choices = self.choices_lock()?;
-                Some(SystemApproval::capture(self, manifest, scopes)?)
-            }
-            None => None,
+        let mut native = native_request::NativeConsent::open(self)?;
+        let (system, original_approved) = match approved {
+            Some(scopes) => native_request::choices(self, native.as_ref(), |_| {
+                let system = SystemApproval::capture(self, manifest, scopes)?;
+                let rows = if native.is_some() {
+                    native_request::NativeConsent::capture(self, &system.scopes)?
+                } else {
+                    Default::default()
+                };
+                Ok((Some(system), rows))
+            })?,
+            None => (None, Default::default()),
         };
+        if let Some(n) = &mut native {
+            n.overlays = original_approved;
+        }
         let signature = if publisher.is_some() {
             "Доверенный издатель"
         } else {
             "Без подписи"
         };
         let hex_digest = digest_key(digest);
-        let stamp =
-            self.with_launch_publisher(publisher, false, || PublisherStamp::read(self, publisher))?;
+        let stamp = self.with_captured_publisher(publisher, Ok)?;
         let mut once = ReviewedStates::new();
         loop {
             self.revalidate_system_profile()?;
-            let request = {
-                let _choices = self.choices_lock()?;
+            let (request, original) = native_request::choices(self, native.as_ref(), |_| {
                 self.validate_lock("permission-prompt.lock", &prompt)?;
-                self.next_request_with_system(manifest, &once, system.as_ref())?
-            };
+                if let Some(n) = &native {
+                    n.validate(self)?;
+                }
+                let req = self.next_request_with_system(manifest, &once, system.as_ref())?;
+                let rows = if native.is_some()
+                    && let Some(r) = &req
+                {
+                    native_request::NativeConsent::capture(self, &r.pending)?
+                } else {
+                    Default::default()
+                };
+                Ok((req, rows))
+            })?;
             let Some(request) = request else {
-                if once.is_empty() && system.is_none() {
+                if once.is_empty() && system.is_none() && native.is_none() {
                     return Ok(None);
                 }
+                // Even an entirely persistent v2 dialogue retains its
+                // original prompt, publisher and choices OFD for final
+                // launch. No dialog on an already-saved launch above.
                 return Ok(Some(OnceConsent {
                     policy: self,
                     manifest,
                     digest: *digest,
                     publisher: publisher.copied(),
                     scopes: once,
+                    native,
                     _prompt: prompt,
                     stamp,
                     optional: None,
@@ -431,7 +525,7 @@ impl Policy {
                 "Разрешить запрошенный доступ: {}?\n{signature} · SHA-256: {hex_digest}",
                 request.access
             );
-            let outcome = request_consent(&manifest.id, &body).map_err(|e| {
+            let outcome = request_consent(&manifest.id, &body, self.bus_context()?).map_err(|e| {
                 format!("could not complete permission prompt: {e}; no decision recorded for this request; check bundle-portal and reopen the package")
             })?;
             if let Outcome::Unanswered(reason) = outcome {
@@ -441,21 +535,37 @@ impl Policy {
                 ).into());
             }
             let denied = matches!(outcome, Outcome::Deny);
-            self.with_launch_publisher(publisher, false, || {
-                stamp.validate(self, publisher)?;
-                self.validate_lock("permission-prompt.lock", &prompt)?;
+            if let Some(n) = &mut native {
                 self.commit_request_with_system(
                     manifest,
                     &request,
                     &mut once,
                     system.as_ref(),
                     outcome,
-                    || {
-                        stamp.validate(self, publisher)?;
-                        self.validate_denial_lock("permission-prompt.lock", &prompt)
-                    },
-                )
-            })?;
+                    Some((&stamp, publisher, &prompt, n, &original)),
+                    || Ok(()),
+                )?;
+                if matches!(outcome, Outcome::AllowOnce) {
+                    n.overlays.extend(original);
+                }
+            } else {
+                stamp.with_current(self, publisher, false, || {
+                    stamp.validate(self, publisher)?;
+                    self.validate_lock("permission-prompt.lock", &prompt)?;
+                    self.commit_request_with_system(
+                        manifest,
+                        &request,
+                        &mut once,
+                        system.as_ref(),
+                        outcome,
+                        None,
+                        || {
+                            stamp.validate(self, publisher)?;
+                            self.validate_denial_lock("permission-prompt.lock", &prompt)
+                        },
+                    )
+                })?;
+            }
             if denied {
                 return Err(format!(
                     "required permission not granted: {} (denied by user)",
@@ -464,6 +574,63 @@ impl Policy {
                 .into());
             }
         }
+    }
+}
+
+impl Policy {
+    /// Capture the actual acquired profile's publisher before publishing
+    /// the runtime snapshot lease. Keep this exact witness through every
+    /// prompt, resource selection, retry and final launch transaction.
+    #[doc(hidden)]
+    pub fn prepare_runtime_trust(&mut self, publisher: Option<&[u8; 32]>) -> Result<()> {
+        if !self.document_runtime
+            || !self.document_binding.is_profile_v2()
+            || self.runtime_publisher.is_some()
+        {
+            return Err("expected fresh profile-v2 runtime trust authority".into());
+        }
+        if self.system.is_some() {
+            return self.recheck_runtime_trust(publisher);
+        }
+        let bound = Arc::new(launch_authority::Ordinary::capture_bound(self, publisher)?);
+        {
+            let _guard = bound.bound_guard(self, publisher)?;
+        }
+        self.runtime_publisher = Some(bound);
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn recheck_runtime_trust(&self, publisher: Option<&[u8; 32]>) -> Result<()> {
+        if !self.document_runtime || !self.document_binding.is_profile_v2() {
+            return Err("expected profile-v2 runtime trust authority".into());
+        }
+        self.with_captured_publisher(publisher, |_| Ok(()))
+    }
+
+    pub(super) fn with_captured_publisher<T>(
+        &self,
+        publisher: Option<&[u8; 32]>,
+        commit: impl FnOnce(PublisherStamp) -> Result<T>,
+    ) -> Result<T> {
+        if self.document_binding.is_profile_v2() && self.system.is_none() {
+            let bound = if self.document_runtime {
+                Arc::clone(
+                    self.runtime_publisher
+                        .as_ref()
+                        .ok_or("missing pre-lease publisher witness")?,
+                )
+            } else {
+                Arc::new(launch_authority::Ordinary::capture_bound(self, publisher)?)
+            };
+            let _guard = bound.bound_guard(self, publisher)?;
+            return commit(PublisherStamp::ProfileBound(bound));
+        }
+        // The legacy/system branch takes the underlying guard directly.
+        // Do not recurse through the generic with_launch_publisher adapter:
+        // that adapter itself dispatches the ordinary v2 case here.
+        let _guard = self.launch_publisher_guard(publisher, false)?;
+        commit(PublisherStamp::read(self, publisher)?)
     }
 }
 
@@ -534,9 +701,10 @@ impl SystemApproval {
 
 // Only read while holding the publisher-policy lock. Do not retain the lock
 // across a dialog, portal call or mount/proxy setup.
-enum PublisherStamp {
+pub(super) enum PublisherStamp {
     Ordinary(Option<File>),
     System(Arc<SystemProfile>),
+    ProfileBound(Arc<launch_authority::Ordinary>),
 }
 impl PublisherStamp {
     fn read(policy: &Policy, publisher: Option<&[u8; 32]>) -> Result<Self> {
@@ -546,6 +714,9 @@ impl PublisherStamp {
             }
             proof.revalidate_metadata()?;
             return Ok(Self::System(Arc::clone(proof)));
+        }
+        if policy.document_binding.is_profile_v2() {
+            return Err("profile-v2 requires a pre-captured publisher witness".into());
         }
         let path = Policy::state_home()?
             .join("bundle/publishers")
@@ -560,6 +731,9 @@ impl PublisherStamp {
     }
 
     fn validate(&self, policy: &Policy, publisher: Option<&[u8; 32]>) -> Result<()> {
+        if let Self::ProfileBound(original) = self {
+            return original.validate_bound(policy, publisher);
+        }
         let current = Self::read(policy, publisher)?;
         match (self, current) {
             (Self::Ordinary(None), Self::Ordinary(None)) => Ok(()),
@@ -575,6 +749,31 @@ impl PublisherStamp {
             _ => Err("publisher policy changed; reopen the package".into()),
         }
     }
+
+    pub(super) fn guard(
+        &self,
+        policy: &Policy,
+        publisher: Option<&[u8; 32]>,
+        try_only: bool,
+    ) -> Result<File> {
+        if let Self::ProfileBound(original) = self {
+            return original.bound_guard(policy, publisher);
+        }
+        let guard = policy.launch_publisher_guard(publisher, try_only)?;
+        self.validate(policy, publisher)?;
+        Ok(guard)
+    }
+
+    pub(super) fn with_current<T>(
+        &self,
+        policy: &Policy,
+        publisher: Option<&[u8; 32]>,
+        try_only: bool,
+        commit: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let _guard = self.guard(policy, publisher, try_only)?;
+        commit()
+    }
 }
 
 /// Non-serializable consent for this particular launch. Required once choices
@@ -586,8 +785,37 @@ pub struct OnceConsent<'p> {
     digest: [u8; 32],
     publisher: Option<[u8; 32]>,
     scopes: ReviewedStates,
+    native: Option<native_request::NativeConsent>,
     _prompt: File,
     stamp: PublisherStamp,
     optional: Option<optional::Consent>,
     system: Option<SystemApproval>,
+}
+
+impl OnceConsent<'_> {
+    pub(super) fn validate_native_choices(&self, policy: &Policy) -> Result<()> {
+        match (&self.native, policy.document_binding.is_profile_v2()) {
+            (Some(n), true) => {
+                let system_keys = self.system.iter().flat_map(|s| s.scopes.keys());
+                if self
+                    .scopes
+                    .keys()
+                    .chain(system_keys)
+                    .any(|k| !n.overlays.contains_key(k))
+                    || n.overlays.keys().any(|k| {
+                        !self.scopes.contains_key(k)
+                            && !self
+                                .system
+                                .as_ref()
+                                .is_some_and(|s| s.scopes.contains_key(k))
+                    })
+                {
+                    return Err("incomplete required consent witnesses".into());
+                }
+                n.validate(policy)
+            }
+            (None, false) => Ok(()),
+            _ => Err("native consent identity changed".into()),
+        }
+    }
 }

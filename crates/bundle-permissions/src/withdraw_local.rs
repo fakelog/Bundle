@@ -14,7 +14,7 @@ use std::{
 };
 
 // Keep the filesystem boundary independent of CLI parsing and future call sites.
-fn check_scope(scope: &str) -> Result<()> {
+pub(super) fn check_scope(scope: &str) -> Result<()> {
     if let Some(device) = scope.strip_prefix("device=") {
         if (1..=64).contains(&device.len())
             && device

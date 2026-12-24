@@ -912,6 +912,86 @@ impl Account {
 }
 
 // Exclusions use metadata-only normalized prefix walks with genuine ENOENT.
+/// Same authenticated literal local account as media selection. Reuse
+/// its actual held passwd and mount-namespace proof for leased HOME walks.
+/// A detached worker receives only negative inode metadata and disjoint
+/// source pins; no digest-profile descriptor is contained in this proof.
+pub(crate) struct LocalHomeProof {
+    account: Account,
+    namespace: Pin,
+    profile: Inode,
+    user: User,
+}
+impl LocalHomeProof {
+    pub(crate) fn open(user: User, profile: Inode) -> Result<Self> {
+        let worker = Worker::open(user, profile)?;
+        let topology = worker.topology()?;
+        let account = Account::open(&worker, &topology)?;
+        let mark = worker.namespace.mark;
+        if mark.loc.inode == profile || Mark::fd(&worker.namespace.file)? != mark {
+            return Err(CHANGED.into());
+        }
+        let namespace = Pin {
+            file: checked_open(worker.namespace.file.try_clone()?, mark, profile)?,
+            mark,
+            fs: NSFS,
+        };
+        let proof = Self {
+            account,
+            namespace,
+            profile,
+            user,
+        };
+        proof.check()?;
+        Ok(proof)
+    }
+    pub(crate) fn path(&self) -> &Path {
+        &self.account.home
+    }
+    pub(crate) fn check_home(&self, file: &File) -> Result<()> {
+        let worker = Worker::open(self.user, self.profile)?;
+        self.namespace.check_fd()?;
+        if worker.namespace.mark != self.namespace.mark || worker.namespace.fs != NSFS {
+            return Err(CHANGED.into());
+        }
+        let topology = worker.topology()?;
+        self.account.check(&worker, &topology)?;
+        let mark = Mark::fd(file)?;
+        mark.dir_owner(self.user.uid)?;
+        if mark.loc.inode == self.profile {
+            return Err(CHANGED.into());
+        }
+        let fs = fs_kind(file)?;
+        native_kind(fs)?;
+        let row = topology.covering(self.path(), false)?;
+        if row.id != mark.loc.mount || row.dev != mark.loc.inode.0 || !native_type(&row.kind, fs) {
+            return Err(UNSAFE.into());
+        }
+        if Mark::fd(file)? != mark || fs_kind(file)? != fs {
+            return Err(CHANGED.into());
+        }
+        worker.check()
+    }
+    pub(crate) fn check(&self) -> Result<()> {
+        let worker = Worker::open(self.user, self.profile)?;
+        self.namespace.check_fd()?;
+        if worker.namespace.mark != self.namespace.mark || worker.namespace.fs != NSFS {
+            return Err(CHANGED.into());
+        }
+        let topology = worker.topology()?;
+        self.account.check(&worker, &topology)?;
+        worker.check()
+    }
+}
+pub(crate) fn live_mountinfo(user: User, profile: Inode, max: usize) -> Result<Vec<u8>> {
+    let worker = Worker::open(user, profile)?;
+    let data = worker.read_proc(c"mountinfo", max)?;
+    // Authenticate all parsed rows, including duplicate IDs/escaping.
+    Topology::parse(data.clone())?;
+    worker.check()?;
+    Ok(data)
+}
+
 // Never call canonicalize through potentially automatic mounts, symlinks
 // or arbitrary XDG routes; such aliases are ambiguous and fail closed.
 // There is no open/close of a digest alias even if it is an excluded root.
@@ -1195,6 +1275,7 @@ pub(crate) struct MediaCopySource {
     basename: String,
     user: User,
     profile: Inode,
+    ctx: crate::bus::Context,
     namespace: File,
     namespace_mark: Mark,
     topology: Vec<u8>,
@@ -1214,7 +1295,13 @@ impl MediaCopySource {
         state_root: PathBuf,
         profile: Inode,
         user: User,
+        ctx: crate::bus::Context,
     ) -> Result<Self> {
+        if ctx.lease_inode().is_some_and(|lease| lease != profile)
+            || (ctx.is_profile_v2() && ctx.lease_inode() != Some(profile))
+        {
+            return Err(CHANGED.into());
+        }
         let deadline = Instant::now() + LIMIT;
         validate_media_path(&path)?;
         let worker = Worker::open(user, profile)?;
@@ -1240,12 +1327,18 @@ impl MediaCopySource {
         }
         let basename = safe_basename(&path)?.to_owned();
         let namespace_mark = worker.namespace.mark;
+        if namespace_mark.loc.inode == profile
+            || Mark::fd(&worker.namespace.file)? != namespace_mark
+        {
+            return Err(CHANGED.into());
+        }
         let namespace = checked_open(worker.namespace.file.try_clone()?, namespace_mark, profile)?;
         let proof = Self {
             path,
             basename,
             user,
             profile,
+            ctx,
             namespace,
             namespace_mark,
             topology: topology.raw,
@@ -1267,10 +1360,13 @@ impl MediaCopySource {
     /// metadata or source content is opened after a mismatching response.
     /// The separate metadata worker subsequently reauthenticates its own
     /// actual current namespace against the originally retained namespace.
-    pub(crate) async fn confirm(self, label: &str) -> Result<Self> {
+    pub(crate) async fn confirm(self, label: &str, ctx: crate::bus::Context) -> Result<Self> {
+        if ctx != self.ctx {
+            return Err(CHANGED.into());
+        }
         let parent = self.path.parent().ok_or(INVALID)?;
         let (path, user) =
-            pick_media_one(label, self.profile, Some(parent), Some(self.user)).await?;
+            pick_media_one(label, self.profile, Some(parent), Some(self.user), ctx).await?;
         if path.as_os_str().as_bytes() != self.path.as_os_str().as_bytes() || user != self.user {
             return Err(CHANGED.into());
         }

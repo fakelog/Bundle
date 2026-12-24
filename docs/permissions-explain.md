@@ -1,5 +1,7 @@
 # Почему не открывается Bundle?
 
+Для [`document_recipient = "profile-v2"`](document-recipient-profile-v2.md) объяснение относится к фактически подтверждённому логическому профилю, не угадывает права другого корня и не создаёт отсутствующее состояние.
+
 ```sh
 bundle permissions explain Calculator.bundle
 bundle permissions explain Calculator.bundle --json

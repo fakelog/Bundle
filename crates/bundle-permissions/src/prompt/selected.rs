@@ -98,6 +98,7 @@ pub struct ReadDocumentBatch<'p> {
     pub(super) publisher: Option<[u8; 32]>,
     pub(super) stamp: PublisherStamp,
     pub(super) exports: Vec<read::Export>,
+    marker: Option<crate::document_markers::MarkerWitness>,
     info: Vec<ReadDocumentPath>,
 }
 
@@ -107,14 +108,22 @@ impl ReadDocumentBatch<'_> {
     }
 
     pub(super) fn check_receipts(&self) -> Result<()> {
+        if self.policy.document_binding.is_profile_v2() {
+            self.marker
+                .as_ref()
+                .ok_or("missing exact selected document marker")?
+                .validate(self.policy)?;
+        }
         if self.info.is_empty() || self.info.len() != self.exports.len() {
             return Err("incomplete document selection".into());
         }
         let sha = digest_key(&self.policy.digest);
+        let recipient = self.policy.document_binding.for_scope(DocumentScope::Read);
         for (info, export) in self.info.iter().zip(&self.exports) {
             if info.id != self.policy.app_id
                 || info.sha256 != sha
                 || !info.local_enabled
+                || export.recipient_id() != recipient.id()
                 || info.document_id != export.id()
                 || Path::new(&info.relative_path) != export.relative_path()
             {
@@ -143,9 +152,47 @@ impl<'p> From<SelectedDocument<'p>> for ReadDocumentBatch<'p> {
 pub(super) struct SelectionGuard {
     permission: Permission,
     _documents: File,
+    marker: Option<crate::document_markers::MarkerWitness>,
     pub(super) first: bool,
     pub(super) stamp: PublisherStamp,
     pub(super) label: String,
+}
+
+impl SelectionGuard {
+    pub(super) fn current(&self, policy: &Policy) -> Result<()> {
+        policy.validate_document_root()?;
+        if policy.document_binding.is_profile_v2() {
+            let recipient = policy.document_binding.for_permission(self.permission)?;
+            policy.validate_lock(recipient.lock(), &self._documents)?;
+            let marker = self
+                .marker
+                .as_ref()
+                .ok_or("missing document marker witness")?;
+            if marker.enabled() == self.first {
+                return Err("document marker witness changed".into());
+            }
+            marker.validate(policy)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn authorize(&self, policy: &Policy, publisher: Option<&[u8; 32]>) -> Result<File> {
+        self.current(policy)?;
+        let guard = policy.selection_publisher_guard(&self.stamp, publisher)?;
+        self.current(policy)?;
+        Ok(guard)
+    }
+
+    pub(super) fn authorize_reduction(
+        &self,
+        policy: &Policy,
+        publisher: Option<&[u8; 32]>,
+    ) -> Result<Option<File>> {
+        if policy.document_binding.is_profile_v2() {
+            return self.authorize(policy, publisher).map(Some);
+        }
+        Ok(None)
+    }
 }
 
 impl Policy {
@@ -172,20 +219,45 @@ impl Policy {
         }
         // Publisher -> nonblocking per-build scope lock. Drop publisher before
         // the dialog; retain the exact scope lock across selection and commit.
-        let (documents, stamp) = self.with_launch_publisher(publisher, false, || {
-            Ok((
-                self.document_lock(p)?,
-                PublisherStamp::read(self, publisher)?,
-            ))
-        })?;
-        let first = !self.checked_local_marker(p.name())?;
+        if self.document_binding.is_profile_v2() {
+            manifest.validate()?;
+            if !manifest.document_recipient_profile_v2() || manifest.required(p) {
+                return Err(
+                    "profile-v2 requires the exact grouped optional document declaration".into(),
+                );
+            }
+            self.revalidate_document_root()?;
+        }
+        let (documents, stamp) = if self.document_binding.is_profile_v2() {
+            // First authenticate; release publisher custody before any lock
+            // preparation/open, then recheck this same witness below.
+            let stamp = self.with_captured_publisher(publisher, Ok)?;
+            (self.document_lock(p)?, stamp)
+        } else {
+            self.with_captured_publisher(publisher, |stamp| Ok((self.document_lock(p)?, stamp)))?
+        };
+        let marker = if self.document_binding.is_profile_v2() {
+            let recipient = self.document_binding.for_permission(p)?;
+            self.validate_lock(recipient.lock(), &documents)?;
+            Some(crate::document_markers::MarkerWitness::capture(
+                self,
+                recipient.marker(),
+            )?)
+        } else {
+            None
+        };
+        let first = match &marker {
+            Some(marker) => !marker.enabled(),
+            None => !self.checked_local_marker(p.name())?,
+        };
         let identity = match publisher {
             Some(_) => "Доверенный издатель",
             None => "Без подписи",
         };
-        Ok(SelectionGuard {
+        let guard = SelectionGuard {
             permission: p,
             _documents: documents,
+            marker,
             first,
             stamp,
             label: format!(
@@ -193,7 +265,11 @@ impl Policy {
                 self.app_id,
                 digest_key(digest)
             ),
-        })
+        };
+        if self.document_binding.is_profile_v2() {
+            drop(guard.authorize(self, publisher)?);
+        }
+        Ok(guard)
     }
 
     pub(super) fn selection_publisher_guard(
@@ -201,18 +277,47 @@ impl Policy {
         stamp: &PublisherStamp,
         publisher: Option<&[u8; 32]>,
     ) -> Result<File> {
-        let guard = self.launch_publisher_guard(publisher, true)?;
-        stamp.validate(self, publisher)?;
-        Ok(guard)
+        stamp.guard(self, publisher, true)
     }
 
     pub(super) fn confirm_read_marker(
         &self,
-        guard: &SelectionGuard,
+        guard: &mut SelectionGuard,
         publisher: Option<&[u8; 32]>,
-    ) -> Result<()> {
+    ) -> Result<Option<crate::document_markers::MarkerWitness>> {
         let p = guard.permission;
-        self.with_launch_publisher(publisher, true, || {
+        if self.document_binding.is_profile_v2() {
+            let published = guard.stamp.with_current(self, publisher, true, || {
+                guard.current(self)?;
+                if guard.first {
+                    return guard
+                        .marker
+                        .as_ref()
+                        .ok_or("missing marker witness")?
+                        .publish(self)
+                        .map(Some);
+                }
+                Ok(None)
+            })?;
+            if let Some(marker) = published {
+                // Exact write FD and stamp are retained across durability and
+                // final confirmation. No pathname-based substitution.
+                let confirmed = (|| -> Result<()> {
+                    marker.sync_published(self)?;
+                    guard.stamp.with_current(self, publisher, true, || {
+                        self.validate_lock(
+                            self.document_binding.for_permission(p)?.lock(),
+                            &guard._documents,
+                        )?;
+                        marker.validate(self)
+                    })
+                })();
+                confirmed.map_err(|_| crate::document_markers::MarkerPublicationUnconfirmed)?;
+                return Ok(Some(marker));
+            }
+            return Ok(guard.marker.take());
+        }
+        guard.stamp.with_current(self, publisher, true, || {
             guard.stamp.validate(self, publisher)?;
             self.validate_lock(
                 match p {
@@ -235,7 +340,14 @@ impl Policy {
             } else {
                 Ok(())
             }
-        })
+        })?;
+        Ok(None)
+    }
+
+    pub(super) fn may_rollback_document(&self, error: &(dyn std::error::Error + 'static)) -> bool {
+        !self.document_binding.is_profile_v2()
+            || (!error.is::<crate::document_markers::MarkerPublicationUnconfirmed>()
+                && self.revalidate_document_root().is_ok())
     }
 
     fn read_receipt(&self, export: &read::Export) -> Result<ReadDocumentPath> {
@@ -254,23 +366,60 @@ impl Policy {
         digest: &[u8; 32],
         publisher: Option<&[u8; 32]>,
     ) -> Result<SelectedDocument<'p>> {
-        let guard =
+        let mut guard =
             self.prepare_read_selection(Permission::Documents, manifest, digest, publisher)?;
-        let source = read::select(&guard.label)?;
-        drop(self.selection_publisher_guard(&guard.stamp, publisher)?);
+        let ctx = self.bus_context()?;
+        let source = read::select(
+            &guard.label,
+            ctx.lease_inode(),
+            ctx,
+            self.document_logical_root(),
+            self.document_host_source(ctx)?,
+        )?;
+        drop(guard.authorize(self, publisher)?);
         let recipient = self.document_binding.for_scope(DocumentScope::Read);
-        let export = read::commit(recipient.id(), guard.first, source, || {
-            self.selection_publisher_guard(&guard.stamp, publisher)
-        })?;
-        let commit = || -> Result<ReadDocumentPath> {
-            let info = self.read_receipt(&export)?;
-            self.confirm_read_marker(&guard, publisher)?;
-            Ok(info)
+        let export = if self.document_binding.is_profile_v2() {
+            // One-file chooser, but use the exact batch preimage/delta and
+            // pinned view confirmation. Never fall back to the v1 single
+            // export that lacks the complete recipient inventory comparison.
+            let exports = read::commit_many(
+                recipient.id(),
+                guard.first,
+                vec![source],
+                || guard.authorize(self, publisher),
+                || guard.current(self),
+                || guard.authorize_reduction(self, publisher),
+            )?;
+            let [export]: [read::Export; 1] = exports
+                .try_into()
+                .map_err(|_| "one-file selection not confirmed; inspect saved grants")?;
+            export
+        } else {
+            read::commit(
+                recipient.id(),
+                guard.first,
+                source,
+                || guard.authorize(self, publisher),
+                || guard.current(self),
+                || guard.authorize_reduction(self, publisher),
+            )?
         };
-        let info = match commit() {
+        let mut commit = || -> Result<_> {
+            let info = self.read_receipt(&export)?;
+            let marker = self.confirm_read_marker(&mut guard, publisher)?;
+            Ok((info, marker))
+        };
+        let (info, marker) = match commit() {
             Ok(info) => info,
             Err(e) => {
-                if export.rollback().is_err() {
+                if !self.may_rollback_document(e.as_ref())
+                    || export
+                        .rollback(
+                            || guard.current(self),
+                            || guard.authorize_reduction(self, publisher),
+                        )
+                        .is_err()
+                {
                     return Err(format!(
                         "{e}; read grant cleanup not confirmed; inspect this build's document list before retrying"
                     ).into());
@@ -284,6 +433,7 @@ impl Policy {
             publisher: publisher.copied(),
             stamp: guard.stamp,
             exports: vec![export],
+            marker,
             info: vec![info],
         }))
     }
@@ -322,7 +472,7 @@ impl Policy {
             e.local_enabled = marker();
             e
         };
-        let guard = self
+        let mut guard = self
             .prepare_read_selection(Permission::Documents, manifest, digest, publisher)
             .map_err(|_| {
                 observe(BatchFailure::new(
@@ -331,30 +481,67 @@ impl Policy {
                     None,
                 ))
             })?;
+        let leased = self.document_source_lease().map_err(|_| {
+            observe(BatchFailure::new(
+                "failed",
+                "document profile authority unavailable; nothing exported",
+                None,
+            ))
+        })?;
+        let ctx = self.bus_context().map_err(|_| {
+            observe(BatchFailure::new(
+                "failed",
+                "document session authority unavailable; nothing exported",
+                None,
+            ))
+        })?;
+        let host = self.document_host_source(ctx).map_err(|_| {
+            observe(BatchFailure::new(
+                "failed",
+                "native host document authority unavailable; nothing exported",
+                None,
+            ))
+        })?;
         let sources = match exact {
-            Some(path) => read::select_exact(&guard.label, path).map(|source| vec![source]),
-            None => read::select_many(&guard.label),
+            Some(path) => read::select_exact(
+                &guard.label,
+                path,
+                leased,
+                ctx,
+                self.document_logical_root(),
+                host,
+            )
+            .map(|source| vec![source]),
+            None => read::select_many(
+                &guard.label,
+                leased,
+                ctx,
+                self.document_logical_root(),
+                host,
+            ),
         }
         .map_err(observe)?;
         let n = Some(sources.len());
-        drop(
-            self.selection_publisher_guard(&guard.stamp, publisher)
-                .map_err(|_| {
-                    observe(BatchFailure::new(
-                        "failed",
-                        "publisher policy changed or busy; nothing was exported",
-                        n,
-                    ))
-                })?,
-        );
+        drop(guard.authorize(self, publisher).map_err(|_| {
+            observe(BatchFailure::new(
+                "failed",
+                "publisher policy changed or busy; nothing was exported",
+                n,
+            ))
+        })?);
         let recipient = self.document_binding.for_scope(DocumentScope::Read);
-        let exports = read::commit_many(recipient.id(), guard.first, sources, || {
-            self.selection_publisher_guard(&guard.stamp, publisher)
-        })
+        let exports = read::commit_many(
+            recipient.id(),
+            guard.first,
+            sources,
+            || guard.authorize(self, publisher),
+            || guard.current(self),
+            || guard.authorize_reduction(self, publisher),
+        )
         .map_err(observe)?;
         // There must be no failure point after a committed marker and before
         // returning all receipts. Assemble every printable path first.
-        let commit = || -> Result<Vec<ReadDocumentPath>> {
+        let mut commit = || -> Result<_> {
             if Some(exports.len()) != n || exports.is_empty() {
                 return Err("incomplete document export".into());
             }
@@ -362,13 +549,27 @@ impl Policy {
                 .iter()
                 .map(|item| self.read_receipt(item))
                 .collect::<Result<Vec<_>>>()?;
-            self.confirm_read_marker(&guard, publisher)?;
-            Ok(info)
+            let witness = self.confirm_read_marker(&mut guard, publisher)?;
+            Ok((info, witness))
         };
-        let info = match commit() {
+        let (info, witness) = match commit() {
             Ok(info) => info,
-            Err(_) => {
-                let mut failure = read::rollback_many(&exports);
+            Err(error) => {
+                let mut failure = if self.may_rollback_document(error.as_ref()) {
+                    read::rollback_many(
+                        &exports,
+                        || guard.current(self),
+                        || guard.authorize_reduction(self, publisher),
+                    )
+                } else {
+                    let mut failure = BatchFailure::new(
+                        "unconfirmed",
+                        "document marker or recipient authority not confirmed; inspect saved rights without retrying",
+                        Some(exports.len()),
+                    );
+                    failure.unconfirmed = exports.iter().map(|item| item.id().to_owned()).collect();
+                    failure
+                };
                 failure.local_enabled = marker();
                 if failure.local_enabled != Some(!guard.first) {
                     failure.status = "unconfirmed";
@@ -383,6 +584,7 @@ impl Policy {
             publisher: publisher.copied(),
             stamp: guard.stamp,
             exports,
+            marker: witness,
             info,
         })
     }
@@ -397,6 +599,15 @@ impl PermissionView {
             return Err("documents was not requested".into());
         }
         let recipient = self.document_binding.for_scope(DocumentScope::Read);
+        if self.document_host.is_some() {
+            return self.document_scope_operation(p, |current| {
+                let relative = read::path_guarded(recipient.id(), id, current)?;
+                current()?;
+                let enabled = self.held_document_marker(DocumentScope::Read)?;
+                current()?;
+                ReadDocumentPath::new(&self.app_id, &self.digest, id, &relative, enabled)
+            });
+        }
         let rel = read::path(recipient.id(), id)?;
         ReadDocumentPath::new(&self.app_id, &self.digest, id, &rel, self.allows(p)?)
     }

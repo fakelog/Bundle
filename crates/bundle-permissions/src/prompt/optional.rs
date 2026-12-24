@@ -1,7 +1,7 @@
 //! Explicit user-initiated optional consent. The per-scope active marker is
 //! only a cancellation rendezvous: by itself it never confers any right.
 //! The actual decision lives in a non-serializable launch token.
-use super::{OnceConsent, Policy, PublisherStamp, ReviewedStates, digest_key, request_consent};
+use super::{OnceConsent, Policy, ReviewedStates, digest_key, request_consent};
 use crate::portal::Outcome;
 use bundle_core::{Manifest, Permission, Result};
 use std::{
@@ -132,14 +132,62 @@ fn matches_pin(original: &File, path: &Path) -> Result<bool> {
     Ok(true)
 }
 
+// Dispatch through the exact held profile only for profile-v2. Preserve
+// legacy marker spelling/behavior and error reporting for old bundles.
+fn pin_for(policy: &Policy, name: &str) -> Result<Option<File>> {
+    if policy.document_binding.is_profile_v2() {
+        crate::native_choice::pin_marker(policy, name)
+    } else {
+        pin(&policy.base.join(name))
+    }
+}
+fn create_for(policy: &Policy, name: &str) -> Result<File> {
+    if policy.document_binding.is_profile_v2() {
+        crate::native_choice::create_marker(policy, name)
+    } else {
+        create(&policy.base.join(name))
+    }
+}
+
+enum ChoicePin {
+    Legacy(File),
+    Native(crate::native_choice::SavedLeaf),
+}
+impl ChoicePin {
+    fn file(&self) -> &File {
+        match self {
+            Self::Legacy(f) => f,
+            Self::Native(s) => &s.file,
+        }
+    }
+}
+
 struct Pending {
     scope: Permission,
-    active: File,
+    profile_v2: bool,
+    active: ChoicePin,
+    native_choices: Option<std::sync::Arc<super::native_request::Choices>>,
 }
 
 impl Pending {
-    fn validate(&self, base: &Path) -> Result<()> {
-        if !matches_pin(&self.active, &active_path(base, self.scope.name()))? {
+    fn validate(&self, policy: &Policy) -> Result<()> {
+        let name = format!("optional-request-{}", self.scope.name());
+        let same = match (
+            &self.active,
+            &self.native_choices,
+            policy.document_binding.is_profile_v2(),
+        ) {
+            (ChoicePin::Native(saved), Some(choices), true) => {
+                choices.current(policy)?;
+                saved.current(policy, &name)?;
+                true
+            }
+            (ChoicePin::Legacy(file), None, false) => {
+                matches_pin(file, &active_path(&policy.base, self.scope.name()))?
+            }
+            _ => false,
+        };
+        if !same {
             return Err("optional permission request superseded; reopen the package".into());
         }
         Ok(())
@@ -148,6 +196,15 @@ impl Pending {
     // Used after a negative/unanswered consent request. The prompt lock is held,
     // but a concurrent host writer may already have removed this marker.
     fn cleanup(&self, policy: &Policy) {
+        if policy.document_binding.is_profile_v2() {
+            if let Some(choices) = &self.native_choices {
+                let _ = choices.locked(policy, |_| {
+                    self.validate(policy)?;
+                    policy.cancel_optional_choice(self.scope.name()).map(|_| ())
+                });
+            }
+            return;
+        }
         let Ok(lock) = policy.private_lock_file("permission-choices.lock") else {
             return;
         };
@@ -155,16 +212,16 @@ impl Pending {
             && policy
                 .validate_lock("permission-choices.lock", &lock)
                 .is_ok()
-            && self.validate(&policy.base).is_ok()
+            && self.validate(policy).is_ok()
         {
-            let _ = cancel_optional_request(&policy.base, self.scope.name());
+            let _ = policy.cancel_optional_choice(self.scope.name());
         }
     }
 }
 
 enum Grant {
     Once,
-    Persistent(File),
+    Persistent(ChoicePin),
 }
 
 pub(super) struct Consent {
@@ -189,12 +246,21 @@ impl Consent {
         let mount = DirStamp::read(profile)?.id.mount;
         // SAFETY: geteuid requires no arguments.
         let uid = unsafe { libc::geteuid() };
-        let same = |name: &str, held: Option<&File>| -> Result<()> {
+        let same = |name: &str, held: Option<&ChoicePin>| -> Result<()> {
             let name = CString::new(name)?;
             let expected = held
-                .map(|fd| {
+                .map(|pin| {
+                    let fd = pin.file();
                     checked(fd)?;
-                    FileStamp::read(fd)?.launch_regular(uid, mount, 0)
+                    let stamp = FileStamp::read(fd)?;
+                    match (self.pending.profile_v2, pin) {
+                        (true, ChoicePin::Native(saved)) if saved.original() == stamp => {
+                            stamp.launch_empty_marker(uid, mount, true)?;
+                        }
+                        (false, ChoicePin::Legacy(_)) => {}
+                        _ => return Err("optional permission witness changed".into()),
+                    }
+                    stamp.launch_regular(uid, mount, 0)
                 })
                 .transpose()?;
             if FileStamp::at(profile, &name)? != expected {
@@ -224,6 +290,9 @@ impl Consent {
         // SAFETY: held profile and literal component for the validated scope.
         if unsafe { libc::unlinkat(profile.as_raw_fd(), name.as_ptr(), 0) } != 0 {
             return Err(std::io::Error::last_os_error().into());
+        }
+        if self.pending.profile_v2 && crate::native_choice::marker_at(profile, name.to_str()?)? {
+            return Err("optional request consumption unconfirmed".into());
         }
         Ok(())
     }
@@ -271,15 +340,14 @@ impl Policy {
                 let prompt = self.private_lock_file("permission-prompt.lock")?;
                 prompt.try_lock()?;
                 self.validate_lock("permission-prompt.lock", &prompt)?;
-                let stamp = self.with_launch_publisher(publisher, false, || {
-                    PublisherStamp::read(self, publisher)
-                })?;
+                let stamp = self.with_captured_publisher(publisher, Ok)?;
                 OnceConsent {
                     policy: self,
                     manifest,
                     digest: *digest,
                     publisher: publisher.copied(),
                     scopes: ReviewedStates::new(),
+                    native: super::native_request::NativeConsent::open(self)?,
                     _prompt: prompt,
                     stamp,
                     optional: None,
@@ -288,6 +356,7 @@ impl Policy {
             }
         };
         let check_required = || -> Result<()> {
+            token.validate_native_choices(self)?;
             if self
                 .next_request_with_system(manifest, &token.scopes, token.system.as_ref())?
                 .is_some()
@@ -298,24 +367,66 @@ impl Policy {
         };
         // As in the required prompt: publisher -> try choices, never a
         // publisher lock across a dialog or resource staging.
-        let (pending, previous) = self.with_launch_publisher(publisher, false, || {
-            let choices = self.private_lock_file("permission-choices.lock")?;
-            choices.try_lock()?;
-            self.validate_lock("permission-choices.lock", &choices)?;
-            self.validate_lock("permission-prompt.lock", &token._prompt)?;
-            token.stamp.validate(self, publisher)?;
-            check_required()?;
-            let previous = pin(&self.base.join(scope.name()))?;
-            if self.checked_local_marker(scope.name())? != previous.is_some() {
-                return Err("optional permission marker changed".into());
-            }
-            cancel_optional_request(&self.base, scope.name())?;
-            let active = create(&active_path(&self.base, scope.name()))?;
-            if !self.checked_local_marker(&format!("optional-request-{}", scope.name()))? {
-                return Err("optional request marker not confirmed".into());
-            }
-            Ok((Pending { scope, active }, previous))
-        })?;
+        let (pending, previous) = if let Some(native) = &token.native {
+            native.choices.locked(self, |choices| {
+                self.validate_lock("permission-prompt.lock", &token._prompt)?;
+                check_required()?;
+                let previous = pin_for(self, scope.name())?
+                    .map(|f| crate::native_choice::SavedLeaf::from_pin(self, scope.name(), f))
+                    .transpose()?;
+                let check = || -> Result<File> {
+                    let held = self.native_choice_guard(&token.stamp, publisher, choices)?;
+                    self.validate_lock("permission-prompt.lock", &token._prompt)?;
+                    token.validate_native_choices(self)?;
+                    match &previous {
+                        Some(saved) => saved.current(self, scope.name())?,
+                        None if !self.checked_local_marker(scope.name())? => {}
+                        None => return Err("optional permission marker changed".into()),
+                    }
+                    Ok(held)
+                };
+                let name = format!("optional-request-{}", scope.name());
+                crate::native_choice::durable_marker(self, &name, false, &check)?;
+                let active =
+                    crate::native_choice::replace_record(self, &name, None, &[], || Ok(()), check)?;
+                Ok((
+                    Pending {
+                        scope,
+                        active: ChoicePin::Native(active),
+                        profile_v2: true,
+                        native_choices: Some(std::sync::Arc::clone(&native.choices)),
+                    },
+                    previous.map(ChoicePin::Native),
+                ))
+            })?
+        } else {
+            token.stamp.with_current(self, publisher, false, || {
+                let choices = self.private_lock_file("permission-choices.lock")?;
+                choices.try_lock()?;
+                self.validate_lock("permission-choices.lock", &choices)?;
+                self.validate_lock("permission-prompt.lock", &token._prompt)?;
+                token.stamp.validate(self, publisher)?;
+                check_required()?;
+                let previous = pin_for(self, scope.name())?;
+                if self.checked_local_marker(scope.name())? != previous.is_some() {
+                    return Err("optional permission marker changed".into());
+                }
+                self.cancel_optional_choice(scope.name())?;
+                let active = create_for(self, &format!("optional-request-{}", scope.name()))?;
+                if !self.checked_local_marker(&format!("optional-request-{}", scope.name()))? {
+                    return Err("optional request marker not confirmed".into());
+                }
+                Ok((
+                    Pending {
+                        scope,
+                        active: ChoicePin::Legacy(active),
+                        profile_v2: false,
+                        native_choices: None,
+                    },
+                    previous.map(ChoicePin::Legacy),
+                ))
+            })?
+        };
         let decision = if let Some(grant) = previous {
             Grant::Persistent(grant)
         } else {
@@ -329,7 +440,7 @@ impl Policy {
             let body = format!(
                 "Запрошено необязательное разрешение: {access}. Разрешить, если ресурс доступен?\n{signature} · SHA-256: {hex}"
             );
-            let outcome = match request_consent(&manifest.id, &body) {
+            let outcome = match request_consent(&manifest.id, &body, self.bus_context()?) {
                 Ok(Outcome::Allow) => Outcome::Allow,
                 Ok(Outcome::AllowOnce) => Outcome::AllowOnce,
                 Ok(Outcome::Deny) => {
@@ -351,16 +462,53 @@ impl Policy {
                     ).into());
                 }
             };
-            let committed = self.with_launch_publisher(publisher, false, || {
+            let committed = if let Some(native) = &token.native {
+                native.choices.locked(self, |choices| -> Result<Grant> {
+                    self.validate_lock("permission-prompt.lock", &token._prompt)?;
+                    check_required()?;
+                    pending.validate(self)?;
+                    if self.checked_local_marker(scope.name())? {
+                        return Err("optional permission choice changed; reopen the package".into());
+                    }
+                    let check = || -> Result<File> {
+                        let held = self.native_choice_guard(&token.stamp, publisher, choices)?;
+                        token.validate_native_choices(self)?;
+                        self.validate_lock("permission-prompt.lock", &token._prompt)?;
+                        pending.validate(self)?;
+                        Ok(held)
+                    };
+                    match outcome {
+                        Outcome::AllowOnce => {
+                            let _held = check()?;
+                            if self.checked_local_marker(scope.name())? {
+                                return Err("optional permission choice changed".into());
+                            }
+                            Ok(Grant::Once)
+                        }
+                        Outcome::Allow => {
+                            let saved = crate::native_choice::replace_record(
+                                self,
+                                scope.name(),
+                                None,
+                                &[],
+                                || Ok(()),
+                                check,
+                            )?;
+                            Ok(Grant::Persistent(ChoicePin::Native(saved)))
+                        }
+                        _ => Err("optional permission was not authorized".into()),
+                    }
+                })
+            } else {
+                token.stamp.with_current(self, publisher, false, || {
                 let choices = self.private_lock_file("permission-choices.lock")?;
                 choices.try_lock()?;
                 self.validate_lock("permission-choices.lock", &choices)?;
                 self.validate_lock("permission-prompt.lock", &token._prompt)?;
                 token.stamp.validate(self, publisher)?;
                 check_required()?;
-                pending.validate(&self.base)?;
-                let path = self.base.join(scope.name());
-                if pin(&path)?.is_some() || self.checked_local_marker(scope.name())? {
+                pending.validate(self)?;
+                if pin_for(self, scope.name())?.is_some() || self.checked_local_marker(scope.name())? {
                     return Err("optional permission choice changed; reopen the package".into());
                 }
                 match outcome {
@@ -368,14 +516,15 @@ impl Policy {
                     Outcome::Allow => {
                         // Old-compatible marker, but no reentrant choices
                         // lock or cancellation of this very request.
-                        let grant = create(&path).map_err(|e| format!(
+                        let grant = create_for(self, scope.name()).map_err(|e| format!(
                             "could not confirm permanent optional permission ({e}); inspect saved rights before retrying"
                         ))?;
-                        Ok(Grant::Persistent(grant))
+                        Ok(Grant::Persistent(ChoicePin::Legacy(grant)))
                     }
                     _ => Err("optional permission was not authorized".into()),
                 }
-            });
+            })
+            };
             match committed {
                 Ok(grant) => grant,
                 Err(error) => {

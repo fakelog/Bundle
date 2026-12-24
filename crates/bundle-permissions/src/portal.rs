@@ -179,9 +179,24 @@ fn response(msg: &Message, owner: &str, path: &str, recipient: &str) -> Result<O
     Ok(Some(decode(msg.body().deserialize::<u32>()?)?))
 }
 
-async fn request(purpose: Purpose, app_id: &str, body: &str) -> Result<Outcome> {
+async fn request(purpose: Purpose, app_id: &str, body: &str, ctx: bus::Context) -> Result<Outcome> {
     validate_request(app_id, body)?;
-    let conn = bus::connect().await.map_err(|e| {
+    // A profile-v2 runtime or trusted host operation must retain the same
+    // authenticated native socket proof through the actual user response.
+    // Publisher confirmation and other legacy host callers keep their
+    // existing connection-only behavior.
+    let proof = if ctx.is_profile_v2() {
+        Some(bus::session_proof_in(ctx).await.map_err(|e| {
+            format!("cannot connect to the verified local session bus for bundle-portal: {e}")
+        })?)
+    } else {
+        None
+    };
+    let conn = match &proof {
+        Some(proof) => bus::connect_pinned(proof).await,
+        None => bus::connect_in(ctx).await,
+    }
+    .map_err(|e| {
         format!("cannot connect to the verified local session bus for bundle-portal: {e}")
     })?;
     // Subscribe before activation so replies from an owner that changes
@@ -191,6 +206,15 @@ async fn request(purpose: Purpose, app_id: &str, body: &str) -> Result<Outcome> 
         .await
         .map_err(|_| "bundle-portal unavailable; install the trusted host package bundle-portal")?;
     watch_owner(&conn, SERVICE).await?;
+    let epoch = if let Some(proof) = proof {
+        let epoch = bus::EndpointEpoch::capture(proof, &conn, SERVICE, &owner).await?;
+        if !epoch.matches_context(ctx) {
+            return Err("Bundle Portal consent context changed".into());
+        }
+        Some(epoch)
+    } else {
+        None
+    };
     let caller = conn
         .unique_name()
         .ok_or("missing unique D-Bus identity")?
@@ -223,6 +247,9 @@ async fn request(purpose: Purpose, app_id: &str, body: &str) -> Result<Outcome> 
     if version != 1 {
         return Err("unsupported Bundle Portal protocol version".into());
     }
+    if let Some(epoch) = &epoch {
+        epoch.current(&conn).await?;
+    }
     let reply = bus::call(
         &conn,
         &owner,
@@ -235,13 +262,18 @@ async fn request(purpose: Purpose, app_id: &str, body: &str) -> Result<Outcome> 
     if reply.body().deserialize::<OwnedObjectPath>()?.as_str() != path {
         return Err("unexpected Bundle Portal handle".into());
     }
+    if let Some(epoch) = &epoch {
+        epoch.current(&conn).await?;
+    }
     while let Some(message) = messages.next().await {
         let message = message?;
         if owner_changed(&message, SERVICE)? {
             return Err("Bundle Portal changed during consent".into());
         }
         if let Some(outcome) = response(&message, &owner, &path, caller)? {
-            if bus::owner(&conn, SERVICE).await? != owner {
+            if let Some(epoch) = &epoch {
+                epoch.current(&conn).await?;
+            } else if bus::owner(&conn, SERVICE).await? != owner {
                 return Err("Bundle Portal changed after consent".into());
             }
             return Ok(outcome);
@@ -250,15 +282,15 @@ async fn request(purpose: Purpose, app_id: &str, body: &str) -> Result<Outcome> 
     Err("Bundle Portal session disconnected".into())
 }
 
-fn ask(purpose: Purpose, app_id: &str, body: &str) -> Result<Outcome> {
-    match bus::run(LIMIT, request(purpose, app_id, body)) {
+fn ask(purpose: Purpose, app_id: &str, body: &str, ctx: bus::Context) -> Result<Outcome> {
+    match bus::run(LIMIT, request(purpose, app_id, body, ctx)) {
         Err(e) if e.is::<bus::DeadlineExpired>() => Ok(Outcome::Unanswered(NoAnswer::Expired)),
         other => other,
     }
 }
 
-pub(super) fn request_consent(app_id: &str, body: &str) -> Result<Outcome> {
-    ask(Purpose::Permission, app_id, body)
+pub(super) fn request_consent(app_id: &str, body: &str, ctx: bus::Context) -> Result<Outcome> {
+    ask(Purpose::Permission, app_id, body, ctx)
 }
 
 /// Trusted host opener asks the user to independently verify a new publisher
@@ -269,7 +301,7 @@ pub fn confirm_publisher(app_id: &str, fingerprint: &[u8; 32]) -> Result<bool> {
     let body = format!(
         "Этот ключ издателя ещё не закреплён. Сверьте отпечаток с независимо полученным ключом разработчика. Подпись не гарантирует безопасности программы.\nSHA-256 ключа: {hex}"
     );
-    Ok(ask(Purpose::Publisher, app_id, &body)? == Outcome::Allow)
+    Ok(ask(Purpose::Publisher, app_id, &body, bus::Context::host())? == Outcome::Allow)
 }
 
 #[cfg(feature = "portal-service")]

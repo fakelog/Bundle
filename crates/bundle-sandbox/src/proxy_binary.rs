@@ -1,7 +1,7 @@
 //! Check and launch the same system-provided binary, never a PATH override.
 use bundle_core::Result;
 pub use bundle_permissions::session_bus::PROXY_PATH;
-use bundle_permissions::session_bus::ProxyExecutableProof;
+use bundle_permissions::session_bus::{LeaseExclusion, ProxyExecutableProof};
 use std::{
     ffi::{CString, OsStr},
     fs::File,
@@ -188,7 +188,10 @@ pub(super) struct ProxyBinary {
 impl ProxyBinary {
     /// Metadata-only candidate, including executable DAC and file caps.
     pub(super) fn open() -> Result<Self> {
-        let proof = ProxyExecutableProof::open()?;
+        Self::open_with_exclusion(None)
+    }
+    fn open_with_exclusion(exclusion: Option<LeaseExclusion>) -> Result<Self> {
+        let proof = ProxyExecutableProof::open_with_exclusion(exclusion)?;
         let witness = ExecWitness::read(proof.file())?;
         let binary = Self { proof, witness };
         binary.recheck_metadata()?;
@@ -237,6 +240,10 @@ impl ProxyBinary {
         Ok(())
     }
 
+    pub(super) fn null_stdio(&self) -> Result<Stdio> {
+        self.proof.null_stdio()
+    }
+
     fn version(&self) -> Result<String> {
         // A version line is short. Do not wait indefinitely for EOF, trust
         // unlimited output, inherit the terminal, or invoke a shell.
@@ -246,8 +253,8 @@ impl ProxyBinary {
         rx.set_nonblocking(true)?;
         let mut cmd = self.command()?;
         cmd.arg("--version")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
+            .stdin(self.null_stdio()?)
+            .stderr(self.null_stdio()?)
             .stdout(OwnedFd::from(tx));
         self.seal_command(&mut cmd)?;
         waitable_children()?;
@@ -308,8 +315,13 @@ impl ProxyBinary {
     }
 
     pub(super) fn checked() -> Result<(Self, String)> {
+        Self::checked_with_exclusion(None)
+    }
+    pub(super) fn checked_with_exclusion(
+        exclusion: Option<LeaseExclusion>,
+    ) -> Result<(Self, String)> {
         let try_check = || -> Result<_> {
-            let binary = Self::open()?;
+            let binary = Self::open_with_exclusion(exclusion)?;
             let version = binary.version()?;
             // Startup must use this exact executable, not a second lookup
             // after the independently bounded version check.

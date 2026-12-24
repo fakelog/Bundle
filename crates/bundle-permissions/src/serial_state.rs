@@ -4,6 +4,7 @@
 //! helpers borrow the existing profile FD: opening and closing an additional
 //! descriptor for that inode could release a process-owned snapshot lease.
 pub(crate) mod launch_leaf;
+pub(crate) mod native_profile;
 
 use crate::{
     Policy,
@@ -625,23 +626,28 @@ struct State {
     mode: DeviceGrantMode,
 }
 fn typed_mode(entries: &[Option<Record>; 4]) -> Result<DeviceGrantMode> {
+    typed_mode_bytes(
+        entries
+            .each_ref()
+            .map(|entry| entry.as_ref().map(|r| r.bytes.as_slice())),
+    )
+}
+fn typed_mode_bytes(entries: [Option<&[u8]>; 4]) -> Result<DeviceGrantMode> {
     // Empty broad markers and retry eligibility have no meaning for this
     // optional typed scope. Do not reinterpret malformed legacy state.
-    if entries[1].as_ref().is_some_and(|r| !r.bytes.is_empty())
+    if entries[1].is_some_and(|r| !r.is_empty())
         || entries[2].is_some()
-        || entries[3]
-            .as_ref()
-            .is_some_and(|r| r.bytes.len() != NONCE_BYTES)
+        || entries[3].is_some_and(|r| r.len() != NONCE_BYTES)
     {
         return Err(INVALID.into());
     }
-    let Some(grant) = &entries[0] else {
+    let Some(grant) = entries[0] else {
         return Ok(DeviceGrantMode::None);
     };
     if entries[1].is_none() {
         return Err(INVALID.into());
     }
-    let text = std::str::from_utf8(&grant.bytes)?
+    let text = std::str::from_utf8(grant)?
         .strip_prefix(HEADER)
         .and_then(|s| s.strip_suffix('\n'))
         .ok_or(INVALID)?;
@@ -659,7 +665,7 @@ fn typed_mode(entries: &[Option<Record>; 4]) -> Result<DeviceGrantMode> {
         encoded.extend_from_slice(path.as_bytes());
         encoded.push(b'\n');
     }
-    if encoded != grant.bytes {
+    if encoded.as_slice() != grant {
         return Err(INVALID.into());
     }
     Ok(DeviceGrantMode::SelectedPaths(paths))
@@ -722,23 +728,28 @@ impl State {
 }
 
 fn repair_mode(entries: &[Option<Record>; 4]) -> Result<DeviceGrantMode> {
+    repair_mode_bytes(
+        entries
+            .each_ref()
+            .map(|entry| entry.as_ref().map(|r| r.bytes.as_slice())),
+    )
+}
+fn repair_mode_bytes(entries: [Option<&[u8]>; 4]) -> Result<DeviceGrantMode> {
     // Only the explicit direct repair path understands a valid old zero-byte
     // broad marker. It still requires strict private empty decision/retry
     // entries (retry implies a prior decision) and a valid revision if present.
     // No noncanonical selected record or malformed decision becomes effective.
-    if entries[0].as_ref().is_some_and(|r| r.bytes.is_empty()) {
-        if entries[1].as_ref().is_some_and(|r| !r.bytes.is_empty())
-            || entries[2].as_ref().is_some_and(|r| !r.bytes.is_empty())
+    if entries[0].is_some_and(|r| r.is_empty()) {
+        if entries[1].is_some_and(|r| !r.is_empty())
+            || entries[2].is_some_and(|r| !r.is_empty())
             || (entries[2].is_some() && entries[1].is_none())
-            || entries[3]
-                .as_ref()
-                .is_some_and(|r| r.bytes.len() != NONCE_BYTES)
+            || entries[3].is_some_and(|r| r.len() != NONCE_BYTES)
         {
             return Err(INVALID.into());
         }
         return Ok(DeviceGrantMode::AllMatching);
     }
-    typed_mode(entries)
+    typed_mode_bytes(entries)
 }
 
 /// Read-only validation before a direct typed grant repair. The caller owns
@@ -959,6 +970,10 @@ pub fn observe(
     publisher: &[u8; 32],
     key: &str,
 ) -> Result<SerialObservation> {
+    if manifest.document_recipient_profile_v2() {
+        return native_profile::observe(digest, manifest, publisher, key)?
+            .ok_or_else(|| INVALID.into());
+    }
     let inspect = || -> Result<SerialObservation> {
         manifest.validate()?;
         scope(key)?;

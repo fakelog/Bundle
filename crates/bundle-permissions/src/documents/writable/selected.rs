@@ -3,6 +3,7 @@
 //! and host path never escape this module; only a selected portal ID directory
 //! and its exact virtual file may be staged by the sandbox.
 pub(crate) mod copy_source;
+pub(super) mod profile_write;
 use super::safe_basename;
 use crate::{
     account_home_path,
@@ -11,12 +12,13 @@ use crate::{
         activate, bus, bus_id, filesystem, needs_version, printable_id,
     },
     managed_data_home,
-    protected_paths::{components, pin_child},
+    protected_paths::{self, Protection, components, pin_child},
     session_bus::SessionBusProof,
     system_profile::{DirStamp, Identity, Proc, User, directory, open_at, read_link, require_proc},
 };
 use bundle_core::Result;
 use futures_util::StreamExt;
+pub(crate) use profile_write::HostSourceWitness;
 use serde::{
     Deserialize, Deserializer,
     de::{Error, MapAccess, Visitor},
@@ -174,13 +176,13 @@ impl Location {
     }
 }
 
-#[derive(Eq, PartialEq)]
 struct Exclusion {
     configured: PathBuf,
     prefix: PathBuf,
     real: PathBuf,
     stamp: Location,
     missing: Vec<OsString>,
+    strict: Option<Protection>,
 }
 impl Exclusion {
     // Like the general protected-path helper, peel only actual ENOENT, not
@@ -215,6 +217,7 @@ impl Exclusion {
                         real,
                         stamp,
                         missing,
+                        strict: None,
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -232,8 +235,39 @@ impl Exclusion {
             }
         }
     }
+    fn read_mode(path: &Path, protected: Option<Inode>) -> Result<Self> {
+        let Some(lease) = protected else {
+            return Self::read(path);
+        };
+        let proof = Protection::resolve_guarded(path, Some(lease))?;
+        let (real, anchor, missing) = proof.literal_witness();
+        let value = Self {
+            configured: path.to_owned(),
+            prefix: real.to_owned(),
+            real: real.to_owned(),
+            stamp: Location::fd(anchor)?,
+            missing: missing.to_vec(),
+            strict: Some(proof),
+        };
+        value.check_current()?;
+        Ok(value)
+    }
     fn check_current(&self) -> Result<()> {
-        if Self::read(&self.configured)? != *self {
+        if let Some(proof) = &self.strict {
+            proof.still_current()?;
+            let (real, anchor, missing) = proof.literal_witness();
+            if real != self.real || Location::fd(anchor)? != self.stamp || missing != self.missing {
+                return Err(CHANGED.into());
+            }
+            return Ok(());
+        }
+        let fresh = Self::read(&self.configured)?;
+        if fresh.configured != self.configured
+            || fresh.prefix != self.prefix
+            || fresh.real != self.real
+            || fresh.stamp != self.stamp
+            || fresh.missing != self.missing
+        {
             return Err(CHANGED.into());
         }
         Ok(())
@@ -327,7 +361,7 @@ fn guarded_dir(
             return Err(CHANGED.into());
         }
     };
-    if before != after {
+    if before != after || Location::at(parent.as_raw_fd(), name, 0)? != before {
         return Err(CHANGED.into());
     }
     for e in excluded {
@@ -374,7 +408,24 @@ struct HomePins {
 }
 impl HomePins {
     fn open(user: User, profile: Inode, excluded: &[Exclusion]) -> Result<Self> {
-        let home = account_home_path(user.uid)?;
+        Self::open_mode(user, profile, excluded, false)
+    }
+    fn open_mode(user: User, profile: Inode, excluded: &[Exclusion], strict: bool) -> Result<Self> {
+        Self::open_literal(
+            user,
+            profile,
+            excluded,
+            strict,
+            account_home_path(user.uid)?,
+        )
+    }
+    fn open_literal(
+        user: User,
+        profile: Inode,
+        excluded: &[Exclusion],
+        strict: bool,
+        home: PathBuf,
+    ) -> Result<Self> {
         validate_path(&home)?;
         let raw = home
             .as_os_str()
@@ -390,8 +441,17 @@ impl HomePins {
         if Location::path(Path::new("/"))?.inode == profile {
             return Err(INVALID.into());
         }
-        let root = directory(libc::AT_FDCWD, c"/")?;
-        let stamp = DirStamp::read(&root)?.require(0, false, None)?;
+        let root = if strict {
+            protected_paths::absolute_dir_guarded(Path::new("/"), Some(profile))?
+        } else {
+            directory(libc::AT_FDCWD, c"/")?
+        };
+        let stamp = if strict {
+            DirStamp::read_profile_route(&root)?
+        } else {
+            DirStamp::read(&root)?
+        }
+        .require(0, false, None)?;
         let mut dirs = vec![(root, stamp)];
         let mut reached_user = false;
         for (i, n) in names.iter().enumerate() {
@@ -409,8 +469,17 @@ impl HomePins {
             {
                 return Err(INVALID.into());
             }
+            let prior_user = reached_user;
             reached_user |= uid == user.uid;
-            let stamp = DirStamp::read(&f)?.require(uid, false, None)?;
+            let stamp = if strict {
+                DirStamp::read_profile_route(&f)?
+            } else {
+                DirStamp::read(&f)?
+            }
+            .require(uid, false, None)?;
+            if strict && prior_user && stamp.id.mount != dirs.last().ok_or(INVALID)?.1.id.mount {
+                return Err(CHANGED.into());
+            }
             dirs.push((f, stamp));
         }
         Ok(Self { home, names, dirs })
@@ -418,8 +487,19 @@ impl HomePins {
     fn end(&self) -> &(File, DirStamp) {
         self.dirs.last().expect("account home pinned")
     }
-    fn check(&self, user: User, profile: Inode, excluded: &[Exclusion]) -> Result<()> {
-        let fresh = Self::open(user, profile, excluded)?;
+    fn check(
+        &self,
+        user: User,
+        profile: Inode,
+        excluded: &[Exclusion],
+        local: Option<&copy_source::media::LocalHomeProof>,
+    ) -> Result<()> {
+        let fresh = if let Some(local) = local {
+            local.check()?;
+            Self::open_literal(user, profile, excluded, true, local.path().to_owned())?
+        } else {
+            Self::open(user, profile, excluded)?
+        };
         if fresh.home.as_os_str() != self.home.as_os_str()
             || fresh.names != self.names
             || fresh.dirs.len() != self.dirs.len()
@@ -427,7 +507,14 @@ impl HomePins {
             return Err(CHANGED.into());
         }
         for ((file, mark), (other, now)) in self.dirs.iter().zip(&fresh.dirs) {
-            if mark != now || DirStamp::read(file)? != *mark || DirStamp::read(other)? != *mark {
+            let stamp = |f: &File| {
+                if local.is_some() {
+                    DirStamp::read_profile_route(f)
+                } else {
+                    DirStamp::read(f)
+                }
+            };
+            if mark != now || stamp(file)? != *mark || stamp(other)? != *mark {
                 return Err(CHANGED.into());
             }
         }
@@ -437,7 +524,7 @@ impl HomePins {
 
 /// Verified source and all ancestor pins. None of these are a grant. The
 /// original O_PATH source remains held through the actual host chooser.
-struct WriteSource {
+pub(crate) struct WriteSource {
     user: User,
     proc: Proc,
     home: HomePins,
@@ -450,6 +537,9 @@ struct WriteSource {
     excluded: [Exclusion; 2],
     store_path: PathBuf,
     profile: Inode,
+    ctx: bus::Context,
+    local: Option<copy_source::media::LocalHomeProof>,
+    host: Option<HostSourceWitness>,
 }
 fn source_link(
     proc: &Proc,
@@ -457,7 +547,23 @@ fn source_link(
     path: &Path,
     mark: SourceMark,
     user: User,
+    ctx: bus::Context,
+    protected: Inode,
 ) -> Result<File> {
+    if ctx.is_profile_v2() {
+        let actual = protected_paths::reopen_protected(
+            file,
+            proc,
+            protected,
+            Some(path),
+            libc::O_PATH,
+            libc::S_IFREG,
+        )?;
+        if SourceMark::read(file, user)? != mark || SourceMark::read(&actual, user)? != mark {
+            return Err(CHANGED.into());
+        }
+        return Ok(actual);
+    }
     proc.revalidate_proc()?;
     let mount = Some(proc.mount_id());
     let dir = proc.fd_dir()?;
@@ -485,8 +591,50 @@ fn source_link(
     Ok(actual)
 }
 impl WriteSource {
-    fn open(path: PathBuf, state_root: PathBuf, profile: Inode) -> Result<Self> {
-        Self::open_checked(path, state_root, profile, |_| Ok(()))
+    pub(crate) fn open(
+        path: PathBuf,
+        state_root: PathBuf,
+        profile: Inode,
+        ctx: bus::Context,
+    ) -> Result<Self> {
+        Self::open_checked(path, state_root, profile, ctx, |_| Ok(()))
+    }
+    pub(crate) fn open_host_read(
+        path: PathBuf,
+        state_root: PathBuf,
+        host: HostSourceWitness,
+    ) -> Result<Self> {
+        let ctx = bus::Context::profile_v2_host();
+        host.check(&state_root, ctx)?;
+        let protected = host.protected_inode();
+        Self::open_source(path, state_root, protected, ctx, Some(host), |_| Ok(()))
+    }
+    pub(crate) fn host_witness(&self) -> Option<HostSourceWitness> {
+        self.host.clone()
+    }
+    pub(crate) fn protected_inode(&self) -> Option<Inode> {
+        self.ctx.is_profile_v2().then_some(self.profile)
+    }
+    pub(crate) fn check_read_pin(&self, file: &File, path: &Path) -> Result<()> {
+        let protected = self.protected_inode().ok_or(INVALID)?;
+        self.check(false)?;
+        if Identity::read(file)? != Identity::read(&self.export)?
+            || path.as_os_str() != self.path.as_os_str()
+        {
+            return Err(CHANGED.into());
+        }
+        protected_paths::check_spelling_protected(file, &self.proc, protected, path)
+    }
+    pub(crate) fn read_pin(&self) -> &File {
+        &self.export
+    }
+    pub(crate) fn check_read(&self, consented: bool) -> Result<()> {
+        self.check(false)?;
+        if consented {
+            fd_access(&self.export, libc::R_OK)?;
+            self.check(false)?;
+        }
+        Ok(())
     }
     // Copy-only callers may refuse the actual HOME mount before descending
     // below it. The existing writer uses the original no-op check.
@@ -494,18 +642,61 @@ impl WriteSource {
         path: PathBuf,
         state_root: PathBuf,
         profile: Inode,
+        ctx: bus::Context,
+        home_check: impl FnOnce(&File) -> Result<()>,
+    ) -> Result<Self> {
+        // The privileged-copy and direct writable runtime entry cannot
+        // select the host alternative; only explicit open_host_read can.
+        Self::open_source(path, state_root, profile, ctx, None, home_check)
+    }
+    fn open_source(
+        path: PathBuf,
+        state_root: PathBuf,
+        profile: Inode,
+        ctx: bus::Context,
+        host: Option<HostSourceWitness>,
         home_check: impl FnOnce(&File) -> Result<()>,
     ) -> Result<Self> {
         validate_path(&path)?;
         let user = User::read()?;
-        let proc = Proc::open()?;
+        let proc = if let Some(host) = &host {
+            if ctx != bus::Context::profile_v2_host() || host.protected_inode() != profile {
+                return Err(CHANGED.into());
+            }
+            host.check(&state_root, ctx)?;
+            host.proc()?
+        } else {
+            if ctx.lease_inode().is_some_and(|lease| lease != profile)
+                || (ctx.is_profile_v2() && ctx.lease_inode() != Some(profile))
+            {
+                return Err(CHANGED.into());
+            }
+            ctx.open_proc()?
+        };
         proc.full_maps()?;
+        let strict = ctx.is_profile_v2();
+        let protected = strict.then_some(profile);
         let store_path = managed_data_home()?.join("bundle-store");
-        let excluded = [Exclusion::read(&state_root)?, Exclusion::read(&store_path)?];
+        let excluded = [
+            Exclusion::read_mode(&state_root, protected)?,
+            Exclusion::read_mode(&store_path, protected)?,
+        ];
+        if let Some(host) = &host {
+            host.check_protected_root(excluded[0].strict.as_ref().ok_or(CHANGED)?)?;
+        }
         for e in &excluded {
             e.check_path(&path)?;
         }
-        let home = HomePins::open(user, profile, &excluded)?;
+        let local = if strict {
+            Some(copy_source::media::LocalHomeProof::open(user, profile)?)
+        } else {
+            None
+        };
+        let home = if let Some(local) = &local {
+            HomePins::open_literal(user, profile, &excluded, true, local.path().to_owned())?
+        } else {
+            HomePins::open(user, profile, &excluded)?
+        };
         let relative = path
             .as_os_str()
             .as_bytes()
@@ -515,6 +706,9 @@ impl WriteSource {
         let mut parts = components(relative, true)?;
         let leaf = parts.pop().ok_or(INVALID)?;
         let (home_dir, home_stamp) = home.end();
+        if let Some(local) = &local {
+            local.check_home(home_dir)?;
+        }
         home_check(home_dir)?;
         let mut parents: Vec<(OsString, File)> = Vec::new();
         let mut parent_stamps = Vec::new();
@@ -527,8 +721,12 @@ impl WriteSource {
                 profile,
                 &excluded,
             )?;
-            let stamp =
-                DirStamp::read(&pin)?.require(user.uid, false, Some(home_stamp.id.mount))?;
+            let stamp = if strict {
+                DirStamp::read_profile_route(&pin)?
+            } else {
+                DirStamp::read(&pin)?
+            }
+            .require(user.uid, false, Some(home_stamp.id.mount))?;
             parents.push((name, pin));
             parent_stamps.push(stamp);
         }
@@ -537,11 +735,14 @@ impl WriteSource {
             e.excludes(home_dir, &parents, &leaf, &path)?;
         }
         let pin = open_leaf(parent, &leaf, profile)?;
+        if strict {
+            profile_write::native_leaf(&pin)?;
+        }
         let mark = SourceMark::read(&pin, user)?;
         if mark.identity.mount != home_stamp.id.mount {
             return Err(INVALID.into());
         }
-        let export = source_link(&proc, &pin, &path, mark, user)?;
+        let export = source_link(&proc, &pin, &path, mark, user, ctx, profile)?;
         let source = Self {
             user,
             proc,
@@ -555,11 +756,21 @@ impl WriteSource {
             excluded,
             store_path,
             profile,
+            ctx,
+            local,
+            host,
         };
         source.check(false)?;
         Ok(source)
     }
     fn check(&self, consented: bool) -> Result<()> {
+        if let Some(host) = &self.host {
+            host.check(&self.excluded[0].configured, self.ctx)?;
+            host.check_protected_root(self.excluded[0].strict.as_ref().ok_or(CHANGED)?)?;
+            if consented {
+                return Err("host read selection cannot authorize writable source access".into());
+            }
+        }
         if User::read()? != self.user
             || managed_data_home()?.join("bundle-store").as_os_str() != self.store_path.as_os_str()
         {
@@ -567,8 +778,12 @@ impl WriteSource {
         }
         self.proc.revalidate_proc()?;
         self.proc.full_maps()?;
-        self.home.check(self.user, self.profile, &self.excluded)?;
+        self.home
+            .check(self.user, self.profile, &self.excluded, self.local.as_ref())?;
         let (home, root_stamp) = self.home.end();
+        if let Some(local) = &self.local {
+            local.check_home(home)?;
+        }
         let mut parent = home;
         for ((name, pin), stamp) in self.parents.iter().zip(&self.parent_stamps) {
             let fresh = guarded_dir(
@@ -578,9 +793,15 @@ impl WriteSource {
                 self.profile,
                 &self.excluded,
             )?;
-            if DirStamp::read(&fresh)?.require(self.user.uid, false, Some(root_stamp.id.mount))?
-                != *stamp
-                || DirStamp::read(pin)? != *stamp
+            let stamp_of = |f: &File| {
+                if self.ctx.is_profile_v2() {
+                    DirStamp::read_profile_route(f)
+                } else {
+                    DirStamp::read(f)
+                }
+            };
+            if stamp_of(&fresh)?.require(self.user.uid, false, Some(root_stamp.id.mount))? != *stamp
+                || stamp_of(pin)? != *stamp
             {
                 return Err(CHANGED.into());
             }
@@ -590,17 +811,33 @@ impl WriteSource {
             e.excludes(home, &self.parents, &self.leaf, &self.path)?;
         }
         let current = open_leaf(parent, &self.leaf, self.profile)?;
+        if self.ctx.is_profile_v2() {
+            profile_write::native_leaf(&current)?;
+            profile_write::native_leaf(&self.export)?;
+        }
         if SourceMark::read(&current, self.user)? != self.mark
             || SourceMark::read(&self.export, self.user)? != self.mark
         {
             return Err(CHANGED.into());
         }
-        source_link(&self.proc, &self.export, &self.path, self.mark, self.user)?;
+        source_link(
+            &self.proc,
+            &self.export,
+            &self.path,
+            self.mark,
+            self.user,
+            self.ctx,
+            self.profile,
+        )?;
         if consented {
             fd_access(&self.export, libc::R_OK | libc::W_OK)?;
         }
         if SourceMark::read(&self.export, self.user)? != self.mark || User::read()? != self.user {
             return Err(CHANGED.into());
+        }
+        if let Some(host) = &self.host {
+            host.check(&self.excluded[0].configured, self.ctx)?;
+            host.check_protected_root(self.excluded[0].strict.as_ref().ok_or(CHANGED)?)?;
         }
         Ok(())
     }
@@ -620,7 +857,7 @@ fn open_leaf(parent: &File, name: &OsString, profile: Inode) -> Result<File> {
             return Err(CHANGED.into());
         }
     };
-    if before != after {
+    if before != after || Location::at(parent.as_raw_fd(), &component, 0)? != before {
         return Err(CHANGED.into());
     }
     Ok(file)
@@ -635,6 +872,7 @@ struct PickerEpoch {
     documents_owner: String,
     uid: u32,
     profile: Inode,
+    ctx: bus::Context,
 }
 fn hex32(s: &str) -> bool {
     s.len() == 32
@@ -643,7 +881,7 @@ fn hex32(s: &str) -> bool {
 }
 // Before calling helpers that acquire the native session-bus directory
 // chain, rule out an exact leased profile bind alias without opening it.
-fn runtime_lease_preflight(uid: u32, profile: Inode) -> Result<()> {
+pub(super) fn runtime_lease_preflight(uid: u32, profile: Inode) -> Result<()> {
     if User::read()?.uid != uid {
         return Err(CHANGED.into());
     }
@@ -765,10 +1003,21 @@ async fn picker(
     label: &str,
     hint: Option<&Path>,
     profile: Inode,
+    ctx: bus::Context,
+) -> Result<(PathBuf, Arc<PickerEpoch>)> {
+    picker_kind(label, hint, profile, false, ctx).await
+}
+
+async fn picker_kind(
+    label: &str,
+    hint: Option<&Path>,
+    profile: Inode,
+    reserve: bool,
+    ctx: bus::Context,
 ) -> Result<(PathBuf, Arc<PickerEpoch>)> {
     let uid = User::read()?.uid;
     filesystem(move || runtime_lease_preflight(uid, profile)).await?;
-    let proof = bus::session_proof().await?;
+    let proof = bus::session_proof_in(ctx).await?;
     if proof.uid() != uid {
         return Err(CHANGED.into());
     }
@@ -786,7 +1035,14 @@ async fn picker(
     .await?;
     let documents = activate(&conn, DOCUMENTS).await?;
     owner_uid(&conn, &documents, uid).await?;
-    needs_version(&conn, &documents, DOC_PATH, DOCUMENTS, 2).await?;
+    needs_version(
+        &conn,
+        &documents,
+        DOC_PATH,
+        DOCUMENTS,
+        if reserve { 3 } else { 2 },
+    )
+    .await?;
     let bus_id = bus_id(&conn).await?;
     let server_guid = conn.server_guid().as_str().to_owned();
     if !hex32(&bus_id) || !hex32(&server_guid) {
@@ -799,6 +1055,7 @@ async fn picker(
         documents_owner: documents,
         uid,
         profile,
+        ctx,
     });
     epoch.current(&conn).await?;
     let token = format!("bundle_{}", bus::token()?);
@@ -818,7 +1075,11 @@ async fn picker(
         ("handle_token", Variant::from(token.as_str())),
         (
             "accept_label",
-            Variant::from("Разрешить постоянное изменение файла"),
+            Variant::from(if reserve {
+                "Разрешить запись по выбранному имени"
+            } else {
+                "Разрешить постоянное изменение файла"
+            }),
         ),
     ]);
     if let Some(parent) = hint {
@@ -829,11 +1090,17 @@ async fn picker(
         bytes.push(0);
         options.insert("current_folder", Variant::from(bytes));
     }
-    let title = format!(
-        "Bundle: подтвердите существующий файл. Эта сборка сможет постоянно читать, изменять, заменять или удалять именно его ({label})"
-    );
+    let title = if reserve {
+        format!(
+            "Bundle: выберите новое имя файла. Эта сборка получит постоянный доступ к этому имени для чтения и записи ({label})"
+        )
+    } else {
+        format!(
+            "Bundle: подтвердите существующий файл. Эта сборка сможет постоянно читать, изменять, заменять или удалять именно его ({label})"
+        )
+    };
     // Host manager, never recipient registration; SaveFile is the edit
-    // warning/consent surface only. New names are rejected by source proof.
+    // warning/consent surface only. The source proof checks existing vs new.
     let reply = bus::call(
         &conn,
         &desktop,
@@ -871,6 +1138,7 @@ pub(crate) fn select(
     state_root: PathBuf,
     exact: Option<&Path>,
     profile: (u64, u64),
+    ctx: bus::Context,
 ) -> Result<Selected> {
     let chosen = || -> Result<Selected> {
         let original = if let Some(path) = exact {
@@ -879,13 +1147,13 @@ pub(crate) fn select(
             let state = state_root.clone();
             Some(Arc::new(bus::run(
                 PROBE,
-                filesystem(move || WriteSource::open(path, state, profile)),
+                filesystem(move || WriteSource::open(path, state, profile, ctx)),
             )?))
         } else {
             None
         };
         let hint = original.as_ref().and_then(|source| source.path.parent());
-        let (path, epoch) = bus::run(Duration::from_secs(300), picker(label, hint, profile))?;
+        let (path, epoch) = bus::run(Duration::from_secs(300), picker(label, hint, profile, ctx))?;
         let source = if let Some(original) = original {
             // Exact bytes only; do not even open a substitute picker path.
             if path.as_os_str() != original.path.as_os_str() {
@@ -895,10 +1163,10 @@ pub(crate) fn select(
         } else {
             Arc::new(bus::run(
                 PROBE,
-                filesystem(move || WriteSource::open(path, state_root, profile)),
+                filesystem(move || WriteSource::open(path, state_root, profile, ctx)),
             )?)
         };
-        if source.user.uid != epoch.uid {
+        if source.user.uid != epoch.uid || source.ctx != epoch.ctx {
             return Err(CHANGED.into());
         }
         let check = Arc::clone(&source);
@@ -1005,8 +1273,8 @@ fn valid_rights(rights: &mut [String]) -> Result<()> {
 fn rw(entry: &Entry) -> bool {
     entry.rights == ["read", "write"]
 }
-fn check_recipient(app: &str) -> Result<()> {
-    if !crate::DocumentScope::Write.valid_recipient(app) {
+fn check_recipient(app: &str, ctx: bus::Context) -> Result<()> {
+    if !crate::DocumentScope::Write.matches_mode(app, ctx.is_profile_v2()) {
         return Err(INVALID.into());
     }
     Ok(())
@@ -1075,17 +1343,32 @@ impl Session {
             rights,
         })
     }
-    async fn inventory(&self, app: &str) -> Result<Inventory> {
+    async fn inventory(&self, app: &str, current: &dyn Fn() -> Result<()>) -> Result<Inventory> {
         self.current().await?;
+        if self.epoch.ctx.is_profile_v2() {
+            current()?;
+        }
         let listed = self.list(app).await?;
+        if self.epoch.ctx.is_profile_v2() {
+            current()?;
+        }
         let mut records = BTreeMap::new();
         for (id, host) in &listed {
+            if self.epoch.ctx.is_profile_v2() {
+                current()?;
+            }
             records.insert(id.clone(), self.info(app, id, host).await?);
+            if self.epoch.ctx.is_profile_v2() {
+                current()?;
+            }
         }
         if self.list(app).await? != listed {
             return Err(CHANGED.into());
         }
         self.current().await?;
+        if self.epoch.ctx.is_profile_v2() {
+            current()?;
+        }
         Ok(records)
     }
     // Only the authenticated method and its bounded reply. The caller must
@@ -1143,12 +1426,13 @@ struct PortalRoot {
     proc: Proc,
     path: PathBuf,
     profile: Inode,
+    ctx: bus::Context,
     native: Vec<(File, DirStamp)>,
     root: File,
     id: Identity,
 }
 impl PortalRoot {
-    fn open(uid: u32, advertised: &[u8], profile: Inode) -> Result<Self> {
+    fn open(uid: u32, advertised: &[u8], profile: Inode, ctx: bus::Context) -> Result<Self> {
         let user = User::read()?;
         if user.uid != uid {
             return Err(CHANGED.into());
@@ -1156,6 +1440,25 @@ impl PortalRoot {
         let path = PathBuf::from(format!("/run/user/{uid}/doc"));
         if advertised.strip_suffix(&[0]) != Some(path.as_os_str().as_bytes()) {
             return Err(INVALID.into());
+        }
+        if let Some(lease) = ctx.lease_inode() {
+            if lease != profile {
+                return Err(CHANGED.into());
+            }
+            let proc = ctx.open_proc()?;
+            proc.full_maps()?;
+            let root = profile_write::mount_root(&path, lease)?;
+            let id = Identity::read(&root)?;
+            return Ok(Self {
+                user,
+                proc,
+                path,
+                profile,
+                ctx,
+                native: Vec::new(),
+                root,
+                id,
+            });
         }
         let proc = Proc::open()?;
         proc.full_maps()?;
@@ -1182,6 +1485,7 @@ impl PortalRoot {
             proc,
             path,
             profile,
+            ctx,
             native: vec![
                 (root, root_stamp),
                 (run, run_stamp),
@@ -1196,6 +1500,17 @@ impl PortalRoot {
     }
 
     fn mount_record(&self) -> Result<()> {
+        if let Some(lease) = self.ctx.lease_inode() {
+            let fresh = profile_write::mount_root(&self.path, lease)?;
+            if Identity::read(&fresh)? != self.id
+                || Identity::read(&self.root)? != self.id
+                || self.root.metadata()?.uid() != self.user.uid
+                || fs_kind(&self.root)? != FUSE_MAGIC
+            {
+                return Err(CHANGED.into());
+            }
+            return self.proc.verify_named_anchors();
+        }
         self.proc.revalidate_proc()?;
         let mount = Some(self.proc.mount_id());
         let fds = self.proc.fd_dir()?;
@@ -1255,7 +1570,7 @@ impl PortalRoot {
         if User::read()? != self.user {
             return Err(CHANGED.into());
         }
-        let fresh = Self::open(self.user.uid, advertised, self.profile)?;
+        let fresh = Self::open(self.user.uid, advertised, self.profile, self.ctx)?;
         if fresh.path != self.path
             || fresh.id != self.id
             || Identity::read(&self.root)? != self.id
@@ -1296,24 +1611,47 @@ fn virtual_id(root: &PortalRoot, file: &File, kind: u32) -> Result<Identity> {
 }
 impl VirtualPins {
     fn open(root: &PortalRoot, app: &str, id: &str, name: &str) -> Result<Self> {
-        check_recipient(app)?;
+        check_recipient(app, root.ctx)?;
         if !printable_id(id) || safe_basename(Path::new(name))? != name {
             return Err(INVALID.into());
         }
-        let by_app = down(&root.root, c"by-app", PIN | libc::O_DIRECTORY, false)?;
+        let child = |parent: &File, name: &CStr, kind: u32| -> Result<File> {
+            let flags = PIN
+                | if kind == libc::S_IFDIR {
+                    libc::O_DIRECTORY
+                } else {
+                    0
+                };
+            if let Some(lease) = root.ctx.lease_inode() {
+                profile_write::checked_at(parent, name, kind, flags, false, Some(lease))
+            } else {
+                down(parent, name, flags, false)
+            }
+        };
+        let by_app = child(&root.root, c"by-app", libc::S_IFDIR)?;
         let by_app_id = virtual_id(root, &by_app, libc::S_IFDIR)?;
-        let recipient = down(&by_app, &CString::new(app)?, PIN | libc::O_DIRECTORY, false)?;
+        let recipient = child(&by_app, &CString::new(app)?, libc::S_IFDIR)?;
         let recipient_id = virtual_id(root, &recipient, libc::S_IFDIR)?;
-        let id_dir = down(
-            &recipient,
-            &CString::new(id)?,
-            PIN | libc::O_DIRECTORY,
-            false,
-        )?;
+        let id_dir = child(&recipient, &CString::new(id)?, libc::S_IFDIR)?;
         let dir_id = virtual_id(root, &id_dir, libc::S_IFDIR)?;
-        let file = down(&id_dir, &CString::new(name)?, PIN, false)?;
+        let file = child(&id_dir, &CString::new(name)?, libc::S_IFREG)?;
         let file_id = virtual_id(root, &file, libc::S_IFREG)?;
         fd_access(&file, libc::R_OK | libc::W_OK)?;
+        if root.ctx.lease_inode().is_some() {
+            root.mount_record()?;
+            for (parent, component, held, expected) in [
+                (&root.root, CString::new("by-app")?, &by_app, by_app_id),
+                (&by_app, CString::new(app)?, &recipient, recipient_id),
+                (&recipient, CString::new(id)?, &id_dir, dir_id),
+                (&id_dir, CString::new(name)?, &file, file_id),
+            ] {
+                if Identity::named(parent.as_raw_fd(), &component, false)? != expected
+                    || virtual_id(root, held, expected.kind)? != expected
+                {
+                    return Err(CHANGED.into());
+                }
+            }
+        }
         Ok(Self {
             by_app,
             recipient,
@@ -1383,7 +1721,11 @@ async fn check_source_mount(
 
 // Prepare and confirm all filesystem proofs outside the short publisher
 // guard. The held source is never sent anywhere except the one AddFull call.
-async fn prepare(selected: &Selected, app: &str) -> Result<(Arc<PortalRoot>, Inventory)> {
+async fn prepare(
+    selected: &Selected,
+    app: &str,
+    current: &dyn Fn() -> Result<()>,
+) -> Result<(Arc<PortalRoot>, Inventory)> {
     let session = Session::open(&selected.epoch).await?;
     let advertised = session.mount().await?;
     let source = Arc::clone(&selected.source);
@@ -1391,14 +1733,14 @@ async fn prepare(selected: &Selected, app: &str) -> Result<(Arc<PortalRoot>, Inv
     let root = Arc::new(
         filesystem(move || {
             source.check(true)?;
-            let root = PortalRoot::open(uid, &advertised, source.profile)?;
+            let root = PortalRoot::open(uid, &advertised, source.profile, source.ctx)?;
             source.check(true)?;
             Ok(root)
         })
         .await?,
     );
     session.full().await?;
-    let prior = session.inventory(app).await?;
+    let prior = session.inventory(app, current).await?;
     Ok((root, prior))
 }
 
@@ -1413,8 +1755,9 @@ async fn clear_stale(
     before_commit: &impl Fn() -> Result<()>,
     authorize: &impl Fn() -> Result<File>,
 ) -> Result<()> {
+    let deadline = std::time::Instant::now() + PROBE;
     let session = Session::open(&selected.epoch).await?;
-    let mut remaining = session.inventory(app).await?;
+    let mut remaining = session.inventory(app, before_commit).await?;
     if remaining != *prior {
         return Err(CHANGED.into());
     }
@@ -1427,15 +1770,21 @@ async fn clear_stale(
         before_commit()?;
         {
             let _publisher = authorize()?;
+            if selected.source.ctx.is_profile_v2() {
+                selected.epoch.proof.recheck_held_metadata()?;
+                if std::time::Instant::now() >= deadline {
+                    return Err(CHANGED.into());
+                }
+            }
             session.revoke_call(app, id, &entry.rights).await?;
         }
         remaining.remove(id);
-        if session.inventory(app).await? != remaining {
+        if session.inventory(app, before_commit).await? != remaining {
             return Err(CHANGED.into());
         }
         session.full().await?;
     }
-    if !remaining.is_empty() || !session.inventory(app).await?.is_empty() {
+    if !remaining.is_empty() || !session.inventory(app, before_commit).await?.is_empty() {
         return Err(CHANGED.into());
     }
     session.full().await
@@ -1458,8 +1807,9 @@ async fn add_once(
     before_commit: &impl Fn() -> Result<()>,
     authorize: &impl Fn() -> Result<File>,
 ) -> Result<Inventory> {
+    let deadline = std::time::Instant::now() + PROBE;
     let session = Session::open(&selected.epoch).await?;
-    if session.inventory(app).await? != *prior {
+    if session.inventory(app, before_commit).await? != *prior {
         return Err(CHANGED.into());
     }
     check_source_mount(&session, &selected.source, root).await?;
@@ -1467,6 +1817,12 @@ async fn add_once(
     let id;
     {
         let _publisher = authorize()?;
+        if selected.source.ctx.is_profile_v2() {
+            selected.epoch.proof.recheck_held_metadata()?;
+            if std::time::Instant::now() >= deadline {
+                return Err(CHANGED.into());
+            }
+        }
         let args = (
             vec![Fd::from(&selected.source.export)],
             3u32,
@@ -1507,7 +1863,7 @@ async fn add_once(
     // Drop the publisher guard immediately after the single reply/ID capture.
     // Any failed confirmation is an uncertain outcome, not permission to
     // retry or to guess an ID. A known-new receipt may be safely reduced.
-    let after = session.inventory(app).await?;
+    let after = session.inventory(app, before_commit).await?;
     delta(&selected.source, prior, &after, &id)?;
     session.full().await?;
     Ok(after)
@@ -1538,9 +1894,14 @@ async fn confirm(
     name: &str,
     expected: Option<&Inventory>,
     original: Option<&Arc<VirtualPins>>,
+    current: &dyn Fn() -> Result<()>,
 ) -> Result<Arc<VirtualPins>> {
+    check_recipient(recipient, source.ctx)?;
+    if source.ctx != epoch.ctx || source.ctx != root.ctx {
+        return Err(CHANGED.into());
+    }
     let session = Session::open(epoch).await?;
-    let inventory = session.inventory(recipient).await?;
+    let inventory = session.inventory(recipient, current).await?;
     if expected.is_some_and(|e| e != &inventory) {
         return Err(CHANGED.into());
     }
@@ -1566,7 +1927,7 @@ async fn confirm(
     })
     .await?;
     session.full().await?;
-    let after = session.inventory(recipient).await?;
+    let after = session.inventory(recipient, current).await?;
     if inventory != after {
         return Err(CHANGED.into());
     }
@@ -1580,13 +1941,21 @@ async fn rollback_known(
     root: &Arc<PortalRoot>,
     app: &str,
     ack: &Acknowledged,
+    current: &impl Fn() -> Result<()>,
+    authorize_reduction: &impl Fn() -> Result<Option<File>>,
 ) -> Result<()> {
+    let deadline = std::time::Instant::now() + PROBE;
+    check_recipient(app, source.ctx)?;
+    if source.ctx != root.ctx || source.ctx != epoch.ctx {
+        return Err(CHANGED.into());
+    }
+    current()?;
     if !ack.new {
         return Ok(());
     }
     let session = Session::open(epoch).await?;
     check_source_mount(&session, source, root).await?;
-    let mut before = session.inventory(app).await?;
+    let mut before = session.inventory(app, current).await?;
     if !before.contains_key(&ack.id) {
         // Authenticated absence is already the desired reduction.
         session.current().await?;
@@ -1594,11 +1963,29 @@ async fn rollback_known(
     }
     selected_entry(source, before.get(&ack.id))?;
     let entry = before.remove(&ack.id).ok_or(CHANGED)?;
-    session.revoke(app, &ack.id, &entry.rights).await?;
-    if session.inventory(app).await? != before {
+    current()?;
+    session.current().await?;
+    {
+        let authority = authorize_reduction()?;
+        if source.ctx.is_profile_v2() {
+            if authority.is_none() {
+                return Err(CHANGED.into());
+            }
+            epoch.proof.recheck_held_metadata()?;
+            if std::time::Instant::now() >= deadline {
+                return Err(CHANGED.into());
+            }
+            session.revoke_call(app, &ack.id, &entry.rights).await?;
+        } else {
+            session.revoke(app, &ack.id, &entry.rights).await?;
+        }
+    }
+    current()?;
+    if session.inventory(app, current).await? != before {
         return Err(CHANGED.into());
     }
-    session.full().await
+    session.full().await?;
+    current()
 }
 
 pub(crate) fn commit(
@@ -1607,10 +1994,19 @@ pub(crate) fn commit(
     selected: Selected,
     before_commit: impl Fn() -> Result<()>,
     authorize: impl Fn() -> Result<File>,
+    authorize_reduction: impl Fn() -> Result<Option<File>>,
 ) -> Result<Export> {
-    check_recipient(app)?;
+    check_recipient(app, selected.source.ctx)?;
+    if selected.source.ctx != selected.epoch.ctx {
+        return Err(CHANGED.into());
+    }
+    before_commit()?;
     let name = safe_basename(&selected.source.path)?.to_owned();
-    let (root, original) = bus::run(PROBE, prepare(&selected, app)).map_err(|_| FAILED)?;
+    let (root, original) =
+        bus::run(PROBE, prepare(&selected, app, &before_commit)).map_err(|_| FAILED)?;
+    if root.ctx != selected.source.ctx {
+        return Err(CHANGED.into());
+    }
     let mut prior = original.clone();
     if first && !prior.is_empty() {
         bus::run(
@@ -1654,8 +2050,10 @@ pub(crate) fn commit(
                 &name,
                 Some(&after),
                 None,
+                &before_commit,
             ),
         )?;
+        before_commit()?;
         Ok(Export {
             source: Arc::clone(&selected.source),
             epoch: Arc::clone(&selected.epoch),
@@ -1676,7 +2074,15 @@ pub(crate) fn commit(
             // is eligible; exact epoch, path and rights must still match.
             let _ = bus::run(
                 PROBE,
-                rollback_known(&selected.source, &selected.epoch, &root, app, ack),
+                rollback_known(
+                    &selected.source,
+                    &selected.epoch,
+                    &root,
+                    app,
+                    ack,
+                    &before_commit,
+                    &authorize_reduction,
+                ),
             );
         }
         return Err(FAILED.into());
@@ -1685,13 +2091,17 @@ pub(crate) fn commit(
 }
 
 impl Export {
+    pub(crate) fn recipient_id(&self) -> &str {
+        &self.recipient
+    }
+
     pub(crate) fn id(&self) -> &str {
         &self.id
     }
     pub(crate) fn relative_path(&self) -> &Path {
         &self.relative
     }
-    pub(crate) fn revalidate(&self) -> Result<()> {
+    pub(crate) fn revalidate(&self, current: &dyn Fn() -> Result<()>) -> Result<()> {
         bus::run(
             PROBE,
             confirm(
@@ -1703,29 +2113,48 @@ impl Export {
                 &self.name,
                 None,
                 Some(&self.pins),
+                current,
             ),
         )
         .map(|_| ())
         .map_err(|_| FAILED.into())
     }
-    pub(crate) fn launch_view(&self) -> Result<(File, File)> {
-        self.revalidate()?;
-        let result =
-            (|| -> Result<_> { Ok((self.pins.id_dir.try_clone()?, self.pins.file.try_clone()?)) })(
-            );
+    pub(crate) fn launch_view(&self, current: &dyn Fn() -> Result<()>) -> Result<(File, File)> {
+        self.revalidate(current)?;
+        let result = (|| -> Result<_> {
+            Ok((
+                protected_paths::duplicate_guarded(
+                    &self.pins.id_dir,
+                    self.source.ctx.lease_inode(),
+                )?,
+                protected_paths::duplicate_guarded(&self.pins.file, self.source.ctx.lease_inode())?,
+            ))
+        })();
         result.map_err(|_| FAILED.into())
     }
     /// Compensate only a definite pre-publication local marker failure. The
     /// caller must not use this on ambiguous marker publication or after a
     /// committed grant merely because sandbox staging/spawn later failed.
-    pub(crate) fn rollback(&self) -> Result<()> {
+    pub(crate) fn rollback(
+        &self,
+        current: impl Fn() -> Result<()>,
+        authorize_reduction: impl Fn() -> Result<Option<File>>,
+    ) -> Result<()> {
         let ack = Acknowledged {
             id: self.id.clone(),
             new: self.new,
         };
         bus::run(
             PROBE,
-            rollback_known(&self.source, &self.epoch, &self.root, &self.recipient, &ack),
+            rollback_known(
+                &self.source,
+                &self.epoch,
+                &self.root,
+                &self.recipient,
+                &ack,
+                &current,
+                &authorize_reduction,
+            ),
         )
         .map_err(|_| FAILED.into())
     }

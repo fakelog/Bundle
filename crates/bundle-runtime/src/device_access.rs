@@ -54,19 +54,33 @@ pub fn device_inventory_pinned(
     let package = verified(file, expected)?;
     let (selector, required) = declaration(&package.manifest, name)?;
     let key = format!("device={name}");
+    let mut native_candidates = None;
     let (mode, publisher_sha256, serial_state_sha256) = if selector.is_serial() {
         let publisher = package
             .publisher
             .as_ref()
             .ok_or("typed serial inventory requires a signed, locally trusted publisher")?;
-        check_serial_publisher(&package.manifest.id, publisher)?;
-        let state = observe_serial_state(&package.digest, &package.manifest, publisher, &key).ok();
-        // A busy, malformed or changed typed state is not an empty grant.
-        // Only give a read-only unknown result after a strict trust check;
-        // never fabricate a token or interpret broad access as selected.
-        if state.is_none() {
+        let state = if package.manifest.document_recipient_profile_v2() {
+            let (state, candidates) = bundle_permissions::observe_native_serial_state_with(
+                &package.digest,
+                &package.manifest,
+                publisher,
+                &key,
+                || bundle_sandbox::device_candidates(selector),
+            )?;
+            native_candidates = Some(candidates);
+            state
+        } else {
             check_serial_publisher(&package.manifest.id, publisher)?;
-        }
+            let state =
+                observe_serial_state(&package.digest, &package.manifest, publisher, &key).ok();
+            // A busy, malformed or changed typed state is not an empty grant.
+            // Only give a read-only unknown result after a strict trust check.
+            if state.is_none() {
+                check_serial_publisher(&package.manifest.id, publisher)?;
+            }
+            state
+        };
         let fingerprint = publisher
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -76,12 +90,23 @@ pub fn device_inventory_pinned(
             None => (None, None),
         };
         (mode, Some(fingerprint), Some(token))
+    } else if package.manifest.document_recipient_profile_v2() {
+        let (mode, candidates) = bundle_permissions::inspect_native_device(
+            &package.digest,
+            &package.manifest,
+            package.publisher.as_ref(),
+            name,
+            || bundle_sandbox::device_candidates(selector),
+        )?;
+        native_candidates = Some(candidates);
+        (Some(mode), None, None)
     } else {
         super::require_trust(&package)?;
         let view = PermissionView::open(&package.digest, &package.manifest)?;
         (Some(view.device_mode(&key)?), None, None)
     };
-    let eligible: BTreeSet<_> = bundle_sandbox::device_candidates(selector)
+    let eligible: BTreeSet<_> = native_candidates
+        .unwrap_or_else(|| bundle_sandbox::device_candidates(selector))
         .into_iter()
         .collect();
     let stored_absent_paths = match &mode {
@@ -167,6 +192,26 @@ pub fn grant_device_paths_conditional(
         if uid == 0 || uid != euid {
             return Err("typed serial grants require the target non-root user".into());
         }
+        if package.manifest.document_recipient_profile_v2() {
+            // Verify exact original native root/key/state BEFORE opening
+            // hardware or provisioning a profile. The opaque transaction
+            // retains that same publisher across hardware selection.
+            let key = format!("device={name}");
+            let transaction = bundle_permissions::prepare_native_serial_grant(
+                &package.digest,
+                &package.manifest,
+                publisher,
+                &key,
+                if_state,
+            )?;
+            let selection = bundle_sandbox::SerialSelection::open(paths)?;
+            return transaction.apply(
+                &package.manifest,
+                paths,
+                || selection.recheck(),
+                || selection.recheck_metadata(),
+            );
+        }
         check_serial_publisher(&package.manifest.id, publisher)?;
         // Verify the complete exact typed selection BEFORE any profile write.
         // Retain its pins through the full recheck and short final commit.
@@ -194,10 +239,21 @@ pub fn grant_device_paths_conditional(
             || selection.recheck_metadata(),
         );
     }
-    super::require_trust(&package)?;
+    if !package.manifest.document_recipient_profile_v2() {
+        super::require_trust(&package)?;
+    }
     // Reject incomplete, stale or non-matching choices before creating a
     // profile. The launcher rechecks the entire set independently.
     bundle_sandbox::validate_device_paths(selector, paths)?;
+    if package.manifest.document_recipient_profile_v2() {
+        let policy = Policy::open(&package.digest, &package.manifest)?;
+        return policy.grant_device_paths_verified(
+            &format!("device={name}"),
+            paths,
+            package.publisher.as_ref(),
+            || bundle_sandbox::validate_device_paths(selector, paths),
+        );
+    }
     with_publisher_policy(&package.manifest.id, package.publisher.as_ref(), || {
         let policy = Policy::open(&package.digest, &package.manifest)?;
         policy.grant_device_paths(&format!("device={name}"), paths, || {
@@ -221,9 +277,24 @@ pub fn change_named_device(
     }
     let key = format!("device={name}");
     if selector.is_serial() {
+        if package.manifest.document_recipient_profile_v2() {
+            return bundle_permissions::revoke_native_serial_paths(
+                &package.digest,
+                &package.manifest,
+                &key,
+            );
+        }
         // No general Policy::open before checking the reduction route: an
         // unsupported legacy XDG path may only reduce an existing profile.
         return bundle_permissions::revoke_serial_paths(&package.digest, &package.manifest, &key);
+    }
+    if package.manifest.document_recipient_profile_v2() {
+        let policy = Policy::open(&package.digest, &package.manifest)?;
+        return if grant {
+            policy.change_verified(&key, package.publisher.as_ref())
+        } else {
+            policy.change(&key, false)
+        };
     }
     let change = || Policy::open(&package.digest, &package.manifest)?.change(&key, grant);
     if grant {

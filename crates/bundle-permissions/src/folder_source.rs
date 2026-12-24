@@ -1,8 +1,17 @@
 //! Host-side authority for one explicit directory selection. Never send a
 //! host path to the application or reopen it as a sandbox mount source.
 use crate::{
-    Policy, account_home_path, managed_data_home,
-    protected_paths::{Protection, absolute_dir, components, inode, mount, pin_directory},
+    Policy, account_home_path, bus,
+    documents::writable::selected::{
+        HostSourceWitness,
+        copy_source::media::{LocalHomeProof, live_mountinfo},
+    },
+    managed_data_home,
+    protected_paths::{
+        Inode, Protection, absolute_dir_guarded, check_spelling_guarded, check_spelling_protected,
+        components, inode, mount_guarded, pin_child_guarded, reopen_guarded, reopen_protected,
+    },
+    system_profile::{DirStamp, User},
 };
 use bundle_core::Result;
 use std::{
@@ -28,6 +37,13 @@ pub(crate) struct FolderSource {
     selected: PathBuf,
     export: File, // O_PATH, *without* O_NOFOLLOW; see open()
     protected: [Protection; 2],
+    leased: Option<Inode>,
+    protected_inode: Option<Inode>,
+    host: Option<HostSourceWitness>,
+    state_root: Option<PathBuf>,
+    ctx: bus::Context,
+    local: Option<LocalHomeProof>,
+    store_path: PathBuf,
 }
 
 impl fmt::Debug for FolderSource {
@@ -68,14 +84,42 @@ fn accessible(file: &File) -> Result<()> {
     Ok(())
 }
 
-fn same(current: &File, pinned: &File, exact: &Path) -> Result<()> {
+fn same(
+    current: &File,
+    pinned: &File,
+    exact: &Path,
+    leased: Option<Inode>,
+    ctx: bus::Context,
+    host: Option<&HostSourceWitness>,
+) -> Result<()> {
+    if let Some(protected) = leased {
+        if let Some(host) = host {
+            if ctx != bus::Context::profile_v2_host() || host.protected_inode() != protected {
+                return Err("invalid host folder context".into());
+            }
+            check_spelling_protected(pinned, &host.proc()?, protected, exact)?;
+        } else {
+            if ctx.lease_inode() != Some(protected) {
+                return Err("missing actual folder lease".into());
+            }
+            check_spelling_guarded(pinned, ctx, exact)?;
+        }
+    }
     if inode(current)? != inode(pinned)?
-        || mount(current)? != mount(pinned)?
-        || fs::read_link(fd_name(pinned))?.as_os_str() != exact.as_os_str()
+        || mount_guarded(current, leased)? != mount_guarded(pinned, leased)?
+        || (leased.is_none() && fs::read_link(fd_name(pinned))?.as_os_str() != exact.as_os_str())
     {
         return Err("selected directory identity or spelling changed".into());
     }
-    accessible(current)
+    accessible(current)?;
+    if leased.is_some() {
+        let user = User::read()?;
+        let a = DirStamp::read_profile_route(current)?.require(user.uid, false, None)?;
+        if DirStamp::read_profile_route(pinned)? != a {
+            return Err("selected native directory changed".into());
+        }
+    }
+    Ok(())
 }
 
 // Linux mountinfo escapes space, tab, LF and backslash as octal. Compare
@@ -107,14 +151,19 @@ fn mountpoint(field: &[u8]) -> Result<PathBuf> {
     Ok(Path::new(OsStr::from_bytes(&raw)).to_owned())
 }
 
-fn no_nested_mounts(selected: &Path) -> Result<()> {
+fn no_nested_mounts(selected: &Path, leased: Option<Inode>) -> Result<()> {
     // Fail closed on an oversized namespace or incomplete snapshot. This is
     // point-in-time metadata, not a promise about future nested mounts or links.
     const LIMIT: u64 = 4 * 1024 * 1024;
-    let mut bytes = Vec::new();
-    File::open("/proc/self/mountinfo")?
-        .take(LIMIT + 1)
-        .read_to_end(&mut bytes)?;
+    let bytes = if let Some(lease) = leased {
+        live_mountinfo(User::read()?, lease, LIMIT as usize)?
+    } else {
+        let mut bytes = Vec::new();
+        File::open("/proc/self/mountinfo")?
+            .take(LIMIT + 1)
+            .read_to_end(&mut bytes)?;
+        bytes
+    };
     if bytes.len() as u64 > LIMIT || !bytes.ends_with(b"\n") {
         return Err("mount topology is unavailable or too large to verify".into());
     }
@@ -131,13 +180,72 @@ fn no_nested_mounts(selected: &Path) -> Result<()> {
 }
 
 impl FolderSource {
-    pub(crate) fn open(path: &Path) -> Result<Self> {
+    pub(crate) fn open(
+        path: &Path,
+        leased: Option<Inode>,
+        state_root: Option<PathBuf>,
+        ctx: bus::Context,
+        host: Option<HostSourceWitness>,
+    ) -> Result<Self> {
         let uid = euid();
         if uid == 0 {
             return Err("folder selection is not available to root".into());
         }
-        // Passwd, not $HOME. Refuse symlink spelling even for the anchor.
-        let home = account_home_path(uid)?;
+        // Distinguish the exact host negative inode from a live runtime
+        // lease. A host receipt can never select a leased path.
+        if leased != ctx.lease_inode() {
+            return Err("inconsistent folder source context".into());
+        }
+        let protected_inode = match (
+            ctx.is_profile_v2(),
+            leased,
+            host.as_ref(),
+            state_root.as_ref(),
+        ) {
+            (true, Some(lease), None, Some(_)) => Some(lease),
+            (true, None, Some(host), Some(root)) if ctx == bus::Context::profile_v2_host() => {
+                host.check(root, ctx)?;
+                Some(host.protected_inode())
+            }
+            (false, None, None, None) => None,
+            _ => {
+                return Err("folder selection requires the captured native profile context".into());
+            }
+        };
+        let excluded_state = match &state_root {
+            Some(root) => root.clone(),
+            None => Policy::state_home()?.join("bundle"),
+        };
+        let store_path = managed_data_home()?.join("bundle-store");
+        let early = if protected_inode.is_some() {
+            let protected = [
+                Protection::resolve_guarded(&excluded_state, protected_inode)?,
+                Protection::resolve_guarded(&store_path, protected_inode)?,
+            ];
+            if let Some(host) = &host {
+                host.check_protected_root(&protected[0])?;
+            }
+            for proof in &protected {
+                let (anchor, _, missing) = proof.literal_witness();
+                let projected = missing.iter().fold(anchor.to_owned(), |p, n| p.join(n));
+                if path.starts_with(&projected) || projected.starts_with(path) {
+                    return Err("selected folder overlaps protected Bundle tree".into());
+                }
+            }
+            Some(protected)
+        } else {
+            None
+        };
+        let local = if let Some(protected) = protected_inode {
+            Some(LocalHomeProof::open(User::read()?, protected)?)
+        } else {
+            None
+        };
+        let home = if let Some(local) = &local {
+            local.path().to_owned()
+        } else {
+            account_home_path(uid)?
+        };
         let raw = path.as_os_str().as_bytes();
         if raw.len() > 4096 {
             return Err("folder path too long".into());
@@ -151,25 +259,81 @@ impl FolderSource {
             crate::documents::writable::safe_basename(Path::new(name))?;
         }
         let leaf = names.pop().ok_or("cannot select the entire home")?;
-        let root = absolute_dir(&home)?;
+        let root = absolute_dir_guarded(&home, protected_inode)?;
         accessible(&root)?;
+        if protected_inode.is_some() {
+            DirStamp::read_profile_route(&root)?.require(uid, false, None)?;
+        }
+        if let Some(local) = &local {
+            local.check_home(&root)?;
+        }
         let mut chain: Vec<(OsString, File)> = Vec::with_capacity(names.len());
         for name in names {
             let parent = chain.last().map_or(&root, |(_, f)| f);
-            let pin = pin_directory(parent, &name)?;
+            let pin = pin_child_guarded(parent, &name, protected_inode, true)?;
             accessible(&pin)?;
+            if protected_inode.is_some() {
+                DirStamp::read_profile_route(&pin)?.require(uid, false, None)?;
+            }
             chain.push((name, pin));
         }
         let parent = chain.last().map_or(&root, |(_, f)| f);
-        let leaf_pin = pin_directory(parent, &leaf)?;
+        let leaf_pin = pin_child_guarded(parent, &leaf, protected_inode, true)?;
         accessible(&leaf_pin)?;
+        if protected_inode.is_some() {
+            DirStamp::read_profile_route(&leaf_pin)?.require(uid, false, None)?;
+        }
+        if let Some(protected) = &early {
+            for proof in protected {
+                proof.still_current()?;
+                proof.excludes(&root, &chain, parent, &leaf, path, Some(&leaf_pin))?;
+            }
+        }
         // Documents.AddFull rejects descriptors carrying O_NOFOLLOW. Reopen
         // the *pin*, never the chooser pathname, then compare both identities.
-        let export = File::options()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
-            .open(fd_name(&leaf_pin))?;
-        same(&export, &leaf_pin, path)?;
+        let export = if let Some(protected) = protected_inode {
+            if let Some(host) = &host {
+                reopen_protected(
+                    &leaf_pin,
+                    &host.proc()?,
+                    protected,
+                    Some(path),
+                    libc::O_PATH | libc::O_DIRECTORY,
+                    libc::S_IFDIR,
+                )?
+            } else {
+                reopen_guarded(
+                    &leaf_pin,
+                    ctx,
+                    Some(path),
+                    libc::O_PATH | libc::O_DIRECTORY,
+                    libc::S_IFDIR,
+                )?
+            }
+        } else {
+            File::options()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+                .open(fd_name(&leaf_pin))?
+        };
+        same(
+            &export,
+            &leaf_pin,
+            path,
+            protected_inode,
+            ctx,
+            host.as_ref(),
+        )?;
+        let protected = match early {
+            Some(p) => p,
+            None => [
+                Protection::resolve_guarded(&excluded_state, protected_inode)?,
+                Protection::resolve_guarded(&store_path, protected_inode)?,
+            ],
+        };
+        if let Some(host) = &host {
+            host.check_protected_root(&protected[0])?;
+        }
         let source = Self {
             home,
             root,
@@ -177,13 +341,34 @@ impl FolderSource {
             leaf,
             export,
             selected: path.to_owned(),
-            protected: [
-                Protection::resolve(&Policy::state_home()?.join("bundle"))?,
-                Protection::resolve(&managed_data_home()?.join("bundle-store"))?,
-            ],
+            protected,
+            leased,
+            protected_inode,
+            host,
+            state_root,
+            ctx,
+            local,
+            store_path,
         };
         source.recheck()?;
         Ok(source)
+    }
+
+    pub(crate) fn host_witness(&self) -> Option<HostSourceWitness> {
+        self.host.clone()
+    }
+    pub(crate) fn protected_inode(&self) -> Option<Inode> {
+        self.protected_inode
+    }
+    pub(crate) fn context(&self) -> bus::Context {
+        self.ctx
+    }
+    pub(crate) fn leased(&self) -> Option<Inode> {
+        self.leased
+    }
+
+    pub(crate) fn state_root(&self) -> Option<PathBuf> {
+        self.state_root.clone()
     }
 
     pub(crate) fn file(&self) -> &File {
@@ -195,13 +380,46 @@ impl FolderSource {
     }
 
     pub(crate) fn recheck(&self) -> Result<()> {
-        let now = absolute_dir(&self.home)?;
-        same(&now, &self.root, &self.home)?;
+        if let Some(host) = &self.host {
+            host.check(
+                self.state_root.as_ref().ok_or("missing host root")?,
+                self.ctx,
+            )?;
+            host.check_protected_root(&self.protected[0])?;
+        }
+        if let Some(local) = &self.local {
+            local.check()?;
+            if local.path() != self.home
+                || managed_data_home()?.join("bundle-store") != self.store_path
+            {
+                return Err("folder account or protected store changed".into());
+            }
+        }
+        let now = absolute_dir_guarded(&self.home, self.protected_inode)?;
+        if let Some(local) = &self.local {
+            local.check_home(&now)?;
+            local.check_home(&self.root)?;
+        }
+        same(
+            &now,
+            &self.root,
+            &self.home,
+            self.protected_inode,
+            self.ctx,
+            self.host.as_ref(),
+        )?;
         let mut path = self.home.clone();
         let mut parent = &self.root;
         for (name, expected) in &self.chain {
             path.push(name);
-            same(&pin_directory(parent, name)?, expected, &path)?;
+            same(
+                &pin_child_guarded(parent, name, self.protected_inode, true)?,
+                expected,
+                &path,
+                self.protected_inode,
+                self.ctx,
+                self.host.as_ref(),
+            )?;
             parent = expected;
         }
         for p in &self.protected {
@@ -215,11 +433,22 @@ impl FolderSource {
                 Some(&self.export),
             )?;
         }
-        no_nested_mounts(&self.selected)?;
+        no_nested_mounts(&self.selected, self.protected_inode)?;
         same(
-            &pin_directory(parent, &self.leaf)?,
+            &pin_child_guarded(parent, &self.leaf, self.protected_inode, true)?,
             &self.export,
             &self.selected,
-        )
+            self.protected_inode,
+            self.ctx,
+            self.host.as_ref(),
+        )?;
+        if let Some(host) = &self.host {
+            host.check(
+                self.state_root.as_ref().ok_or("missing host root")?,
+                self.ctx,
+            )?;
+            host.check_protected_root(&self.protected[0])?;
+        }
+        Ok(())
     }
 }

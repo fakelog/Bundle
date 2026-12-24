@@ -1,6 +1,7 @@
-//! Opted-in xdg-v1 layout. Do not derive writable mount sources from the
-//! process environment or open the leased digest directory again. The only
-//! exposed source descriptors are the exact pinned data/config/cache children.
+//! Exact private storage pins for acquired profile-v2 launches, or the
+//! legacy opted-in xdg-v1 layout. Never open the leased digest directory
+//! again. Only the fixed pinned data/config/cache children are mount sources;
+//! the XDG state subdirectory and aliases remain a separate manifest opt-in.
 use crate::{
     Directory, Policy, digest_key,
     protected_paths::pin_directory,
@@ -22,9 +23,9 @@ use std::{
 
 const STATE: &CStr = c".bundle-xdg-state-v1";
 const UNSAFE: &str =
-    "xdg-v1 requires distinct native private profile and storage directories (0700)";
-const CHANGED: &str = "xdg-v1 profile or pinned storage directory changed";
-const DURABILITY: &str = "xdg-v1 storage directory durability was not confirmed; launch refused";
+    "private storage requires distinct native private profile and storage directories";
+const CHANGED: &str = "profile or pinned private storage directory changed";
+const DURABILITY: &str = "private storage directory durability was not confirmed; launch refused";
 
 type Inode = (u64, u64);
 
@@ -104,6 +105,18 @@ impl Location {
         }
         Ok(self)
     }
+    // The already acquired v2 profile/root may be owner-only without being
+    // writable; the *children* below still require their exact 0700 mode.
+    fn require_profile(self, uid: u32, mount: Option<u64>) -> Result<Self> {
+        if !self.is_dir()
+            || self.uid != uid
+            || self.mode & 0o7077 != 0
+            || mount.is_some_and(|m| m != self.mount)
+        {
+            return Err(UNSAFE.into());
+        }
+        Ok(self)
+    }
 }
 
 fn literal(policy: &Policy) -> &Path {
@@ -146,13 +159,41 @@ fn route_preflight(policy: &Policy, leased: Inode) -> Result<()> {
 /// system consent verification may reopen native ancestors, but not a
 /// stable bind alias of this already held digest.
 pub(crate) fn preflight(policy: &Policy) -> Result<()> {
+    if policy.document_binding.is_profile_v2() {
+        return policy.validate_document_root();
+    }
     let profile = policy.profile.as_deref().ok_or(UNSAFE)?;
     let leased = Location::fd(profile)?.require(User::read()?.uid, None)?;
     route_preflight(policy, leased.inode)
 }
 
+// Borrow the existing authority, never open ".." or derive a parent path
+// from the profile. The system proof holds its actual canonical Bundle root.
+fn held_v2_root(policy: &Policy) -> Result<&File> {
+    if let Some(system) = &policy.system {
+        if !Arc::ptr_eq(policy.profile.as_ref().ok_or(UNSAFE)?, system.profile()) {
+            return Err(CHANGED.into());
+        }
+        Ok(system.document_profile_parent())
+    } else {
+        policy
+            .profile_parent
+            .as_deref()
+            .ok_or_else(|| UNSAFE.into())
+    }
+}
+
+fn native_stamp(file: &File, strict: bool) -> Result<DirStamp> {
+    if strict {
+        DirStamp::read_profile_route(file)
+    } else {
+        DirStamp::read(file)
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct ProfileWitness {
+    profile_v2: bool,
     user: User,
     profile: Location,
     profile_stamp: DirStamp,
@@ -161,6 +202,9 @@ struct ProfileWitness {
 }
 impl ProfileWitness {
     fn read(policy: &Policy, profile: &File) -> Result<Self> {
+        if policy.document_binding.is_profile_v2() {
+            return Self::read_v2(policy, profile);
+        }
         let user = User::read()?;
         let held = Location::fd(profile)?.require(user.uid, None)?;
         let profile_stamp = DirStamp::read(profile)?.require(user.uid, true, Some(held.mount))?;
@@ -215,6 +259,50 @@ impl ProfileWitness {
             return Err(CHANGED.into());
         }
         Ok(Self {
+            profile_v2: false,
+            user,
+            profile: held,
+            profile_stamp,
+            root,
+            root_stamp,
+        })
+    }
+
+    // Short v2 witness: validate only the original profile/root and their
+    // protected named edges. No literal path, route preflight, extra profile
+    // descriptor, or environment-derived parent supplies mount authority.
+    fn read_v2(policy: &Policy, profile: &File) -> Result<Self> {
+        if !policy.document_runtime
+            || !policy
+                .profile
+                .as_deref()
+                .is_some_and(|held| std::ptr::eq(held, profile))
+        {
+            return Err(CHANGED.into());
+        }
+        policy.validate_document_root()?;
+        let parent = held_v2_root(policy)?;
+        let user = User::read()?;
+        let held = Location::fd(profile)?.require_profile(user.uid, None)?;
+        let root = Location::fd(parent)?.require_profile(user.uid, Some(held.mount))?;
+        let profile_stamp =
+            DirStamp::read_profile_route(profile)?.launch_private(user.uid, Some(held.mount))?;
+        let root_stamp =
+            DirStamp::read_profile_route(parent)?.launch_private(user.uid, Some(held.mount))?;
+        if held.inode == root.inode {
+            return Err(CHANGED.into());
+        }
+        policy.validate_document_root()?;
+        if User::read()? != user
+            || Location::fd(profile)? != held
+            || Location::fd(parent)? != root
+            || DirStamp::read_profile_route(profile)? != profile_stamp
+            || DirStamp::read_profile_route(parent)? != root_stamp
+        {
+            return Err(CHANGED.into());
+        }
+        Ok(Self {
+            profile_v2: true,
             user,
             profile: held,
             profile_stamp,
@@ -235,6 +323,7 @@ struct Pin {
     file: File,
     location: Location,
     stamp: DirStamp,
+    strict_native: bool,
 }
 
 // First observe the result by descriptor without closing anything. A
@@ -295,7 +384,7 @@ impl Pin {
             pin_directory(parent, OsStr::from_bytes(name.to_bytes()))?,
             witness.profile.inode,
         )?;
-        let stamp = DirStamp::read(&file)?.require(uid, true, mount)?;
+        let stamp = native_stamp(&file, witness.profile_v2)?.require(uid, true, mount)?;
         if after != before || stamp != stamp_before || forbidden.contains(&after.inode) {
             return Err(CHANGED.into());
         }
@@ -303,6 +392,7 @@ impl Pin {
             file,
             location: before,
             stamp,
+            strict_native: witness.profile_v2,
         };
         pin.check(parent, name)?;
         Ok(pin)
@@ -310,7 +400,7 @@ impl Pin {
 
     fn check(&self, parent: &File, name: &CStr) -> Result<()> {
         if Location::fd(&self.file)? != self.location
-            || DirStamp::read(&self.file)? != self.stamp
+            || native_stamp(&self.file, self.strict_native)? != self.stamp
             || Location::named(parent, name)? != Some(self.location)
             || DirStamp::at(parent, name)? != Some(self.stamp)
         {
@@ -331,19 +421,22 @@ impl Pin {
             )?,
             leased,
         )?;
-        if location != self.location || DirStamp::read(&file)? != self.stamp {
+        if location != self.location || native_stamp(&file, self.strict_native)? != self.stamp {
             return Err(CHANGED.into());
         }
         file.sync_all().map_err(|_| DURABILITY)?;
-        if Location::fd(&file)? != self.location || DirStamp::read(&file)? != self.stamp {
+        if Location::fd(&file)? != self.location
+            || native_stamp(&file, self.strict_native)? != self.stamp
+        {
             return Err(CHANGED.into());
         }
         self.check(parent, name)
     }
 }
 
-/// Pins for exactly the opted-in per-digest writable layout. No public
-/// constructor, raw host path, policy-root or permission-profile FD escapes.
+/// Pins for the three fixed per-digest writable directories. XDG aliases
+/// are separately opt-in, not implicit in profile-v2. No public constructor,
+/// raw host path, policy-root or permission-profile FD escapes.
 /// Borrow the original profile File and policy for the entire launch.
 pub struct PrivateHome<'p> {
     policy: &'p Policy,
@@ -352,16 +445,30 @@ pub struct PrivateHome<'p> {
     data: Pin,
     config: Pin,
     cache: Pin,
-    state: Pin,
+    state: Option<Pin>,
+    xdg_v1: bool,
 }
 
 impl<'p> PrivateHome<'p> {
-    pub(crate) fn prepare(policy: &'p Policy) -> Result<Self> {
+    pub(crate) fn prepare(policy: &'p Policy, xdg_aliases: bool) -> Result<Self> {
         let profile = policy.profile.as_deref().ok_or(UNSAFE)?;
         let leased = Location::fd(profile)?.inode;
-        route_preflight(policy, leased)?;
+        if policy.document_binding.is_profile_v2() {
+            if !policy.document_runtime {
+                return Err(UNSAFE.into());
+            }
+            policy.revalidate_document_root()?;
+        } else {
+            if !xdg_aliases {
+                return Err(UNSAFE.into());
+            }
+            route_preflight(policy, leased)?;
+        }
         policy.revalidate_system_profile()?;
         let witness = ProfileWitness::read(policy, profile)?;
+        if witness.profile.inode != leased {
+            return Err(CHANGED.into());
+        }
 
         // Each parent remains pinned and the actual child proved to belong
         // to the same native mount. Reject all dev/ino aliases even when an
@@ -377,7 +484,11 @@ impl<'p> PrivateHome<'p> {
         forbidden.push(cache.location.inode);
         witness.check(policy, profile)?;
         data.check(profile, c"data")?;
-        let state = Pin::acquire(&data.file, STATE, witness, &forbidden)?;
+        let state = if xdg_aliases {
+            Some(Pin::acquire(&data.file, STATE, witness, &forbidden)?)
+        } else {
+            None
+        };
         let result = Self {
             policy,
             profile,
@@ -386,23 +497,64 @@ impl<'p> PrivateHome<'p> {
             config,
             cache,
             state,
+            xdg_v1: xdg_aliases,
         };
         result.recheck_metadata()?;
 
         // Persist the directory tree bottom-up, also covering EEXIST races
-        // or an earlier interrupted creation. No profile reopen; the
-        // existing durability helper syncs its original held FD and exact
-        // parent (the canonical SystemProfile helper for admitted apps).
-        result.state.sync(&result.data.file, STATE, leased)?;
+        // or an earlier interrupted creation. Never reopen the profile. V2
+        // syncs the original held File and its actual protected parent;
+        // legacy keeps the existing durability helper.
+        if let Some(state) = &result.state {
+            state.sync(&result.data.file, STATE, leased)?;
+        }
         result.data.sync(profile, c"data", leased)?;
         result.config.sync(profile, c"config", leased)?;
         result.cache.sync(profile, c"cache", leased)?;
         result.recheck_metadata()?;
-        policy
-            .sync_required_directory(profile)
-            .map_err(|_| DURABILITY)?;
+        if witness.profile_v2 {
+            result.sync_v2_profile()?;
+        } else {
+            policy
+                .sync_required_directory(profile)
+                .map_err(|_| DURABILITY)?;
+        }
         result.recheck()?;
         Ok(result)
+    }
+
+    // Durability after the exact children, through the original held profile
+    // and its actual protected parent. The parent data-capable reopen is
+    // fd-relative, disjoint from the held lease, and classified immediately.
+    fn sync_v2_profile(&self) -> Result<()> {
+        self.witness.check(self.policy, self.profile)?;
+        self.profile.sync_all().map_err(|_| DURABILITY)?;
+        self.witness.check(self.policy, self.profile)?;
+        let parent = held_v2_root(self.policy)?;
+        let (file, location) = distinct_open(
+            open_at(
+                parent.as_raw_fd(),
+                c".",
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            )?,
+            self.witness.profile.inode,
+        )?;
+        if location != self.witness.root
+            || DirStamp::read_profile_route(&file)? != self.witness.root_stamp
+        {
+            return Err(CHANGED.into());
+        }
+        file.sync_all().map_err(|_| DURABILITY)?;
+        if Location::fd(&file)? != self.witness.root
+            || DirStamp::read_profile_route(&file)? != self.witness.root_stamp
+        {
+            return Err(CHANGED.into());
+        }
+        self.witness.check(self.policy, self.profile)
+    }
+
+    pub fn xdg_v1(&self) -> bool {
+        self.xdg_v1
     }
 
     pub fn directory(&self, which: Directory) -> &File {
@@ -418,6 +570,9 @@ impl<'p> PrivateHome<'p> {
     /// their existing bounded records only in this outer phase.
     pub fn recheck(&self) -> Result<()> {
         self.recheck_metadata()?;
+        if self.witness.profile_v2 {
+            self.policy.revalidate_document_root()?;
+        }
         self.policy.revalidate_system_profile()?;
         self.recheck_metadata()
     }
@@ -430,15 +585,22 @@ impl<'p> PrivateHome<'p> {
         self.data.check(self.profile, c"data")?;
         self.config.check(self.profile, c"config")?;
         self.cache.check(self.profile, c"cache")?;
-        self.state.check(&self.data.file, STATE)?;
+        if self.xdg_v1 != self.state.is_some() {
+            return Err(CHANGED.into());
+        }
         let all = [
             self.witness.profile.inode,
             self.witness.root.inode,
             self.data.location.inode,
             self.config.location.inode,
             self.cache.location.inode,
-            self.state.location.inode,
         ];
+        if let Some(state) = &self.state {
+            state.check(&self.data.file, STATE)?;
+            if all.contains(&state.location.inode) {
+                return Err(CHANGED.into());
+            }
+        }
         for (i, inode) in all.iter().enumerate() {
             if all[..i].contains(inode) {
                 return Err(CHANGED.into());

@@ -1,6 +1,9 @@
 //! Explicit host-side withdrawal of persistent consent, never a launch path.
 //! An error in one independent group does not roll back a confirmed reduction.
 mod document_item;
+mod host;
+pub(crate) use host::HostReadGuard;
+pub(crate) use profile::NativeDocumentChain;
 mod profile;
 use crate::{
     DocumentBinding, DocumentScope, audit, device_grants, digest_key,
@@ -11,12 +14,20 @@ pub use document_item::{
     DocumentInspectReport, DocumentInventoryReport, DocumentRevokeReport, document_inspect,
     document_inventory, document_revoke_if,
 };
-use profile::{Chain, Guard, LockResult};
+use host::RowGuard;
+use profile::{Chain, LockResult};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
+
+pub(super) fn acquire_document_profile(
+    digest: &[u8; 32],
+    allow_existing_alias: bool,
+) -> Result<crate::OrdinaryProfile> {
+    profile::NativeDocumentChain::acquire_ordinary(digest, allow_existing_alias)
+}
 
 const CHOICES: &str = "permission-choices.lock";
 const PORTALS: [(Permission, &str); 3] = [
@@ -61,6 +72,9 @@ pub struct WithdrawalRow {
     pub action: &'static str,
     pub after: &'static str,
     pub local_result: &'static str,
+    /// Only native non-portal rows expose independently confirmed reduction steps.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub local_steps: BTreeMap<&'static str, &'static str>,
     pub portal: PortalResult,
 }
 impl WithdrawalRow {
@@ -109,13 +123,18 @@ fn observe(
     row: &WithdrawalRow,
     serial_keys: &BTreeSet<String>,
     binding: &DocumentBinding,
+    host: Option<&NativeDocumentChain>,
 ) -> Result<&'static str> {
     if row.group() == CHOICES {
         if serial_keys.contains(&row.scope) {
             // Do not describe an invalid legacy broad marker as effective
             // access in a typed withdrawal plan. The actual exact unlink
             // path remains usable even when the initial state is unknown.
-            let (mode, decided) = crate::serial_state::observe_serial_access(profile, &row.scope)?;
+            let (mode, decided) = if let Some(host) = host {
+                crate::serial_state::native_profile::observe_host_access(host, &row.scope)?
+            } else {
+                crate::serial_state::observe_serial_access(profile, &row.scope)?
+            };
             return match mode {
                 device_grants::DeviceGrantMode::SelectedPaths(_) => Ok("selected_paths"),
                 device_grants::DeviceGrantMode::None if decided => Ok("disabled"),
@@ -125,14 +144,21 @@ fn observe(
                 }
             };
         }
+        if let Some(host) = host {
+            return crate::native_choice::observe_row(host, &row.scope, row.required());
+        }
         return local::observe(base, &row.scope, row.required());
     }
     let Some(base) = base else {
         return Ok("disabled");
     };
-    let granted = local::marker_present(base, binding.marker_name(&row.scope))?;
-    let choosing = row.scope == Permission::DocumentsWrite.name()
-        && local::marker_present(base, binding.choosing_marker())?;
+    let present = |name: &str| match host {
+        Some(h) => host::strict_marker(h, binding, name),
+        None => local::marker_present(base, name),
+    };
+    let granted = present(binding.marker_name(&row.scope))?;
+    let choosing =
+        row.scope == Permission::DocumentsWrite.name() && present(binding.choosing_marker())?;
     Ok(match (granted, choosing) {
         (true, true) => "granted_choosing",
         (false, true) => "choosing",
@@ -149,33 +175,46 @@ fn snapshot(
     rows: &[WithdrawalRow],
     serial_keys: &BTreeSet<String>,
     binding: &DocumentBinding,
+    host: Option<&NativeDocumentChain>,
 ) -> Vec<LockResult<&'static str>> {
     let base = chain.profile.as_ref().map(profile::at);
     let mut guards = BTreeMap::new();
     for group in std::iter::once(CHOICES).chain(PORTALS.iter().map(|(_, g)| *g)) {
         if rows.iter().any(|r| r.group() == group) {
-            guards.insert(group, Guard::acquire(chain, group, false, &mut false));
+            guards.insert(
+                group,
+                RowGuard::acquire(chain, host, group, false, &mut false),
+            );
         }
     }
     let sample = || {
         rows.iter()
             .map(|row| {
                 let guard = guards[row.group()].as_ref().map_err(|s| *s)?;
-                if serial_keys.contains(&row.scope)
+                if host.is_none()
+                    && serial_keys.contains(&row.scope)
                     && let Some(dir) = chain.profile.as_ref()
                     && let Some(choices) = guard.held_file()
                 {
                     crate::serial_state::authenticate_reduction_choice(dir, choices)
                         .map_err(|_| "unknown")?;
                 }
-                observe(
+                if host.is_some() {
+                    guard.current(chain, host)?;
+                }
+                let sample = observe(
                     base.as_deref(),
                     chain.profile.as_ref(),
                     row,
                     serial_keys,
                     binding,
+                    host,
                 )
-                .map_err(|_| "unknown")
+                .map_err(|_| "unknown");
+                if host.is_some() {
+                    guard.current(chain, host)?;
+                }
+                sample
             })
             .collect::<Vec<_>>()
     };
@@ -189,7 +228,7 @@ fn snapshot(
                 guard
                     .as_ref()
                     .map_err(|s| *s)
-                    .and_then(|g| g.current(chain)),
+                    .and_then(|g| g.current(chain, host)),
             )
         })
         .collect();
@@ -208,6 +247,7 @@ fn snapshot(
 
 fn apply_local(
     chain: &Chain,
+    host: Option<&NativeDocumentChain>,
     rows: &mut [WithdrawalRow],
     serial_keys: &BTreeSet<String>,
     touched: &mut bool,
@@ -215,14 +255,54 @@ fn apply_local(
     if !rows.iter().any(|r| r.group() == CHOICES) {
         return;
     }
-    let group = Guard::acquire(chain, CHOICES, true, touched);
+    let group = RowGuard::acquire(chain, host, CHOICES, true, touched);
     let base = chain.profile.as_ref().map(profile::at);
     for row in rows.iter_mut().filter(|r| r.group() == CHOICES) {
         let result = (|| -> LockResult<()> {
             let g = group.as_ref().map_err(|s| *s)?;
-            g.current(chain)?;
+            g.current(chain, host)?;
+            if let Some(host) = host
+                && !serial_keys.contains(&row.scope)
+            {
+                let current = || -> Result<()> {
+                    if !matches!(g, RowGuard::Bound { file: Some(_), leaf, exclusive: true }
+                        if leaf.as_c_str() == c"permission-choices.lock")
+                    {
+                        return Err("expected exclusive native choices lock".into());
+                    }
+                    g.current(chain, Some(host)).map_err(Into::into)
+                };
+                let required = row.required();
+                let result = crate::native_choice::withdraw_row(
+                    host,
+                    &row.scope,
+                    required,
+                    current,
+                    touched,
+                    &mut row.local_steps,
+                );
+                return result.map_err(|_| {
+                    if row.local_steps.values().any(|v| *v == "confirmed") {
+                        "partial"
+                    } else {
+                        "unknown"
+                    }
+                });
+            }
             let base = base.as_deref().ok_or("unknown")?;
             if serial_keys.contains(&row.scope) {
+                if let Some(h) = host {
+                    let current = || -> Result<()> {
+                        g.current(chain, Some(h))
+                            .map_err(|_| "native choices changed".into())
+                    };
+                    crate::serial_state::native_profile::withdraw_host(
+                        h, &row.scope, &current, touched,
+                    )
+                    .map_err(|_| "unknown")?;
+                    g.current(chain, Some(h))?;
+                    return Ok(());
+                }
                 let dir = chain.profile.as_ref().ok_or("unknown")?;
                 crate::serial_state::authenticate_reduction_fd(dir).map_err(|_| "unknown")?;
                 let choices = g.held_file().ok_or("unknown")?;
@@ -232,7 +312,7 @@ fn apply_local(
                 // withdrawal guard yet fail the strict typed metadata proof.
                 // Confirm that original guard again before reducing access,
                 // but never publish/claim CAS invalidation from such a lock.
-                g.current(chain)?;
+                g.current(chain, host)?;
                 *touched = true;
                 let revision = if exact_choices {
                     crate::serial_state::bump_revision(dir, &row.scope)
@@ -241,7 +321,7 @@ fn apply_local(
                 };
                 let withdrawal = crate::serial_state::withdraw_serial(dir, &row.scope);
                 let final_lock = crate::serial_state::authenticate_reduction_choice(dir, choices);
-                g.current(chain)?;
+                g.current(chain, host)?;
                 withdrawal.map_err(|_| "unknown")?;
                 revision.map_err(|_| "unknown")?;
                 final_lock.map_err(|_| "unknown")?;
@@ -264,16 +344,16 @@ fn apply_local(
                 );
                 // Preserve the existing withdrawal authority before using
                 // the held directory, even if revision proof failed.
-                g.current(chain)?;
+                g.current(chain, host)?;
                 let withdrawal = local::withdraw_in_dir(dir, base, &row.scope, true, touched);
-                g.current(chain)?;
+                g.current(chain, host)?;
                 withdrawal.map_err(|_| "unknown")?;
                 revision.map_err(|_| "unknown")?;
             } else {
                 local::withdraw(base, &row.scope, row.required(), touched)
                     .map_err(|_| "unknown")?;
             }
-            g.current(chain)?;
+            g.current(chain, host)?;
             Ok(())
         })();
         row.local_result = result.err().unwrap_or("confirmed");
@@ -283,6 +363,7 @@ fn apply_local(
 
 fn apply_portals(
     chain: &Chain,
+    host: Option<&NativeDocumentChain>,
     rows: &mut [WithdrawalRow],
     binding: &DocumentBinding,
     touched: &mut bool,
@@ -296,7 +377,7 @@ fn apply_portals(
             continue;
         };
         let row = &mut rows[i];
-        let guard = match Guard::acquire(chain, name, true, touched) {
+        let guard = match RowGuard::acquire(chain, host, name, true, touched) {
             Ok(guard) => guard,
             Err(e) => {
                 row.local_result = e;
@@ -304,7 +385,7 @@ fn apply_portals(
                 continue;
             }
         };
-        if let Err(e) = guard.current(chain) {
+        if let Err(e) = guard.current(chain, host) {
             row.local_result = e;
             row.portal.status = "unknown";
             continue;
@@ -314,13 +395,18 @@ fn apply_portals(
             row.portal.status = "unknown";
             continue;
         };
-        let marker = local::disable_marker(base, binding.marker_name(p.name()), touched);
+        let mut disable = |name: &str| match host {
+            Some(h) => host::disable(h, &guard, binding, name, touched),
+            None => local::disable_marker(base, name, touched),
+        };
+        let marker = disable(binding.marker_name(p.name()));
         let cancel = if p == Permission::DocumentsWrite {
-            local::disable_marker(base, binding.choosing_marker(), touched)
+            disable(binding.choosing_marker())
         } else {
             Ok(())
         };
-        row.local_result = if marker.is_ok() && cancel.is_ok() && guard.current(chain).is_ok() {
+        row.local_result = if marker.is_ok() && cancel.is_ok() && guard.current(chain, host).is_ok()
+        {
             "confirmed"
         } else {
             "unknown"
@@ -334,7 +420,7 @@ fn apply_portals(
     let mut epochs = Vec::new();
     for (i, p, guard) in &available {
         let row = &mut rows[*i];
-        if guard.current(chain).is_err() {
+        if guard.current(chain, host).is_err() {
             row.portal.status = "unknown";
             row.local_result = "changed";
             continue;
@@ -342,7 +428,15 @@ fn apply_portals(
         match binding.for_permission(*p) {
             Ok(recipient) => {
                 consulted = true;
-                let mut result = remote::withdraw_recipient(recipient.id());
+                let mut result = if host.is_some() {
+                    remote::withdraw_recipient_guarded(recipient.id(), &|| {
+                        guard
+                            .current(chain, host)
+                            .map_err(|_| "document scope changed".into())
+                    })
+                } else {
+                    remote::withdraw_recipient(recipient.id())
+                };
                 if let Some(epoch) = result.epoch.take() {
                     epochs.push((*i, epoch));
                 }
@@ -350,7 +444,7 @@ fn apply_portals(
             }
             Err(_) => row.portal.status = "unknown",
         }
-        if guard.current(chain).is_err() {
+        if guard.current(chain, host).is_err() {
             row.local_result = "changed";
             row.portal.status = "unknown";
             row.portal.remaining = None;
@@ -366,7 +460,7 @@ fn apply_portals(
     }
     // Recheck every held guard at the end, including the first recipient.
     for (i, _, guard) in &available {
-        if guard.current(chain).is_err() {
+        if guard.current(chain, host).is_err() {
             rows[*i].local_result = "changed";
             rows[*i].portal.status = "unknown";
             rows[*i].portal.remaining = None;
@@ -390,7 +484,6 @@ pub fn revoke_all_permissions(
     }
     manifest.validate()?;
     let serial_keys = device_grants::serial_keys(manifest);
-    let binding = DocumentBinding::legacy(digest);
     let mut report = WithdrawalReport {
         schema: 1,
         operation: "revoke_all_permissions",
@@ -413,6 +506,7 @@ pub fn revoke_all_permissions(
                     before: "unknown",
                     after: "unknown",
                     local_result: "not_attempted",
+                    local_steps: BTreeMap::new(),
                     portal: PortalResult::empty(if portal {
                         "unchecked"
                     } else {
@@ -425,14 +519,53 @@ pub fn revoke_all_permissions(
     if report.scopes.is_empty() {
         return Ok(report);
     }
-    let Ok(mut chain) = Chain::inspect(&report.sha256) else {
-        report.status = if apply { "blocked" } else { "incomplete" };
-        for row in &mut report.scopes {
-            row.local_result = "unknown";
+    let mut touched = false;
+    // Every opt-in profile uses the same held native chain, including
+    // typed serial and ordinary non-document rows. Only reductions which
+    // need a persisted tombstone/record or portal residue may provision.
+    let provision = report
+        .scopes
+        .iter()
+        .any(|r| r.required() || device_grants::named(&r.scope) || r.group() != CHOICES)
+        || !serial_keys.is_empty();
+    let (host, mut legacy) = if manifest.document_recipient_profile_v2() {
+        match NativeDocumentChain::inspect(digest, apply && provision, &mut touched) {
+            Ok(native) => (Some(native), None),
+            Err(_) => {
+                report.status = if apply {
+                    if touched { "partial" } else { "blocked" }
+                } else {
+                    "incomplete"
+                };
+                for row in &mut report.scopes {
+                    row.local_result = "unknown";
+                    if row.group() != CHOICES {
+                        row.portal.status = "unknown";
+                    }
+                }
+                return Ok(report);
+            }
         }
-        return Ok(report);
+    } else {
+        let Ok(chain) = Chain::inspect(&report.sha256) else {
+            report.status = if apply { "blocked" } else { "incomplete" };
+            for row in &mut report.scopes {
+                row.local_result = "unknown";
+            }
+            return Ok(report);
+        };
+        (None, Some(chain))
     };
-    let initial = snapshot(&chain, &report.scopes, &serial_keys, &binding);
+    let host = host.as_ref();
+    let binding = match host {
+        Some(h) => DocumentBinding::profile_v2(h.proof(), digest)?,
+        None => DocumentBinding::legacy(digest),
+    };
+    let chain = host
+        .map(|h| h.chain())
+        .or(legacy.as_ref())
+        .ok_or("missing withdrawal authority")?;
+    let initial = snapshot(chain, &report.scopes, &serial_keys, &binding, host);
     for (row, seen) in report.scopes.iter_mut().zip(initial) {
         match seen {
             Ok(state) => row.before = state,
@@ -450,11 +583,6 @@ pub fn revoke_all_permissions(
         };
         return Ok(report);
     }
-    let provision = report
-        .scopes
-        .iter()
-        .any(|r| r.required() || device_grants::named(&r.scope) || r.group() != CHOICES);
-    let mut touched = false;
     let mut portal_consulted = false;
     if chain.profile.is_none() && !provision {
         // Nothing can be locally enabled without a profile. Do not create one
@@ -462,7 +590,15 @@ pub fn revoke_all_permissions(
         for row in &mut report.scopes {
             row.local_result = "confirmed";
         }
-    } else if chain.provision(&mut touched).is_err() {
+    } else if (match host {
+        Some(h) => h.current(),
+        None => legacy
+            .as_mut()
+            .ok_or("missing withdrawal authority")?
+            .provision(&mut touched),
+    })
+    .is_err()
+    {
         // A newly created consent directory might already be visible.
         for row in &mut report.scopes {
             row.local_result = "unknown";
@@ -470,14 +606,26 @@ pub fn revoke_all_permissions(
         report.status = if touched { "partial" } else { "blocked" };
         return Ok(report);
     } else {
-        apply_local(&chain, &mut report.scopes, &serial_keys, &mut touched);
-        portal_consulted = apply_portals(&chain, &mut report.scopes, &binding, &mut touched);
+        let chain = host
+            .map(|h| h.chain())
+            .or(legacy.as_ref())
+            .ok_or("missing withdrawal authority")?;
+        apply_local(chain, host, &mut report.scopes, &serial_keys, &mut touched);
+        portal_consulted = apply_portals(chain, host, &mut report.scopes, &binding, &mut touched);
     }
     // A new state directory, renamed profile, changed local decision, busy
     // writer or vanished lock makes the completed picture uncertain.
-    let made_progress =
-        touched || portal_consulted || report.scopes.iter().any(|r| r.local_result == "confirmed");
-    let final_state = snapshot(&chain, &report.scopes, &serial_keys, &binding);
+    let made_progress = touched
+        || portal_consulted
+        || report
+            .scopes
+            .iter()
+            .any(|r| matches!(r.local_result, "confirmed" | "partial"));
+    let chain = host
+        .map(|h| h.chain())
+        .or(legacy.as_ref())
+        .ok_or("missing withdrawal authority")?;
+    let final_state = snapshot(chain, &report.scopes, &serial_keys, &binding, host);
     for (row, seen) in report.scopes.iter_mut().zip(final_state) {
         match seen {
             Ok(state) => {

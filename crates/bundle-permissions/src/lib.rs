@@ -27,7 +27,7 @@ pub use withdraw::{
 mod audit;
 pub use audit::{
     AuditError, PersistentAuditRow, PersistentAuditSnapshot, check_candidate_publisher,
-    persistent_permission_snapshot,
+    inspect_native_device, persistent_permission_snapshot,
 };
 mod batch;
 pub use batch::{BatchOutcome, ReviewedState, ReviewedStates, batch_scope_allowed};
@@ -35,6 +35,12 @@ pub use batch::{BatchOutcome, ReviewedState, ReviewedStates, batch_scope_allowed
 mod device_grants;
 pub use device_grants::{DeviceGrantMode, revoke_serial_paths, valid_device_path};
 mod serial_state;
+#[doc(hidden)]
+pub use serial_state::native_profile::{
+    NativeSerialGrant, observe as observe_native_serial_state,
+    observe_with as observe_native_serial_state_with, prepare_grant as prepare_native_serial_grant,
+    revoke as revoke_native_serial_paths,
+};
 pub use serial_state::{
     SerialObservation, check_trusted_publisher as check_serial_publisher,
     observe as observe_serial_state,
@@ -59,7 +65,11 @@ pub use system_profile::{
     review_required_reaffirm, review_required_reduction, review_required_retry,
     revoke_optional_reduction, revoke_required_reduction,
 };
+mod document_markers;
 mod document_recipient;
+mod document_root;
+mod native_choice;
+mod profile_route;
 use document_recipient::{DocumentBinding, DocumentScope};
 mod documents;
 pub use documents::read::{validate_exact_read_path, validate_existing_document_id};
@@ -118,6 +128,21 @@ impl std::fmt::Display for RequiredRevisionUnknown {
 }
 impl std::error::Error for RequiredRevisionUnknown {}
 
+/// The original ordinary profile descriptors, acquired before any runtime
+/// snapshot lease. A profile-v2 selection carries its private route proof.
+#[doc(hidden)]
+pub struct OrdinaryProfile {
+    profile: Arc<fs::File>,
+    root: Arc<fs::File>,
+    document_root: Option<document_root::DocumentRootProof>,
+}
+
+impl OrdinaryProfile {
+    pub fn profile(&self) -> &Arc<fs::File> {
+        &self.profile
+    }
+}
+
 pub struct Policy {
     digest: [u8; 32],
     app_id: String,
@@ -129,6 +154,10 @@ pub struct Policy {
     serial_devices: BTreeSet<String>,
     required: Vec<String>,
     document_binding: DocumentBinding,
+    document_root: Option<document_root::DocumentRootProof>,
+    document_runtime: bool,
+    runtime_publisher: Option<Arc<prompt::launch_authority::Ordinary>>,
+    host_administration: bool,
     system: Option<Arc<SystemProfile>>,
     profile: Option<Arc<fs::File>>,
     profile_parent: Option<Arc<fs::File>>,
@@ -282,9 +311,73 @@ impl Policy {
         Ok((profile, root))
     }
 
-    pub fn open(digest: &[u8; 32], manifest: &Manifest) -> Result<Self> {
+    #[doc(hidden)]
+    pub fn acquire_ordinary(digest: &[u8; 32], manifest: &Manifest) -> Result<OrdinaryProfile> {
+        if manifest.document_recipient_profile_v2() {
+            manifest.validate()?;
+            return withdraw::acquire_document_profile(digest, true);
+        }
         let (profile, root) = Self::ordinary_profile_files(digest)?;
-        Self::open_launch(digest, manifest, profile, root)
+        Ok(OrdinaryProfile {
+            profile,
+            root,
+            document_root: None,
+        })
+    }
+
+    pub fn open(digest: &[u8; 32], manifest: &Manifest) -> Result<Self> {
+        let acquired = if manifest.document_recipient_profile_v2() {
+            manifest.validate()?;
+            // Host reduction must never invent a profile under an alias.
+            withdraw::acquire_document_profile(digest, false)?
+        } else {
+            Self::acquire_ordinary(digest, manifest)?
+        };
+        Self::open_acquired_inner(digest, manifest, acquired, false)
+    }
+
+    /// Consume exactly the acquisition used by the runtime snapshot or a
+    /// managing policy. No independent state path selection after the lease.
+    #[doc(hidden)]
+    pub fn open_acquired(
+        digest: &[u8; 32],
+        manifest: &Manifest,
+        acquired: OrdinaryProfile,
+    ) -> Result<Self> {
+        Self::open_acquired_inner(digest, manifest, acquired, true)
+    }
+
+    fn open_acquired_inner(
+        digest: &[u8; 32],
+        manifest: &Manifest,
+        acquired: OrdinaryProfile,
+        runtime: bool,
+    ) -> Result<Self> {
+        let OrdinaryProfile {
+            profile,
+            root,
+            document_root,
+        } = acquired;
+        if !manifest.document_recipient_profile_v2() {
+            if document_root.is_some() {
+                return Err("unexpected document profile proof".into());
+            }
+            let mut policy = Self::open_launch(digest, manifest, profile, root)?;
+            policy.host_administration = !runtime;
+            return Ok(policy);
+        }
+        manifest.validate()?;
+        let proof = document_root.ok_or("missing document profile proof")?;
+        let binding = DocumentBinding::profile_v2(&proof, digest)?;
+        let mut policy = Self::from_profile(proof.base(), digest, manifest);
+        policy.profile = Some(profile);
+        policy.profile_parent = Some(root);
+        policy.document_binding = binding;
+        policy.document_root = Some(proof);
+        policy.document_runtime = runtime;
+        policy.host_administration = !runtime;
+        policy.revalidate_document_root()?;
+        Ok(policy)
     }
 
     /// The runtime passes the original snapshot lease directory, not a dup
@@ -295,6 +388,9 @@ impl Policy {
         profile: Arc<fs::File>,
         root: Arc<fs::File>,
     ) -> Result<Self> {
+        if manifest.document_recipient_profile_v2() {
+            return Err("profile-v2 requires the original native profile acquisition".into());
+        }
         // The typed variant must never be interpreted as an ordinary named
         // selector by a direct library caller with an unvalidated manifest.
         if manifest
@@ -343,6 +439,10 @@ impl Policy {
                 .collect(),
             serial_devices: device_grants::serial_keys(manifest),
             document_binding: DocumentBinding::legacy(digest),
+            document_root: None,
+            document_runtime: false,
+            runtime_publisher: None,
+            host_administration: false,
             system: None,
             profile: None,
             profile_parent: None,
@@ -366,7 +466,83 @@ impl Policy {
         let mut policy = Self::from_profile(proof.fd_path().to_owned(), digest, manifest);
         policy.profile = Some(Arc::clone(proof.profile()));
         policy.system = Some(proof);
+        if manifest.document_recipient_profile_v2() {
+            manifest.validate()?;
+            let root = document_root::DocumentRootProof::for_policy(&policy)?;
+            policy.document_binding = DocumentBinding::profile_v2(&root, digest)?;
+            policy.document_root = Some(root);
+            policy.document_runtime = true;
+            policy.revalidate_document_root()?;
+        }
         Ok(policy)
+    }
+
+    fn validate_document_root(&self) -> Result<()> {
+        match (&self.document_root, self.document_binding.is_profile_v2()) {
+            (Some(proof), true) => proof.validate_policy(self),
+            (None, false) => Ok(()),
+            _ => Err("document profile proof missing or unexpected".into()),
+        }
+    }
+
+    fn revalidate_document_root(&self) -> Result<()> {
+        match (&self.document_root, self.document_binding.is_profile_v2()) {
+            (Some(proof), true) => proof.revalidate_policy(self),
+            (None, false) => Ok(()),
+            _ => Err("document profile proof missing or unexpected".into()),
+        }
+    }
+
+    fn document_logical_root(&self) -> Option<PathBuf> {
+        self.document_root
+            .as_ref()
+            .map(|proof| proof.logical_root().to_owned())
+    }
+
+    fn bus_exclusion(&self) -> Result<Option<session_bus::LeaseExclusion>> {
+        if !self.document_runtime || !self.document_binding.is_profile_v2() {
+            return Ok(None);
+        }
+        self.validate_document_root()?;
+        let profile = self.profile.as_deref().ok_or("missing document profile")?;
+        Ok(Some(session_bus::LeaseExclusion::from_profile(profile)?))
+    }
+
+    fn bus_context(&self) -> Result<bus::Context> {
+        if !self.document_binding.is_profile_v2() {
+            return Ok(bus::Context::host());
+        }
+        self.validate_document_root()?;
+        if self.document_runtime {
+            return Ok(bus::Context::profile_v2_launch(
+                self.bus_exclusion()?
+                    .ok_or("missing acquired profile lease")?,
+            ));
+        }
+        if !self.host_administration {
+            return Err("profile-v2 host context requires explicit administration".into());
+        }
+        Ok(bus::Context::profile_v2_host())
+    }
+
+    fn document_host_source(
+        &self,
+        ctx: bus::Context,
+    ) -> Result<Option<documents::writable::selected::HostSourceWitness>> {
+        if ctx == bus::Context::profile_v2_host() {
+            if self.bus_context()? != ctx {
+                return Err("document host policy context changed".into());
+            }
+            return documents::writable::selected::HostSourceWitness::new(self).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn document_source_lease(&self) -> Result<Option<protected_paths::Inode>> {
+        // Only a genuine acquired runtime profile supplies a lease exclusion.
+        // Explicit host administration is separately authenticated, not an
+        // invented lease or a downgrade to the legacy source path.
+        Ok(self.bus_context()?.lease_inode())
     }
 
     pub fn revalidate_system_profile(&self) -> Result<()> {
@@ -384,14 +560,61 @@ impl Policy {
     }
 
     fn validate_lock(&self, name: &str, lock: &fs::File) -> Result<()> {
+        if self.document_binding.is_profile_v2() {
+            document_markers::validate_lock(self, name, lock)?;
+        }
         if let Some(proof) = &self.system {
             proof.validate_lock(name, lock)?;
         }
         Ok(())
     }
 
+    fn reopen_native_choice(
+        &self,
+        fd: &fs::File,
+        stamp: system_profile::FileStamp,
+        flags: i32,
+    ) -> Result<fs::File> {
+        self.validate_document_root()?;
+        let file = self
+            .document_root
+            .as_ref()
+            .ok_or("missing native profile authority")?
+            .reopen_choice(fd, stamp, flags)?;
+        self.validate_document_root()?;
+        Ok(file)
+    }
+
+    fn cancel_optional_choice(&self, key: &str) -> Result<bool> {
+        if self.document_binding.is_profile_v2() {
+            if !prompt::optional_request_key(key) {
+                return Ok(false);
+            }
+            return native_choice::remove(self, &format!("optional-request-{key}"));
+        }
+        prompt::cancel_optional_request(&self.base, key)
+    }
+
+    fn current_required_decision(&self, key: &str) -> Result<RequiredDecision> {
+        if !self.document_binding.is_profile_v2() {
+            return required_decision(&self.base, key);
+        }
+        Ok(match self.reviewed_launch_state(key)? {
+            ReviewedState::Granted => RequiredDecision::Granted,
+            ReviewedState::Denied => RequiredDecision::Denied,
+            ReviewedState::Undecided | ReviewedState::RetryPending => RequiredDecision::Pending,
+        })
+    }
+
     fn checked_local_marker(&self, name: &str) -> Result<bool> {
         let name = self.document_binding.marker_name(name);
+        if self.document_binding.is_profile_v2() {
+            return if self.document_binding.contains_marker(name) {
+                document_markers::observe(self, name)
+            } else {
+                native_choice::marker(self, name)
+            };
+        }
         if let Some(proof) = &self.system {
             proof.marker(name)
         } else {
@@ -400,7 +623,19 @@ impl Policy {
     }
 
     fn reviewed_launch_state(&self, scope: &str) -> Result<ReviewedState> {
-        let ordinary = batch::inspect(Some(&self.base), scope)?;
+        let ordinary = if self.document_binding.is_profile_v2() {
+            if device_grants::named(scope) {
+                batch::device_state(&self.observe_device_choice(scope)?)
+            } else {
+                batch::from_markers(
+                    self.checked_local_marker(scope)?,
+                    self.checked_local_marker(&format!("retry-{scope}"))?,
+                    self.checked_local_marker(&format!("decided-{scope}"))?,
+                )?
+            }
+        } else {
+            batch::inspect(Some(&self.base), scope)?
+        };
         if let Some(proof) = &self.system {
             let observed = proof.required_state(scope)?;
             if ordinary != observed {
@@ -419,17 +654,23 @@ impl Policy {
         publisher: Option<&[u8; 32]>,
         try_only: bool,
     ) -> Result<fs::File> {
+        if self.document_binding.is_profile_v2() && self.system.is_none() {
+            return Err("profile-v2 publisher requires its exact captured witness".into());
+        }
         if let Some(proof) = &self.system {
+            self.revalidate_document_root()?;
             let key = publisher.ok_or("system application must be signed")?;
             if !proof.publisher_matches(&self.app_id, key) {
                 return Err("system publisher does not match canonical profile proof".into());
             }
             proof.revalidate()?;
-            if try_only {
-                proof.try_publisher_guard()
+            let guard = if try_only {
+                proof.try_publisher_guard()?
             } else {
-                proof.publisher_guard()
-            }
+                proof.publisher_guard()?
+            };
+            self.validate_document_root()?;
+            Ok(guard)
         } else if try_only {
             try_publisher_guard(&self.app_id, publisher)
         } else {
@@ -446,11 +687,17 @@ impl Policy {
         try_only: bool,
         commit: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
+        if self.document_binding.is_profile_v2() && self.system.is_none() {
+            return self.with_captured_publisher(publisher, |_stamp| commit());
+        }
         let _guard = self.launch_publisher_guard(publisher, try_only)?;
         commit()
     }
 
     pub fn directory(&self, name: Directory) -> Result<PathBuf> {
+        if self.document_binding.is_profile_v2() {
+            return Err("profile-v2 private storage requires its held launch pins".into());
+        }
         let name = match name {
             Directory::Data => "data",
             Directory::Cache => "cache",
@@ -473,7 +720,7 @@ impl Policy {
 
     pub fn check_required(&self) -> Result<()> {
         for key in &self.required {
-            let detail = match required_decision(&self.base, key)? {
+            let detail = match self.current_required_decision(key)? {
                 RequiredDecision::Granted => continue,
                 RequiredDecision::Denied => {
                     "previously denied or revoked; grant explicitly or use bundle permissions retry"
@@ -502,9 +749,28 @@ impl Policy {
         Ok(Some(lock))
     }
 
+    #[doc(hidden)]
+    pub fn grant_required_defaults_verified(&self, publisher: Option<&[u8; 32]>) -> Result<()> {
+        if self.document_binding.is_profile_v2() {
+            let stamp = self.with_captured_publisher(publisher, Ok)?;
+            return self.grant_required_defaults_inner(Some((&stamp, publisher)));
+        }
+        with_publisher_policy(&self.app_id, publisher, || self.grant_required_defaults())
+    }
+
     // Only the embedded launcher opts into manifest defaults. Serialize with
     // explicit changes so a concurrent revoke always wins over a default.
     pub fn grant_required_defaults(&self) -> Result<()> {
+        if self.document_binding.is_profile_v2() {
+            return Err("profile-v2 requires the verified publisher for required grants".into());
+        }
+        self.grant_required_defaults_inner(None)
+    }
+
+    fn grant_required_defaults_inner(
+        &self,
+        native: Option<(&prompt::PublisherStamp, Option<&[u8; 32]>)>,
+    ) -> Result<()> {
         // X11, CUPS and PC/SC are intentionally not eligible for the bulk/default operation.
         // Refuse the whole operation before writing even another scope.
         if self
@@ -547,27 +813,54 @@ impl Policy {
         if self.required.is_empty() {
             return Ok(());
         }
-        let choices = self.choices_lock()?;
+        let choices = if self.document_binding.is_profile_v2() {
+            let file = self.private_lock_file("permission-choices.lock")?;
+            file.try_lock().map_err(|_| "permission choices busy")?;
+            self.validate_lock("permission-choices.lock", &file)?;
+            file
+        } else {
+            self.choices_lock()?
+        };
+        let grant = |key: &str| -> Result<()> {
+            if let Some((stamp, publisher)) = native {
+                native_choice::grant(self, key, || {
+                    self.native_choice_guard(stamp, publisher, &choices)
+                })
+            } else {
+                self.store_required(key, true, &choices)
+            }
+        };
         for key in &self.required {
             if device_grants::named(key) {
                 // Validate the complete mode even for a decided scope; old
                 // defaults must never manufacture a broad grant from a path list.
-                let observation = device_grants::observe(Some(&self.base), key)?;
+                let observation = self.observe_device_choice(key)?;
                 if !observation.decided {
-                    self.store_required(key, true, &choices)?;
+                    grant(key)?;
                 }
                 continue;
             }
             // A pending retry must never re-enable bulk/default grants. Old
             // runtimes see the preserved tombstone; reject orphan retry state.
-            let decided = checked_marker(&self.base, &format!("decided-{key}"))?;
-            let retry = checked_marker(&self.base, &format!("retry-{key}"))?;
+            let decided = if self.document_binding.is_profile_v2() {
+                self.checked_local_marker(&format!("decided-{key}"))?
+            } else {
+                checked_marker(&self.base, &format!("decided-{key}"))?
+            };
+            let retry = if self.document_binding.is_profile_v2() {
+                self.checked_local_marker(&format!("retry-{key}"))?
+            } else {
+                checked_marker(&self.base, &format!("retry-{key}"))?
+            };
             if retry && !decided {
                 return Err("invalid permission profile: retry without prior decision".into());
             }
             if !decided {
-                self.store_required(key, true, &choices)?;
+                grant(key)?;
             }
+        }
+        if let Some((stamp, publisher)) = native {
+            drop(self.native_choice_guard(stamp, publisher, &choices)?);
         }
         Ok(())
     }
@@ -584,24 +877,95 @@ impl Policy {
         self.set(Permission::parse(name)?, grant)
     }
 
+    /// Verified host change for ordinary non-document permission markers.
+    /// The choices lock is acquired before the short root-bound publisher
+    /// lock; this does not enter the separate document chooser lane.
+    #[doc(hidden)]
+    pub fn change_verified(&self, name: &str, publisher: Option<&[u8; 32]>) -> Result<()> {
+        if !self.document_binding.is_profile_v2() {
+            return self.change(name, true);
+        }
+        let key = name.strip_prefix("--").unwrap_or(name);
+        if self.devices.iter().any(|d| d == key) {
+            return self.change_native_device_verified(key, publisher);
+        }
+        let p = Permission::parse(name)?;
+        if !self.requested.contains(&p)
+            || matches!(
+                p,
+                Permission::Documents
+                    | Permission::DocumentFolders
+                    | Permission::DocumentsWrite
+                    | Permission::Cups
+                    | Permission::Pcsc
+            )
+            || (p == Permission::X11 && publisher.is_none())
+        {
+            return Err("expected verified non-document scope for explicit grant".into());
+        }
+        let stamp = self.with_captured_publisher(publisher, Ok)?;
+        let choices = self.choices_lock()?;
+        native_choice::grant(self, p.name(), || {
+            self.native_choice_guard(&stamp, publisher, &choices)
+        })
+    }
+
+    fn native_choice_guard(
+        &self,
+        stamp: &prompt::PublisherStamp,
+        publisher: Option<&[u8; 32]>,
+        choices: &fs::File,
+    ) -> Result<fs::File> {
+        let held = stamp.guard(self, publisher, true)?;
+        self.validate_lock("permission-choices.lock", choices)?;
+        Ok(held)
+    }
+
+    #[doc(hidden)]
+    pub fn retry_required_verified(&self, scope: &str, publisher: Option<&[u8; 32]>) -> Result<()> {
+        if !self.document_binding.is_profile_v2() {
+            return self.retry_required(scope);
+        }
+        let key = self.retry_key(scope)?;
+        let choices = self.choices_lock()?;
+        let stamp = self.with_captured_publisher(publisher, Ok)?;
+        native_choice::retry(self, key, || {
+            self.native_choice_guard(&stamp, publisher, &choices)
+        })
+    }
+
     /// Re-arm only the interactive prompt for one exact required scope. Keep
     /// the original denial in place for older embedded and non-interactive paths.
     pub fn retry_required(&self, scope: &str) -> Result<()> {
+        if self.document_binding.is_profile_v2() {
+            return Err("profile-v2 retry requires verified publisher".into());
+        }
+        self.retry_key(scope)?;
+        let choices = self.choices_lock()?;
+        self.retry_required_locked(scope, &choices)
+    }
+
+    fn retry_key(&self, scope: &str) -> Result<&String> {
         let name = match scope.strip_prefix("--") {
             Some(key) if key.starts_with("device=") => key,
             _ => scope,
         };
-        let key = self
-            .required
+        self.required
             .iter()
             .find(|k| k.as_str() == name)
-            .ok_or("scope is not a declared required permission")?;
-        let choices = self.choices_lock()?;
-        match required_decision(&self.base, key)? {
+            .ok_or_else(|| "scope is not a declared required permission".into())
+    }
+
+    fn retry_required_locked(&self, scope: &str, choices: &fs::File) -> Result<()> {
+        if self.document_binding.is_profile_v2() {
+            self.validate_lock("permission-choices.lock", choices)?;
+        }
+        let key = self.retry_key(scope)?;
+        match self.current_required_decision(key)? {
             RequiredDecision::Granted => Err("permission already granted; revoke it first".into()),
             // An explicit valid retry supersedes any earlier reviewed
             // state even if it otherwise has no marker transition.
-            RequiredDecision::Pending => self.bump_required_revision(key, &choices),
+            RequiredDecision::Pending => self.bump_required_revision(key, choices),
             RequiredDecision::Denied => {
                 // Do not let a deny→retry pair resurrect an answer to an older
                 // in-flight request for the same scopes. Never block a prompt
@@ -615,14 +979,24 @@ impl Policy {
                     Err(error) => return Err(error.into()),
                 }
                 self.validate_lock("permission-prompt.lock", &prompt)?;
-                self.bump_required_revision(key, &choices)?;
-                self.write_marker(&format!("retry-{key}"), true)
+                self.bump_required_revision(key, choices)?;
+                if self.document_binding.is_profile_v2() {
+                    self.validate_lock("permission-prompt.lock", &prompt)?;
+                }
+                self.write_required_choice(choices, &format!("retry-{key}"), true)
             }
         }
     }
 
     fn marker(&self, name: &str) -> Result<bool> {
         let name = self.document_binding.marker_name(name);
+        if self.document_binding.is_profile_v2() {
+            return if self.document_binding.contains_marker(name) {
+                document_markers::observe(self, name)
+            } else {
+                native_choice::marker(self, name)
+            };
+        }
         if let Some(proof) = &self.system {
             proof.marker(name)
         } else {
@@ -631,6 +1005,9 @@ impl Policy {
     }
 
     fn portal(&self, operation: &str, p: Permission) -> Result<()> {
+        if self.document_binding.is_profile_v2() {
+            return Err("profile-v2 requires its exact guarded portal operation".into());
+        }
         let recipient = self.document_binding.for_permission(p)?;
         documents::portal(operation, recipient.id(), recipient.selection())
     }
@@ -656,12 +1033,33 @@ impl Policy {
     // observation: actual LaunchAccess supplies its frozen recipient mode.
     fn writable_view_enabled(&self) -> Result<fs::File> {
         let recipient = self.document_binding.for_scope(DocumentScope::Write);
+        if self.document_binding.is_profile_v2() {
+            return self.pinned_document_view_enabled(Permission::DocumentsWrite);
+        }
         documents::writable_view(recipient.id())
+    }
+
+    fn pinned_document_view_enabled(&self, p: Permission) -> Result<fs::File> {
+        if !self.document_binding.is_profile_v2() {
+            return Err("pinned document view requires the profile binding".into());
+        }
+        self.validate_document_root()?;
+        let recipient = self.document_binding.for_permission(p)?;
+        let ctx = self.bus_context()?;
+        if ctx.exclusion().is_none() {
+            return Err("profile-v2 aggregate view requires an acquired launch".into());
+        }
+        let view = documents::profile_view(recipient, ctx)?;
+        self.validate_document_root()?;
+        Ok(view)
     }
 
     /// Interactive host operation. Never wait on the chooser while holding
     /// the publisher lock. A concurrent revoke cancels this particular chooser.
     pub fn choose_writable_document(&self, publisher: Option<&[u8; 32]>) -> Result<()> {
+        if self.document_binding.is_profile_v2() {
+            return Err("profile-v2 requires the verified package's explicit write chooser".into());
+        }
         let (id, _) = self.choose_writable(publisher, false)?;
         println!("Document: {id}");
         Ok(())
@@ -672,8 +1070,199 @@ impl Policy {
         &self,
         publisher: Option<&[u8; 32]>,
     ) -> Result<(String, String)> {
+        if self.document_binding.is_profile_v2() {
+            return Err(
+                "profile-v2 requires the verified package's explicit SaveFile chooser".into(),
+            );
+        }
         let (id, name) = self.choose_writable(publisher, true)?;
         Ok((id, name.ok_or("missing confirmed reserved filename")?))
+    }
+
+    #[doc(hidden)]
+    pub fn choose_writable_document_verified(
+        &self,
+        manifest: &Manifest,
+        digest: &[u8; 32],
+        publisher: Option<&[u8; 32]>,
+    ) -> Result<()> {
+        if !manifest.document_recipient_profile_v2() {
+            return self.choose_writable_document(publisher);
+        }
+        let (id, _) = self.choose_writable_profile_v2(manifest, digest, publisher, false)?;
+        println!("Document: {id}");
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn reserve_writable_document_verified(
+        &self,
+        manifest: &Manifest,
+        digest: &[u8; 32],
+        publisher: Option<&[u8; 32]>,
+    ) -> Result<(String, String)> {
+        if !manifest.document_recipient_profile_v2() {
+            return self.reserve_writable_document(publisher);
+        }
+        let (id, name) = self.choose_writable_profile_v2(manifest, digest, publisher, true)?;
+        Ok((id, name.ok_or("missing confirmed reserved filename")?))
+    }
+
+    fn choose_writable_profile_v2(
+        &self,
+        manifest: &Manifest,
+        digest: &[u8; 32],
+        publisher: Option<&[u8; 32]>,
+        reserve: bool,
+    ) -> Result<(String, Option<String>)> {
+        manifest.validate()?;
+        let p = Permission::DocumentsWrite;
+        // This is the ordinary managing CLI lane, not the leased embedded
+        // runtime or a system-slot permission path.
+        if !self.host_administration
+            || self.document_runtime
+            || self.system.is_some()
+            || !manifest.document_recipient_profile_v2()
+            || !self.document_binding.is_profile_v2()
+            || self.app_id != manifest.id
+            || &self.digest != digest
+            || !self.requested.contains(&p)
+            || !manifest
+                .permission
+                .as_ref()
+                .is_some_and(|r| r.optional.documents_write)
+            || manifest.required(p)
+        {
+            return Err(
+                "expected the exact verified ordinary package's optional write scope".into(),
+            );
+        }
+        self.revalidate_document_root()?;
+        let host = documents::HostWritableProfile::new(self)?;
+        let recipient = self.document_binding.for_permission(p)?;
+        let active = self.document_binding.choosing_marker();
+        let stamp = self.with_captured_publisher(publisher, Ok)?;
+        let picker = self.private_lock_file("documents-write-picker.lock")?;
+        picker
+            .try_lock()
+            .map_err(|_| "another writable document chooser is active")?;
+        self.validate_lock("documents-write-picker.lock", &picker)?;
+        // Prepare/open both locks and retain exact witnesses outside the
+        // global publisher guard. Release only the scope flock during the UI
+        // so a revocation can cancel this chooser; retain its original FD.
+        let scope = self.document_lock(p)?;
+        let prior = document_markers::MarkerWitness::capture(self, recipient.marker())?;
+        let check_locks = || -> Result<()> {
+            self.validate_document_root()?;
+            self.validate_lock("documents-write-picker.lock", &picker)?;
+            self.validate_lock(recipient.lock(), &scope)
+        };
+        stamp.with_current(self, publisher, true, || {
+            check_locks()?;
+            prior.validate(self)
+        })?;
+        self.write_marker(active, false)?;
+        let absent = document_markers::MarkerWitness::capture(self, active)?;
+        let active_witness = absent.publish(self)?;
+        active_witness.sync_published(self)?;
+        stamp.with_current(self, publisher, true, || {
+            check_locks()?;
+            prior.validate(self)?;
+            active_witness.validate(self)
+        })?;
+        scope.unlock()?;
+        let mut scope_held = false;
+        let identity = publisher.map_or_else(
+            || "Без подписи".to_owned(),
+            |key| format!("Доверенный ключ издателя {}", digest_key(key)),
+        );
+        let label = format!(
+            "{} · {identity} · Сборка SHA-256: {}",
+            self.app_id,
+            digest_key(digest)
+        );
+        let result = (|| -> Result<_> {
+            let selected =
+                documents::select_writable_profile_v2(&label, &host, recipient, reserve)?;
+            self.revalidate_document_root()?;
+            scope
+                .try_lock()
+                .map_err(|_| "writable document scope is busy")?;
+            scope_held = true;
+            let current = || -> Result<()> {
+                check_locks()?;
+                active_witness.validate(self)?;
+                prior.validate(self)
+            };
+            current()?;
+            let first = !prior.enabled();
+            let entry = documents::add_writable_profile_v2(
+                first,
+                &host,
+                recipient,
+                selected,
+                &current,
+                || {
+                    let guard = stamp.guard(self, publisher, true)?;
+                    current()?;
+                    Ok(guard)
+                },
+            )?;
+            // Hold the exact write scope through publication and durability.
+            // No compensation after a possibly visible marker.
+            let confirmed = (|| -> Result<()> {
+                let published = stamp.with_current(self, publisher, true, || {
+                    current()?;
+                    active_witness.remove(self)?;
+                    if first {
+                        prior.publish(self).map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                })?;
+                if let Some(marker) = &published {
+                    marker.sync_published(self)?;
+                }
+                document_markers::sync(self, active, false)?;
+                stamp.with_current(self, publisher, true, || {
+                    check_locks()?;
+                    if let Some(marker) = &published {
+                        marker.validate(self)?;
+                    } else {
+                        prior.validate(self)?;
+                    }
+                    if self.checked_local_marker(active)? {
+                        return Err("writable chooser state not confirmed".into());
+                    }
+                    Ok(())
+                })
+            })();
+            confirmed.map_err(|_| "portal export succeeded but the local grant was not confirmed; inspect or revoke this build's writable grants")?;
+            Ok(entry)
+        })();
+        // The original picker is still held. Best-effort cancellation of
+        // only this selection, under the same exact profile/scope proof.
+        // A cancelled/unavailable chooser never becomes saved denial/grant.
+        let cleanup = (|| -> Result<()> {
+            if !scope_held {
+                scope
+                    .try_lock()
+                    .map_err(|_| "writable document scope is busy")?;
+            }
+            check_locks()?;
+            if self.checked_local_marker(active)? {
+                active_witness.remove(self)?;
+            }
+            document_markers::sync(self, active, false)
+        })();
+        match (result, cleanup) {
+            (Ok(entry), Ok(())) => Ok(entry),
+            (Err(error), Ok(())) => Err(error),
+            (_, Err(_)) => Err(
+                "writable chooser cleanup not confirmed; inspect this build before another request"
+                    .into(),
+            ),
+        }
     }
 
     fn choose_writable(
@@ -733,6 +1322,9 @@ impl Policy {
     // The gate above remains for Policy callers; actual launch uses its
     // frozen local marker/recipient transaction, not another live lookup.
     fn portal_view_enabled(&self, p: Permission) -> Result<PathBuf> {
+        if self.document_binding.is_profile_v2() {
+            return Err("profile-v2 requires a verified pinned document view".into());
+        }
         if !matches!(p, Permission::Documents | Permission::DocumentFolders) {
             return Err("expected enabled read document or folder view".into());
         }
@@ -756,14 +1348,20 @@ impl Policy {
         self.revalidate_system_profile()?;
         let choices = self.choices_lock()?;
         let key = Permission::Cups.name();
+        if self.document_binding.is_profile_v2() {
+            let stamp = self.with_captured_publisher(Some(publisher), Ok)?;
+            return native_choice::grant(self, key, || {
+                self.native_choice_guard(&stamp, Some(publisher), &choices)
+            });
+        }
         self.with_launch_publisher(Some(publisher), true, || {
             self.validate_system_metadata()?;
             self.validate_lock("permission-choices.lock", &choices)?;
             if self.required.iter().any(|name| name == key) {
                 self.store_required(key, true, &choices)
             } else {
-                prompt::cancel_optional_request(&self.base, key)?;
-                self.write_marker(key, true)
+                self.cancel_optional_choice(key)?;
+                self.write_required_choice(&choices, key, true)
             }
         })
     }
@@ -780,14 +1378,20 @@ impl Policy {
         self.revalidate_system_profile()?;
         let choices = self.choices_lock()?;
         let key = Permission::Pcsc.name();
+        if self.document_binding.is_profile_v2() {
+            let stamp = self.with_captured_publisher(Some(publisher), Ok)?;
+            return native_choice::grant(self, key, || {
+                self.native_choice_guard(&stamp, Some(publisher), &choices)
+            });
+        }
         self.with_launch_publisher(Some(publisher), true, || {
             self.validate_system_metadata()?;
             self.validate_lock("permission-choices.lock", &choices)?;
             if self.required.iter().any(|name| name == key) {
                 self.store_required(key, true, &choices)
             } else {
-                prompt::cancel_optional_request(&self.base, key)?;
-                self.write_marker(key, true)
+                self.cancel_optional_choice(key)?;
+                self.write_required_choice(&choices, key, true)
             }
         })
     }
@@ -810,6 +1414,43 @@ impl Policy {
         }
         if !self.requested.contains(&p) {
             return Err("portal permission not requested".into());
+        }
+        if self.document_binding.is_profile_v2() {
+            if grant {
+                return Err(
+                    "profile-v2 requires the verified package's explicit host document chooser"
+                        .into(),
+                );
+            }
+            let recipient = self.document_binding.for_permission(p)?;
+            let lock = self.document_lock(p)?;
+            let current = || -> Result<()> {
+                self.validate_document_root()?;
+                self.validate_lock(recipient.lock(), &lock)
+            };
+            current()?;
+            let local = (|| -> Result<()> {
+                self.set_marker(p, false)?;
+                if p == Permission::DocumentsWrite {
+                    self.write_marker(self.document_binding.choosing_marker(), false)?;
+                }
+                document_markers::sync(self, recipient.marker(), false)?;
+                if p == Permission::DocumentsWrite {
+                    document_markers::sync(self, self.document_binding.choosing_marker(), false)?;
+                }
+                current()
+            })();
+            // A local failure is not proof that the external grant is gone.
+            // Reduce the same recipient if the original authority still holds.
+            let remote = documents::withdraw::withdraw_recipient_guarded_in(
+                recipient.id(),
+                &current,
+                self.bus_context()?,
+            );
+            if local.is_err() || remote.status != "confirmed" {
+                return Err("document withdrawal not fully confirmed; inspect this profile's saved grants before retrying".into());
+            }
+            return current();
         }
         let _lock = self.document_lock(p)?;
         if grant {
@@ -839,13 +1480,42 @@ impl Policy {
     }
 
     pub fn revoke_portal_item(&self, p: Permission, id: &str) -> Result<()> {
+        if self.document_binding.is_profile_v2() && !self.host_administration {
+            return Err("profile-v2 item revocation requires host administration".into());
+        }
         let recipient = self.document_binding.for_permission(p)?;
         if !self.requested.contains(&p) {
             return Err("portal permission not requested".into());
         }
-        let _lock = self.document_lock(p)?;
+        let lock = self.document_lock(p)?;
         if p == Permission::DocumentsWrite {
             self.write_marker(self.document_binding.choosing_marker(), false)?;
+        }
+        if self.document_binding.is_profile_v2() {
+            if p == Permission::DocumentsWrite {
+                document_markers::sync(self, self.document_binding.choosing_marker(), false)?;
+            }
+            let current = || -> Result<()> {
+                self.validate_document_root()?;
+                self.validate_lock(recipient.lock(), &lock)
+            };
+            let before = documents::review::inspect_guarded(&self.app_id, recipient, id, &current)?
+                .ok_or("document ID not listed for this profile")?;
+            let outcome = documents::review::revoke_if_guarded(
+                &self.app_id,
+                recipient,
+                id,
+                &before.entry_state_sha256,
+                &current,
+                &current,
+                &current,
+            );
+            if outcome.status != "confirmed" {
+                return Err(
+                    "document item withdrawal not confirmed; inspect before retrying".into(),
+                );
+            }
+            return current();
         }
         documents::revoke_one_for_build(recipient.id(), id, recipient.selection())
     }
@@ -858,12 +1528,19 @@ impl Policy {
     }
 
     fn record_choice(&self, key: &str, grant: bool) -> Result<()> {
+        if self.document_binding.is_profile_v2() && !self.document_binding.contains_marker(key) {
+            if grant {
+                return Err("profile-v2 grant requires verified publisher".into());
+            }
+            let choices = self.choices_lock()?;
+            return self.record_choice_locked(key, grant, &choices);
+        }
         if !self.required.iter().any(|name| name == key) {
             // Only explicit non-portal optional requests use choices. Portal
             // writers retain their separate document lock ordering.
             if prompt::optional_request_key(key) {
                 let _lock = self.choices_lock()?;
-                let cancel = prompt::cancel_optional_request(&self.base, key);
+                let cancel = self.cancel_optional_choice(key);
                 // Withdraw even if cancellation encountered an error. A
                 // failed cancellation must never be reported as success.
                 if !grant {
@@ -879,6 +1556,23 @@ impl Policy {
         self.store_required(key, grant, &choices)
     }
 
+    fn record_choice_locked(&self, key: &str, grant: bool, choices: &fs::File) -> Result<()> {
+        self.validate_lock("permission-choices.lock", choices)?;
+        if self.required.iter().any(|name| name == key) {
+            self.store_required(key, grant, choices)?;
+        } else {
+            let cancel = self.cancel_optional_choice(key);
+            if !grant {
+                self.write_required_choice(choices, key, false)?;
+                cancel?;
+            } else {
+                cancel?;
+                self.write_required_choice(choices, key, true)?;
+            }
+        }
+        self.validate_lock("permission-choices.lock", choices)
+    }
+
     // Never open and close the digest-directory inode to lock choices: even
     // an unrelated close by this process would drop its POSIX snapshot lease.
     fn choices_lock(&self) -> Result<fs::File> {
@@ -889,6 +1583,11 @@ impl Policy {
     }
 
     fn private_lock_file(&self, name: &str) -> Result<fs::File> {
+        if self.document_binding.is_profile_v2() {
+            let file = document_markers::lock_file(self, name)?;
+            self.validate_lock(name, &file)?;
+            return Ok(file);
+        }
         if let Some(proof) = &self.system {
             return proof.lock_file(name);
         }
@@ -951,6 +1650,9 @@ impl Policy {
         if !required_revision::eligible(key) || !self.required.iter().any(|name| name == key) {
             return Ok(());
         }
+        if self.document_binding.is_profile_v2() {
+            return Err("profile-v2 requires staged native revision publication".into());
+        }
         // Ambiguous/unavailable revision authority must not permit a
         // positive write. Do not infer a separate ordinary profile from
         // HOME/XDG spelling or a failed canonical check.
@@ -978,7 +1680,28 @@ impl Policy {
     // During revoke, persist the tombstone before removing the effective
     // grant. A process interruption therefore leaves a valid old/new choice.
     // All callers already hold the exact exclusive choices lock.
+    fn write_required_choice(&self, choices: &fs::File, name: &str, grant: bool) -> Result<()> {
+        if self.document_binding.is_profile_v2() {
+            self.validate_lock("permission-choices.lock", choices)?;
+            let result = self.write_marker(name, grant);
+            self.validate_lock("permission-choices.lock", choices)
+                .map_err(|e| MarkerDurabilityUnknown(e.to_string()))?;
+            result
+        } else {
+            self.write_marker(name, grant)
+        }
+    }
+
     fn store_required(&self, key: &str, grant: bool, choices: &fs::File) -> Result<()> {
+        if self.document_binding.is_profile_v2() {
+            self.validate_lock("permission-choices.lock", choices)?;
+            if grant {
+                return Err("profile-v2 requires a publisher-checked staged grant".into());
+            }
+            return native_choice::deny(self, key, || {
+                self.validate_lock("permission-choices.lock", choices)
+            });
+        }
         if self.serial_devices.contains(key) && grant {
             return Err("typed serial requires explicit signed path selection".into());
         }
@@ -987,22 +1710,22 @@ impl Policy {
         if grant {
             // A new explicit choice supersedes eligibility to ask again. Do
             // not grant if the decision files are malformed.
-            required_decision(&self.base, key)?;
+            self.current_required_decision(key)?;
             if device_grants::named(key)
                 && matches!(self.device_mode(key)?, DeviceGrantMode::SelectedPaths(_))
             {
                 return Err("explicit all-matching grant required to widen device access".into());
             }
             self.bump_required_revision(key, choices)?;
-            self.write_marker(&retry, false)?;
+            self.write_required_choice(choices, &retry, false)?;
             let existing = self.marker(key)?;
-            self.write_marker(key, true)?;
-            if let Err(error) = self.write_marker(&decided, true) {
+            self.write_required_choice(choices, key, true)?;
+            if let Err(error) = self.write_required_choice(choices, &decided, true) {
                 // An fsync failure has an uncertain persistent outcome. Do
                 // not pretend to undo an acknowledged explicit user choice.
                 // Preserve earlier behavior on a normal, definite failure.
                 if !existing && !error.is::<MarkerDurabilityUnknown>() {
-                    self.write_marker(key, false)?;
+                    self.write_required_choice(choices, key, false)?;
                 }
                 return Err(error);
             }
@@ -1014,7 +1737,7 @@ impl Policy {
             // durable marker transition, but do not report full success.
             let revision = self.bump_required_revision(key, choices);
             let withdrawal = (|| -> Result<()> {
-                let tombstone = self.write_marker(&decided, true);
+                let tombstone = self.write_required_choice(choices, &decided, true);
                 if tombstone
                     .as_ref()
                     .is_err_and(|e| !e.is::<MarkerDurabilityUnknown>())
@@ -1023,8 +1746,8 @@ impl Policy {
                 }
                 // If the tombstone is visible but its fsync was uncertain,
                 // still withdraw the effective grant. Do not report a durable denial.
-                let cleanup = self.write_marker(&retry, false);
-                let grant = self.write_marker(key, false);
+                let cleanup = self.write_required_choice(choices, &retry, false);
+                let grant = self.write_required_choice(choices, key, false);
                 tombstone?;
                 cleanup?;
                 grant
@@ -1041,6 +1764,16 @@ impl Policy {
     }
 
     fn validate_held_profile(&self, profile: &fs::File) -> Result<()> {
+        if self.document_binding.is_profile_v2() {
+            if !self
+                .profile
+                .as_deref()
+                .is_some_and(|held| std::ptr::eq(held, profile))
+            {
+                return Err("document profile descriptor changed".into());
+            }
+            return self.validate_document_root();
+        }
         if let Some(proof) = &self.system {
             return proof.revalidate_metadata();
         }
@@ -1069,6 +1802,13 @@ impl Policy {
     }
 
     fn write_marker(&self, name: &str, grant: bool) -> Result<()> {
+        if self.document_binding.is_profile_v2() {
+            return if self.document_binding.contains_marker(name) {
+                document_markers::change(self, name, grant)
+            } else {
+                native_choice::change_marker(self, name, grant)
+            };
+        }
         let marker = self.base.join(name);
         // Required consent/denial/retry must survive a successful operation.
         // In a live runtime sync the *held* lease descriptor; never open and
@@ -1167,10 +1907,12 @@ pub struct PermissionView {
     app_id: String,
     digest: [u8; 32],
     document_binding: DocumentBinding,
+    document_host: Option<withdraw::NativeDocumentChain>,
     base: Option<PathBuf>,
     requested: Vec<Permission>,
     devices: BTreeMap<String, std::result::Result<device_grants::Observation, String>>,
     required: Vec<String>,
+    serial_devices: BTreeSet<String>,
 }
 
 // A view must not create a lock or a profile. If the first observation has
@@ -1211,13 +1953,35 @@ fn existing_choices_lock(base: &Path) -> Result<Option<fs::File>> {
 
 impl PermissionView {
     pub fn open(digest: &[u8; 32], manifest: &Manifest) -> Result<Self> {
-        let base = Policy::existing_profile(digest)?;
+        let host = manifest
+            .document_recipient_profile_v2()
+            .then(|| withdraw::NativeDocumentChain::passive(digest))
+            .transpose()?;
+        let (base, binding) = if let Some(host) = &host {
+            let binding = DocumentBinding::profile_v2(host.proof(), digest)?;
+            let base = host
+                .profile_fd()
+                .map(|fd| PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd())));
+            (base, binding)
+        } else {
+            (
+                Policy::existing_profile(digest)?,
+                DocumentBinding::legacy(digest),
+            )
+        };
         let capture = |base: Option<&Path>| {
             manifest
                 .devices()
                 .map(|(name, selector, _)| {
                     let key = format!("device={name}");
-                    let observed = if selector.is_serial() {
+                    let observed = if let Some(host) = &host {
+                        let seen = device_grants::observe_at(host.profile_fd(), &key, host.proof());
+                        if selector.is_serial() {
+                            seen.and_then(device_grants::validate_serial_observation)
+                        } else {
+                            seen
+                        }
+                    } else if selector.is_serial() {
                         device_grants::observe_serial(base, &key)
                     } else {
                         device_grants::observe(base, &key)
@@ -1228,6 +1992,13 @@ impl PermissionView {
         };
         let devices = if manifest.devices().next().is_none() {
             BTreeMap::new()
+        } else if let Some(host) = &host {
+            let guard = host
+                .read_guard("permission-choices.lock")
+                .map_err(|_| "device choices unavailable")?;
+            let seen = capture(base.as_deref());
+            guard.current(host).map_err(|_| "device choices changed")?;
+            seen
         } else if let Some(base) = base.as_deref() {
             let lock = existing_choices_lock(base)?;
             let initial = capture(Some(base));
@@ -1243,15 +2014,69 @@ impl PermissionView {
         } else {
             capture(None)
         };
+        if let Some(host) = &host {
+            host.held_current()?;
+        }
         Ok(Self {
             app_id: manifest.id.clone(),
             digest: *digest,
-            document_binding: DocumentBinding::legacy(digest),
+            document_binding: binding,
+            document_host: host,
             base,
             requested: manifest.builtins().collect(),
             required: required_keys(manifest),
+            serial_devices: device_grants::serial_keys(manifest),
             devices,
         })
+    }
+
+    /// Confirm this passive snapshot still names the held native profile. No new path walk.
+    pub fn validate_held(&self) -> Result<()> {
+        self.document_host
+            .as_ref()
+            .map_or(Ok(()), |h| h.held_current())
+    }
+
+    fn document_operation<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.validate_held()?;
+        let result = operation();
+        self.validate_held()?;
+        result
+    }
+
+    fn held_document_marker(&self, scope: DocumentScope) -> Result<bool> {
+        let host = self
+            .document_host
+            .as_ref()
+            .ok_or("native document profile unavailable")?;
+        let recipient = self.document_binding.for_scope(scope);
+        host.profile_fd()
+            .map(|dir| document_markers::observe_at(dir, recipient.marker()))
+            .transpose()
+            .map(|v| v.unwrap_or(false))
+    }
+
+    fn document_scope_operation<T>(
+        &self,
+        p: Permission,
+        operation: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<T>,
+    ) -> Result<T> {
+        let Some(host) = &self.document_host else {
+            return operation(&|| Ok(()));
+        };
+        let recipient = self.document_binding.for_permission(p)?;
+        let guard = host
+            .read_guard(recipient.lock())
+            .map_err(|_| "document scope unavailable")?;
+        let current = || -> Result<()> {
+            guard
+                .current(host)
+                .map_err(|_| "document scope changed".into())
+        };
+        current()?;
+        let result = operation(&current);
+        current()?;
+        result
     }
 
     /// Return the portal's recorded document IDs for this exact build.
@@ -1268,6 +2093,11 @@ impl PermissionView {
             return Err("documents-write was not requested".into());
         }
         let recipient = self.document_binding.for_permission(p)?;
+        if self.document_host.is_some() {
+            return self.document_scope_operation(p, |current| {
+                documents::review::writable_name_guarded(&self.app_id, recipient, id, current)
+            });
+        }
         documents::writable_basename(recipient.id(), id)
     }
 
@@ -1275,6 +2105,16 @@ impl PermissionView {
         let recipient = self.document_binding.for_permission(p)?;
         if !self.requested.contains(&p) {
             return Err("portal permission not requested".into());
+        }
+        if self.document_host.is_some() {
+            return self.document_scope_operation(p, |current| {
+                Ok(
+                    documents::review::inventory_guarded(&self.app_id, recipient, current)?
+                        .into_iter()
+                        .map(|row| row.document_id)
+                        .collect(),
+                )
+            });
         }
         documents::list_for_build(recipient.id())
     }
@@ -1290,21 +2130,42 @@ impl PermissionView {
         Ok(self.device_mode(key)?.granted())
     }
 
-    fn device_observation(&self, key: &str) -> Result<&device_grants::Observation> {
-        self.devices
-            .get(key)
-            .ok_or("device not requested")?
-            .as_ref()
-            .map_err(|e| e.clone().into())
+    fn native_device_observation(
+        &self,
+        host: &withdraw::NativeDocumentChain,
+        key: &str,
+    ) -> Result<device_grants::Observation> {
+        let seen = device_grants::observe_at(host.profile_fd(), key, host.proof())?;
+        if self.serial_devices.contains(key) {
+            device_grants::validate_serial_observation(seen)
+        } else {
+            Ok(seen)
+        }
+    }
+
+    fn device_observation(&self, key: &str) -> Result<device_grants::Observation> {
+        self.validate_held()?;
+        let observed = self.devices.get(key).ok_or("device not requested")?;
+        if let Some(host) = &self.document_host {
+            let guard = host
+                .read_guard("permission-choices.lock")
+                .map_err(|_| "native choices unavailable")?;
+            let result = self.native_device_observation(host, key);
+            guard.current(host).map_err(|_| "native choices changed")?;
+            result
+        } else {
+            observed.as_ref().cloned().map_err(|e| e.clone().into())
+        }
     }
 
     pub fn device_mode(&self, key: &str) -> Result<DeviceGrantMode> {
-        Ok(self.device_observation(key)?.mode.clone())
+        Ok(self.device_observation(key)?.mode)
     }
 
     /// Read effective access and (only for required scopes) consent state from
     /// the same grant observation. Reading a missing profile never creates it.
     pub fn scope_status(&self, name: &str) -> Result<(bool, Option<RequiredDecision>)> {
+        self.validate_held()?;
         if self.devices.contains_key(name) {
             let state = self.device_observation(name)?;
             return Ok((
@@ -1316,9 +2177,26 @@ impl PermissionView {
             ));
         }
         if let Some(key) = self.required.iter().find(|k| k.as_str() == name) {
-            let decision = match &self.base {
-                Some(base) => required_decision(base, key)?,
-                None => RequiredDecision::Pending,
+            let decision = if let Some(host) = &self.document_host {
+                let guard = host
+                    .read_guard("permission-choices.lock")
+                    .map_err(|_| "native choices unavailable")?;
+                let seen = batch::from_markers(
+                    self.marker(key)?,
+                    self.marker(&format!("retry-{key}"))?,
+                    self.marker(&format!("decided-{key}"))?,
+                )?;
+                guard.current(host).map_err(|_| "native choices changed")?;
+                match seen {
+                    ReviewedState::Granted => RequiredDecision::Granted,
+                    ReviewedState::Denied => RequiredDecision::Denied,
+                    _ => RequiredDecision::Pending,
+                }
+            } else {
+                match &self.base {
+                    Some(base) => self.document_operation(|| required_decision(base, key))?,
+                    None => RequiredDecision::Pending,
+                }
             };
             return Ok((decision.granted(), Some(decision)));
         }
@@ -1329,11 +2207,28 @@ impl PermissionView {
     }
 
     fn marker(&self, name: &str) -> Result<bool> {
+        if self.document_host.is_some()
+            && let Some(scope) = DocumentScope::ALL
+                .into_iter()
+                .find(|scope| scope.permission().name() == name)
+        {
+            return self.document_scope_operation(scope.permission(), |_| {
+                self.held_document_marker(scope)
+            });
+        }
         let name = self.document_binding.marker_name(name);
-        match &self.base {
+        if let Some(host) = &self.document_host {
+            return self.document_operation(|| {
+                host.profile_fd()
+                    .map(|dir| native_choice::marker_at(dir, name))
+                    .transpose()
+                    .map(|m| m.unwrap_or(false))
+            });
+        }
+        self.document_operation(|| match &self.base {
             Some(base) => checked_marker(base, name),
             None => Ok(false),
-        }
+        })
     }
 }
 

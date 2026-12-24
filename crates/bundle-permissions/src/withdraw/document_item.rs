@@ -2,7 +2,8 @@
 //! saved per-recipient rights are deliberately separate. This path never
 //! grants access, creates a permission marker, or starts an application.
 use super::{
-    PORTALS,
+    NativeDocumentChain, PORTALS,
+    host::{RowGuard, strict_marker},
     profile::{self, Chain, Guard},
 };
 use crate::{
@@ -206,6 +207,43 @@ fn local_enabled(key: &str, recipient: &DocumentRecipient) -> Option<bool> {
     observe().ok()
 }
 
+/// Keep one noncreating, native root + corresponding local scope lock (or
+/// verified absence) throughout both observations. A malformed local marker
+/// does not authorize anything, nor does it erase an independently visible
+/// residual remote right. If the binding itself cannot be proved, do not
+/// contact a portal and do not report an empty inventory.
+fn read_v2<T>(
+    digest: &[u8; 32],
+    scope: Permission,
+    query: impl FnOnce(&DocumentRecipient, &dyn Fn() -> Result<()>) -> Result<T>,
+) -> Result<(Option<bool>, Option<T>)> {
+    let host = NativeDocumentChain::passive(digest)?;
+    let binding = DocumentBinding::profile_v2(host.proof(), digest)?;
+    let recipient = binding.for_permission(scope)?;
+    let guard = RowGuard::acquire(
+        host.chain(),
+        Some(&host),
+        recipient.lock(),
+        false,
+        &mut false,
+    )
+    .map_err(|_| CHANGED)?;
+    let current = || -> Result<()> {
+        guard
+            .current(host.chain(), Some(&host))
+            .map_err(|_| CHANGED.into())
+    };
+    current()?;
+    let sample = || strict_marker(&host, &binding, recipient.marker()).ok();
+    let a = sample();
+    current()?;
+    let result = query(recipient, &current).ok();
+    current()?;
+    let b = sample();
+    current()?;
+    Ok((if a == b { a } else { None }, result))
+}
+
 /// Caller supplies the manifest/digest of an immutable verified package.
 /// The local observation is noncreating; List is the only portal inventory.
 pub fn document_inventory(
@@ -214,11 +252,20 @@ pub fn document_inventory(
     scope: Permission,
 ) -> Result<DocumentInventoryReport> {
     target(manifest, scope)?;
-    let binding = DocumentBinding::legacy(digest);
-    let recipient = binding.for_permission(scope)?;
     let sha256 = digest_key(digest);
-    let local_enabled = local_enabled(&sha256, recipient);
-    let entries = review::inventory(&manifest.id, recipient).ok();
+    let (local_enabled, entries) = if manifest.document_recipient_profile_v2() {
+        read_v2(digest, scope, |recipient, current| {
+            review::inventory_guarded(&manifest.id, recipient, current)
+        })
+        .unwrap_or((None, None))
+    } else {
+        let binding = DocumentBinding::legacy(digest);
+        let recipient = binding.for_permission(scope)?;
+        (
+            local_enabled(&sha256, recipient),
+            review::inventory(&manifest.id, recipient).ok(),
+        )
+    };
     Ok(DocumentInventoryReport {
         schema: 1,
         operation: "document_inventory",
@@ -243,14 +290,24 @@ pub fn document_inspect(
 ) -> Result<DocumentInspectReport> {
     target(manifest, scope)?;
     validate_existing_document_id(id)?;
-    let binding = DocumentBinding::legacy(digest);
-    let recipient = binding.for_permission(scope)?;
     let sha256 = digest_key(digest);
-    let local_enabled = local_enabled(&sha256, recipient);
-    let (status, entry) = match review::inspect(&manifest.id, recipient, id) {
-        Ok(Some(entry)) => ("present", Some(entry)),
-        Ok(None) => ("absent", None),
-        Err(_) => ("unknown", None),
+    let (local_enabled, seen) = if manifest.document_recipient_profile_v2() {
+        read_v2(digest, scope, |recipient, current| {
+            review::inspect_guarded(&manifest.id, recipient, id, current)
+        })
+        .unwrap_or((None, None))
+    } else {
+        let binding = DocumentBinding::legacy(digest);
+        let recipient = binding.for_permission(scope)?;
+        (
+            local_enabled(&sha256, recipient),
+            review::inspect(&manifest.id, recipient, id).ok(),
+        )
+    };
+    let (status, entry) = match seen {
+        Some(Some(entry)) => ("present", Some(entry)),
+        Some(None) => ("absent", None),
+        None => ("unknown", None),
     };
     Ok(DocumentInspectReport {
         schema: 1,
@@ -272,6 +329,42 @@ fn apply(
     expected: &str,
     name: &'static str,
 ) -> Result<RevokeOutcome> {
+    if manifest.document_recipient_profile_v2() {
+        let mut touched = false;
+        let host = NativeDocumentChain::inspect(digest, true, &mut touched)?;
+        let binding = DocumentBinding::profile_v2(host.proof(), digest)?;
+        let recipient = binding.for_permission(scope)?;
+        let picker = if scope == Permission::DocumentsWrite {
+            Some(
+                RowGuard::acquire(host.chain(), Some(&host), PICKER, true, &mut touched)
+                    .map_err(|_| CHANGED)?,
+            )
+        } else {
+            None
+        };
+        let guard = RowGuard::acquire(host.chain(), Some(&host), name, true, &mut touched)
+            .map_err(|_| CHANGED)?;
+        let current = || -> Result<()> {
+            if let Some(picker) = &picker {
+                picker
+                    .current(host.chain(), Some(&host))
+                    .map_err(|_| CHANGED)?;
+            }
+            guard
+                .current(host.chain(), Some(&host))
+                .map_err(|_| CHANGED.into())
+        };
+        current()?;
+        return Ok(review::revoke_if_guarded(
+            &manifest.id,
+            recipient,
+            id,
+            expected,
+            &current,
+            &current,
+            &current,
+        ));
+    }
     let user = User::read()?;
     let proc = Proc::open()?;
     let mut chain = anchored_chain(&proc, user, &digest_key(digest))?;

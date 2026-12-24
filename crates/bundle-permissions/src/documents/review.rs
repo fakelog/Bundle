@@ -84,15 +84,21 @@ struct Target<'a> {
     digest: &'a [u8; 32],
     scope: Permission,
     recipient: &'a DocumentRecipient,
+    local_current: &'a dyn Fn() -> Result<()>,
 }
 impl<'a> Target<'a> {
-    fn new(app_id: &'a str, recipient: &'a DocumentRecipient) -> Result<Self> {
+    fn new(
+        app_id: &'a str,
+        recipient: &'a DocumentRecipient,
+        local_current: &'a dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
         validate_id(app_id)?;
         Ok(Self {
             app_id,
             digest: recipient.digest(),
             scope: recipient.permission(),
             recipient,
+            local_current,
         })
     }
 }
@@ -258,6 +264,49 @@ impl<'de> Deserialize<'de> for Recipients {
     }
 }
 
+/// Strict positive read/folder operations use the same duplicate-detecting
+/// bounded wire grammar as passive review; legacy parsing is separate.
+pub(super) fn decode_profile_list(reply: &zbus::Message) -> Result<HashMap<String, Vec<u8>>> {
+    let body = reply.body();
+    if body.len() > MAX_LIST {
+        return Err(INVALID.into());
+    }
+    body.validate()?;
+    let listed = body.deserialize::<Listed>()?.0;
+    for raw in listed.values() {
+        let path = raw.strip_suffix(&[0]).ok_or(INVALID)?;
+        if !path.starts_with(b"/") || path.contains(&0) {
+            return Err(INVALID.into());
+        }
+    }
+    Ok(listed.into_iter().collect())
+}
+
+pub(super) fn decode_profile_info(
+    reply: &zbus::Message,
+    app: &str,
+) -> Result<(std::path::PathBuf, Vec<String>)> {
+    let body = reply.body();
+    if body.len() > MAX_INFO {
+        return Err(INVALID.into());
+    }
+    body.validate()?;
+    let (raw, mut recipients): (Vec<u8>, Recipients) = body.deserialize()?;
+    if raw.len() > MAX_PATH {
+        return Err(INVALID.into());
+    }
+    let path = raw.strip_suffix(&[0]).ok_or(INVALID)?;
+    if !path.starts_with(b"/") || path.contains(&0) {
+        return Err(INVALID.into());
+    }
+    let rights = chosen_rights(recipients.0.remove(app))?;
+    use std::os::unix::ffi::OsStrExt;
+    Ok((
+        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(path)),
+        rights,
+    ))
+}
+
 struct Info {
     raw: Vec<u8>,
     rights: Option<Vec<String>>, // target only; never retain other recipients
@@ -329,6 +378,7 @@ struct Session {
     server_guid: String,
     bus_id: String,
     owner: String,
+    endpoint: Option<bus::EndpointEpoch>,
 }
 fn unique_owner(name: &str) -> bool {
     if name.len() > 255 {
@@ -345,11 +395,20 @@ fn unique_owner(name: &str) -> bool {
         })
 }
 impl Session {
-    async fn open() -> Result<Self> {
+    async fn open(recipient: &DocumentRecipient) -> Result<Self> {
+        let scope = crate::DocumentScope::from_permission(recipient.permission())?;
+        if !scope.matches_mode(recipient.id(), recipient.is_profile_v2()) {
+            return Err(INVALID.into());
+        }
         // Canonical native session socket, full UID/GID mapping and
         // same non-root peer credentials before SASL/Hello. No autolaunch,
         // fallback, Registry or desktop/file chooser activation.
-        let proof = bus::session_proof().await?;
+        let ctx = if recipient.is_profile_v2() {
+            bus::Context::profile_v2_host()
+        } else {
+            bus::Context::host()
+        };
+        let proof = bus::session_proof_in(ctx).await?;
         let conn = bus::connect_pinned(&proof).await?;
         let uid = proof.uid();
         let server_guid = conn.server_guid().as_str().to_owned();
@@ -362,6 +421,11 @@ impl Session {
         {
             return Err(INVALID.into());
         }
+        let endpoint = if recipient.is_profile_v2() {
+            Some(bus::EndpointEpoch::capture(Arc::clone(&proof), &conn, DOCUMENTS, &owner).await?)
+        } else {
+            None
+        };
         let opened = Self {
             proof,
             conn,
@@ -369,6 +433,7 @@ impl Session {
             server_guid,
             bus_id,
             owner,
+            endpoint,
         };
         opened.current().await?;
         Ok(opened)
@@ -378,6 +443,9 @@ impl Session {
     /// well-known service name. Full native proof has bounded metadata work
     /// on the existing blocking-worker path. No portal mount/file lookup.
     async fn current(&self) -> Result<()> {
+        if let Some(endpoint) = &self.endpoint {
+            return endpoint.current(&self.conn).await;
+        }
         self.proof.check_local()?;
         bus::recheck_pinned(&self.proof).await?;
         if self.proof.uid() != self.uid
@@ -407,6 +475,7 @@ impl Session {
 
     async fn list(&self, target: &Target<'_>) -> Result<BTreeMap<String, Vec<u8>>> {
         self.current().await?;
+        (target.local_current)()?;
         let reply = bus::call(
             &self.conn,
             &self.owner,
@@ -416,6 +485,7 @@ impl Session {
             &target.recipient.id(),
         )
         .await?;
+        (target.local_current)()?;
         let body = reply.body();
         if body.len() > MAX_LIST {
             return Err(INVALID.into());
@@ -423,12 +493,15 @@ impl Session {
         body.validate()?;
         let rows = body.deserialize::<Listed>()?.0;
         self.current().await?;
+        (target.local_current)()?;
         Ok(rows)
     }
 
     async fn info(&self, target: &Target<'_>, id: &str) -> Result<Info> {
         self.current().await?;
+        (target.local_current)()?;
         let reply = bus::call(&self.conn, &self.owner, DOC_PATH, DOCUMENTS, "Info", &id).await?;
+        (target.local_current)()?;
         let body = reply.body();
         if body.len() > MAX_INFO {
             return Err(INVALID.into());
@@ -441,6 +514,7 @@ impl Session {
         let rights = all.0.remove(target.recipient.id());
         drop(all);
         self.current().await?;
+        (target.local_current)()?;
         Ok(Info { raw, rights })
     }
 
@@ -467,9 +541,18 @@ impl Session {
 }
 
 pub(crate) fn inventory(app_id: &str, recipient: &DocumentRecipient) -> Result<Vec<NamedId>> {
-    let target = Target::new(app_id, recipient)?;
+    inventory_guarded(app_id, recipient, &|| Ok(()))
+}
+
+pub(crate) fn inventory_guarded(
+    app_id: &str,
+    recipient: &DocumentRecipient,
+    current: &dyn Fn() -> Result<()>,
+) -> Result<Vec<NamedId>> {
+    current()?;
+    let target = Target::new(app_id, recipient, current)?;
     bus::run(TOTAL, async {
-        let session = Session::open().await?;
+        let session = Session::open(recipient).await?;
         let rows = session.list(&target).await?;
         if session.list(&target).await? != rows {
             return Err(CHANGED.into());
@@ -490,16 +573,58 @@ pub(crate) fn inspect(
     recipient: &DocumentRecipient,
     id: &str,
 ) -> Result<Option<Observed>> {
-    let target = Target::new(app_id, recipient)?;
+    inspect_guarded(app_id, recipient, id, &|| Ok(()))
+}
+
+pub(crate) fn inspect_guarded(
+    app_id: &str,
+    recipient: &DocumentRecipient,
+    id: &str,
+    current: &dyn Fn() -> Result<()>,
+) -> Result<Option<Observed>> {
+    current()?;
+    let target = Target::new(app_id, recipient, current)?;
     if !printable_id(id) {
         return Err(INVALID.into());
     }
     bus::run(TOTAL, async {
-        let session = Session::open().await?;
+        let session = Session::open(recipient).await?;
         Ok(session
             .observe(&target, id)
             .await?
             .map(|entry| entry.exposed(&session, &target, id)))
+    })
+    .map_err(|_| UNAVAILABLE.into())
+}
+
+pub(crate) fn writable_name_guarded(
+    app_id: &str,
+    recipient: &DocumentRecipient,
+    id: &str,
+    current: &dyn Fn() -> Result<()>,
+) -> Result<String> {
+    if recipient.permission() != Permission::DocumentsWrite || !printable_id(id) {
+        return Err(INVALID.into());
+    }
+    current()?;
+    let target = Target::new(app_id, recipient, current)?;
+    bus::run(TOTAL, async {
+        let session = Session::open(recipient).await?;
+        let entry = session.observe(&target, id).await?.ok_or(INVALID)?;
+        if entry.rights.len() != 2 || entry.rights[0] != "read" || entry.rights[1] != "write" {
+            return Err(INVALID.into());
+        }
+        // The session tied the raw path to this exact recipient and rights.
+        // Only return the same validated local basename as the legacy view.
+        use std::os::unix::ffi::OsStrExt;
+        let raw = entry.info.strip_suffix(&[0]).ok_or(INVALID)?;
+        if !raw.starts_with(b"/") || raw.contains(&0) {
+            return Err(INVALID.into());
+        }
+        let name =
+            super::writable::safe_basename(Path::new(std::ffi::OsStr::from_bytes(raw)))?.to_owned();
+        current()?;
+        Ok(name)
     })
     .map_err(|_| UNAVAILABLE.into())
 }
@@ -522,7 +647,27 @@ pub(crate) fn revoke_if(
     before_send: impl Fn() -> Result<()>,
     after_send_guard: impl Fn() -> Result<()>,
 ) -> RevokeOutcome {
-    let Ok(target) = Target::new(app_id, recipient) else {
+    revoke_if_guarded(
+        app_id,
+        recipient,
+        id,
+        expected,
+        &|| Ok(()),
+        before_send,
+        after_send_guard,
+    )
+}
+
+pub(crate) fn revoke_if_guarded(
+    app_id: &str,
+    recipient: &DocumentRecipient,
+    id: &str,
+    expected: &str,
+    current: &dyn Fn() -> Result<()>,
+    before_send: impl Fn() -> Result<()>,
+    after_send_guard: impl Fn() -> Result<()>,
+) -> RevokeOutcome {
+    let Ok(target) = Target::new(app_id, recipient, current) else {
         return RevokeOutcome::before("blocked");
     };
     if !printable_id(id) || !hex_token(expected, 32) {
@@ -535,7 +680,8 @@ pub(crate) fn revoke_if(
     let mut acknowledged = false;
     let started = Instant::now();
     let result = bus::run(TOTAL, async {
-        let session = Session::open().await?;
+        current()?;
+        let session = Session::open(recipient).await?;
         let Some(entry) = session.observe(&target, id).await? else {
             return Ok(Conditional::Stale);
         };
@@ -574,6 +720,7 @@ pub(crate) fn revoke_if(
             return Err(CHANGED.into());
         }
         acknowledged = true;
+        current()?;
         session.current().await?;
 
         // Require both independent successful observations. A portal Info

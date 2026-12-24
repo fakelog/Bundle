@@ -170,6 +170,15 @@ impl Identity {
         Ok(Self::from_stat(&fd_stat(file, ID_MASK)?))
     }
 
+    pub(super) fn named(parent: RawFd, name: &CStr, follow: bool) -> io::Result<Self> {
+        let flags = libc::AT_NO_AUTOMOUNT | if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
+        Ok(Self::from_stat(&stat(parent, name, flags, ID_MASK)?))
+    }
+
+    pub(super) fn inode_pair(self) -> (u64, u64) {
+        (libc::makedev(self.dev.0, self.dev.1), self.inode)
+    }
+
     // POSIX directory leases attach to the inode, not its vfsmount.
     pub(super) fn same_inode(self, other: Self) -> bool {
         self.dev == other.dev && self.inode == other.inode
@@ -200,6 +209,18 @@ impl DirStamp {
     pub(super) fn read_launch(file: &File) -> Result<Self> {
         reject_launch_fs(file)?;
         Ok(Self::from_stat(&fd_stat(file, MODE_MASK)?))
+    }
+    pub(super) fn read_profile_route(file: &File) -> Result<Self> {
+        if super_magic(file)? == libc::PROC_SUPER_MAGIC as libc::c_long {
+            return Err("procfs cannot provide document profile authority".into());
+        }
+        Self::read_launch(file)
+    }
+    pub(super) fn require_route_ancestor(self, uid: u32) -> Result<Self> {
+        if self.uid != 0 && self.uid != uid {
+            return Err(UNSAFE.into());
+        }
+        self.require(self.uid, false, None)
     }
     pub(super) fn at(parent: &File, name: &CStr) -> Result<Option<Self>> {
         Ok(at_stat(parent, name, MODE_MASK)?
@@ -394,7 +415,7 @@ fn guarded_proc_open(
     guarded_proc_open_exact(parent, name, flags, kind, leased, None)
 }
 
-fn guarded_proc_open_exact(
+pub(super) fn guarded_proc_open_exact(
     parent: RawFd,
     name: &CStr,
     flags: i32,
@@ -442,25 +463,33 @@ fn guarded_proc_open_exact(
     Ok(file)
 }
 
-pub(super) fn launch_directory_at(parent: RawFd, name: &CStr, leased: Identity) -> Result<File> {
+pub(super) fn route_directory_at(
+    parent: RawFd,
+    name: &CStr,
+    leased: Option<Identity>,
+) -> Result<File> {
     let dir = guarded_proc_open(
         parent,
         name,
         libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY,
         libc::S_IFDIR,
-        Some(leased),
+        leased,
     )?;
     reject_launch_fs(&dir)?;
     Ok(dir)
 }
 
-pub(super) fn launch_symlink_at(parent: RawFd, name: &CStr, leased: Identity) -> Result<File> {
+pub(super) fn route_symlink_at(
+    parent: RawFd,
+    name: &CStr,
+    leased: Option<Identity>,
+) -> Result<File> {
     let link = guarded_proc_open(
         parent,
         name,
         libc::O_PATH | libc::O_NOFOLLOW,
         libc::S_IFLNK,
-        Some(leased),
+        leased,
     )?;
     reject_launch_fs(&link)?;
     Ok(link)
@@ -477,6 +506,7 @@ pub(super) struct Proc {
     mount: u64,
     leased: Option<Identity>,
     launch_native: bool,
+    profile_v2_host: bool,
 }
 
 impl Proc {
@@ -486,6 +516,14 @@ impl Proc {
 
     pub(super) fn open_for_launch(leased: Identity) -> Result<Self> {
         Self::open_checked(Some(leased), true)
+    }
+
+    // Strict native proc route without a launch lease. Do not manufacture an
+    // inode sentinel merely to select the stronger host proof.
+    pub(super) fn open_profile_v2_host() -> Result<Self> {
+        let mut proc = Self::open_checked(None, true)?;
+        proc.profile_v2_host = true;
+        Ok(proc)
     }
 
     fn open_checked(leased: Option<Identity>, launch_native: bool) -> Result<Self> {
@@ -554,6 +592,7 @@ impl Proc {
             mount,
             leased,
             launch_native,
+            profile_v2_host: false,
         })
     }
 
@@ -568,7 +607,7 @@ impl Proc {
             )?;
             let id = require_proc(&pin, Some(self.mount), libc::S_IFREG)?;
             let stamp = FileStamp::read(&pin)?;
-            let file = if self.leased.is_some() {
+            let file = if self.leased.is_some() || self.profile_v2_host {
                 reopen_regular_with_proc(self, &pin, stamp, libc::O_RDONLY)?
             } else {
                 reopen_regular(&pin, stamp, libc::O_RDONLY)?
@@ -649,7 +688,7 @@ impl Proc {
     // Canonical launch retains these anchors before the profile lease.
     // Under publisher custody compare exact current metadata only; avoid
     // walking a fresh /proc path or re-reading account maps/passwd.
-    fn verify_named_anchors(&self) -> Result<()> {
+    pub(super) fn verify_named_anchors(&self) -> Result<()> {
         let id_at = |dir: RawFd, name: &CStr, flags: i32| -> Result<Identity> {
             Ok(Identity::from_stat(&stat(
                 dir,
@@ -673,6 +712,31 @@ impl Proc {
             return Err(CHANGED.into());
         }
         Ok(())
+    }
+
+    /// Metadata-only validation of an already pinned numeric proc magic link.
+    /// No fd is opened, including the target. The caller keeps the target fd live.
+    pub(super) fn verify_fd_target(
+        &self,
+        dir: &File,
+        link: &File,
+        file: &File,
+        path: &[u8],
+    ) -> Result<()> {
+        self.verify_named_anchors()?;
+        let mount = Some(self.mount);
+        let parent = require_proc(dir, mount, libc::S_IFDIR)?;
+        let link_id = require_proc(link, mount, libc::S_IFLNK)?;
+        let target = Identity::read(file)?;
+        let number = CString::new(file.as_raw_fd().to_string())?;
+        if Identity::named(self.process.as_raw_fd(), c"fd", false)? != parent
+            || Identity::named(dir.as_raw_fd(), &number, false)? != link_id
+            || Identity::named(dir.as_raw_fd(), &number, true)? != target
+            || read_link(link)? != path
+        {
+            return Err(CHANGED.into());
+        }
+        self.verify_named_anchors()
     }
 
     // Retain the existing three-argument API for account/revision readers.
@@ -783,7 +847,12 @@ pub(super) fn reopen_launch_regular(
     reopen_regular_with_proc(&proc, pin, stamp, flags)
 }
 
-fn reopen_regular_with_proc(proc: &Proc, pin: &File, stamp: FileStamp, flags: i32) -> Result<File> {
+pub(super) fn reopen_regular_with_proc(
+    proc: &Proc,
+    pin: &File,
+    stamp: FileStamp,
+    flags: i32,
+) -> Result<File> {
     if stamp.id.kind != libc::S_IFREG
         || proc
             .leased
@@ -799,7 +868,7 @@ fn reopen_regular_with_proc(proc: &Proc, pin: &File, stamp: FileStamp, flags: i3
     if FileStamp::from_stat(&stat(dir.as_raw_fd(), &name, 0, FILE_MASK)?) != stamp {
         return Err(CHANGED.into());
     }
-    let text = if proc.leased.is_some() {
+    let text = if proc.leased.is_some() || proc.profile_v2_host {
         Some(read_link(&link)?)
     } else {
         None
@@ -1410,6 +1479,12 @@ impl SystemProfile {
 
     pub fn profile(&self) -> &Arc<File> {
         &self.profile
+    }
+
+    // Borrow the canonical, already held bundle authority. Never dup or
+    // reopen either this root or the digest directory for document identity.
+    pub(super) fn document_profile_parent(&self) -> &File {
+        &self.state.end().file
     }
 
     pub(crate) fn base(&self) -> &Path {

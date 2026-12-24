@@ -5,7 +5,7 @@
 use super::{snapshot, verify};
 use bundle_core::{Permission, Result};
 use bundle_format::Package;
-use bundle_permissions::{Policy, SystemProfile};
+use bundle_permissions::{OrdinaryProfile, Policy, SystemProfile};
 use std::{
     fs::{File, OpenOptions},
     io::{self, Seek},
@@ -19,7 +19,8 @@ use std::{
 pub(super) struct Shared {
     // Closing this fd releases our record before the image fd can be reused.
     pub profile: Arc<File>,
-    pub profile_parent: Option<Arc<File>>,
+    pub ordinary: Option<OrdinaryProfile>,
+    pub profile_v2_policy: Option<Policy>,
     pub system: Option<Arc<SystemProfile>>,
     pub preapproved: Vec<Permission>,
     pub image: File,
@@ -107,7 +108,7 @@ pub(super) fn acquire(
         return Err("expected regular bundle".into());
     }
     // Never select a running image by an unverified footer or pathname.
-    let (digest, signer, preapproved, system) = {
+    let (digest, signer, preapproved, system, mut ordinary) = {
         let observed = verify(source)?;
         let preapproved = check(source, &observed)?;
         let system = if use_preapproval && !preapproved.is_empty() {
@@ -125,16 +126,28 @@ pub(super) fn acquire(
         } else {
             None
         };
-        (observed.digest, observed.publisher, preapproved, system)
+        let ordinary = if system.is_none() {
+            Some(Policy::acquire_ordinary(
+                &observed.digest,
+                &observed.manifest,
+            )?)
+        } else {
+            None
+        };
+        (
+            observed.digest,
+            observed.publisher,
+            preapproved,
+            system,
+            ordinary,
+        )
     };
     // Arc clones share the *same* descriptor; no dup/open/close of this
     // directory after publishing its POSIX snapshot lease.
-    let (profile, profile_parent) = match &system {
-        Some(proof) => (Arc::clone(proof.profile()), None),
-        None => {
-            let (profile, root) = Policy::ordinary_profile_files(&digest)?;
-            (profile, Some(root))
-        }
+    let profile = match (&system, &ordinary) {
+        (Some(proof), None) => Arc::clone(proof.profile()),
+        (None, Some(acquired)) => Arc::clone(acquired.profile()),
+        _ => return Err("missing or inconsistent profile acquisition".into()),
     };
     profile.lock()?;
     let mut image = match existing(&profile, meta.len())? {
@@ -152,6 +165,35 @@ pub(super) fn acquire(
     if let Some(proof) = &system {
         proof.revalidate()?;
     }
+    // Source and immutable image agree. Profile-v2 publisher trust is
+    // selected from the actual acquired native profile, before the POSIX
+    // lease; preserve the same witness rather than re-open HOME/XDG after
+    // the lease or silently accept a replaced publisher directory.
+    let profile_v2_policy = if package.manifest.document_recipient_profile_v2() {
+        let mut policy = if let Some(proof) = &system {
+            Policy::open_system(
+                &package.digest,
+                &package.manifest,
+                package
+                    .publisher
+                    .as_ref()
+                    .ok_or("system application must be signed")?,
+                Arc::clone(proof),
+            )?
+        } else {
+            Policy::open_acquired(
+                &package.digest,
+                &package.manifest,
+                ordinary
+                    .take()
+                    .ok_or("missing ordinary profile acquisition")?,
+            )?
+        };
+        policy.prepare_runtime_trust(package.publisher.as_ref())?;
+        Some(policy)
+    } else {
+        None
+    };
     image.rewind()?;
     record(
         &profile,
@@ -163,7 +205,8 @@ pub(super) fn acquire(
     profile.unlock()?;
     Ok(Shared {
         profile,
-        profile_parent,
+        ordinary,
+        profile_v2_policy,
         system,
         preapproved,
         image,

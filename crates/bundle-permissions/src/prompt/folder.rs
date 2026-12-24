@@ -53,6 +53,7 @@ pub struct SelectedFolder<'p> {
     pub(super) publisher: Option<[u8; 32]>,
     pub(super) stamp: PublisherStamp,
     pub(super) export: folder::Export,
+    marker: Option<crate::document_markers::MarkerWitness>,
     info: ReadFolderPath,
 }
 
@@ -62,10 +63,22 @@ impl SelectedFolder<'_> {
     }
 
     pub(super) fn check_receipt(&self) -> Result<()> {
+        if self.policy.document_binding.is_profile_v2() {
+            self.marker
+                .as_ref()
+                .ok_or("missing exact selected folder marker")?
+                .validate(self.policy)?;
+        }
         let info = &self.info;
         if info.id != self.policy.app_id
             || info.sha256 != digest_key(&self.policy.digest)
             || !info.local_enabled
+            || self.export.recipient_id()
+                != self
+                    .policy
+                    .document_binding
+                    .for_permission(Permission::DocumentFolders)?
+                    .id()
             || info.folder_id != self.export.id()
             || Path::new(&info.relative_path) != self.export.relative_path()
         {
@@ -84,12 +97,24 @@ impl Policy {
     ) -> Result<SelectedFolder<'p>> {
         let p = Permission::DocumentFolders;
         let recipient = self.document_binding.for_permission(p)?;
-        let guard = self.prepare_read_selection(p, manifest, digest, publisher)?;
-        let selected = folder::select(&guard.label)?;
-        drop(self.selection_publisher_guard(&guard.stamp, publisher)?);
-        let export = folder::commit(recipient.id(), guard.first, selected, || {
-            self.selection_publisher_guard(&guard.stamp, publisher)
-        })?;
+        let mut guard = self.prepare_read_selection(p, manifest, digest, publisher)?;
+        let ctx = self.bus_context()?;
+        let selected = folder::select(
+            &guard.label,
+            ctx.lease_inode(),
+            self.document_logical_root(),
+            ctx,
+            self.document_host_source(ctx)?,
+        )?;
+        drop(guard.authorize(self, publisher)?);
+        let export = folder::commit(
+            recipient.id(),
+            guard.first,
+            selected,
+            || guard.authorize(self, publisher),
+            || guard.current(self),
+            || guard.authorize_reduction(self, publisher),
+        )?;
         let info = (|| -> Result<_> {
             let info = ReadFolderPath::new(
                 &self.app_id,
@@ -99,13 +124,19 @@ impl Policy {
                 true,
             )?;
             // Last fallible step. Only publish the marker after confirmation.
-            self.confirm_read_marker(&guard, publisher)?;
-            Ok(info)
+            let marker = self.confirm_read_marker(&mut guard, publisher)?;
+            Ok((info, marker))
         })();
-        let info = match info {
+        let (info, marker) = match info {
             Ok(info) => info,
             Err(e) => {
-                export.rollback()?;
+                if !self.may_rollback_document(e.as_ref()) {
+                    return Err(format!("{e}; folder grant cleanup not confirmed; inspect saved rights before retrying").into());
+                }
+                export.rollback(
+                    || guard.current(self),
+                    || guard.authorize_reduction(self, publisher),
+                )?;
                 return Err(e);
             }
         };
@@ -115,6 +146,7 @@ impl Policy {
             publisher: publisher.copied(),
             stamp: guard.stamp,
             export,
+            marker,
             info,
         })
     }
@@ -129,6 +161,15 @@ impl PermissionView {
             return Err("document-folders was not requested".into());
         }
         let recipient = self.document_binding.for_permission(p)?;
+        if self.document_host.is_some() {
+            return self.document_scope_operation(p, |current| {
+                let relative = folder::path_guarded(recipient.id(), id, current)?;
+                current()?;
+                let enabled = self.held_document_marker(crate::DocumentScope::Folder)?;
+                current()?;
+                ReadFolderPath::new(&self.app_id, &self.digest, id, &relative, enabled)
+            });
+        }
         let relative = folder::path(recipient.id(), id)?;
         ReadFolderPath::new(&self.app_id, &self.digest, id, &relative, self.allows(p)?)
     }

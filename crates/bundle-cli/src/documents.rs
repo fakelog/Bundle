@@ -201,7 +201,11 @@ fn reserve(path: &Path, expected: Option<&str>, json: bool) -> Result<()> {
     let digest = expected.map(expected_digest).transpose()?;
     let (package, policy) =
         bundle_runtime::policy_pinned(&mut File::open(path)?, digest.as_deref())?;
-    let (id, name) = policy.reserve_writable_document(package.publisher.as_ref())?;
+    let (id, name) = policy.reserve_writable_document_verified(
+        &package.manifest,
+        &package.digest,
+        package.publisher.as_ref(),
+    )?;
     receipt(&package.manifest.id, &package.key(), &id, &name, true, json)
 }
 

@@ -114,6 +114,9 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
         if let Some(bundle_core::HomeLayout::XdgV1) = manifest.home_layout {
             println!("  home_layout: xdg-v1 (declared; runtime not checked)");
         }
+        if let Some(bundle_core::DocumentRecipientMode::ProfileV2) = manifest.document_recipient {
+            println!("  document_recipient: profile-v2 (declared; runtime not checked)");
+        }
         for (path, obj) in &s.objects {
             println!("  {:?}: {} {}", path, obj.class, obj.machine);
             for dep in dependencies(&s, path, obj, &names) {
@@ -166,6 +169,9 @@ fn report(
     });
     if let Some(layout) = m.home_layout {
         result["home_layout"] = json!(layout);
+    }
+    if let Some(recipient) = m.document_recipient {
+        result["document_recipient"] = json!(recipient);
     }
     result
 }

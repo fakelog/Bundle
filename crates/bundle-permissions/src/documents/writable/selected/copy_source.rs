@@ -9,7 +9,7 @@ use super::{
 use crate::{
     documents::{DESKTOP, DESKTOP_PATH, REQUEST, activate, bus, bus_id, needs_version, read},
     session_bus::SessionBusProof,
-    system_profile::{FileStamp, User, reopen_regular},
+    system_profile::{FileStamp, User, reopen_launch_regular, reopen_regular},
 };
 use bundle_core::Result;
 use futures_util::StreamExt;
@@ -168,12 +168,20 @@ fn selected_many(message: &Message, owner: &str, request: &str) -> Result<Option
     Ok(Some(paths))
 }
 
-pub(crate) async fn pick_once(label: &str, profile: Inode) -> Result<(PathBuf, User)> {
-    pick_one(label, profile, None, None).await
+pub(crate) async fn pick_once(
+    label: &str,
+    profile: Inode,
+    ctx: bus::Context,
+) -> Result<(PathBuf, User)> {
+    pick_one(label, profile, None, None, ctx).await
 }
 
-pub(crate) async fn pick_many(label: &str, profile: Inode) -> Result<(Vec<PathBuf>, User)> {
-    pick(label, profile, None, None, true, false).await
+pub(crate) async fn pick_many(
+    label: &str,
+    profile: Inode,
+    ctx: bus::Context,
+) -> Result<(Vec<PathBuf>, User)> {
+    pick(label, profile, None, None, true, false, ctx).await
 }
 
 async fn pick_one(
@@ -181,14 +189,19 @@ async fn pick_one(
     profile: Inode,
     hint: Option<&Path>,
     expected_user: Option<User>,
+    ctx: bus::Context,
 ) -> Result<(PathBuf, User)> {
-    let (paths, user) = pick(label, profile, hint, expected_user, false, false).await?;
+    let (paths, user) = pick(label, profile, hint, expected_user, false, false, ctx).await?;
     let [path]: [PathBuf; 1] = paths.try_into().map_err(|_| INVALID)?;
     Ok((path, user))
 }
 
-pub(crate) async fn pick_media_once(label: &str, profile: Inode) -> Result<(PathBuf, User)> {
-    pick_media_one(label, profile, None, None).await
+pub(crate) async fn pick_media_once(
+    label: &str,
+    profile: Inode,
+    ctx: bus::Context,
+) -> Result<(PathBuf, User)> {
+    pick_media_one(label, profile, None, None, ctx).await
 }
 
 async fn pick_media_one(
@@ -196,8 +209,9 @@ async fn pick_media_one(
     profile: Inode,
     hint: Option<&Path>,
     expected_user: Option<User>,
+    ctx: bus::Context,
 ) -> Result<(PathBuf, User)> {
-    let (paths, user) = pick(label, profile, hint, expected_user, false, true).await?;
+    let (paths, user) = pick(label, profile, hint, expected_user, false, true, ctx).await?;
     let [path]: [PathBuf; 1] = paths.try_into().map_err(|_| INVALID)?;
     Ok((path, user))
 }
@@ -209,6 +223,7 @@ async fn pick(
     expected_user: Option<User>,
     multiple: bool,
     media: bool,
+    ctx: bus::Context,
 ) -> Result<(Vec<PathBuf>, User)> {
     if multiple && (hint.is_some() || expected_user.is_some() || media) {
         return Err(INVALID.into());
@@ -219,7 +234,7 @@ async fn pick(
     }
     let uid = user.uid;
     filesystem(move || runtime_lease_preflight(uid, profile)).await?;
-    let proof = bus::session_proof().await?;
+    let proof = bus::session_proof_in(ctx).await?;
     if proof.uid() != uid {
         return Err(CHANGED.into());
     }
@@ -378,11 +393,12 @@ impl CopySource {
         state_root: PathBuf,
         profile: Inode,
         chosen_user: User,
+        ctx: bus::Context,
     ) -> Result<Self> {
         if User::read()? != chosen_user {
             return Err(CHANGED.into());
         }
-        let source = WriteSource::open_checked(path, state_root, profile, |home| {
+        let source = WriteSource::open_checked(path, state_root, profile, ctx, |home| {
             allowed_fs(home).map(|_| ())
         })?;
         if source.user != chosen_user {
@@ -409,13 +425,17 @@ impl CopySource {
     /// Confirm this same held source using a fresh host OpenFile chooser.
     /// The response path is only lexically decoded, never opened. Compare its
     /// exact raw bytes and current User before any source observation.
-    pub(crate) async fn confirm(self, label: &str) -> Result<Self> {
+    pub(crate) async fn confirm(self, label: &str, ctx: bus::Context) -> Result<Self> {
+        if ctx != self.source.ctx {
+            return Err(CHANGED.into());
+        }
         let parent = self.source.path.parent().ok_or(INVALID)?;
         let (path, user) = pick_one(
             label,
             self.source.profile,
             Some(parent),
             Some(self.source.user),
+            ctx,
         )
         .await?;
         if path.as_os_str().as_bytes() != self.source.path.as_os_str().as_bytes()
@@ -481,7 +501,16 @@ impl CopySource {
         // Authenticate the genuine numeric procfd link, follow only the
         // existing classified regular inode, and verify the full stamp
         // before/after opening O_RDONLY|O_NONBLOCK|O_CLOEXEC.
-        let input = reopen_regular(&self.source.export, self.stamp, libc::O_RDONLY)?;
+        let input = if let Some(lease) = self.source.ctx.exclusion() {
+            reopen_launch_regular(
+                &self.source.export,
+                self.stamp,
+                libc::O_RDONLY,
+                lease.identity(),
+            )?
+        } else {
+            reopen_regular(&self.source.export, self.stamp, libc::O_RDONLY)?
+        };
         self.check()?;
         self.check_input(&input)?;
         within(deadline)?;
@@ -584,7 +613,9 @@ fn check_sources(sources: &[CopySource], deadline: Instant, readable: bool) -> R
     let mut total = 0u64;
     for source in sources {
         within(deadline)?;
-        if source.source.user != first.source.user || source.source.profile != first.source.profile
+        if source.source.user != first.source.user
+            || source.source.profile != first.source.profile
+            || source.source.ctx != first.source.ctx
         {
             return Err(CHANGED.into());
         }
@@ -619,6 +650,7 @@ pub(crate) fn prepare_many(
     profile: Inode,
     user: User,
     deadline: Instant,
+    ctx: bus::Context,
 ) -> Result<Vec<CopySource>> {
     // This is also checked in the picker, before even entering the worker.
     // Recheck private input defensively before the first metadata pin.
@@ -631,7 +663,7 @@ pub(crate) fn prepare_many(
     let mut total = 0u64;
     for path in paths {
         within(deadline)?;
-        let source = CopySource::prepare(path, state_root.clone(), profile, user)?;
+        let source = CopySource::prepare(path, state_root.clone(), profile, user, ctx)?;
         if !inodes.insert(source_inode(&source)?) {
             return Err(INVALID.into());
         }

@@ -35,6 +35,10 @@ pub(super) fn inspect(base: Option<&Path>, key: &str) -> Result<ReviewedState> {
     let grant = checked_marker(base, key)?;
     let retry = checked_marker(base, &format!("retry-{key}"))?;
     let decided = checked_marker(base, &format!("decided-{key}"))?;
+    from_markers(grant, retry, decided)
+}
+
+pub(super) fn from_markers(grant: bool, retry: bool, decided: bool) -> Result<ReviewedState> {
     if retry && !decided {
         return Err("invalid permission profile: retry without prior decision".into());
     }
@@ -73,17 +77,49 @@ impl PermissionView {
     /// Observational only. A concurrent edit can stale this snapshot; the writer
     /// is required to compare the entire vector again under the choices lock.
     pub fn reviewed_required(&self) -> Result<ReviewedStates> {
-        self.required
-            .iter()
-            .map(|key| {
-                let state = if device_grants::named(key) {
-                    device_state(self.device_observation(key)?)
-                } else {
-                    inspect(self.base.as_deref(), key)?
+        self.document_operation(|| {
+            if let Some(host) = &self.document_host {
+                let guard = host
+                    .read_guard("permission-choices.lock")
+                    .map_err(|_| "native choices unavailable")?;
+                let capture = || -> Result<ReviewedStates> {
+                    self.required
+                        .iter()
+                        .map(|key| {
+                            let state = if device_grants::named(key) {
+                                device_state(&self.native_device_observation(host, key)?)
+                            } else {
+                                from_markers(
+                                    self.marker(key)?,
+                                    self.marker(&format!("retry-{key}"))?,
+                                    self.marker(&format!("decided-{key}"))?,
+                                )?
+                            };
+                            Ok((key.clone(), state))
+                        })
+                        .collect()
                 };
-                Ok((key.clone(), state))
-            })
-            .collect()
+                let first = capture()?;
+                guard.current(host).map_err(|_| "native choices changed")?;
+                let second = capture()?;
+                guard.current(host).map_err(|_| "native choices changed")?;
+                if first != second {
+                    return Err("native choices changed".into());
+                }
+                return Ok(second);
+            }
+            self.required
+                .iter()
+                .map(|key| {
+                    let state = if device_grants::named(key) {
+                        device_state(&self.device_observation(key)?)
+                    } else {
+                        inspect(self.base.as_deref(), key)?
+                    };
+                    Ok((key.clone(), state))
+                })
+                .collect()
+        })
     }
 }
 
@@ -98,9 +134,54 @@ pub struct BatchOutcome {
 }
 
 impl Policy {
+    #[doc(hidden)]
+    pub fn grant_reviewed_required_verified(
+        &self,
+        expected: &ReviewedStates,
+        publisher: &[u8; 32],
+    ) -> Result<BatchOutcome> {
+        if self.document_binding.is_profile_v2() {
+            let stamp = self.with_captured_publisher(Some(publisher), Ok)?;
+            return self.grant_reviewed_inner(expected, Some((&stamp, publisher)));
+        }
+        self.with_launch_publisher(Some(publisher), false, || {
+            self.grant_reviewed_inner(expected, None)
+        })
+    }
+
     pub fn grant_reviewed_required(&self, expected: &ReviewedStates) -> Result<BatchOutcome> {
-        let choices = self.choices_lock()?;
-        let now = states(Some(&self.base), &self.required)?;
+        if self.document_binding.is_profile_v2() {
+            return Err(
+                "profile-v2 requires the exact verified publisher for reviewed grants".into(),
+            );
+        }
+        self.grant_reviewed_inner(expected, None)
+    }
+
+    fn grant_reviewed_inner(
+        &self,
+        expected: &ReviewedStates,
+        native: Option<(&super::prompt::PublisherStamp, &[u8; 32])>,
+    ) -> Result<BatchOutcome> {
+        let choices = if self.document_binding.is_profile_v2() {
+            let file = self.private_lock_file("permission-choices.lock")?;
+            file.try_lock().map_err(|_| "permission choices busy")?;
+            self.validate_lock("permission-choices.lock", &file)?;
+            file
+        } else {
+            self.choices_lock()?
+        };
+        let now = if self.document_binding.is_profile_v2() {
+            self.required
+                .iter()
+                .map(|key| Ok((key.clone(), self.reviewed_launch_state(key)?)))
+                .collect::<Result<ReviewedStates>>()?
+        } else {
+            states(Some(&self.base), &self.required)?
+        };
+        if let Some((stamp, publisher)) = native {
+            drop(self.native_choice_guard(stamp, Some(publisher), &choices)?);
+        }
         if &now != expected {
             return Err("required permission decisions changed; review a fresh plan".into());
         }
@@ -121,10 +202,24 @@ impl Policy {
         } else {
             None
         };
+        let grant = |key: &str| -> Result<()> {
+            if let Some((stamp, publisher)) = native {
+                super::native_choice::grant(self, key, || {
+                    let held = self.native_choice_guard(stamp, Some(publisher), &choices)?;
+                    self.validate_lock(
+                        "permission-prompt.lock",
+                        _prompt.as_ref().ok_or("missing prompt lock")?,
+                    )?;
+                    Ok(held)
+                })
+            } else {
+                self.store_required(key, true, &choices)
+            }
+        };
         let mut outcome = BatchOutcome::default();
         for (key, state) in &now {
             if *state == ReviewedState::Undecided
-                && let Err(error) = self.store_required(key, true, &choices)
+                && let Err(error) = grant(key)
             {
                 outcome.error = Some(format!(
                     "could not record {key}: {error}; review a fresh plan before another grant"
@@ -135,7 +230,11 @@ impl Policy {
         // Report the observed result, including the failed key. A failed write
         // is not evidence that a grant was created, nor that it was rolled back.
         for (key, before) in now {
-            match inspect(Some(&self.base), &key) {
+            match if self.document_binding.is_profile_v2() {
+                self.reviewed_launch_state(&key)
+            } else {
+                inspect(Some(&self.base), &key)
+            } {
                 Ok(ReviewedState::Granted) if before == ReviewedState::Granted => {
                     outcome.kept.push(key)
                 }
@@ -148,6 +247,19 @@ impl Policy {
             && (!outcome.not_applied.is_empty() || !outcome.unknown.is_empty())
         {
             outcome.error = Some("could not confirm all approvals; review a fresh plan".into());
+        }
+        // A no-op batch has no per-row writer to perform this check. For
+        // a partial batch retain observed rows and tell the caller explicitly
+        // when the exact publisher/choices witness no longer confirms them.
+        if let Some((stamp, publisher)) = native
+            && let Err(e) = self.native_choice_guard(stamp, Some(publisher), &choices)
+        {
+            let detail =
+                format!("final publisher/choices not confirmed ({e}); inspect current permissions");
+            outcome.error = Some(match outcome.error.take() {
+                Some(prior) => format!("{prior}; {detail}"),
+                None => detail,
+            });
         }
         Ok(outcome)
     }

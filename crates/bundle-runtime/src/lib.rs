@@ -180,6 +180,20 @@ pub fn grant_reviewed_required(
     if package.key() != digest || package.publisher.as_ref() != Some(publisher) {
         return Err("verified build or signing key changed; review a fresh plan".into());
     }
+    if package.manifest.document_recipient_profile_v2() {
+        // No host-route acquisitions beneath a publisher lock. A reviewed
+        // no-op can use the same exact rooted read-only audit, without
+        // provisioning any digest profile or mutating any marker.
+        if expected.is_empty() {
+            let audit = audit_persistent_permissions(&package)?;
+            if audit.trust != "trusted" || audit.rows.iter().any(|row| row.kind == "required") {
+                return Err("publisher or required permission set changed".into());
+            }
+            return Ok(BatchOutcome::default());
+        }
+        let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
+        return policy.grant_reviewed_required_verified(expected, publisher);
+    }
     bundle_permissions::with_pinned_publisher(&package.manifest.id, publisher, || {
         if expected.is_empty() {
             // Even a no-op cannot assert a different set of required keys.
@@ -231,7 +245,9 @@ pub fn grant_pcsc_pinned(file: &mut std::fs::File, expected: Option<&str>) -> Re
         .publisher
         .as_ref()
         .ok_or("pcsc requires a signed, locally trusted publisher")?;
-    require_trust(&package)?;
+    if !package.manifest.document_recipient_profile_v2() {
+        require_trust(&package)?;
+    }
     let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
     policy.grant_pcsc(publisher)
 }
@@ -257,8 +273,13 @@ pub fn retry_permission(
         if !package.manifest.required(Permission::Pcsc) || package.publisher.is_none() {
             return Err("PC/SC retry requires a declared required scope and a signed, locally trusted publisher".into());
         }
-        require_trust(&package)?;
+        if !package.manifest.document_recipient_profile_v2() {
+            require_trust(&package)?;
+        }
         let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
+        if package.manifest.document_recipient_profile_v2() {
+            return policy.retry_required_verified(scope, package.publisher.as_ref());
+        }
         return bundle_permissions::with_publisher_policy(
             &package.manifest.id,
             package.publisher.as_ref(),
@@ -266,6 +287,9 @@ pub fn retry_permission(
         );
     }
     let (package, policy) = policy_pinned(file, expected)?;
+    if package.manifest.document_recipient_profile_v2() {
+        return policy.retry_required_verified(scope, package.publisher.as_ref());
+    }
     bundle_permissions::with_publisher_policy(
         &package.manifest.id,
         package.publisher.as_ref(),
@@ -629,7 +653,7 @@ fn launch(
     // nonempty system rule rather than falling into an alternate profile.
     let use_preapproval = admission.is_some()
         && matches!(&action, Action::Launch(mode) if !matches!(mode, Launch::Run(_) | Launch::Managed(_) | Launch::ChooseFile));
-    let shared = shared::acquire(
+    let mut shared = shared::acquire(
         file,
         |source, package| {
             // Called on the source before opening a profile, and on the actual
@@ -665,7 +689,7 @@ fn launch(
                         "explicit document editing requires optional documents-write".into(),
                     );
                 }
-                if admission.is_none() {
+                if admission.is_none() && !package.manifest.document_recipient_profile_v2() {
                     require_trust(package)?;
                 }
             }
@@ -692,7 +716,7 @@ fn launch(
                 {
                     return Err("explicit file copy requires optional documents".into());
                 }
-                if admission.is_none() {
+                if admission.is_none() && !package.manifest.document_recipient_profile_v2() {
                     require_trust(package)?;
                 }
             }
@@ -702,7 +726,9 @@ fn launch(
                     return Err("legacy --bundle-choose-file is unavailable with system preapproval; use --bundle-open-file or an empty administrator preapproval rule".into());
                 }
                 if !use_preapproval || scopes.is_empty() {
-                    require_trust(package)?;
+                    if !package.manifest.document_recipient_profile_v2() {
+                        require_trust(package)?;
+                    }
                 } else {
                     // Reject explicit invalid launch arguments/declarations before
                     // creating even the canonical digest directory.
@@ -759,7 +785,7 @@ fn launch(
     }
     if let Some(proof) = &shared.system {
         proof.revalidate()?;
-    } else {
+    } else if !package.manifest.document_recipient_profile_v2() {
         require_trust(package)?;
     }
     if expected.is_some_and(|key| key != package.key()) {
@@ -823,19 +849,22 @@ fn launch(
     }
     // The actual image has passed the same root ceiling as the source.
     // Check again before any user consent or resource preparation.
-    let check_system = || -> Result<()> {
-        if let Some(admission) = admission {
-            admission.revalidate(file)?;
-            if let Some(proof) = &shared.system {
-                proof.revalidate()?;
-            } else {
-                require_trust(package)?;
-            }
+    if !package.manifest.document_recipient_profile_v2()
+        && let Some(admission) = admission
+    {
+        admission.revalidate(file)?;
+        if let Some(proof) = &shared.system {
+            proof.revalidate()?;
+        } else {
+            require_trust(package)?;
         }
-        Ok(())
-    };
-    check_system()?;
-    let policy = if let Some(proof) = &shared.system {
+    }
+    let policy = if package.manifest.document_recipient_profile_v2() {
+        shared
+            .profile_v2_policy
+            .take()
+            .ok_or("missing pre-lease profile-v2 policy")?
+    } else if let Some(proof) = &shared.system {
         bundle_permissions::Policy::open_system(
             &package.digest,
             &package.manifest,
@@ -846,26 +875,36 @@ fn launch(
             std::sync::Arc::clone(proof),
         )?
     } else {
-        bundle_permissions::Policy::open_launch(
+        bundle_permissions::Policy::open_acquired(
             &package.digest,
             &package.manifest,
-            std::sync::Arc::clone(&shared.profile),
-            std::sync::Arc::clone(
-                shared
-                    .profile_parent
-                    .as_ref()
-                    .ok_or("missing ordinary profile parent")?,
-            ),
+            shared
+                .ordinary
+                .take()
+                .ok_or("missing ordinary profile acquisition")?,
         )?
     };
+    let check_system = || -> Result<()> {
+        if let Some(admission) = admission {
+            admission.revalidate(file)?;
+            if let Some(proof) = &shared.system {
+                proof.revalidate()?;
+            } else if !package.manifest.document_recipient_profile_v2() {
+                require_trust(package)?;
+            }
+        }
+        if package.manifest.document_recipient_profile_v2() {
+            policy.recheck_runtime_trust(package.publisher.as_ref())?;
+        }
+        Ok(())
+    };
+    if package.manifest.document_recipient_profile_v2() {
+        check_system()?;
+    }
     let action = match action {
         Action::Launch(action) => action,
         Action::GrantRequired => {
-            bundle_permissions::with_publisher_policy(
-                &package.manifest.id,
-                package.publisher.as_ref(),
-                || policy.grant_required_defaults(),
-            )?;
+            policy.grant_required_defaults_verified(package.publisher.as_ref())?;
             policy.check_required()?;
             return Ok(0); // Explicit state-only action, never start the application.
         }
@@ -917,7 +956,9 @@ fn launch(
                 &package.digest,
                 package.publisher.as_ref(),
             )?;
-            require_trust(package)?;
+            if !package.manifest.document_recipient_profile_v2() {
+                require_trust(package)?;
+            }
             once
         } else {
             None
@@ -929,6 +970,7 @@ fn launch(
     };
     let desktop_consent = || launch_consent(true);
     let mut selected = None;
+    let mut chosen_document = None;
     let mut folder = None;
     let mut writable_selected = None;
     let mut copy_selected = None;
@@ -1125,8 +1167,20 @@ fn launch(
         }
         Launch::ChooseFile => {
             check_system()?;
-            policy.set(Permission::Documents, true)?;
-            require_trust(package)?;
+            if package.manifest.document_recipient_profile_v2() {
+                // Preserve the legacy no-argv launch contract, but this mode
+                // may not register the recipient or export implicitly. Use
+                // the same verified host selection as explicit read opens.
+                policy.check_required()?;
+                chosen_document = Some(policy.choose_read_document(
+                    &package.manifest,
+                    &package.digest,
+                    package.publisher.as_ref(),
+                )?);
+            } else {
+                policy.set(Permission::Documents, true)?;
+                require_trust(package)?;
+            }
             (&[][..], None)
         }
     };
@@ -1135,6 +1189,13 @@ fn launch(
     check_system()?;
     let access = if let Some(existing) = existing {
         existing
+    } else if let Some(chosen) = chosen_document {
+        policy.launch_access_with_chosen_document_no_args(
+            &package.manifest,
+            &package.digest,
+            package.publisher.as_ref(),
+            chosen,
+        )?
     } else if let Some(copies) = copies_selected {
         policy.launch_access_with_selected_copies(
             &package.manifest,

@@ -37,6 +37,7 @@ pub struct SelectedWritable<'p> {
     pub(super) export: selected::Export,
     digest: [u8; 32],
     marker: File,
+    native_marker: Option<crate::document_markers::MarkerWitness>,
     sandbox_path: PathBuf,
 }
 
@@ -46,8 +47,20 @@ impl SelectedWritable<'_> {
     }
 
     pub(super) fn check_receipt(&self) -> Result<()> {
+        if self.policy.document_binding.is_profile_v2() {
+            self.native_marker
+                .as_ref()
+                .ok_or("missing exact writable marker witness")?
+                .validate(self.policy)?;
+        }
         if self.digest != self.policy.digest
             || self.manifest.id != self.policy.app_id
+            || self.export.recipient_id()
+                != self
+                    .policy
+                    .document_binding
+                    .for_scope(DocumentScope::Write)
+                    .id()
             || virtual_path(&self.export)? != self.sandbox_path
         {
             return Err("writable receipt does not match the selected export".into());
@@ -189,6 +202,17 @@ fn strict_lock(policy: &Policy, name: &str, wait: bool) -> Result<File> {
     if !matches!(name, PICKER | LOCK | CHOICES | COPY_LOCK) {
         return Err("invalid selected writable lock".into());
     }
+    if policy.document_binding.is_profile_v2() {
+        let file = policy.private_lock_file(name)?;
+        if wait {
+            file.lock()?;
+        } else {
+            file.try_lock()
+                .map_err(|_| "selected writable permission or picker is busy")?;
+        }
+        validate_lock(policy, name, &file)?;
+        return Ok(file);
+    }
     let (dir, profile_stamp) = profile(policy)?;
     let leaf = CString::new(name)?;
     let reopen = |pin: File| -> Result<File> {
@@ -258,6 +282,9 @@ fn bound_marker(policy: &Policy, name: &CStr) -> bool {
 fn marker_pin_named(policy: &Policy, name: &CStr) -> Result<Option<File>> {
     if !bound_marker(policy, name) {
         return Err("invalid selected document marker".into());
+    }
+    if policy.document_binding.is_profile_v2() {
+        return crate::document_markers::pin_marker(policy, name.to_str()?);
     }
     let (dir, profile_stamp) = profile(policy)?;
     let pin = match pin_named(dir, name) {
@@ -388,6 +415,7 @@ struct SelectionGuard {
     documents: File,
     stamp: PublisherStamp,
     marker: Option<File>,
+    native_marker: Option<crate::document_markers::MarkerWitness>,
 }
 
 impl SelectionGuard {
@@ -398,6 +426,12 @@ impl SelectionGuard {
 
     fn check_local(&self, policy: &Policy) -> Result<()> {
         self.check_locks(policy)?;
+        if policy.document_binding.is_profile_v2() {
+            self.native_marker
+                .as_ref()
+                .ok_or("missing exact writable marker witness")?
+                .validate(policy)?;
+        }
         same_marker(policy, self.marker.as_ref())
     }
 
@@ -412,6 +446,14 @@ impl SelectionGuard {
         let guard = policy.selection_publisher_guard(&self.stamp, Some(publisher))?;
         self.check_local(policy)?;
         Ok(guard)
+    }
+
+    fn authorize_reduction(&self, policy: &Policy, publisher: &[u8; 32]) -> Result<Option<File>> {
+        if policy.document_binding.is_profile_v2() {
+            self.authorize(policy, publisher).map(Some)
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -430,7 +472,7 @@ impl MarkerStage {
         if guard.marker.is_some() {
             return Err("writable permission already enabled".into());
         }
-        let (dir, _) = profile(policy)?;
+        let (dir, parent) = profile(policy)?;
         let mut random = [0u8; 16];
         getrandom::fill(&mut random).map_err(|_| "cannot prepare writable permission marker")?;
         let name = CString::new(format!(
@@ -443,6 +485,12 @@ impl MarkerStage {
             libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_NONBLOCK,
             0o600,
         )?;
+        if policy.document_binding.is_profile_v2()
+            && !matches!(Identity::read(&file), Ok(id) if !id.same_inode(parent.id))
+        {
+            std::mem::forget(file);
+            return Err(NOT_CONFIRMED.into());
+        }
         let stage = Self { name, file };
         let prepared = (|| -> Result<()> {
             stage
@@ -584,6 +632,10 @@ impl Policy {
             selected::validate_path(path)?;
         }
         self.revalidate_system_profile()?;
+        let before_commit = || {
+            self.validate_document_root()?;
+            before_commit()
+        };
         before_commit()?;
         let recipient = self.document_binding.for_permission(SCOPE)?;
         let literal = self
@@ -595,17 +647,33 @@ impl Policy {
         // This explicit exact-file path additionally holds the write-scope
         // lock throughout selection, making withdrawals report busy rather
         // than allowing a delayed consent to re-enable revoked access.
-        let guard = self.with_launch_publisher(Some(publisher), false, || {
+        let acquire = |stamp| -> Result<SelectionGuard> {
             profile(self)?;
             let picker = strict_lock(self, PICKER, false)?;
             let documents = lock_documents(self)?;
             Ok(SelectionGuard {
                 picker,
                 documents,
-                stamp: PublisherStamp::read(self, Some(publisher))?,
+                stamp,
                 marker: marker_pin(self)?,
+                native_marker: if self.document_binding.is_profile_v2() {
+                    Some(crate::document_markers::MarkerWitness::capture(
+                        self,
+                        recipient.marker(),
+                    )?)
+                } else {
+                    None
+                },
             })
-        })?;
+        };
+        let mut guard = if self.document_binding.is_profile_v2() {
+            let stamp = self.with_captured_publisher(Some(publisher), Ok)?;
+            let guard = acquire(stamp)?;
+            drop(guard.authorize(self, publisher)?);
+            guard
+        } else {
+            self.with_captured_publisher(Some(publisher), acquire)?
+        };
         let label = format!(
             "{} · Доверенный издатель SHA-256: {} · Сборка SHA-256: {}",
             self.app_id,
@@ -618,22 +686,62 @@ impl Policy {
         // The selected source/exclusion walker must never open a duplicate
         // of our POSIX snapshot-lease inode, even through a different mount.
         let leased = profile(self)?.0.metadata()?;
-        let source = selected::select(&label, state_root, exact, (leased.dev(), leased.ino()))?;
+        let source = selected::select(
+            &label,
+            state_root,
+            exact,
+            (leased.dev(), leased.ino()),
+            self.bus_context()?,
+        )?;
         drop(guard.authorize(self, publisher)?);
         let export = selected::commit(
             recipient.id(),
             guard.marker.is_none(),
             source,
-            &before_commit,
+            || {
+                before_commit()?;
+                guard.check_local(self)
+            },
             || guard.authorize(self, publisher),
+            || guard.authorize_reduction(self, publisher),
         )?;
         // Construct all paths and revalidate the source/portal before
         // publishing the local marker. No slow work under publisher lock.
         let mut marker_stage = None;
         let mut attempted = false;
-        let result = (|| -> Result<(PathBuf, File)> {
+        let result = (|| -> Result<_> {
             let path = virtual_path(&export)?;
-            export.revalidate()?;
+            export.revalidate(&|| {
+                before_commit()?;
+                guard.check_local(self)
+            })?;
+            if self.document_binding.is_profile_v2() {
+                let authority = guard.authorize(self, publisher)?;
+                let original = guard
+                    .native_marker
+                    .as_ref()
+                    .ok_or("missing exact writable marker")?;
+                let published = if original.enabled() {
+                    None
+                } else {
+                    attempted = true;
+                    Some(original.publish(self)?)
+                };
+                drop(authority);
+                if let Some(marker) = &published {
+                    marker.sync_published(self)?;
+                }
+                before_commit()?;
+                let _authority = self.selection_publisher_guard(&guard.stamp, Some(publisher))?;
+                guard.check_locks(self)?;
+                let witness = published.as_ref().unwrap_or(original);
+                let marker = witness.clone_pin(self)?;
+                let witness = match published {
+                    Some(witness) => witness,
+                    None => guard.native_marker.take().ok_or("missing marker witness")?,
+                };
+                return Ok((path, marker, Some(witness)));
+            }
             if guard.marker.is_none() {
                 marker_stage = Some(MarkerStage::prepare(self, &guard)?);
             }
@@ -667,9 +775,9 @@ impl Policy {
                 let _authority = self.selection_publisher_guard(&guard.stamp, Some(publisher))?;
                 guard.check_published(self, &marker)?;
             }
-            Ok((path, marker))
+            Ok((path, marker, None))
         })();
-        let (sandbox_path, marker) = match result {
+        let (sandbox_path, marker, native_marker) = match result {
             Ok(value) => value,
             Err(_) => {
                 if !attempted {
@@ -680,7 +788,13 @@ impl Policy {
                     // exact recipient entry may be rolled back by the backend.
                     // If local authority changed, preserve it for inspection.
                     if guard.check_local(self).is_ok() {
-                        let _ = export.rollback();
+                        let _ = export.rollback(
+                            || {
+                                before_commit()?;
+                                guard.check_local(self)
+                            },
+                            || guard.authorize_reduction(self, publisher),
+                        );
                     }
                 }
                 // An ambiguous marker publication, old or reused grant is
@@ -696,6 +810,7 @@ impl Policy {
             export,
             digest: *digest,
             marker,
+            native_marker,
             sandbox_path,
         })
     }

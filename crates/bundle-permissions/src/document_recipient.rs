@@ -2,9 +2,10 @@
 //! Version 1 is deliberately unchanged: identity is global to the UID and
 //! build digest, not the configured profile root. Neither the IDs nor the
 //! marker names are grants or evidence of user consent.
-use crate::{digest_key, documents::Selection};
+use crate::{digest_key, document_root::DocumentRootProof, documents::Selection};
 use bundle_core::{Permission, Result};
-use std::ffi::CStr;
+use sha2::{Digest, Sha256};
+use std::ffi::{CStr, CString};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum DocumentScope {
@@ -77,14 +78,45 @@ impl DocumentScope {
     fn legacy_recipient(self, digest: &[u8; 32]) -> DocumentRecipient {
         DocumentRecipient {
             scope: self,
+            profile_v2: false,
             digest: *digest,
             id: format!("{}{}", self.prefix(), digest_key(digest)),
+            marker: MarkerName {
+                text: self.marker().to_owned(),
+                leaf: self.marker_leaf().to_owned(),
+            },
         }
     }
 
-    // Remote boundary checks accept only the historical exact grammar.
-    pub(super) fn valid_recipient(self, app: &str) -> bool {
-        app.strip_prefix(self.prefix()).is_some_and(|digest| {
+    const fn profile_v2_prefix(self) -> &'static str {
+        match self {
+            Self::Read => "io.github.fakelog.Bundle.h2",
+            Self::Folder => "io.github.fakelog.Bundle.f2",
+            Self::Write => "io.github.fakelog.Bundle.w2",
+        }
+    }
+
+    fn profile_v2_recipient(self, digest: &[u8; 32], hash: &str) -> Result<DocumentRecipient> {
+        let text = format!("{}-v2-{hash}", self.marker());
+        let leaf = CString::new(text.as_bytes())?;
+        Ok(DocumentRecipient {
+            scope: self,
+            profile_v2: true,
+            digest: *digest,
+            id: format!("{}{hash}", self.profile_v2_prefix()),
+            marker: MarkerName { text, leaf },
+        })
+    }
+
+    // Only two exact scope-specific grammars, never inference or fallback
+    // from a caller string to another recipient. All producers still start
+    // with the verified package's immutable typed binding.
+    pub(super) fn has_recipient_prefix(self, app: &str) -> bool {
+        app.starts_with(self.prefix()) || app.starts_with(self.profile_v2_prefix())
+    }
+
+    fn valid_suffix(prefix: &str, app: &str) -> bool {
+        app.strip_prefix(prefix).is_some_and(|digest| {
             digest.len() == 64
                 && digest
                     .bytes()
@@ -92,21 +124,42 @@ impl DocumentScope {
         })
     }
 
-    pub(super) fn valid_any_recipient(app: &str) -> bool {
-        Self::ALL
-            .into_iter()
-            .any(|scope| scope.valid_recipient(app))
+    pub(super) fn valid_legacy_recipient(self, app: &str) -> bool {
+        Self::valid_suffix(self.prefix(), app)
     }
+
+    pub(super) fn valid_profile_v2_recipient(self, app: &str) -> bool {
+        Self::valid_suffix(self.profile_v2_prefix(), app)
+    }
+
+    pub(super) fn matches_mode(self, app: &str, profile_v2: bool) -> bool {
+        if profile_v2 {
+            self.valid_profile_v2_recipient(app)
+        } else {
+            self.valid_legacy_recipient(app)
+        }
+    }
+}
+
+struct MarkerName {
+    text: String,
+    leaf: CString,
 }
 
 /// Constructible only from the internal binding, not CLI input or a receipt.
 pub(super) struct DocumentRecipient {
     scope: DocumentScope,
+    profile_v2: bool,
     digest: [u8; 32],
     id: String,
+    marker: MarkerName,
 }
 
 impl DocumentRecipient {
+    pub(super) const fn is_profile_v2(&self) -> bool {
+        self.profile_v2
+    }
+
     pub(super) fn id(&self) -> &str {
         &self.id
     }
@@ -127,12 +180,12 @@ impl DocumentRecipient {
         }
     }
 
-    pub(super) const fn marker(&self) -> &'static str {
-        self.scope.marker()
+    pub(super) fn marker(&self) -> &str {
+        &self.marker.text
     }
 
-    pub(super) const fn marker_leaf(&self) -> &'static CStr {
-        self.scope.marker_leaf()
+    pub(super) fn marker_leaf(&self) -> &CStr {
+        &self.marker.leaf
     }
 
     pub(super) const fn lock(&self) -> &'static str {
@@ -142,12 +195,14 @@ impl DocumentRecipient {
 
 pub(super) const CHOOSING: &str = "documents-write-choosing";
 
-/// Held by both managing policies and passive views. A future recipient
-/// scheme must select *all* scoped IDs and marker names together.
+/// Held by both managing policies and passive views. Each recipient
+/// scheme selects *all* scoped IDs and marker names together.
 pub(super) struct DocumentBinding {
     read: DocumentRecipient,
     folder: DocumentRecipient,
     write: DocumentRecipient,
+    choosing: String,
+    profile_v2: bool,
 }
 
 impl DocumentBinding {
@@ -156,7 +211,34 @@ impl DocumentBinding {
             read: DocumentScope::Read.legacy_recipient(digest),
             folder: DocumentScope::Folder.legacy_recipient(digest),
             write: DocumentScope::Write.legacy_recipient(digest),
+            choosing: CHOOSING.to_owned(),
+            profile_v2: false,
         }
+    }
+
+    /// Selected only by an exact verified opt-in manifest.
+    /// No raw configured name, guessed directory, mount ID or secret enters
+    /// the hash. The proof is from the actual held native logical root.
+    pub(super) fn profile_v2(proof: &DocumentRootProof, digest: &[u8; 32]) -> Result<Self> {
+        let (uid, path) = proof.identity(digest)?;
+        let mut hash = Sha256::new();
+        hash.update(b"fakelog.Bundle.DocumentsRecipient.profile-v2\0");
+        hash.update(uid.to_le_bytes());
+        hash.update(digest);
+        hash.update(u32::try_from(path.len())?.to_le_bytes());
+        hash.update(path);
+        let hash = digest_key(&hash.finalize().into());
+        Ok(Self {
+            read: DocumentScope::Read.profile_v2_recipient(digest, &hash)?,
+            folder: DocumentScope::Folder.profile_v2_recipient(digest, &hash)?,
+            write: DocumentScope::Write.profile_v2_recipient(digest, &hash)?,
+            choosing: format!("{CHOOSING}-v2-{hash}"),
+            profile_v2: true,
+        })
+    }
+
+    pub(super) fn is_profile_v2(&self) -> bool {
+        self.profile_v2
     }
 
     pub(super) fn for_permission(&self, p: Permission) -> Result<&DocumentRecipient> {
@@ -178,8 +260,15 @@ impl DocumentBinding {
             .map_or(key, |scope| self.for_scope(scope).marker())
     }
 
-    pub(super) fn choosing_marker(&self) -> &'static str {
-        CHOOSING
+    pub(super) fn choosing_marker(&self) -> &str {
+        &self.choosing
+    }
+
+    pub(super) fn contains_marker(&self, name: &str) -> bool {
+        name == self.choosing_marker()
+            || DocumentScope::ALL
+                .into_iter()
+                .any(|scope| self.for_scope(scope).marker() == name)
     }
 }
 

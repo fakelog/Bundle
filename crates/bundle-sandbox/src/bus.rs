@@ -2,14 +2,16 @@
 //! per client: readiness is only local startup metadata, not an authenticated
 //! upstream connection or a service availability probe.
 use bundle_core::Result;
-use bundle_permissions::session_bus::{ProxyOutputDir, ProxyOutputSocket, SessionBusProof};
+use bundle_permissions::session_bus::{
+    LeaseExclusion, ProxyOutputDir, ProxyOutputSocket, SessionBusProof,
+};
 use std::{
     cell::RefCell,
     fs::File,
     io::Read,
     net::Shutdown,
     os::{fd::OwnedFd, unix::net::UnixStream},
-    process::{Child, Stdio},
+    process::Child,
     time::Duration,
 };
 
@@ -39,11 +41,19 @@ fn address(proof: &SessionBusProof) -> String {
 
 impl Proxy {
     pub fn start(notifications: bool, settings: bool) -> Result<Self> {
+        Self::start_with_exclusion(notifications, settings, None)
+    }
+
+    pub(super) fn start_with_exclusion(
+        notifications: bool,
+        settings: bool,
+        exclusion: Option<LeaseExclusion>,
+    ) -> Result<Self> {
         if !notifications && !settings {
             return Err("no session bus permission granted".into());
         }
-        let upstream = SessionBusProof::open()?;
-        let (binary, _) = ProxyBinary::checked()?;
+        let upstream = SessionBusProof::open_with_exclusion(exclusion)?;
+        let (binary, _) = ProxyBinary::checked_with_exclusion(exclusion)?;
         let output = upstream
             .allocate_proxy_output()
             .map_err(|_| "cannot allocate private session-bus proxy output")?;
@@ -74,8 +84,8 @@ impl Proxy {
                 cmd.arg("--broadcast=org.freedesktop.portal.Desktop=org.freedesktop.portal.Settings.SettingChanged@/org/freedesktop/portal/desktop");
             }
             cmd.stdin(OwnedFd::from(peer))
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
+                .stdout(binary.null_stdio()?)
+                .stderr(binary.null_stdio()?);
             binary.seal_command(&mut cmd)?;
             // Complete all configuration and full proofs before spawn. Do not
             // let the proxy or its command choose a fallback upstream path.

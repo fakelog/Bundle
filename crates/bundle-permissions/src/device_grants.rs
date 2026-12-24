@@ -233,20 +233,119 @@ pub fn revoke_serial_paths(digest: &[u8; 32], manifest: &Manifest, key: &str) ->
     if !serial_keys(manifest).contains(key) {
         return Err("expected a declared typed serial scope".into());
     }
+    if manifest.document_recipient_profile_v2() {
+        return serial_state::native_profile::revoke(digest, manifest, key);
+    }
     let (policy, legacy) = serial_state::open_reduction_policy(digest, manifest)?;
     policy.revoke_serial_device(key, legacy)
 }
 
+/// Native host observation on the actual profile held by PermissionView
+/// or audit, never a raw environment-selected path.
+pub(super) fn observe_at(
+    dir: Option<&fs::File>,
+    key: &str,
+    proof: &crate::document_root::DocumentRootProof,
+) -> Result<Observation> {
+    let record = prepare_observation(dir, key, proof)?;
+    observe_prepared(dir, key, record.as_ref())
+}
+pub(super) fn prepare_observation(
+    dir: Option<&fs::File>,
+    key: &str,
+    proof: &crate::document_root::DocumentRootProof,
+) -> Result<Option<super::native_choice::PreparedRecord>> {
+    dir.map(|dir| {
+        super::native_choice::prepare_record_with(dir, key, LIMIT, |file, mark, flags, _| {
+            proof.reopen_choice(file, mark, flags)
+        })
+    })
+    .transpose()
+}
+pub(super) fn observe_prepared(
+    dir: Option<&fs::File>,
+    key: &str,
+    record: Option<&super::native_choice::PreparedRecord>,
+) -> Result<Observation> {
+    let Some(dir) = dir else {
+        if record.is_some() {
+            return Err("native device profile changed".into());
+        }
+        return Ok(Observation {
+            mode: DeviceGrantMode::None,
+            decided: false,
+            retry: false,
+        });
+    };
+    let mode = record
+        .ok_or("native device record not prepared")?
+        .sample(dir, key)?
+        .map(|(_, bytes)| decode(&bytes))
+        .transpose()?
+        .unwrap_or(DeviceGrantMode::None);
+    let retry = super::native_choice::marker_at(dir, &format!("retry-{key}"))?;
+    let decided = super::native_choice::marker_at(dir, &format!("decided-{key}"))?;
+    native_observation(mode, decided, retry)
+}
+pub(super) fn validate_serial_observation(seen: Observation) -> Result<Observation> {
+    let valid = match &seen.mode {
+        DeviceGrantMode::None => true,
+        DeviceGrantMode::SelectedPaths(paths) => valid_serial_paths(paths),
+        DeviceGrantMode::AllMatching => false,
+    };
+    if !valid || seen.retry {
+        return Err("invalid typed serial state; select exact paths or revoke".into());
+    }
+    Ok(seen)
+}
+fn native_observation(mode: DeviceGrantMode, decided: bool, retry: bool) -> Result<Observation> {
+    if retry && !decided || matches!(mode, DeviceGrantMode::SelectedPaths(_)) && (retry || !decided)
+    {
+        return Err("invalid native named device decision".into());
+    }
+    Ok(Observation {
+        mode,
+        decided,
+        retry,
+    })
+}
+
 impl Policy {
+    pub(super) fn observe_device_choice(&self, key: &str) -> Result<Observation> {
+        if !self.document_binding.is_profile_v2() {
+            return if self.serial_devices.contains(key) {
+                observe_serial(Some(&self.base), key)
+            } else {
+                observe(Some(&self.base), key)
+            };
+        }
+        self.validate_document_root()?;
+        let mode = super::native_choice::read_record(self, key, LIMIT)?
+            .map(|(_, bytes)| decode(&bytes))
+            .transpose()?
+            .unwrap_or(DeviceGrantMode::None);
+        let retry = self.checked_local_marker(&format!("retry-{key}"))?;
+        let decided = self.checked_local_marker(&format!("decided-{key}"))?;
+        let result = native_observation(mode, decided, retry)?;
+        if self.serial_devices.contains(key)
+            && (result.retry
+                || match &result.mode {
+                    DeviceGrantMode::None => false,
+                    DeviceGrantMode::AllMatching => true,
+                    DeviceGrantMode::SelectedPaths(paths) => !valid_serial_paths(paths),
+                })
+        {
+            return Err("invalid typed serial choice".into());
+        }
+        self.validate_document_root()?;
+        Ok(result)
+    }
+
     pub fn device_mode(&self, key: &str) -> Result<DeviceGrantMode> {
         if !self.devices.iter().any(|d| d == key) {
             return Err("device not requested".into());
         }
-        let observed = if self.serial_devices.contains(key) {
-            observe_serial(Some(&self.base), key)?
-        } else {
-            observe(Some(&self.base), key)?
-        };
+        let observed = self.observe_device_choice(key)?;
         Ok(observed.mode)
     }
 
@@ -258,6 +357,9 @@ impl Policy {
         paths: &BTreeSet<String>,
         validate: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        if self.document_binding.is_profile_v2() {
+            return Err("profile-v2 requires exact verified publisher for device grants".into());
+        }
         if !self.devices.iter().any(|d| d == key) {
             return Err("device not requested".into());
         }
@@ -269,6 +371,87 @@ impl Policy {
         self.replace_device_grant(key, &bytes, validate)
     }
 
+    #[doc(hidden)]
+    pub fn grant_device_paths_verified(
+        &self,
+        key: &str,
+        paths: &BTreeSet<String>,
+        publisher: Option<&[u8; 32]>,
+        validate: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        if !self.document_binding.is_profile_v2() {
+            return Err("expected native profile-v2 grant".into());
+        }
+        if !self.devices.iter().any(|d| d == key) || self.serial_devices.contains(key) {
+            return Err("expected declared ordinary named device".into());
+        }
+        let bytes = encode(paths)?;
+        self.replace_native_device(key, &bytes, publisher, validate)
+    }
+
+    pub(super) fn change_native_device_verified(
+        &self,
+        key: &str,
+        publisher: Option<&[u8; 32]>,
+    ) -> Result<()> {
+        if !self.devices.iter().any(|d| d == key) || self.serial_devices.contains(key) {
+            return Err("expected declared ordinary named device".into());
+        }
+        self.replace_native_device(key, &[], publisher, || Ok(()))
+    }
+
+    fn replace_native_device(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        publisher: Option<&[u8; 32]>,
+        validate: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        let choices = self.choices_lock()?;
+        self.validate_lock("permission-choices.lock", &choices)?;
+        let stamp = self.with_captured_publisher(publisher, Ok)?;
+        let guard = || -> Result<fs::File> {
+            let held = stamp.guard(self, publisher, true)?;
+            self.validate_lock("permission-choices.lock", &choices)?;
+            Ok(held)
+        };
+        self.observe_device_choice(key)?;
+        let previous = super::native_choice::read_record(self, key, LIMIT)?;
+        let decided = format!("decided-{key}");
+        let retry = format!("retry-{key}");
+        // Publish only after the durable decision tombstone and removal of the
+        // retry marker. If the signer changes mid-transaction, the old grant is
+        // never widened under its stale witness. This is not an all-or-nothing
+        // operation: never try to undo/replay an ambiguous metadata change.
+        let result = (|| -> Result<()> {
+            // Do not leave a new denial/tombstone from stale hardware approval.
+            // Repeat again after staging, immediately before final grant cutover.
+            validate()?;
+            let tombstone = super::native_choice::durable_marker(self, &decided, true, &guard)?
+                .ok_or("missing native device tombstone")?;
+            super::native_choice::durable_marker(self, &retry, false, &guard)?;
+            let commit_guard = || -> Result<fs::File> {
+                let held = guard()?;
+                tombstone.current(self, &decided)?;
+                if super::native_choice::marker(self, &retry)? {
+                    return Err("native device decision changed".into());
+                }
+                Ok(held)
+            };
+            super::native_choice::replace_record(
+                self,
+                key,
+                previous.map(|(mark, _)| mark),
+                bytes,
+                validate,
+                commit_guard,
+            )?;
+            Ok(())
+        })();
+        result.map_err(|e| format!(
+            "device grant not confirmed ({e}); decision metadata may have changed; inspect current permissions before another operation"
+        ).into())
+    }
     /// Explicit typed serial replacement (the existing direct CLI contract).
     pub fn grant_serial_paths(
         &self,
@@ -295,6 +478,11 @@ impl Policy {
         recheck: impl FnOnce() -> Result<()>,
         recheck_metadata: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        if self.document_binding.is_profile_v2() {
+            return Err(
+                "native typed serial requires the retained verified preflight transaction".into(),
+            );
+        }
         // SAFETY: credential queries take no arguments.
         let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
         if uid == 0
@@ -417,6 +605,25 @@ impl Policy {
     /// the existing pending-only marker transition instead of replacement.
     pub(super) fn change_device(&self, key: &str, grant: bool) -> Result<()> {
         let serial = self.serial_devices.contains(key);
+        if self.document_binding.is_profile_v2() && !serial {
+            if grant {
+                return Err(
+                    "profile-v2 requires exact verified publisher for device grants".into(),
+                );
+            }
+            let choices = self.choices_lock()?;
+            self.validate_lock("permission-choices.lock", &choices)?;
+            // Trust is never a prerequisite for reducing existing access.
+            // Each independent leaf is attempted even when auxiliary metadata is malformed.
+            super::native_choice::deny(self, key, || {
+                self.validate_lock("permission-choices.lock", &choices)
+            })?;
+            let observed = self.observe_device_choice(key)?;
+            if observed.mode.granted() || !observed.decided || observed.retry {
+                return Err("native device withdrawal not confirmed".into());
+            }
+            return Ok(());
+        }
         if grant && serial {
             return Err(
                 "typed serial does not permit all-matching grants; select 1..16 exact paths".into(),
@@ -450,6 +657,9 @@ impl Policy {
     /// profile may use only its already existing authentic choices lock;
     /// such a route is never authority for grant or conditional mutation.
     fn revoke_serial_device(&self, key: &str, legacy: bool) -> Result<()> {
+        if self.document_binding.is_profile_v2() {
+            return serial_state::native_profile::revoke_policy(self, key);
+        }
         if self.system.is_some() || !self.serial_devices.contains(key) {
             return Err("expected an ordinary typed serial scope".into());
         }

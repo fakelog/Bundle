@@ -3,7 +3,10 @@ pub(crate) mod read_copy;
 pub(crate) mod review;
 pub(crate) mod withdraw;
 pub(crate) mod writable;
-pub(super) use writable::{add_writable, select_writable, writable_basename, writable_view};
+pub(super) use writable::{
+    HostWritableProfile, add_writable, add_writable_profile_v2, select_writable,
+    select_writable_profile_v2, writable_basename, writable_view,
+};
 
 use super::bus;
 use crate::account_home;
@@ -250,6 +253,8 @@ async fn needs_version(
 struct PortalEpoch {
     owner: String,
     bus_id: String,
+    ctx: bus::Context,
+    endpoint: Option<std::sync::Arc<bus::EndpointEpoch>>,
 }
 
 async fn bus_id(conn: &Connection) -> Result<String> {
@@ -262,13 +267,19 @@ async fn bus_id(conn: &Connection) -> Result<String> {
 }
 
 async fn choose(app: &str, selection: Selection) -> Result<PathBuf> {
-    if matches!(
-        selection,
-        Selection::MultipleRead | Selection::ReadOnlyFolderExplicit
-    ) {
+    choose_in(app, selection, bus::Context::host()).await
+}
+
+async fn choose_in(app: &str, selection: Selection, ctx: bus::Context) -> Result<PathBuf> {
+    if ctx.is_profile_v2()
+        || matches!(
+            selection,
+            Selection::MultipleRead | Selection::ReadOnlyFolderExplicit
+        )
+    {
         return Err("selection requires an epoch-aware consumer".into());
     }
-    let paths = choose_paths(app, selection, &mut None, &mut None).await?;
+    let paths = choose_paths(app, selection, &mut None, &mut None, ctx).await?;
     let [path]: [PathBuf; 1] = paths.try_into().map_err(|_| "expected one file")?;
     Ok(path)
 }
@@ -278,8 +289,9 @@ async fn choose_paths(
     selection: Selection,
     count: &mut Option<usize>,
     epoch: &mut Option<std::sync::Arc<PortalEpoch>>,
+    ctx: bus::Context,
 ) -> Result<Vec<PathBuf>> {
-    choose_paths_hint(app, selection, count, epoch, None).await
+    choose_paths_hint(app, selection, count, epoch, None, ctx).await
 }
 
 async fn choose_paths_hint(
@@ -288,6 +300,7 @@ async fn choose_paths_hint(
     count: &mut Option<usize>,
     epoch: &mut Option<std::sync::Arc<PortalEpoch>>,
     hint_parent: Option<&Path>,
+    ctx: bus::Context,
 ) -> Result<Vec<PathBuf>> {
     if selection == Selection::WritableExistingExplicit {
         return Err("selected writable file requires its dedicated epoch-aware chooser".into());
@@ -295,6 +308,7 @@ async fn choose_paths_hint(
     if hint_parent.is_some() && selection != Selection::ReadOnlyFileExplicit {
         return Err("file chooser hint requires explicit single-file selection".into());
     }
+    let mut desktop_endpoint = None;
     let (conn, owner) = if selection != Selection::File {
         // Ask as the host manager. Do not register the eventual recipient before
         // validating the folder: the chooser must not grant to it implicitly.
@@ -302,8 +316,22 @@ async fn choose_paths_hint(
         if unsafe { libc::geteuid() } == 0 {
             return Err("selection is per-user only".into());
         }
-        let conn = bus::connect().await?;
+        let proof = if ctx.is_profile_v2() {
+            Some(bus::session_proof_in(ctx).await?)
+        } else {
+            None
+        };
+        let conn = match &proof {
+            Some(proof) => bus::connect_pinned(proof).await?,
+            None => bus::connect_in(ctx).await?,
+        };
         let owner = activate(&conn, DESKTOP).await?;
+        if let Some(proof) = &proof {
+            desktop_endpoint = Some(
+                bus::EndpointEpoch::capture(std::sync::Arc::clone(proof), &conn, DESKTOP, &owner)
+                    .await?,
+            );
+        }
         needs_version(
             &conn,
             &owner,
@@ -332,19 +360,35 @@ async fn choose_paths_hint(
             },
         )
         .await?;
-        if hint_parent.is_some()
+        if ctx.is_profile_v2()
+            || hint_parent.is_some()
             || matches!(
                 selection,
                 Selection::MultipleRead | Selection::ReadOnlyFolderExplicit
             )
         {
+            let endpoint = match proof {
+                Some(proof) => Some(std::sync::Arc::new(
+                    bus::EndpointEpoch::capture(proof, &conn, DOCUMENTS, &doc_owner).await?,
+                )),
+                None => None,
+            };
+            let bus_id = match &endpoint {
+                Some(endpoint) => endpoint.bus_id().to_owned(),
+                None => bus_id(&conn).await?,
+            };
             *epoch = Some(std::sync::Arc::new(PortalEpoch {
                 owner: doc_owner,
-                bus_id: bus_id(&conn).await?,
+                bus_id,
+                ctx,
+                endpoint,
             }));
         }
         (conn, owner)
     } else {
+        if ctx.is_profile_v2() {
+            return Err("leased document selection requires explicit host confirmation".into());
+        }
         let entry = desktop_entry(app)?;
         let pair = register(app).await?;
         entry.close()?;
@@ -426,6 +470,12 @@ async fn choose_paths_hint(
             format!("Bundle: разрешить этой сборке постоянно читать выбранный файл ({app})")
         }
     };
+    if let Some(endpoint) = &desktop_endpoint {
+        endpoint.current(&conn).await?;
+    }
+    if let Some(endpoint) = epoch.as_ref().and_then(|epoch| epoch.endpoint.as_ref()) {
+        endpoint.current(&conn).await?;
+    }
     let reply = bus::call(
         &conn,
         &owner,
@@ -485,6 +535,12 @@ async fn choose_paths_hint(
                 && bus::owner(&conn, DOCUMENTS).await? != epoch.owner
             {
                 return Err("documents portal changed during selection".into());
+            }
+            if let Some(endpoint) = &desktop_endpoint {
+                endpoint.current(&conn).await?;
+            }
+            if let Some(endpoint) = epoch.as_ref().and_then(|epoch| epoch.endpoint.as_ref()) {
+                endpoint.current(&conn).await?;
             }
             return response?.ok_or_else(|| "missing picker result".into());
         }
@@ -615,6 +671,12 @@ async fn revoke_rights(
 }
 
 pub(super) fn list_for_build(app: &str) -> Result<Vec<String>> {
+    if !crate::DocumentScope::ALL
+        .into_iter()
+        .any(|scope| scope.valid_legacy_recipient(app))
+    {
+        return Err("legacy portal operation requires a legacy recipient".into());
+    }
     // Metadata only: no chooser, mount access, local profile writes or AddFull.
     bus::run(Duration::from_secs(60), async {
         let conn = bus::connect().await?;
@@ -632,6 +694,12 @@ pub(super) fn list_for_build(app: &str) -> Result<Vec<String>> {
 }
 
 pub(super) fn revoke_one_for_build(app: &str, id: &str, selection: Selection) -> Result<()> {
+    if !crate::DocumentScope::ALL
+        .into_iter()
+        .any(|scope| scope.valid_legacy_recipient(app))
+    {
+        return Err("legacy portal operation requires a legacy recipient".into());
+    }
     if selection == Selection::Folder {
         return read::folder::revoke_one(app, id);
     }
@@ -735,7 +803,83 @@ async fn documents(
     Ok(())
 }
 
+/// Only a bounded, exact mount advertisement from the captured Documents
+/// Portal owner. No environment-based path resolution on profile-v2.
+async fn verified_profile_mount(conn: &Connection, epoch: &bus::EndpointEpoch) -> Result<PathBuf> {
+    if epoch.service() != DOCUMENTS {
+        return Err("unexpected documents portal epoch".into());
+    }
+    epoch.current(conn).await?;
+    let expected = PathBuf::from(format!("/run/user/{}/doc", epoch.uid()));
+    let reply = bus::call(
+        conn,
+        epoch.owner(),
+        DOC_PATH,
+        DOCUMENTS,
+        "GetMountPoint",
+        &(),
+    )
+    .await?;
+    let body = reply.body();
+    if body.len() > 16 * 1024 {
+        return Err("invalid documents mount advertisement".into());
+    }
+    body.validate()?;
+    let bytes: Vec<u8> = body.deserialize()?;
+    if bytes.strip_suffix(&[0]) != Some(expected.as_os_str().as_bytes()) {
+        return Err("unexpected documents mount".into());
+    }
+    epoch.current(conn).await?;
+    Ok(expected)
+}
+
+/// Profile-v2 aggregate mount source for all three separate scopes: actual
+/// same-recipient FUSE FD, not a late-resolved path, registration or grant.
+/// Only the captured launch's real lease may qualify the source walker.
+pub(super) fn profile_view(
+    recipient: &crate::document_recipient::DocumentRecipient,
+    ctx: bus::Context,
+) -> Result<File> {
+    if !ctx.is_profile_v2() {
+        return Err("profile-v2 aggregate view requires its launch context".into());
+    }
+    if ctx.lease_inode().is_none() {
+        return Err("missing document launch lease".into());
+    }
+    let app = recipient.id().to_owned();
+    let scope = crate::DocumentScope::from_permission(recipient.permission())?;
+    if !recipient.is_profile_v2() || !scope.valid_profile_v2_recipient(&app) {
+        return Err("invalid profile-v2 document recipient".into());
+    }
+    let min_version = if scope == crate::DocumentScope::Folder {
+        4
+    } else {
+        2
+    };
+    bus::run(Duration::from_secs(60), async {
+        let proof = bus::session_proof_in(ctx).await?;
+        let conn = bus::connect_pinned(&proof).await?;
+        let owner = activate(&conn, DOCUMENTS).await?;
+        let epoch = bus::EndpointEpoch::capture(proof, &conn, DOCUMENTS, &owner).await?;
+        if !epoch.matches_context(ctx) {
+            return Err("documents launch context changed".into());
+        }
+        needs_version(&conn, epoch.owner(), DOC_PATH, DOCUMENTS, min_version).await?;
+        let mount = verified_profile_mount(&conn, &epoch).await?;
+        let view =
+            filesystem(move || writable::pin_recipient_view_profile(&mount, &app, ctx)).await?;
+        epoch.current(&conn).await?;
+        Ok(view)
+    })
+}
+
 pub(super) fn portal(operation: &str, app: &str, selection: Selection) -> Result<()> {
+    if !crate::DocumentScope::ALL
+        .into_iter()
+        .any(|scope| scope.valid_legacy_recipient(app))
+    {
+        return Err("legacy portal operation requires a legacy recipient".into());
+    }
     if selection == Selection::WritableExistingExplicit {
         return Err("selected writable file requires its dedicated epoch-aware chooser".into());
     }

@@ -158,7 +158,34 @@ fn change_permissions(path: &Path, expected: Option<&str>, name: &str, grant: bo
     let (package, policy) =
         bundle_runtime::policy_pinned(&mut File::open(path)?, digest.as_deref())?;
     if grant && name == "documents-write" {
-        return policy.choose_writable_document(package.publisher.as_ref());
+        return policy.choose_writable_document_verified(
+            &package.manifest,
+            &package.digest,
+            package.publisher.as_ref(),
+        );
+    }
+    if grant && package.manifest.document_recipient_profile_v2() {
+        match name {
+            "documents" => {
+                let selection = policy.choose_read_document(
+                    &package.manifest,
+                    &package.digest,
+                    package.publisher.as_ref(),
+                )?;
+                println!("Document: {}", selection.info().document_id);
+                return Ok(());
+            }
+            "document-folders" => {
+                let selection = policy.choose_read_folder(
+                    &package.manifest,
+                    &package.digest,
+                    package.publisher.as_ref(),
+                )?;
+                println!("Document: {}", selection.info().folder_id);
+                return Ok(());
+            }
+            _ => {}
+        }
     }
     if grant && name == "cups" {
         let publisher = package
@@ -172,12 +199,18 @@ fn change_permissions(path: &Path, expected: Option<&str>, name: &str, grant: bo
         return Ok(());
     }
     if grant {
-        bundle_runtime::require_trust(&package)?;
+        if !package.manifest.document_recipient_profile_v2() {
+            bundle_runtime::require_trust(&package)?;
+        }
         if name == "x11" && package.publisher.is_none() {
             return Err("x11 requires a signed, locally trusted publisher".into());
         }
     }
-    policy.change(name, grant)?;
+    if grant && package.manifest.document_recipient_profile_v2() {
+        policy.change_verified(name, package.publisher.as_ref())?;
+    } else {
+        policy.change(name, grant)?;
+    }
     if grant && name == "audio" {
         eprintln!(
             "Warning: shared PulseAudio access includes microphone and system audio capture."

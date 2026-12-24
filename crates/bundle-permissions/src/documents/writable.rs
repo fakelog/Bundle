@@ -5,6 +5,9 @@ use super::{
     listed_ids, mount_point, needs_version, printable_id, revoke_rights,
 };
 use bundle_core::Result;
+pub(crate) use selected::profile_write::{
+    HostWritableProfile, add_writable_profile_v2, select_writable_profile_v2,
+};
 use std::{
     collections::HashMap,
     fs::{self, File},
@@ -421,6 +424,12 @@ pub(super) fn open_beneath_inner(
 // Root and child must be on the same actual Documents Portal filesystem;
 // never hand a path that could late-resolve to the host directory to bwrap.
 pub(super) fn pin_portal_root(mount: &Path) -> Result<File> {
+    pin_portal_root_guarded(mount, None)
+}
+pub(crate) fn pin_portal_root_guarded(mount: &Path, leased: Option<(u64, u64)>) -> Result<File> {
+    if let Some(inode) = leased {
+        return selected::profile_write::mount_root(mount, inode);
+    }
     let root = File::options()
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -447,6 +456,16 @@ pub(super) fn pin_portal_root(mount: &Path) -> Result<File> {
 }
 
 pub(super) fn pin_recipient_view(mount: &Path, app: &str) -> Result<File> {
+    pin_recipient_view_guarded(mount, app, None)
+}
+pub(crate) fn pin_recipient_view_guarded(
+    mount: &Path,
+    app: &str,
+    leased: Option<(u64, u64)>,
+) -> Result<File> {
+    if let Some(inode) = leased {
+        return selected::profile_write::recipient_view(mount, app, inode);
+    }
     open_beneath(
         &pin_portal_root(mount)?,
         &Path::new("by-app").join(app),
@@ -454,7 +473,37 @@ pub(super) fn pin_recipient_view(mount: &Path, app: &str) -> Result<File> {
     )
 }
 
+// The strict profile-v2 host and launch lanes share native/FUSE route
+// qualification. Only a launch Context may supply an actual leased inode;
+// a host Context still takes the strict route without a fabricated lease.
+pub(crate) fn pin_portal_root_profile(mount: &Path, ctx: bus::Context) -> Result<File> {
+    if !ctx.is_profile_v2() {
+        return Err("expected a profile-v2 documents context".into());
+    }
+    selected::profile_write::mount_root_profile(mount, ctx.lease_inode())
+}
+
+pub(crate) fn pin_recipient_view_profile(
+    mount: &Path,
+    app: &str,
+    ctx: bus::Context,
+) -> Result<File> {
+    if !ctx.is_profile_v2()
+        || !crate::DocumentScope::ALL
+            .into_iter()
+            .any(|scope| scope.valid_profile_v2_recipient(app))
+    {
+        return Err("expected a profile-v2 documents context and recipient".into());
+    }
+    selected::profile_write::recipient_view_profile(mount, app, ctx.lease_inode())
+}
+
 pub(crate) fn writable_view(app: &str) -> Result<File> {
+    // Historical host/legacy behavior is separate from the new leased
+    // profile-view proof. Never allow a profile-v2 ID through this path.
+    if app.starts_with("io.github.fakelog.Bundle.w2") {
+        return Err("profile-v2 writable view requires the captured launch context".into());
+    }
     bus::run(Duration::from_secs(60), async {
         let conn = bus::connect().await?;
         let owner = activate(&conn, DOCUMENTS).await?;

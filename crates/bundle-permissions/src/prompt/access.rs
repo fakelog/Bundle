@@ -42,6 +42,9 @@ struct StagedSelection<'p> {
 // observed read authority, not the picker export/rollback capability.
 enum Receipt<'p> {
     Documents(ReadDocumentBatch<'p>),
+    // Historical --bundle-choose-file carries one exact confirmed document
+    // and mandatory live view, but never appends its path to application argv.
+    ChosenDocument(ReadDocumentBatch<'p>),
     Existing(ExistingRead<'p>),
     Folder(SelectedFolder<'p>),
     Writable(SelectedWritable<'p>),
@@ -61,6 +64,7 @@ impl<'p> Receipt<'p> {
     fn kind(&self) -> SelectionKind {
         match self {
             Self::Documents(_) => SelectionKind::ReadBatch,
+            Self::ChosenDocument(_) => SelectionKind::ChosenRead,
             Self::Existing(_) => SelectionKind::ExistingRead,
             Self::Folder(_) => SelectionKind::Folder,
             Self::Writable(_) => SelectionKind::Edit,
@@ -71,9 +75,11 @@ impl<'p> Receipt<'p> {
 
     fn scope(&self) -> Permission {
         match self {
-            Self::Documents(_) | Self::Existing(_) | Self::Copy(_) | Self::Copies(_) => {
-                Permission::Documents
-            }
+            Self::Documents(_)
+            | Self::ChosenDocument(_)
+            | Self::Existing(_)
+            | Self::Copy(_)
+            | Self::Copies(_) => Permission::Documents,
             Self::Folder(_) => Permission::DocumentFolders,
             Self::Writable(_) => Permission::DocumentsWrite,
         }
@@ -88,7 +94,9 @@ impl<'p> Receipt<'p> {
         Option<&PublisherStamp>,
     ) {
         match self {
-            Self::Documents(s) => (s.policy, s.manifest, s.publisher.as_ref(), Some(&s.stamp)),
+            Self::Documents(s) | Self::ChosenDocument(s) => {
+                (s.policy, s.manifest, s.publisher.as_ref(), Some(&s.stamp))
+            }
             Self::Existing(s) => (s.policy, s.manifest, Some(&s.publisher), None),
             Self::Folder(s) => (s.policy, s.manifest, s.publisher.as_ref(), Some(&s.stamp)),
             Self::Writable(s) => (s.policy, s.manifest, Some(&s.publisher), Some(&s.stamp)),
@@ -99,7 +107,7 @@ impl<'p> Receipt<'p> {
 
     fn documents(&self) -> Option<&[ReadDocumentPath]> {
         match self {
-            Self::Documents(s) => Some(s.documents()),
+            Self::Documents(s) | Self::ChosenDocument(s) => Some(s.documents()),
             Self::Existing(s) => Some(std::slice::from_ref(&s.info)),
             Self::Folder(_) | Self::Writable(_) | Self::Copy(_) | Self::Copies(_) => None,
         }
@@ -107,26 +115,46 @@ impl<'p> Receipt<'p> {
 
     fn verified_view(&self) -> Result<(File, Vec<File>)> {
         match self {
-            Self::Documents(documents) => {
+            Self::Documents(documents) | Self::ChosenDocument(documents) => {
                 documents.check_receipts()?;
-                let (view, files) = read::launch_views(&documents.exports)?;
+                let (view, files) = read::launch_views(&documents.exports, &|| {
+                    documents.check_receipts()?;
+                    documents.policy.validate_document_root()
+                })?;
                 if files.len() != documents.documents().len() {
                     return Err("incomplete staged document set".into());
                 }
                 Ok((view, files))
             }
             Self::Existing(existing) => {
-                let (view, file) = existing.observed.launch_view()?;
+                if existing.observed.recipient_id()
+                    != existing
+                        .policy
+                        .document_binding
+                        .for_permission(Permission::Documents)?
+                        .id()
+                {
+                    return Err("existing document recipient changed".into());
+                }
+                let (view, file) = existing
+                    .observed
+                    .launch_view(&|| existing.policy.validate_document_root())?;
                 Ok((view, vec![file]))
             }
             Self::Folder(folder) => {
                 folder.check_receipt()?;
-                let (view, selected) = folder.export.launch_view()?;
+                let (view, selected) = folder.export.launch_view(&|| {
+                    folder.check_receipt()?;
+                    folder.policy.validate_document_root()
+                })?;
                 Ok((view, vec![selected]))
             }
             Self::Writable(writable) => {
                 writable.check_receipt()?;
-                let (id_dir, file) = writable.export.launch_view()?;
+                let (id_dir, file) = writable.export.launch_view(&|| {
+                    writable.check_receipt()?;
+                    writable.policy.validate_document_root()
+                })?;
                 Ok((id_dir, vec![file]))
             }
             Self::Copy(copy) => {
@@ -184,6 +212,35 @@ impl Policy {
             publisher,
             once,
             selected.map(Receipt::Documents),
+        )
+    }
+
+    /// Only the verified embedded profile-v2 legacy chooser may carry an
+    /// explicit receipt without transmitting its virtual path as argv.
+    #[doc(hidden)]
+    pub fn launch_access_with_chosen_document_no_args<'p>(
+        &'p self,
+        manifest: &'p Manifest,
+        digest: &[u8; 32],
+        publisher: Option<&[u8; 32]>,
+        selected: SelectedDocument<'p>,
+    ) -> Result<LaunchAccess<'p>> {
+        if !self.document_runtime
+            || !self.document_binding.is_profile_v2()
+            || !manifest.document_recipient_profile_v2()
+        {
+            return Err("expected verified profile-v2 runtime chooser receipt".into());
+        }
+        let selected: ReadDocumentBatch<'p> = selected.into();
+        if selected.documents().len() != 1 {
+            return Err("legacy chooser requires one confirmed document".into());
+        }
+        self.launch_access_selected(
+            manifest,
+            digest,
+            publisher,
+            None,
+            Some(Receipt::ChosenDocument(selected)),
         )
     }
 
@@ -332,7 +389,14 @@ impl Policy {
         )?;
         access.portals.validate(self)?;
         let recipient = self.document_binding.for_scope(crate::DocumentScope::Read);
-        let observed = read::open_existing(recipient.id(), id)?;
+        let observed = read::open_existing(
+            recipient.id(),
+            id,
+            self.document_source_lease()?,
+            &|| self.validate_document_root(),
+            self.bus_context()?,
+        )?;
+        self.validate_document_root()?;
         let info = ReadDocumentPath::new(
             &self.app_id,
             digest,
@@ -393,11 +457,16 @@ impl Policy {
         selection: SelectionKind,
     ) -> Result<LaunchAccess<'p>> {
         self.revalidate_system_profile()?;
+        self.revalidate_document_root()?;
         let profile_authority = Arc::new(Profile::read(self)?);
         let needs_choices =
             selection != SelectionKind::None || once.is_some() || self.needs_launch_choices();
         let choices = if needs_choices {
-            Some(ChoicesGuard::acquire(self, Arc::clone(&profile_authority))?)
+            Some(ChoicesGuard::acquire_for_consent(
+                self,
+                Arc::clone(&profile_authority),
+                once.as_ref(),
+            )?)
         } else {
             None
         };
@@ -479,6 +548,14 @@ impl Policy {
                         c.check_launch_local(choices, lock.file())?;
                         c.check_receipts()?;
                     }
+                    Receipt::Documents(d) | Receipt::ChosenDocument(d) => {
+                        d.check_receipts()?;
+                        access.check_selection_marker(scope)?;
+                    }
+                    Receipt::Folder(f) => {
+                        f.check_receipt()?;
+                        access.check_selection_marker(scope)?;
+                    }
                     _ => access.check_selection_marker(scope)?,
                 }
                 access.check_required()?;
@@ -510,6 +587,11 @@ impl Policy {
 }
 
 impl<'p> LaunchAccess<'p> {
+    #[doc(hidden)]
+    pub fn bus_exclusion(&self) -> Result<Option<crate::session_bus::LeaseExclusion>> {
+        self.policy.bus_exclusion()
+    }
+
     fn with_trust<T>(
         &self,
         receipt: Option<&PublisherStamp>,
@@ -600,6 +682,11 @@ impl<'p> LaunchAccess<'p> {
                 true,
             )
         } else {
+            if let Receipt::Documents(d) | Receipt::ChosenDocument(d) = receipt {
+                d.check_receipts()?;
+            } else if let Receipt::Folder(f) = receipt {
+                f.check_receipt()?;
+            }
             self.check_selection_marker(receipt.scope())
         }
     }
@@ -642,6 +729,14 @@ impl<'p> LaunchAccess<'p> {
             .and_then(|s| s.receipt.documents().map(|_| &s.view))
     }
 
+    /// True only for the internal profile-v2 legacy one-file chooser mode.
+    #[doc(hidden)]
+    pub fn selected_document_without_args(&self) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|selected| matches!(&selected.receipt, Receipt::ChosenDocument(_)))
+    }
+
     pub fn selected_document_paths(&self) -> impl Iterator<Item = &str> {
         self.selected
             .iter()
@@ -656,6 +751,7 @@ impl<'p> LaunchAccess<'p> {
         match &s.receipt {
             Receipt::Folder(folder) => Some((&s.view, Path::new(&folder.info().sandbox_path))),
             Receipt::Documents(_)
+            | Receipt::ChosenDocument(_)
             | Receipt::Existing(_)
             | Receipt::Writable(_)
             | Receipt::Copy(_)
@@ -752,18 +848,26 @@ impl<'p> LaunchAccess<'p> {
         self.decisions.device(key)
     }
 
-    /// Provision the exact manifest opt-in layout only for an actual consent-checked
-    /// launch. The legacy unset layout uses its unchanged directory path.
+    /// Provision exact private storage only for an actual consent-checked
+    /// launch. Profile-v2 always pins its existing fixed directories; XDG
+    /// aliases remain an independent opt-in. Legacy unset keeps its path.
     pub fn private_home(&self) -> Result<Option<crate::PrivateHome<'p>>> {
-        match self.manifest.home_layout.as_ref() {
-            None => Ok(None),
-            Some(bundle_core::HomeLayout::XdgV1) => {
-                self.manifest.validate()?;
-                crate::private_home::preflight(self.policy)?;
-                self.check_required()?;
-                crate::PrivateHome::prepare(self.policy).map(Some)
-            }
+        let xdg_aliases = match self.manifest.home_layout.as_ref() {
+            None => false,
+            Some(bundle_core::HomeLayout::XdgV1) => true,
+        };
+        let profile_v2 = self.policy.document_binding.is_profile_v2();
+        if !profile_v2 && !xdg_aliases {
+            return Ok(None);
         }
+        self.manifest.validate()?;
+        if profile_v2 {
+            self.policy.validate_document_root()?;
+        } else {
+            crate::private_home::preflight(self.policy)?;
+        }
+        self.check_required()?;
+        crate::PrivateHome::prepare(self.policy, xdg_aliases).map(Some)
     }
 
     pub fn directory(&self, which: Directory) -> Result<PathBuf> {
@@ -772,6 +876,24 @@ impl<'p> LaunchAccess<'p> {
     // These return only the external backend outcome for a frozen
     // Aggregate mode. Local witness changes abort via validate_portal_local,
     // never through the sandbox's optional-resource failure handling.
+    #[doc(hidden)]
+    pub fn document_recipient_profile_v2(&self) -> bool {
+        self.policy.document_binding.is_profile_v2()
+    }
+
+    #[doc(hidden)]
+    pub fn pinned_read_portal_view(&self, scope: Permission) -> Result<Option<File>> {
+        if !matches!(scope, Permission::Documents | Permission::DocumentFolders)
+            || !self.document_recipient_profile_v2()
+        {
+            return Err("expected profile-v2 read-only document scope".into());
+        }
+        if !self.portals.aggregate(scope) {
+            return Ok(None);
+        }
+        self.policy.pinned_document_view_enabled(scope).map(Some)
+    }
+
     pub fn documents(&self) -> Result<Option<PathBuf>> {
         if !self.portals.aggregate(Permission::Documents) {
             return Ok(None);
@@ -876,29 +998,43 @@ impl StagedSelection<'_> {
             // with the original source, mount and portal epoch. Do not append
             // a potentially blocking FUSE check after that final observation.
             writable.check_receipt()?;
-            return writable.export.revalidate();
+            return writable.export.revalidate(&|| {
+                writable.check_receipt()?;
+                writable.policy.validate_document_root()
+            });
         }
         if let Receipt::Existing(existing) = &self.receipt {
             // The staged view/file are direct clones of the receipt's pinned
             // originals. Existing::launch_view compares both dev/ino and
             // mount identities and finishes with a new grant observation.
             // Do not insert another potentially blocking FUSE check after it.
-            existing.observed.launch_view()?;
+            existing
+                .observed
+                .launch_view(&|| existing.policy.validate_document_root())?;
             return Ok(());
         }
         let (view, files) = self.receipt.verified_view()?;
         // Compare the original mount passed to bubblewrap, not just names in
         // a freshly resolved by-app view after a portal restart or remount.
-        let original_view = self.view.try_clone()?;
+        let (policy, _, _, _) = self.receipt.authority();
+        let strict = policy.document_binding.is_profile_v2();
+        let lease = policy.document_source_lease()?;
+        let original_view = crate::protected_paths::duplicate_guarded(&self.view, lease)?;
         let originals = self
             .virtual_files
             .iter()
-            .map(File::try_clone)
-            .collect::<std::io::Result<Vec<_>>>()?;
+            .map(|file| crate::protected_paths::duplicate_guarded(file, lease))
+            .collect::<Result<Vec<_>>>()?;
         crate::bus::run(
             std::time::Duration::from_secs(12),
             crate::documents::filesystem(move || {
                 let same = |a: &File, b: &File| -> Result<bool> {
+                    if strict
+                        && crate::system_profile::Identity::read(a)?
+                            != crate::system_profile::Identity::read(b)?
+                    {
+                        return Ok(false);
+                    }
                     let a = a.metadata()?;
                     let b = b.metadata()?;
                     Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))

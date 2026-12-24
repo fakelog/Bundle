@@ -35,6 +35,28 @@ where
     }
 }
 
+/// Opt-in Documents Portal recipient identity. This is a scheme for
+/// already declared optional rights, never a permission or trust grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DocumentRecipientMode {
+    #[serde(rename = "profile-v2")]
+    ProfileV2,
+}
+
+fn deserialize_document_recipient<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<DocumentRecipientMode>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Explicit null or an externally tagged object is not absence.
+    let value = String::deserialize(deserializer)?;
+    match value.as_str() {
+        "profile-v2" => Ok(Some(DocumentRecipientMode::ProfileV2)),
+        _ => Err(serde::de::Error::unknown_variant(&value, &["profile-v2"])),
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -57,6 +79,12 @@ pub struct Manifest {
         deserialize_with = "deserialize_home_layout"
     )]
     pub home_layout: Option<HomeLayout>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_document_recipient"
+    )]
+    pub document_recipient: Option<DocumentRecipientMode>,
 }
 
 pub fn validate_id(id: &str) -> Result<()> {
@@ -82,7 +110,17 @@ impl Manifest {
             environment: BTreeMap::new(),
             desktop: None,
             home_layout: None,
+            document_recipient: None,
         }
+    }
+
+    /// The absent field deliberately retains the legacy recipient contract.
+    #[doc(hidden)]
+    pub const fn document_recipient_profile_v2(&self) -> bool {
+        matches!(
+            self.document_recipient,
+            Some(DocumentRecipientMode::ProfileV2)
+        )
     }
 
     pub fn builtins(&self) -> impl Iterator<Item = Permission> {
@@ -143,6 +181,16 @@ impl Manifest {
             if !self.permissions.is_empty() || r.optional.builtins().any(|p| self.required(p)) {
                 return Err("conflicting permission declarations".into());
             }
+        }
+        if self.document_recipient_profile_v2()
+            && !self.permission.as_ref().is_some_and(|r| {
+                r.optional.documents || r.optional.document_folders || r.optional.documents_write
+            })
+        {
+            return Err(
+                "document_recipient = profile-v2 requires a grouped optional documents, document-folders or documents-write declaration"
+                    .into(),
+            );
         }
         if self.entrypoint.len() > 4095
             || self.entrypoint.chars().any(char::is_control)
