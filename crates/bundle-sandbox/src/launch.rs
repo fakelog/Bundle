@@ -116,7 +116,16 @@ fn wayland_socket_path(
     let display = display.unwrap_or(Path::new("wayland-0"));
     let name = display
         .file_name()
-        .filter(|name| name.to_str().is_some_and(|s| s.starts_with("wayland-")))
+        // Cutefish uses cutefish-N for the compositor and separate
+        // cutefish-N-shell.control sockets. Never select the latter.
+        .filter(|name| {
+            name.to_str().is_some_and(|s| {
+                s.starts_with("wayland-")
+                    || s.strip_prefix("cutefish-").is_some_and(|index| {
+                        !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+            })
+        })
         .ok_or(WaylandError::NameInvalid)?;
     let socket = dir.join(name);
     // Compare the original spelling; Path equality normalizes some components.
@@ -1196,11 +1205,11 @@ mod tests {
             wayland_socket_path(dir, None).unwrap(),
             dir.join("wayland-0")
         );
-        for display in ["wayland-1", "/run/user/1000/wayland-1"] {
-            assert_eq!(
-                wayland_socket_path(dir, Some(Path::new(display))).unwrap(),
-                dir.join("wayland-1")
-            );
+        for name in ["wayland-1", "cutefish-0", "cutefish-12"] {
+            let absolute = dir.join(name);
+            for display in [Path::new(name), absolute.as_path()] {
+                assert_eq!(wayland_socket_path(dir, Some(display)).unwrap(), absolute);
+            }
         }
     }
 
@@ -1215,6 +1224,18 @@ mod tests {
             "/run/user/1000/./wayland-1",
             "sub/wayland-1",
             "wayland-1/",
+            "cutefish-",
+            "cutefish-0-shell.control",
+            "cutefish-0.lock",
+            "cutefish-a",
+            "cutefish-１",
+            "/tmp/cutefish-0",
+            "/run/user/1000/sub/cutefish-0",
+            "/run/user/1000/./cutefish-0",
+            "sub/cutefish-0",
+            "./cutefish-0",
+            "cutefish-0/",
+            "/run/user/1000/bus",
         ] {
             assert!(
                 wayland_socket_path(dir, Some(Path::new(display))).is_err(),
