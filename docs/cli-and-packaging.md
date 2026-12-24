@@ -130,6 +130,14 @@ bundle documents path reader.bundle DOC_ID --json               # только �
 и `bundle documents folders path reader.bundle FOLDER_ID [--json]`.
 [Границы отдельного права на папки и отзыв](document-folders.md).
 
+Для подписанного доверенного редактора с optional `documents-write`:
+`./editor.bundle --bundle-edit-file` или
+`./editor.bundle --bundle-edit-file="/home/user/Документы/Отчёт.txt"`.
+Только встроенный загрузчик интерпретирует одиночный ключ; требуется явное
+подтверждение постоянной записи. Вместо общего writable-вида приложение
+получает только виртуальный каталог ID выбранного файла и один путь в argv.
+[Прямое редактирование, ограничения и отзыв](documents-write.md).
+
 ### Исходное дерево, AppImage и выбор формата
 
 `bundle sdk migrate` планирует миграцию по исходным материалам без исполнения.

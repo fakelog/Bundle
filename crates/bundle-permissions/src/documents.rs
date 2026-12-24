@@ -199,6 +199,7 @@ pub(super) enum Selection {
     Folder,
     WritableFile,
     WritableName,
+    WritableExistingExplicit,
 }
 
 impl Selection {
@@ -210,7 +211,10 @@ impl Selection {
     }
 
     fn rights(self) -> Vec<&'static str> {
-        if matches!(self, Self::WritableFile | Self::WritableName) {
+        if matches!(
+            self,
+            Self::WritableFile | Self::WritableName | Self::WritableExistingExplicit
+        ) {
             vec!["read", "write"]
         } else {
             vec!["read"]
@@ -283,6 +287,9 @@ async fn choose_paths_hint(
     epoch: &mut Option<std::sync::Arc<PortalEpoch>>,
     hint_parent: Option<&Path>,
 ) -> Result<Vec<PathBuf>> {
+    if selection == Selection::WritableExistingExplicit {
+        return Err("selected writable file requires its dedicated epoch-aware chooser".into());
+    }
     if hint_parent.is_some() && selection != Selection::ReadOnlyFileExplicit {
         return Err("file chooser hint requires explicit single-file selection".into());
     }
@@ -400,6 +407,9 @@ async fn choose_paths_hint(
         Selection::WritableFile => format!(
             "Bundle: приложение сможет изменить, заменить или удалить выбранный существующий файл ({app})"
         ),
+        Selection::WritableExistingExplicit => {
+            return Err("selected writable file requires its dedicated epoch-aware chooser".into());
+        }
         Selection::WritableName => format!(
             "Bundle: приложение сможет создать, изменить, заменить или удалить файл по выбранному новому имени ({app})"
         ),
@@ -660,7 +670,7 @@ async fn documents(
     if selection.explicit_read() {
         return Err("explicit read documents require a verified host selection".into());
     }
-    if selection == Selection::WritableName
+    if matches!(selection, Selection::WritableName | Selection::WritableExistingExplicit)
         || (selection == Selection::WritableFile && operation != "revoke")
     {
         return Err("writable documents require the dedicated file chooser".into());
@@ -674,7 +684,8 @@ async fn documents(
                 | Selection::ReadOnlyFolderExplicit
                 | Selection::MultipleRead
                 | Selection::WritableFile
-                | Selection::WritableName => Err("invalid selection".into()),
+                | Selection::WritableName
+                | Selection::WritableExistingExplicit => Err("invalid selection".into()),
             })
             .await?,
         ),
@@ -721,6 +732,9 @@ async fn documents(
 }
 
 pub(super) fn portal(operation: &str, app: &str, selection: Selection) -> Result<()> {
+    if selection == Selection::WritableExistingExplicit {
+        return Err("selected writable file requires its dedicated epoch-aware chooser".into());
+    }
     if selection.explicit_read() {
         return Err("explicit read documents require a verified host selection".into());
     }

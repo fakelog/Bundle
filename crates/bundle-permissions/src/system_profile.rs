@@ -151,7 +151,7 @@ impl DirStamp {
         reject_fuse(file)?;
         Ok(Self::from_stat(&fd_stat(file, MODE_MASK)?))
     }
-    fn at(parent: &File, name: &CStr) -> Result<Option<Self>> {
+    pub(super) fn at(parent: &File, name: &CStr) -> Result<Option<Self>> {
         Ok(at_stat(parent, name, MODE_MASK)?
             .as_ref()
             .map(Self::from_stat))
@@ -197,7 +197,7 @@ impl FileStamp {
         reject_fuse(file)?;
         Ok(Self::from_stat(&fd_stat(file, FILE_MASK)?))
     }
-    fn at(parent: &File, name: &CStr) -> Result<Option<Self>> {
+    pub(super) fn at(parent: &File, name: &CStr) -> Result<Option<Self>> {
         Ok(at_stat(parent, name, FILE_MASK)?
             .as_ref()
             .map(Self::from_stat))
@@ -412,7 +412,7 @@ impl Proc {
 
 // Reopen exactly a classified regular file through the live numeric proc FD
 // link. Never open an untrusted leaf by name after checking its metadata.
-fn reopen_regular(pin: &File, stamp: FileStamp, flags: i32) -> Result<File> {
+pub(super) fn reopen_regular(pin: &File, stamp: FileStamp, flags: i32) -> Result<File> {
     if stamp.id.kind != libc::S_IFREG {
         return Err(UNSAFE.into());
     }
@@ -848,7 +848,7 @@ impl RequiredMarkers {
     }
 }
 
-fn checked_lock_stamp(file: &File, uid: u32, mount: u64) -> Result<FileStamp> {
+pub(super) fn checked_lock_stamp(file: &File, uid: u32, mount: u64) -> Result<FileStamp> {
     let stamp = FileStamp::read(file)?.private(uid, mount)?;
     if stamp.mode & 0o7777 != 0o600 || stamp.bytes != 0 {
         return Err("invalid canonical permission lock".into());

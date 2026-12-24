@@ -50,8 +50,14 @@ mod notify;
 mod prompt;
 pub use prompt::{
     BatchFailure, LaunchAccess, OnceConsent, ReadDocumentBatch, ReadDocumentPath, ReadFolderPath,
-    SelectedDocument, SelectedFolder, validate_optional_scope,
+    SelectedDocument, SelectedFolder, SelectedWritable, validate_optional_scope,
 };
+
+/// Lexical validation for the embedded exact existing-file edit control.
+/// This does not open a file, export a document or establish write consent.
+pub fn validate_exact_write_path(path: &Path) -> Result<()> {
+    documents::writable::selected::validate_path(path)
+}
 
 #[derive(Debug)]
 struct MarkerDurabilityUnknown(String);

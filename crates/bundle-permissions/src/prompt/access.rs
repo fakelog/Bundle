@@ -1,6 +1,6 @@
 use super::{
     OnceConsent, Policy, PublisherStamp, ReadDocumentBatch, ReadDocumentPath, SelectedDocument,
-    SelectedFolder,
+    SelectedFolder, SelectedWritable, writable_selected,
 };
 use crate::{
     DeviceGrantMode, Directory, device_grants, documents::read,
@@ -77,6 +77,7 @@ enum Receipt<'p> {
     Documents(ReadDocumentBatch<'p>),
     Existing(ExistingRead<'p>),
     Folder(SelectedFolder<'p>),
+    Writable(SelectedWritable<'p>),
 }
 
 struct ExistingRead<'p> {
@@ -93,6 +94,7 @@ impl<'p> Receipt<'p> {
         match self {
             Self::Documents(_) | Self::Existing(_) => Permission::Documents,
             Self::Folder(_) => Permission::DocumentFolders,
+            Self::Writable(_) => Permission::DocumentsWrite,
         }
     }
 
@@ -101,6 +103,7 @@ impl<'p> Receipt<'p> {
             Self::Documents(s) => (s.policy, s.manifest, s.publisher.as_ref(), &s.stamp),
             Self::Existing(s) => (s.policy, s.manifest, Some(&s.publisher), &s.stamp),
             Self::Folder(s) => (s.policy, s.manifest, s.publisher.as_ref(), &s.stamp),
+            Self::Writable(s) => (s.policy, s.manifest, Some(&s.publisher), &s.stamp),
         }
     }
 
@@ -108,7 +111,7 @@ impl<'p> Receipt<'p> {
         match self {
             Self::Documents(s) => Some(s.documents()),
             Self::Existing(s) => Some(std::slice::from_ref(&s.info)),
-            Self::Folder(_) => None,
+            Self::Folder(_) | Self::Writable(_) => None,
         }
     }
 
@@ -130,6 +133,11 @@ impl<'p> Receipt<'p> {
                 folder.check_receipt()?;
                 let (view, selected) = folder.export.launch_view()?;
                 Ok((view, vec![selected]))
+            }
+            Self::Writable(writable) => {
+                writable.check_receipt()?;
+                let (id_dir, file) = writable.export.launch_view()?;
+                Ok((id_dir, vec![file]))
             }
         }
     }
@@ -194,6 +202,27 @@ impl Policy {
             publisher,
             once,
             Some(Receipt::Folder(selected)),
+        )
+    }
+
+    /// Launch from the opaque, exact, explicitly selected writable export.
+    /// The original picker locks have already been released. Reacquire
+    /// choices -> try documents-write, check the same marker and trust,
+    /// then stage only the authenticated portal ID directory and file.
+    pub fn launch_access_with_selected_writable<'p>(
+        &'p self,
+        manifest: &'p Manifest,
+        digest: &[u8; 32],
+        publisher: &[u8; 32],
+        once: Option<OnceConsent<'p>>,
+        selected: SelectedWritable<'p>,
+    ) -> Result<LaunchAccess<'p>> {
+        self.launch_access_selected(
+            manifest,
+            digest,
+            Some(publisher),
+            once,
+            Some(Receipt::Writable(selected)),
         )
     }
 
@@ -374,7 +403,12 @@ impl Policy {
             }
             .capture_desktop_choices(publisher);
         }
-        let choices = self.choices_lock()?;
+        let exact_write = matches!(selected.as_ref(), Some(Receipt::Writable(_)));
+        let choices = if exact_write {
+            writable_selected::lock_choices(self)?
+        } else {
+            self.choices_lock()?
+        };
         let mut access = LaunchAccess {
             policy: self,
             manifest,
@@ -402,9 +436,36 @@ impl Policy {
             // choices -> exact recipient lock (try). Never resurrect a revoked
             // optional marker and never wait behind an active host picker.
             let scope = receipt.scope();
-            let lock = self.document_lock(scope)?;
-            access.check_selection_marker(scope)?;
+            let lock = if exact_write {
+                writable_selected::lock_documents(self)?
+            } else {
+                self.document_lock(scope)?
+            };
+            if let Receipt::Writable(writable) = &receipt {
+                // A revoke/regrant, replaced profile or publisher pin cannot
+                // recreate yesterday's explicit selection authority. No
+                // portal/FUSE exchange occurs inside this short guard.
+                self.with_launch_publisher(publisher, true, || {
+                    writable.stamp.validate(self, publisher)?;
+                    let choices = access._choices.as_ref().ok_or("missing selected writable choices guard")?;
+                    writable.check_local(choices, &lock)?;
+                    writable.check_receipt()?;
+                    access.check_required()?;
+                    access.check_optional()
+                })?;
+            } else {
+                access.check_selection_marker(scope)?;
+            }
             let (view, files) = receipt.verified_view()?;
+            if let Receipt::Writable(writable) = &receipt {
+                self.with_launch_publisher(publisher, true, || {
+                    writable.stamp.validate(self, publisher)?;
+                    let choices = access._choices.as_ref().ok_or("missing selected writable choices guard")?;
+                    writable.check_local(choices, &lock)?;
+                    access.check_required()?;
+                    access.check_optional()
+                })?;
+            }
             access.selected = Some(StagedSelection {
                 receipt,
                 view,
@@ -550,8 +611,13 @@ impl LaunchAccess<'_> {
         Ok(())
     }
 
-    fn check_receipt_marker(&self, receipt: &Receipt<'_>) -> Result<()> {
-        if matches!(receipt, Receipt::Existing(_)) {
+    fn check_receipt_marker(&self, selection: &StagedSelection<'_>) -> Result<()> {
+        let receipt = &selection.receipt;
+        if let Receipt::Writable(writable) = receipt {
+            writable.check_receipt()?;
+            let choices = self._choices.as_ref().ok_or("missing selected writable choices guard")?;
+            writable.check_local(choices, &selection._documents)
+        } else if matches!(receipt, Receipt::Existing(_)) {
             if !crate::withdraw_local::marker_present(
                 &self.policy.base,
                 Permission::Documents.name(),
@@ -593,7 +659,20 @@ impl LaunchAccess<'_> {
         let s = self.selected.as_ref()?;
         match &s.receipt {
             Receipt::Folder(folder) => Some((&s.view, Path::new(&folder.info().sandbox_path))),
-            Receipt::Documents(_) | Receipt::Existing(_) => None,
+            Receipt::Documents(_) | Receipt::Existing(_) | Receipt::Writable(_) => None,
+        }
+    }
+
+    /// Exact selected virtual ID directory, opaque document ID, and sandbox
+    /// filename. A selected edit must not expose the recipient's broad
+    /// writable directory or any source/host descriptor.
+    pub fn selected_writable(&self) -> Option<(&File, &str, &Path)> {
+        let selection = self.selected.as_ref()?;
+        match &selection.receipt {
+            Receipt::Writable(writable) => Some((
+                &selection.view, writable.export.id(), writable.sandbox_path(),
+            )),
+            _ => None,
         }
     }
 
@@ -708,6 +787,11 @@ impl LaunchAccess<'_> {
         self.policy.folder_view()
     }
     pub fn writable_document_view(&self) -> Result<Option<File>> {
+        // Never widen an exact selected edit to the other saved writable
+        // exports, even though its durable aggregate marker is enabled.
+        if self.selected_writable().is_some() {
+            return Ok(None);
+        }
         self.policy.writable_document_view()
     }
 
@@ -737,9 +821,9 @@ impl LaunchAccess<'_> {
     ) -> Result<T> {
         if let Some(selection) = &self.selected {
             // Resource staging can take time. Confirm every original source,
-            // read grant and virtual file again, not just the first receipt.
+            // selected grant and virtual file again, not just the first receipt.
             // Never hold the publisher lock across a portal/FUSE exchange.
-            self.check_receipt_marker(&selection.receipt)?;
+            self.check_receipt_marker(selection)?;
             selection.revalidate()?;
         }
         let publisher = self
@@ -820,6 +904,7 @@ impl LaunchAccess<'_> {
                         let name = match s.receipt.scope() {
                             Permission::Documents => "documents.lock",
                             Permission::DocumentFolders => "document-folders.lock",
+                            Permission::DocumentsWrite => "documents-write.lock",
                             _ => return Err("invalid system document scope".into()),
                         };
                         self.policy.validate_lock(name, &s._documents)?;
@@ -832,7 +917,7 @@ impl LaunchAccess<'_> {
                 self.check_optional()?;
                 if let Some(s) = &self.selected {
                     s.receipt.authority().3.validate(self.policy, key)?;
-                    self.check_receipt_marker(&s.receipt)?;
+                    self.check_receipt_marker(s)?;
                 }
                 self.check_desktop_choices()?;
                 if let Some(optional) = self.once.as_ref().and_then(|t| t.optional.as_ref()) {
@@ -849,6 +934,14 @@ impl LaunchAccess<'_> {
 
 impl StagedSelection<'_> {
     fn revalidate(&self) -> Result<()> {
+        if let Receipt::Writable(writable) = &self.receipt {
+            // The staged ID directory and virtual file are direct clones of
+            // the Export's exact original pins. The backend revalidates both
+            // with the original source, mount and portal epoch. Do not append
+            // a potentially blocking FUSE check after that final observation.
+            writable.check_receipt()?;
+            return writable.export.revalidate();
+        }
         if let Receipt::Existing(existing) = &self.receipt {
             // The staged view/file are direct clones of the receipt's pinned
             // originals. Existing::launch_view compares both dev/ino and

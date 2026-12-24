@@ -10,11 +10,13 @@ mod access;
 mod folder;
 mod optional;
 mod selected;
+mod writable_selected;
 pub use access::LaunchAccess;
 pub use folder::{ReadFolderPath, SelectedFolder};
 pub use optional::validate_optional_scope;
 pub(crate) use optional::{cancel_optional_request, optional_request_key};
 pub use selected::{BatchFailure, ReadDocumentBatch, ReadDocumentPath, SelectedDocument};
+pub use writable_selected::SelectedWritable;
 
 #[cfg(test)]
 mod tests;

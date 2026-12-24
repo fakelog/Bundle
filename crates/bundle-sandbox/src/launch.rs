@@ -439,6 +439,13 @@ pub fn launch_checked_with_serial_stdio(
         None
     };
     let selected = access.selected_document_view();
+    let selected_folder = access.selected_folder();
+    let selected_writable = access.selected_writable();
+    if selected_writable.is_some()
+        && (selected.is_some() || selected_folder.is_some() || !args.is_empty() || explicit.is_some())
+    {
+        return Err("explicit edit accepts only one confirmed writable document and no extra action/arguments".into());
+    }
     let documents = if let Some(view) = selected {
         // Bind the single verified FUSE view for the entire selection. Explicit
         // open must not fall through to optional best-effort document staging.
@@ -457,7 +464,6 @@ pub fn launch_checked_with_serial_stdio(
     } else {
         false
     };
-    let selected_folder = access.selected_folder();
     let folders = if let Some((view, _)) = selected_folder {
         if selected.is_some() || !args.is_empty() {
             return Err("selected-folder launch accepts only the confirmed folder".into());
@@ -483,11 +489,31 @@ pub fn launch_checked_with_serial_stdio(
     } else {
         false
     };
-    let writable = available(
-        access.writable_document_view(),
-        optional(Permission::DocumentsWrite),
-    )?
-    .flatten();
+    // A direct edit receipt is never interchangeable with the aggregate
+    // writable by-app view. Transfer ONLY its confirmed document ID dir,
+    // allowing portal-mediated edits/replace inside that directory.
+    let writable = if let Some((view, id, virtual_path)) = selected_writable {
+        bundle_permissions::validate_existing_document_id(id)?;
+        let directory = format!("{runtime}/bundle-writable-documents/{id}");
+        let basename = virtual_path.file_name().and_then(|name| name.to_str())
+            .ok_or("invalid selected writable filename")?;
+        if basename.trim().is_empty() || basename.starts_with('.') || basename.len() > 255
+            || !basename.chars().all(|c| c == ' ' || c.is_ascii_graphic()
+                || c.escape_debug().eq(std::iter::once(c)))
+            || virtual_path.as_os_str() != Path::new(&directory).join(basename).as_os_str()
+        {
+            return Err("invalid selected writable sandbox path".into());
+        }
+        // No optional fallback after a successful explicit selection. The
+        // host source, real parent, aggregate recipient and original FDs
+        // never enter either sandbox; bwrap consumes this setup-only dup.
+        let pin = super::bwrap::dup_setup(view)?;
+        command.args(["--bind-fd", &pin.as_raw_fd().to_string(), "/bundle-writable-selected"]);
+        super::mount::inherit(&mut command, pin);
+        None
+    } else {
+        available(access.writable_document_view(), optional(Permission::DocumentsWrite))?.flatten()
+    };
     if let Some(view) = &writable {
         // bwrap verifies the mounted inode against the supplied descriptor.
         // Pass only the exact recipient view. No path lookup fallback.
@@ -654,7 +680,15 @@ pub fn launch_checked_with_serial_stdio(
             &target,
         ]);
     }
-    if writable.is_some() {
+    if let Some((_, id, _)) = selected_writable {
+        let root = format!("{runtime}/bundle-writable-documents");
+        let target = format!("{root}/{id}");
+        command.args([
+            "--perms", "0700", "--dir", &root,
+            "--bind", "/bundle-writable-selected", &target,
+            "--setenv", "BUNDLE_WRITABLE_DOCUMENTS", &root,
+        ]);
+    } else if writable.is_some() {
         let target = format!("{runtime}/bundle-writable-documents");
         command.args([
             "--bind",
@@ -836,6 +870,10 @@ pub fn launch_checked_with_serial_stdio(
         }
         command.args(paths);
     } else if let Some((_, virtual_path)) = selected_folder {
+        command.arg(virtual_path);
+    } else if let Some((_, _, virtual_path)) = selected_writable {
+        // One virtual pathname after the fixed manifest argv. The original
+        // proposed host pathname never crosses the application boundary.
         command.arg(virtual_path);
     } else {
         command.args(args);

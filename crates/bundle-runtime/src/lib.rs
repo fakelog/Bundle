@@ -266,6 +266,8 @@ enum Launch<'a> {
     ChooseFile,
     OpenFile,
     OpenFilePath(Option<&'a std::ffi::OsStr>),
+    EditFile,
+    EditFilePath(Option<&'a std::ffi::OsStr>),
     ReopenDocument(Option<&'a str>),
     OpenFiles,
     OpenFolder,
@@ -280,6 +282,11 @@ fn desktop_session() -> bool {
     let present = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
     // The consent transport resolves and validates the local session bus itself.
     present("WAYLAND_DISPLAY") || present("DISPLAY")
+}
+
+fn edit_file_switch(arg: &std::ffi::OsStr) -> bool {
+    arg == "--bundle-edit-file"
+        || arg.as_encoded_bytes().starts_with(b"--bundle-edit-file=")
 }
 
 fn reopen_document_switch(arg: &std::ffi::OsStr) -> bool {
@@ -307,6 +314,18 @@ fn existing_document_argument(value: &str) -> Result<(&str, &str)> {
 fn embedded_action(args: &[std::ffi::OsString]) -> Action<'_> {
     match args {
         [delimiter, rest @ ..] if delimiter == "--" => Action::Launch(Launch::Desktop(rest)),
+        [arg] if arg == "--bundle-edit-file" => Action::Launch(Launch::EditFile),
+        [arg] if edit_file_switch(arg) => {
+            use std::os::unix::ffi::OsStrExt;
+            let path = arg.as_bytes().strip_prefix(b"--bundle-edit-file=")
+                .map(std::ffi::OsStr::from_bytes);
+            Action::Launch(Launch::EditFilePath(path))
+        }
+        // Unlike app argv, unescaped write selection is a single control.
+        // Never combine it with other arguments or another control switch.
+        args if args.iter().any(|arg| edit_file_switch(arg)) => {
+            Action::Launch(Launch::EditFilePath(None))
+        }
         [arg] if reopen_document_switch(arg) => {
             Action::Launch(Launch::ReopenDocument(
                 arg.to_str()
@@ -389,6 +408,23 @@ fn launch(
             return Err("explicit file open requires a non-root graphical session".into());
         }
     }
+    let edit = match &action {
+        Action::Launch(Launch::EditFile) => Some(None),
+        Action::Launch(Launch::EditFilePath(path)) => {
+            let path = std::path::Path::new(path.ok_or("use exactly --bundle-edit-file or --bundle-edit-file=/absolute/path")?);
+            bundle_permissions::validate_exact_write_path(path)?;
+            Some(Some(path))
+        }
+        _ => None,
+    };
+    if edit.is_some() {
+        // SAFETY: identity queries have no preconditions. The selected-write
+        // transport additionally verifies the exact native account and bus.
+        let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+        if uid == 0 || uid != euid || !desktop_session() {
+            return Err("explicit document editing requires a non-root graphical session".into());
+        }
+    }
     let reopen = match &action {
         Action::Launch(Launch::ReopenDocument(value)) => {
             let value = value.ok_or("use exactly --bundle-open-document=SHA256:DOC_ID")?;
@@ -424,6 +460,25 @@ fn launch(
     let use_preapproval = admission.is_some()
         && matches!(&action, Action::Launch(mode) if !matches!(mode, Launch::Run(_) | Launch::ChooseFile));
     let shared = shared::acquire(file, |source, package| {
+        // All origins: reject missing/unsigned write declaration before
+        // acquiring a digest profile or allowing any consent. A system
+        // canonical trust proof is still acquired by shared::acquire for
+        // an eligible root preapproval rule, not replaced by an alternate
+        // HOME/XDG publisher lookup.
+        if edit.is_some() {
+            if package.publisher.is_none() {
+                return Err("explicit document editing requires a signed, locally trusted publisher".into());
+            }
+            if !package.manifest.permission.as_ref().is_some_and(|requests| {
+                requests.optional.builtins().any(|p| p == Permission::DocumentsWrite)
+                    && !package.manifest.required(Permission::DocumentsWrite)
+            }) {
+                return Err("explicit document editing requires optional documents-write".into());
+            }
+            if admission.is_none() {
+                require_trust(package)?;
+            }
+        }
         if let Some(admission) = admission {
             let scopes = admission.admit(source, package)?;
             if !scopes.is_empty() && matches!(&action, Action::Launch(Launch::ChooseFile)) {
@@ -443,6 +498,7 @@ fn launch(
                 let needed = match &action {
                     Action::Launch(Launch::OpenFile | Launch::OpenFiles | Launch::OpenFilePath(_) | Launch::ReopenDocument(_)) => Some(Permission::Documents),
                     Action::Launch(Launch::OpenFolder) => Some(Permission::DocumentFolders),
+                    Action::Launch(Launch::EditFile | Launch::EditFilePath(_)) => Some(Permission::DocumentsWrite),
                     _ => None,
                 };
                 if let Some(scope) = needed
@@ -602,6 +658,7 @@ fn launch(
     let desktop_consent = || launch_consent(true);
     let mut selected = None;
     let mut folder = None;
+    let mut writable_selected = None;
     let mut existing = None;
     let (args, once) = match action {
         Launch::Run(args) => (args, None),
@@ -636,6 +693,22 @@ fn launch(
                 consent,
             )?);
             (&[][..], None)
+        }
+        Launch::EditFile | Launch::EditFilePath(_) => {
+            // Required consent (including the existing root overlay when
+            // eligible) precedes the independent, persistent SaveFile
+            // selection. The proposed host path alone is never consent.
+            let once = desktop_consent()?;
+            if once.is_none() {
+                policy.check_required()?;
+            }
+            check_system()?;
+            let publisher = package.publisher.as_ref().ok_or("missing verified publisher")?;
+            writable_selected = Some(policy.choose_writable_selected(
+                &package.manifest, &package.digest, publisher,
+                edit.ok_or("missing explicit document edit request")?, &check_system,
+            )?);
+            (&[][..], once)
         }
         Launch::OpenFilePath(path) => {
             // This mode cannot be combined with another embedded switch or
@@ -688,6 +761,12 @@ fn launch(
     check_system()?;
     let access = if let Some(existing) = existing {
         existing
+    } else if let Some(writable) = writable_selected {
+        policy.launch_access_with_selected_writable(
+            &package.manifest, &package.digest,
+            package.publisher.as_ref().ok_or("missing verified publisher")?,
+            once, writable,
+        )?
     } else {
         match folder {
             Some(folder) => policy.launch_access_with_folder(
