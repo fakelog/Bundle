@@ -1,5 +1,6 @@
 #include "manager.h"
 #include "ops_json.h"
+#include "system_apps.h"
 
 #include <unistd.h>
 #include <algorithm>
@@ -24,6 +25,7 @@
 #include <QListWidget>
 #include <QMap>
 #include <QMessageBox>
+#include <QPointer>
 #include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
@@ -760,7 +762,20 @@ public:
         toolbar->addWidget(open);
         toolbar->addWidget(file, 1);
         toolbar->addWidget(refresh);
+        auto *systems = new QPushButton("Системные приложения…");
+        systems->setObjectName("systemApps");
+        systems->setAccessibleName("Системные приложения Bundle, только чтение");
+        toolbar->addWidget(systems);
         root->addLayout(toolbar);
+        connect(systems, &QPushButton::clicked, this, [this] {
+            if (!systemAppsWindow) {
+                systemAppsWindow = createSystemApps(this);
+                systemAppsWindow->setAttribute(Qt::WA_DeleteOnClose);
+            }
+            systemAppsWindow->show();
+            systemAppsWindow->raise();
+            systemAppsWindow->activateWindow();
+        });
 
         auto *status = new QHBoxLayout(activity);
         status->setContentsMargins(0, 0, 0, 0);
@@ -839,6 +854,7 @@ private:
 
     QProcess cli;
     QProcess serialCli;
+    QPointer<QWidget> systemAppsWindow;
     PortalItemsDialog *portalDialog = nullptr;
     bool portalParentCloseRequested = false;
     SerialStage serialStage = SerialStage::Idle;

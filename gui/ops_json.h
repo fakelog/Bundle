@@ -89,6 +89,59 @@ struct DocumentRevocation {
     std::optional<bool> selectedAbsent;
 };
 
+constexpr qsizetype systemAppsListLimit = 512 * 1024;
+constexpr qsizetype systemAppsInspectLimit = 256 * 1024;
+constexpr int maxSystemSlots = 256;
+
+struct SystemSlot {
+    QString id, status;
+    std::optional<quint64> bytes;
+};
+struct SystemSlots {
+    QString status;
+    QVector<SystemSlot> entries;
+    std::optional<quint32> invalidSlotNames, otherEntries;
+    std::optional<QString> reason;
+};
+struct SystemDeclared {
+    QString scope;
+    bool required;
+};
+struct SystemArtifact {
+    QString manifestId, digest, filesystem;
+    std::optional<QString> publisher;
+    quint64 bytes;
+    QVector<SystemDeclared> declared;
+    quint32 namedDeviceRequests;
+};
+struct SystemRule {
+    QString digest, publisher;
+    QStringList allowed, preapproved;
+};
+struct SystemRequired {
+    QString scope;
+    bool preapproved;
+    QString savedDecision, prospectiveEffect, reasonCode;
+};
+struct SystemDiagnosis {
+    QString rootPolicyMatch;
+    std::optional<QString> policySha;
+    std::optional<SystemRule> selectedRule;
+    QString localDecisions, localTrust, account, profile;
+    QVector<SystemRequired> required;
+    QStringList blockers, unknowns;
+};
+struct SystemInspection {
+    QString id, status, slotStatus;
+    std::optional<SystemArtifact> artifact;
+    std::optional<SystemDiagnosis> diagnosis;
+    std::optional<QString> reason;
+};
+
+bool isSystemAppId(const QString &id);
+std::optional<SystemSlots> systemSlots(const QByteArray &wire);
+std::optional<SystemInspection> systemInspect(const QByteArray &wire, const QString &expectedId);
+
 bool isSha(const QString &s);
 bool isSerialPath(const QString &s);
 std::optional<SerialInventory> serialInventory(

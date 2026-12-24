@@ -25,7 +25,8 @@ pub use explain::{LaunchExplanation, explain_permissions, explain_permissions_wi
 pub use system_apps::diagnosis::{RequiredObservation, SystemAppExplanation, SystemRule};
 pub use system_apps::{
     MAX_SYSTEM_POLICY_BYTES, SystemPolicy, SystemPolicyBuild, check_system_policy,
-    parse_system_policy,
+    parse_system_policy, DeclaredBuiltin, InspectedArtifact, SlotList, SlotRow,
+    SystemSlotInspection, inspect_system_slot_with_scratch, list_system_slots, validate_system_slot_id,
 };
 
 /// Explicit system-policy draft inputs do not accept path aliases or special

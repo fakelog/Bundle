@@ -2,6 +2,10 @@
 //! and administrator-owned files, not argv[0], a caller-chosen path or XDG.
 //! No symlink traversal is allowed in either administrator-owned path. Only
 //! the authenticated procfs self/exe magic links are deliberately followed.
+mod inventory;
+pub use inventory::{SlotList, SlotRow};
+pub(crate) use inventory::reopen_anonymous_inspection_snapshot;
+pub(super) use inventory::{ObservedSlot, SlotFailure, list_slots, open_observed_slot, validate_slot_id};
 use super::policy::MAX_POLICY_BYTES;
 use bundle_core::{Result, validate_id};
 use std::{

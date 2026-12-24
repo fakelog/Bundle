@@ -1,6 +1,6 @@
 PROFILE ?= debug
 out := ../target/$(PROFILE)
-manager_cpp := main.cpp manager.cpp operations.cpp ops_json.cpp
+manager_cpp := main.cpp manager.cpp operations.cpp system_apps.cpp ops_json.cpp
 
 .PHONY: all manager-test operations-test bundle-release-sources
 all: $(out)/bundle-manager
@@ -12,8 +12,8 @@ operations-test: $(out)/operations-test
 bundle-release-sources:
 	@printf '%s\n' $(manager_cpp)
 
-$(out)/bundle-manager: $(manager_cpp) manager.h operations.h ops_json.h
-$(out)/manager-test: ../tests/gui/manager.cpp manager.cpp manager.h ops_json.cpp ops_json.h
+$(out)/bundle-manager: $(manager_cpp) manager.h operations.h system_apps.h ops_json.h
+$(out)/manager-test: ../tests/gui/manager.cpp manager.cpp manager.h system_apps.cpp system_apps.h ops_json.cpp ops_json.h
 $(out)/operations-test: ../tests/gui/operations.cpp operations.cpp operations.h ops_json.cpp ops_json.h
 $(out)/manager-test $(out)/operations-test: extra_qt := Qt6Test
 

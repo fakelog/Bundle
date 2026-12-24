@@ -11,6 +11,7 @@ mod permission_diff;
 mod permission_explain;
 mod permission_withdraw;
 mod sdk;
+mod system_apps;
 use bundle_core::{Manifest, Permission, Result};
 use bundle_format::assemble;
 use bundle_fs::FilesystemBackend;
@@ -403,6 +404,8 @@ const HELP: &str = "Bundle — Linux application containers
   bundle import-appimage INPUT --manifest FILE [--filesystem erofs|squashfs|dwarfs] -o OUTPUT
   bundle app --help
   bundle ops --help
+  bundle system-apps list --json
+  bundle system-apps inspect ID --json
   bundle doctor [--for run|pack|desktop] [--json]
   bundle sdk inspect APPDIR [--id ID | --manifest FILE] [--json]
   bundle sdk migrate --help
@@ -689,6 +692,7 @@ fn main() -> Result<()> {
             );
             pack_with(root.as_ref(), manifest, dest.as_ref(), &Erofs, None)?
         }
+        [cmd, options @ ..] if cmd == "system-apps" => system_apps::command(options)?,
         [cmd, options @ ..] if cmd == "ops" => ops::command(options)?,
         [cmd, options @ ..] if cmd == "sdk" => sdk::command(options)?,
         [cmd, options @ ..] if cmd == "doctor" => doctor::run(options)?,

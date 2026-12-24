@@ -4,7 +4,10 @@
 //! authority. Keep the origin/policy witnesses alive through actual spawn.
 pub(super) mod diagnosis;
 mod origin;
-pub(crate) use origin::open_inspection_input;
+mod inventory;
+pub(crate) use origin::{open_inspection_input, reopen_anonymous_inspection_snapshot};
+pub use origin::{SlotList, SlotRow};
+pub use inventory::{DeclaredBuiltin, InspectedArtifact, SystemSlotInspection, inspect_system_slot_with_scratch, list_system_slots, validate_system_slot_id};
 pub(super) fn open_candidate_input(path: &std::path::Path) -> bundle_core::Result<std::fs::File> {
     origin::open_candidate_input(path)
 }

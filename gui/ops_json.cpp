@@ -117,17 +117,27 @@ QVariantList array(const QVariant &v, qsizetype limit) {
 QString str(const QVariant &v) { need(v.typeId() == QMetaType::QString); return v.toString(); }
 quint64 number(const QVariant &v) { need(v.typeId() == QMetaType::ULongLong); return v.toULongLong(); }
 QString sha(const QVariant &v) { auto s = str(v); need(isSha(s)); return s; }
-QString idAfter(const QVariant &v, const QString &last) {
-    auto s = str(v);
-    need(!s.isEmpty() && s.size() <= 255 && s > last);
+bool validId(const QString &s, qsizetype limit = 255) {
+    if (s.isEmpty() || s.size() > limit)
+        return false;
     bool segment = false;
     for (QChar c : s) {
-        if (c == '.') { need(segment); segment = false; continue; }
-        need((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-             (c >= '0' && c <= '9') || c == '-');
+        if (c == '.') {
+            if (!segment)
+                return false;
+            segment = false;
+            continue;
+        }
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-'))
+            return false;
         segment = true;
     }
-    need(segment);
+    return segment;
+}
+QString idAfter(const QVariant &v, const QString &last) {
+    auto s = str(v);
+    need(validId(s) && s > last);
     return s;
 }
 bool oneOf(const QString &s, std::initializer_list<const char *> values) {
@@ -176,6 +186,234 @@ void documentAuthority(const QVariantMap &m, const char *operation, const QStrin
         && str(m["scope"]) == scope
         && oneOf(scope, {"documents", "document-folders", "documents-write"}));
 }
+// System-app inspection carries only bounded canonical fields and fixed
+// statuses. Never display unparsed JSON, arbitrary stderr, paths or rich text.
+bool builtinScope(const QString &scope) {
+    return oneOf(scope, {"audio", "cups", "desktop-settings", "device=dri",
+                         "document-folders", "documents", "documents-write", "network",
+                         "notifications", "pcsc", "regional-settings", "user-fonts", "wayland", "x11"});
+}
+bool preapprovalScope(const QString &scope) {
+    return oneOf(scope, {"audio", "device=dri", "network", "notifications", "wayland"});
+}
+bool requiredScope(const QString &scope) {
+    return preapprovalScope(scope) || oneOf(scope, {"cups", "pcsc", "x11"});
+}
+QString reasonCode(const QVariant &value) {
+    const auto s = str(value);
+    need(!s.isEmpty() && s.size() <= 96 && s.front() >= 'a' && s.front() <= 'z');
+    for (const auto ch : s)
+        need((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_');
+    return s;
+}
+std::optional<QString> nullableCode(const QVariant &v) {
+    return v.isValid() ? std::optional<QString>(reasonCode(v)) : std::nullopt;
+}
+std::optional<QString> nullableSha(const QVariant &v) {
+    return v.isValid() ? std::optional<QString>(sha(v)) : std::nullopt;
+}
+quint32 u32(const QVariant &v) {
+    const auto n = number(v);
+    need(n <= std::numeric_limits<quint32>::max());
+    return static_cast<quint32>(n);
+}
+std::optional<quint32> nullableU32(const QVariant &v) {
+    return v.isValid() ? std::optional<quint32>(u32(v)) : std::nullopt;
+}
+QStringList sortedCodes(const QVariant &v) {
+    QStringList out;
+    QString last;
+    for (const auto &entry : array(v, 64)) {
+        const auto code = reasonCode(entry);
+        need(code > last);
+        out.append(code);
+        last = code;
+    }
+    return out;
+}
+QStringList sortedScopes(const QVariant &v, bool preapproved) {
+    QStringList out;
+    QString last;
+    for (const auto &entry : array(v, 15)) {
+        const auto scope = str(entry);
+        need(scope > last && (preapproved ? preapprovalScope(scope) : builtinScope(scope)));
+        out.append(scope);
+        last = scope;
+    }
+    return out;
+}
+SystemArtifact systemArtifact(const QVariant &v) {
+    const auto m = fields(v, {"manifest_id","sha256","publisher_sha256","filesystem","bytes",
+                              "declared_builtins","named_device_requests"});
+    SystemArtifact a{idAfter(m["manifest_id"], {}), sha(m["sha256"]), str(m["filesystem"]),
+                     nullableSha(m["publisher_sha256"]), number(m["bytes"]), {},
+                     u32(m["named_device_requests"])};
+    need(a.bytes >= 64 && a.bytes <= 4ULL * 1024 * 1024 * 1024
+        && a.namedDeviceRequests <= 65536
+        && oneOf(a.filesystem, {"erofs", "squashfs", "dwarfs"}));
+    QString last;
+    QStringList all, required;
+    for (const auto &row : array(m["declared_builtins"], 15)) {
+        const auto item = fields(row, {"scope", "required"});
+        const auto name = str(item["scope"]);
+        const bool mandatory = boolean(item["required"]);
+        need(name > last && builtinScope(name) && (!mandatory || requiredScope(name)));
+        a.declared.append(SystemDeclared{name, mandatory});
+        all.append(name);
+        if (mandatory)
+            required.append(name);
+        last = name;
+    }
+    // The same independent constraints as the verified grouped manifest.
+    need(!all.contains("x11") || !all.contains("wayland"));
+    need(!required.contains("x11") || !required.contains("network"));
+    return a;
+}
+
+SystemRule systemRule(const QVariant &v, const SystemArtifact &artifact, const QString &expectedId) {
+    const auto m = fields(v, {"digest","publisher","allowed_requested_scopes","preapproved_required"});
+    SystemRule r{sha(m["digest"]), sha(m["publisher"]),
+                 sortedScopes(m["allowed_requested_scopes"], false),
+                 sortedScopes(m["preapproved_required"], true)};
+    // Only a matching signed artifact without named devices may carry a
+    // selected root rule. An unsigned or different manifest ID is a valid
+    // verified observation, but never a matched admission rule.
+    need(artifact.publisher && artifact.manifestId == expectedId && artifact.namedDeviceRequests == 0
+        && r.digest == artifact.digest && r.publisher == *artifact.publisher);
+    QStringList required;
+    for (const auto &scope : artifact.declared) {
+        need(r.allowed.contains(scope.scope));
+        if (scope.required)
+            required.append(scope.scope);
+    }
+    for (const auto &name : r.preapproved)
+        need(r.allowed.contains(name) && required.contains(name));
+    return r;
+}
+
+void checkRequiredEffects(const SystemDiagnosis &d) {
+    const bool observed = d.localDecisions == "observed";
+    const bool denied = observed && std::any_of(d.required.begin(), d.required.end(),
+        [](const auto &row) { return row.savedDecision == "denied"; });
+    need(d.blockers.contains("system_required_explicitly_denied") == denied);
+    const bool eligible = observed && !denied && d.rootPolicyMatch == "matched"
+        && d.localTrust == "trusted" && d.account == "ok"
+        && d.blockers.isEmpty() && d.unknowns.isEmpty();
+    for (const auto &r : d.required) {
+        need(!observed || r.savedDecision != "unknown");
+        // A complete observed vector is the only one that can have a
+        // candidate preapproval. A partial ordinary observation may report
+        // a known individual state, explicitly as incomplete.
+        if (d.localDecisions == "blocked")
+            need(r.savedDecision == "unknown");
+        if (d.localDecisions == "unknown" && !d.unknowns.contains("system_required_state_incomplete"))
+            need(r.savedDecision == "unknown");
+        const char *effect = "unknown";
+        const char *reason = "required_state_unverified";
+        if (r.savedDecision == "denied") {
+            effect = "blocked"; reason = "required_explicitly_denied";
+        } else if (r.savedDecision == "retry_pending") {
+            effect = "user_consent_required"; reason = "required_retry_user_consent_only";
+        } else if (r.savedDecision == "granted") {
+            effect = "saved_grant"; reason = "required_saved_grant";
+        } else if (r.savedDecision == "undecided") {
+            if (!r.preapproved) {
+                effect = "user_consent_required"; reason = "required_not_preapproved";
+            } else if (eligible) {
+                effect = "candidate_preapproval"; reason = "required_undecided_rule_selected";
+            } else if (denied) {
+                effect = "not_authorized"; reason = "other_required_permission_denied";
+            } else {
+                effect = "unknown"; reason = "preapproval_conditions_unverified";
+            }
+        } else {
+            need(r.savedDecision == "unknown");
+        }
+        need(r.prospectiveEffect == QLatin1String(effect)
+             && r.reasonCode == QLatin1String(reason));
+    }
+}
+
+SystemDiagnosis systemDiagnosis(const QVariant &v, const SystemArtifact &artifact, const QString &expectedId) {
+    const auto m = fields(v, {"classification","execution_origin","slot_status","root_policy_match",
+        "policy_sha256","selected_rule","local_decisions_status","local_trust","account_status",
+        "profile_status","required","blockers","unknowns","limitations"});
+    need(str(m["classification"]) == "reserved_fd_target"
+        && str(m["execution_origin"]) == "unchecked" && str(m["slot_status"]) == "observed_matching_slot");
+    // The backend's exact safety disclaimer is part of this known wire
+    // schema. Render a fixed localized disclaimer, never dynamic prose.
+    need(str(m["limitations"]) == "Observation of the supplied file and current local/root policy only, not execution origin, an admission token, an effective grant or launch readiness. No system-overlay resource, portal, prompt delivery or prompt-lock contention, sandbox or application probes. Recheck all authority during an actual direct embedded system launch.");
+    SystemDiagnosis d{str(m["root_policy_match"]), nullableSha(m["policy_sha256"]), {},
+                      str(m["local_decisions_status"]), str(m["local_trust"]), str(m["account_status"]),
+                      str(m["profile_status"]), {}, sortedCodes(m["blockers"]), sortedCodes(m["unknowns"])};
+    if (d.rootPolicyMatch != "matched") {
+        need(oneOf(d.rootPolicyMatch, {"blocked", "unknown"})
+            && !m["selected_rule"].isValid()
+            && d.localDecisions == "not_checked" && d.localTrust == "not_checked"
+            && d.account == "not_checked" && d.profile == "not_checked"
+            && array(m["required"], 15).isEmpty());
+        if (d.rootPolicyMatch == "blocked")
+            need(!d.blockers.isEmpty() && d.unknowns.isEmpty());
+        else
+            need(!d.policySha && d.blockers.isEmpty() && !d.unknowns.isEmpty());
+        return d;
+    }
+    need(d.policySha.has_value());
+    d.selectedRule = systemRule(m["selected_rule"], artifact, expectedId);
+    const bool ordinary = d.selectedRule->preapproved.isEmpty();
+    const bool incomplete = d.unknowns.contains("system_required_state_incomplete");
+    if (ordinary) {
+        need(d.account == "ordinary_profile"
+            && oneOf(d.localDecisions, {"observed", "unknown"}));
+        if (d.localDecisions == "observed" || incomplete)
+            need(d.profile == "not_reported"
+                && oneOf(d.localTrust, {"trusted", "revoked", "untrusted"}));
+        else
+            need(d.profile == "unknown" && d.localTrust == "unknown" && !d.unknowns.isEmpty());
+        need(d.blockers.contains("system_local_publisher_revoked") == (d.localTrust == "revoked")
+            && d.blockers.contains("system_local_publisher_untrusted") == (d.localTrust == "untrusted"));
+    } else {
+        need(oneOf(d.account, {"ok", "blocked", "unknown"})
+            && oneOf(d.localDecisions, {"observed", "blocked", "unknown"})
+            && oneOf(d.profile, {"existing", "absent", "unknown", "not_checked"})
+            && oneOf(d.localTrust, {"trusted", "missing", "revoked", "untrusted", "unknown", "not_checked"}));
+        if (d.localDecisions == "observed" || incomplete)
+            need(d.account == "ok" && oneOf(d.profile, {"existing", "absent"})
+                && oneOf(d.localTrust, {"trusted", "missing", "revoked", "untrusted"}));
+        else if (d.localDecisions == "blocked")
+            need(!d.blockers.isEmpty() && d.unknowns.isEmpty() && d.profile == "not_checked"
+                && ((d.account == "blocked" && d.localTrust == "not_checked")
+                    || (d.account == "ok" && d.localTrust == "missing")));
+        else
+            need(!d.unknowns.isEmpty() && d.profile == "unknown"
+                && ((d.account == "unknown" && d.localTrust == "unknown")
+                    || (d.account == "ok" && oneOf(d.localTrust, {"trusted", "missing", "revoked", "untrusted", "unknown"}))));
+        need(d.blockers.contains("canonical_publisher_missing") == (d.localTrust == "missing")
+            && d.blockers.contains("canonical_publisher_revoked") == (d.localTrust == "revoked")
+            && d.blockers.contains("canonical_publisher_untrusted") == (d.localTrust == "untrusted"));
+    }
+    need(!incomplete || d.localDecisions == "unknown");
+    QStringList required;
+    for (const auto &scope : artifact.declared)
+        if (scope.required)
+            required.append(scope.scope);
+    const auto rows = array(m["required"], 15);
+    need(rows.size() == required.size());
+    qsizetype i = 0;
+    for (const auto &entry : rows) {
+        const auto r = fields(entry, {"scope","preapproved_by_rule","saved_decision","prospective_effect","reason_code"});
+        SystemRequired row{str(r["scope"]), boolean(r["preapproved_by_rule"]),
+                           str(r["saved_decision"]), str(r["prospective_effect"]), reasonCode(r["reason_code"])};
+        need(row.scope == required.at(i++)
+            && row.preapproved == d.selectedRule->preapproved.contains(row.scope));
+        if (d.profile == "absent" && d.localDecisions == "observed")
+            need(row.savedDecision == "undecided");
+        d.required.append(row);
+    }
+    checkRequiredEffects(d);
+    return d;
+}
+
 Record record(const QVariant &v, bool verify) {
     const auto m = fields(v, {"digest", "publisher_fingerprint", "integrity", "trust", "requested_scopes"});
     const auto pub = m["publisher_fingerprint"];
@@ -366,6 +604,70 @@ std::optional<DocumentRevocation> documentRevoke(
         } else {
             need(out.status == "unconfirmed" && out.attempted
                 && out.acknowledged.has_value() && !out.selectedAbsent);
+        }
+        return out;
+    } catch (const Invalid &) { return {}; }
+}
+
+bool isSystemAppId(const QString &id) {
+    return validId(id, 248);
+}
+
+std::optional<SystemSlots> systemSlots(const QByteArray &wire) {
+    try {
+        const auto m = fields(Reader(wire, systemAppsListLimit).read(),
+            {"schema","operation","status","slots","invalid_slot_names","other_entries","reason_code"});
+        need(number(m["schema"]) == 1 && str(m["operation"]) == "list");
+        SystemSlots result{str(m["status"]), {}, nullableU32(m["invalid_slot_names"]),
+                          nullableU32(m["other_entries"]), nullableCode(m["reason_code"])};
+        if (result.status == "unknown") {
+            need(!m["slots"].isValid() && !result.invalidSlotNames && !result.otherEntries && result.reason);
+            return result;
+        }
+        need(oneOf(result.status, {"observed", "absent"}) && result.invalidSlotNames && result.otherEntries);
+        QString last;
+        for (const auto &v : array(m["slots"], maxSystemSlots)) {
+            const auto r = fields(v, {"id", "slot_status", "bytes"});
+            const auto id = str(r["id"]);
+            need(isSystemAppId(id) && id > last);
+            SystemSlot row{id, str(r["slot_status"]), {}};
+            if (row.status == "metadata_observed")
+                row.bytes = number(r["bytes"]);
+            else
+                need(row.status == "unsafe_or_unavailable" && !r["bytes"].isValid());
+            result.entries.append(row);
+            last = id;
+        }
+        const quint64 raw = quint64(result.entries.size()) + quint64(*result.invalidSlotNames)
+            + quint64(*result.otherEntries);
+        need(raw <= 1024);
+        if (result.status == "absent")
+            need(raw == 0 && result.reason == QString("system_slot_root_missing"));
+        else
+            need(!result.reason);
+        return result;
+    } catch (const Invalid &) { return {}; }
+}
+
+std::optional<SystemInspection> systemInspect(const QByteArray &wire, const QString &expectedId) {
+    try {
+        const auto m = fields(Reader(wire, systemAppsInspectLimit, 16, 512).read(),
+            {"schema","operation","id","status","slot_status","artifact","system_app","reason_code","execution_origin"});
+        need(number(m["schema"]) == 1 && str(m["operation"]) == "inspect"
+            && str(m["execution_origin"]) == "unchecked");
+        const auto id = str(m["id"]);
+        need(isSystemAppId(id) && id == expectedId);
+        SystemInspection out{id, str(m["status"]), str(m["slot_status"]), {}, {}, nullableCode(m["reason_code"])};
+        if (out.status == "observed") {
+            need(out.slotStatus == "observed_matching_slot" && !out.reason);
+            out.artifact = systemArtifact(m["artifact"]);
+            out.diagnosis = systemDiagnosis(m["system_app"], *out.artifact, id);
+        } else {
+            need(!m["artifact"].isValid() && !m["system_app"].isValid() && out.reason);
+            if (out.status == "unavailable")
+                need(oneOf(out.slotStatus, {"observed_matching_slot", "missing", "unsafe_or_unavailable"}));
+            else
+                need(out.status == "unknown" && oneOf(out.slotStatus, {"changed", "unknown"}));
         }
         return out;
     } catch (const Invalid &) { return {}; }

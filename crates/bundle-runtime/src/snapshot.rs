@@ -94,26 +94,59 @@ fn copy_exact(source: &mut File, copy: &mut File, len: u64) -> Result<()> {
 }
 
 pub(super) fn snapshot(source: &mut File) -> Result<File> {
-    snapshot_with(source, disk_snapshot)
+    snapshot_with(source, None, disk_snapshot)
 }
 
 /// The small-snapshot path stays sealed in memory. A larger source requires
 /// a caller-pinned disk directory and has no fallback to system or HOME paths.
 pub(super) fn snapshot_pinned_scratch(source: &mut File, scratch: Option<&File>) -> Result<File> {
-    snapshot_with(source, |source, len| {
+    snapshot_with(source, None, |source, len| {
         let dir = scratch.ok_or("large verification snapshot requires pinned disk scratch")?;
         finish_disk_snapshot(source, len, pinned_disk_file(dir)?)
     })
 }
 
+/// Hard bound for the selected system-slot diagnosis ONLY; ordinary launch,
+/// verification, package generation and generic explanation remain unchanged.
+pub(super) const SYSTEM_INSPECT_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Use the same anonymous snapshot/copy/seal algorithm, but require the exact
+/// previously observed root-slot length in the one metadata sample deciding
+/// the copy size, before rewind, allocation, scratch creation or content read.
+/// On the large path, also authenticate the anonymous inode's RO procfd view
+/// before dropping the sole write handle. No name or HOME fallback.
+pub(super) fn snapshot_pinned_scratch_for_slot(
+    source: &mut File, scratch: Option<&File>, expected_len: u64,
+) -> Result<File> {
+    if !(64..=SYSTEM_INSPECT_MAX_BYTES).contains(&expected_len) {
+        return Err("system slot outside diagnostic snapshot size bound".into());
+    }
+    snapshot_with(source, Some(expected_len), |source, len| {
+        let dir = scratch.ok_or("large verification snapshot requires pinned disk scratch")?;
+        let mut copy = pinned_disk_file(dir)?;
+        copy_exact(source, &mut copy, len)?;
+        copy.sync_data()?;
+        let reader = super::system_apps::reopen_anonymous_inspection_snapshot(&copy)?;
+        if reader.metadata()?.len() != len {
+            return Err("anonymous system slot snapshot length changed".into());
+        }
+        drop(copy);
+        Ok(reader)
+    })
+}
+
 fn snapshot_with(
     source: &mut File,
+    expected_len: Option<u64>,
     large: impl FnOnce(&mut File, u64) -> Result<File>,
 ) -> Result<File> {
     let metadata = source.metadata()?;
     let len = metadata.len();
     if !metadata.is_file() || len < 64 {
         return Err("expected regular bundle of at least 64 bytes".into());
+    }
+    if expected_len.is_some_and(|expected| expected != len) {
+        return Err("system slot length changed before diagnostic snapshot".into());
     }
     source.rewind()?;
     if len > MEMFD_THRESHOLD {
