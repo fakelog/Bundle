@@ -1,5 +1,9 @@
 # SDK для издателей Bundle
 
+SDK используется только на стороне разработчика: готовый подписанный
+`.bundle` распространяется как один файл. Пользователю нужен
+[Bundle Portal](bundle-portal.md), а не SDK или упаковщик.
+
 ```sh
 bundle sdk inspect ./AppDir --id org.example.Reader --json > reader.dependencies.json
 bundle sdk inspect ./AppDir --manifest ./reader.toml --json > reader.dependencies.json

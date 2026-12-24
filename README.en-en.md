@@ -2,61 +2,61 @@
 
 [Русский](README.md) · English
 
-**A single-file Linux application format with a sandboxed runtime, explicit permissions and publisher signatures.**
+**A portable Linux application format: one file, a sandboxed runtime, explicit permissions and publisher signatures.**
 
-Bundle packages an application, its resources, a manifest and an executable runtime into one `.bundle` file. Applications can be distributed as individual files, run without installation or root privileges, and integrated into the desktop. The runtime and packaging tools are written in Rust.
+A developer publishes a `.bundle` file. The user downloads and opens it like an ordinary application. No unpacking, per-application system installation or packaging commands are required.
 
-[Download Bundle 0.3.0](https://github.com/fakelog/Bundle/releases/tag/v0.3.0) · [Package format and threat model](docs/format.md) · [Report an issue](https://github.com/fakelog/Bundle/issues)
+[Releases](https://github.com/fakelog/Bundle/releases) · [For developers](#for-developers) · [Format and threat model](docs/format.md) · [Report an issue](https://github.com/fakelog/Bundle/issues)
 
-## Why Bundle?
+> **Status:** the published release is [0.3.0](https://github.com/fakelog/Bundle/releases/tag/v0.3.0). This page describes the development version `0.4.0-rc2` on `main`. Bundle Portal is implemented, but a standalone stable portal package has not yet been released, and real KDE/GNOME/GTK dialogs and target environments still need acceptance testing. See the [0.3.0 documentation](https://github.com/fakelog/Bundle/blob/v0.3.0/README.md) for the published release.
 
-- **Users:** run portable applications with declared, individually managed access to host resources.
-- **Developers:** package a prepared AppDir, specify required and optional permissions in TOML or JSON, and sign releases with Ed25519.
-- **Desktop integration:** create launchers, register the Bundle file type and manage permissions using the CLI or Qt graphical manager.
-- **Distribution maintainers:** the development version provides explicit system application admission, local managed installations, updates, rollback and offline deployment plans.
+## For users
 
-Bundle is AppImage-like in the way it distributes a single application file. Its explicit permission model addresses some of the same goals as Flatpak. It is a separate format and runtime, not a compatible AppImage or Flatpak loader, and does not replace their repositories or SDKs.
+Once a distribution provides **Bundle Portal** and associates `.bundle` files with it, the normal workflow is:
 
-## Get started
+1. Download an application from a trusted publisher's website.
+2. Double-click the `.bundle` file in your file manager.
+3. On the first opening of a signed application, compare the publisher fingerprint with one obtained independently. Confirm trust only if they match.
+4. Review the requested permissions and approve only the access you intend to grant. The application opens in an isolated environment.
 
-The published release is [**v0.3.0** for Linux x86_64](https://github.com/fakelog/Bundle/releases/tag/v0.3.0). Download the archive and its matching `.sha256` file from the release page.
+No `bundle install`, SDK, Qt manager or manual executable-bit changes are required for this workflow. The operating system needs one support component, **`bundle-portal`**, and its system dependencies. If your OS does not yet provide it, graphical opening still requires distribution integration. See [distribution integration](#for-distributions).
 
-| Archive | Includes |
-| --- | --- |
-| `bundle-0.3.0-linux-x86_64.tar.gz` | CLI and runtime |
-| `bundle-desktop-0.3.0-linux-x86_64.tar.gz` | CLI, runtime and Qt permission manager; requires Qt 6.12 Widgets and a Wayland plugin |
+### Permissions
 
-For the CLI archive:
+The portal presents a system consent dialog. Selecting “Allow access” grants access for one launch; also selecting “Remember the decision for this build” saves that choice for the exact build. An explicit persistent denial is possible. Cancellation, window closure and dialog failures neither grant access nor record a denial.
+
+Missing required permissions prevent launch. Optional permissions remain unavailable unless granted. Automatic requests for additional permissions from an already running application are not supported yet. Saved decisions are tied to the exact build, so a new version may require new consent. Revoking access does not automatically terminate access already held by a running process.
+
+If an application does not open, do not disable isolation. Ask your OS maintainer to check the portal, dependencies and saved decisions. See the [consent protocol](docs/bundle-portal.md) and [diagnostics for maintainers](docs/permissions-explain.md).
+
+### Security
+
+Bundle Portal verifies the file and launches the payload using its trusted installed runtime **without executing the downloaded file's embedded ELF**. Prefer opening through the handler. Direct execution, such as `./App.bundle`, is only for an executable file you created or already trust: its embedded loader runs before the sandbox is established.
+
+A signature verifies integrity and the identity of a pinned publisher; it is not proof that an application is safe. Unsigned packages have no verified publisher identity. Manifest declarations are requests, not grants. The sandbox has not received an independent security audit.
+
+## For developers
+
+Applications can be written in Rust, C++, Go or another language. Prepare a payload tree containing the executable entry point, resources and necessary libraries. Bundle does not automatically download application dependencies.
+
+### Build the tools
+
+For the current source version, use a single checkout (Linux x86_64, Rust 1.100.1, a musl toolchain and `mkfs.erofs` from erofs-utils):
 
 ```sh
-sha256sum -c bundle-0.3.0-linux-x86_64.tar.gz.sha256
-tar -xzf bundle-0.3.0-linux-x86_64.tar.gz
-cd bundle-0.3.0-linux-x86_64
-export PATH="$PWD:$PATH"
-bundle doctor
+git clone https://github.com/fakelog/Bundle.git
+cd Bundle
+rustup toolchain install 1.100.1 --profile minimal --target x86_64-unknown-linux-musl
+cargo +1.100.1 build --locked --release --target x86_64-unknown-linux-musl -p bundle-cli -p bundle-runtime
+export PATH="$PWD/target/x86_64-unknown-linux-musl/release:$PATH"
+bundle doctor --for pack
 ```
 
-Keep the CLI and runtime from the same release. Packing an EROFS bundle requires `mkfs.erofs`; running it requires a compatible Bubblewrap, FUSE and `erofsfuse`. Kernel and host ABI requirements still apply. See the [v0.3.0 installation guide](https://github.com/fakelog/Bundle/blob/v0.3.0/README.md#установка-bundle) (Russian) and the [current host requirements](docs/host-setup.md) for source builds.
+Keep the `bundle` CLI and adjacent `bundle-runtime` from the same build. Runtime tests need host dependencies. See [host requirements](docs/host-setup.md).
 
-### Create your first bundle
+### Package and sign
 
-Run this example with a trusted local installation of the tools. It creates a small application that prints a message.
-
-```sh
-mkdir AppDir
-printf '#!/bin/bash\necho "Hello from Bundle"\n' > AppDir/AppRun
-chmod +x AppDir/AppRun
-bundle pack AppDir -o org.example.Hello.bundle
-bundle inspect org.example.Hello.bundle
-bundle verify org.example.Hello.bundle
-bundle run org.example.Hello.bundle
-```
-
-Bundle preserves the prepared payload tree; it does not automatically resolve or bundle dependencies. Package required shared libraries and resources where appropriate.
-
-### Package a graphical app
-
-A manifest describes the application ID, its entry point and the resources it requests. For example, prepare a payload directory with an executable at `bin/calculator` and save the following as `bundle.toml`:
+For a graphical application with its entry point at `payload/bin/calculator`, create `bundle.toml`:
 
 ```toml
 [application]
@@ -69,89 +69,52 @@ wayland = true
 device.dri = true
 ```
 
+Declare only the permissions the application needs. See the [manifest specification](docs/format.md#нативный-манифест-v1).
+
 ```sh
-bundle pack payload --manifest bundle.toml -o Calculator.bundle
-bundle inspect --manifest Calculator.bundle
+bundle sdk inspect payload --manifest bundle.toml --json
+bundle pack payload --manifest bundle.toml -o Calculator-unsigned.bundle
+bundle sign Calculator-unsigned.bundle publisher.key -o Calculator.bundle
 bundle verify Calculator.bundle
-bundle permissions Calculator.bundle
 ```
 
-Create desktop integration with `bundle install Calculator.bundle` (a shortcut tied to that file's path and digest). Review and grant the requested permissions before launching; a manifest declaration alone is not consent. With the published desktop tools, open `bundle-manager Calculator.bundle` to manage permissions. See the [format and manifest reference](docs/format.md).
+Use your own Ed25519 private key, `publisher.key` in the example, and keep it securely outside the application tree. Create it once with OpenSSL for a first release and reuse it for subsequent versions. Publish the signed `Calculator.bundle` and the public key or independently verifiable fingerprint, never the private key. See [publisher signatures](docs/advanced-guide.md#подписи-издателей) and [publisher SDK](docs/publisher-sdk.md).
 
-A real example under development is the [Medusa/Cutefish Calculator](https://github.com/repo-medusa/calculator/releases/tag/experimental-9-3), an experimental Arch Linux x86_64 build made with the current development runtime. It is unsigned, not a demonstration of publisher trust or compatibility with the older CLI.
-
-In the development version, desktop integration registers `application/vnd.bundle.package` (Bundle application package). The previous MIME name is no longer registered. Existing `.bundle` files do not need repacking. Re-run `bundle install FILE` with the updated trusted CLI to refresh owned desktop metadata; if needed, choose a default application for the new type again. The new MIME name has not yet been registered with IANA.
-
-## Permissions and signing
-
-In the development version, [Bundle Portal](docs/bundle-portal.md) provides native permission dialogs and the trusted host opener `bundle-portal open FILE.bundle`; it does not execute the ELF embedded in the opened package. Desktop association belongs to the distribution. Publisher enrollment requires explicit fingerprint confirmation.
-
-Permissions are associated with an exact build. Requests can be required or optional and are not granted merely because the application declares them. Available resources include Wayland, network, selected documents, notifications, audio and DRM render devices. Audio access can include microphone and system audio capture. Direct device access should only be granted to trusted applications.
-
-Sign with a privately held Ed25519 key:
+Export the public key and fingerprint of an existing key:
 
 ```sh
-bundle sign Calculator.bundle publisher.key -o Calculator-signed.bundle
-bundle verify Calculator-signed.bundle
-```
-
-Obtain the publisher's public key and confirm its fingerprint independently before trusting it for the application ID:
-
-```sh
+openssl pkey -in publisher.key -pubout -out publisher.pem
 openssl pkey -pubin -in publisher.pem -outform DER | openssl dgst -sha256
-bundle trust org.example.Calculator publisher.pem
 ```
 
-An unsigned bundle has no verified publisher identity. A valid signature is not by itself evidence that code is safe or that the key belongs to the expected publisher.
-
-> **Security model:** directly executing a downloaded `.bundle` runs its embedded ELF runtime before sandbox creation. Do not directly execute unknown downloads. Use trusted installed tools for inspection and managed launch, and verify the publisher and artifact before running it. The sandbox has not received an independent security audit.
-
-## Development status
-
-| Version | Status |
-| --- | --- |
-| [0.3.0](https://github.com/fakelog/Bundle/releases/tag/v0.3.0) | Published release |
-| `0.4.0-rc2` (`main`) | Source-based release candidate; development commands are not included in the published 0.3.0 archives |
-
-The primary target is CachyOS x86_64 with KDE Plasma 6 and Wayland. Other Linux configurations require testing. The project is not a universal Linux application runtime or a production-audited security boundary.
-
-### Build the development version
-
-The CI toolchain is Rust 1.100.1. Install Rustup, the musl linker tools and the host prerequisites described in [host setup](docs/host-setup.md), then build the CLI and runtime from the same checkout:
+Test the completed file on the target system using Bundle Portal. For repeatable testing without relying on a MIME association:
 
 ```sh
-git clone https://github.com/fakelog/Bundle.git
-cd Bundle
-rustup toolchain install 1.100.1 --profile minimal --target x86_64-unknown-linux-musl
-cargo +1.100.1 build --locked --release --target x86_64-unknown-linux-musl
-export PATH="$PWD/target/x86_64-unknown-linux-musl/release:$PATH"
-bundle doctor --for run
-bundle doctor --for pack
+bundle-portal open Calculator.bundle
 ```
 
-The Qt graphical manager is optional and is built separately with C++17, GNU Make, pkg-config and Qt 6 Widgets development headers:
+This is an integration and testing entry point, not a command ordinary users need to type.
 
-```sh
-make -C gui PROFILE=x86_64-unknown-linux-musl/release
-```
+## For distributions
 
-See [CI and release acceptance](docs/release-acceptance.md) for validation and its limitations. Updating the host CLI does not update the runtime embedded in previously created standalone bundles.
+Provide `bundle-portal`, which includes the trusted runtime, with its D-Bus activation file and system dependencies: compatible Bubblewrap, the relevant FUSE driver, OpenSSL and a suitable XDG AccessDialog backend. The developer tools and optional Qt manager are not required for the ordinary user workflow.
 
-### Explore development features
+- Build: `cargo build --locked --release -p bundle-portal`.
+- Stage packaging: `make -C packaging/bundle-portal install DESTDIR=/absolute/staging/path`.
+- MIME: `application/vnd.bundle.package`; extension: `.bundle`; description: `Bundle application package`.
+- Trusted handler: `bundle-portal open FILE.bundle` (desktop entry: `Exec=bundle-portal open %f`).
 
-- [Application lifecycle and rollback](docs/lifecycle.md)
-- [Permission comparison](docs/permissions-diff.md) and [launch diagnostics](docs/permissions-explain.md)
-- [Publisher SDK and dependency inspection](docs/publisher-sdk.md)
-- [AppImage Type 2 import](README.md#импорт-appimage-type-2) (supported x86-64 SquashFS inputs only; does not execute the original ELF)
-- [EROFS](docs/erofs.md), [SquashFS](README.md#squashfs-и-dwarfs-вместо-erofs) and [DwarFS](docs/dwarfs.md) filesystem support
-- [System applications](docs/system-apps.md), [OS image integration](docs/os-app-seed.md) and [offline deployment](docs/offline-deployment.md)
-- [Profile backup and data recovery](docs/data-recovery.md)
-- [Reproducible builds](docs/build-inputs.md) and [supply-chain verification](docs/supply-chain.md)
+The distribution configures the MIME association. The portal does not register it. The development version no longer registers the previous MIME type; the new type has not been registered with IANA. A stable standalone support package has not been published yet.
 
-These are development features. Check the linked documentation for prerequisites, supported versions and limitations. The full detailed guide is available in [Russian](README.md).
+[Bundle Portal integration](docs/bundle-portal.md) · [Host requirements](docs/host-setup.md) · [Target environment acceptance](docs/release-acceptance.md).
 
-## Contributing
+## Compatibility and documentation
 
-Report a reproducible issue with the Bundle revision, distribution, desktop session, architecture and exact error message. Include a relevant, redacted diagnostic output if available. Do not post private keys, personal paths or unredacted logs. Contributions and portability testing are welcome.
+The primary target is Linux x86_64. Bundle resembles AppImage in single-file distribution, and addresses some of Flatpak's goals with sandboxing and explicit permissions. It is its own format, not an AppImage or Flatpak-compatible loader. Specific kernel, desktop, ABI and driver combinations require testing.
 
-The project is released under the [MIT License](LICENSE).
+- [Advanced guide](docs/advanced-guide.md) (Russian): optional CLI, version management, launchers, Qt manager, diagnostics, data migration and system app delivery.
+- [Format and manifest](docs/format.md), [EROFS filesystem](docs/erofs.md), [trust model](docs/format.md#подпись-и-доверие-m19).
+- [Limitations and maintenance matrix](docs/maintenance-matrix.md).
+- [Reproducible builds](docs/build-inputs.md) and [supply-chain verification](docs/supply-chain.md).
+
+Bundle is released under the [MIT License](LICENSE).
