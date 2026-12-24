@@ -15,6 +15,8 @@ pub struct Group {
     pub device: BTreeMap<String, Device>,
     pub network: bool,
     pub wayland: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub x11: bool,
     pub audio: bool,
     pub documents: bool,
     #[serde(rename = "document-folders", skip_serializing_if = "is_false")]
@@ -54,6 +56,7 @@ impl Group {
         [
             (Network, self.network),
             (Wayland, self.wayland),
+            (X11, self.x11),
             (
                 DeviceDri,
                 matches!(self.device.get("dri"), Some(Device::Dri(true))),
@@ -84,6 +87,14 @@ impl Requests {
             })
     }
     pub fn validate(&self) -> Result<()> {
+        if (self.required.x11 || self.optional.x11)
+            && (self.required.wayland || self.optional.wayland)
+        {
+            return Err("x11 and wayland declarations are mutually exclusive".into());
+        }
+        if self.required.x11 && self.required.network {
+            return Err("required x11 cannot be combined with required network".into());
+        }
         if self.required.user_fonts {
             return Err("user-fonts must be optional".into());
         }

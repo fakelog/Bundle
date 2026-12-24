@@ -83,8 +83,10 @@ impl Policy {
         let mut keys = Vec::new();
         let mut access = Vec::new();
         for permission in manifest.builtins().filter(|p| pending.contains(&p.name())) {
-            keys.push(permission.name());
-            access.push(match permission {
+            // X11 reaches a shared display server and has its own explicit request.
+            // Do not bundle that decision with other builtin approvals.
+            let description = match permission {
+                Permission::X11 => continue,
                 Permission::Network => "сеть, включая локальные службы",
                 Permission::Wayland => "окна Wayland",
                 Permission::DeviceDri => "графика DRI (все узлы рендеринга)",
@@ -104,7 +106,9 @@ impl Policy {
                 | Permission::DocumentsWrite => {
                     return Err("documents require the file portal".into());
                 }
-            });
+            };
+            keys.push(permission.name());
+            access.push(description);
         }
         if !keys.is_empty() {
             observed.retain(|key, _| keys.contains(&key.as_str()));
@@ -112,6 +116,15 @@ impl Policy {
                 pending: observed,
                 keys,
                 access: access.join("; "),
+            }));
+        }
+        if pending.contains(&Permission::X11.name()) {
+            let key = Permission::X11.name();
+            observed.retain(|scope, _| scope == key);
+            return Ok(Some(Request {
+                pending: observed,
+                keys: vec![key],
+                access: "общий X11-сервер: приложение может перехватывать ввод, читать буфер обмена и содержимое окон других приложений, отправлять события ввода".into(),
             }));
         }
         let key = pending[0];

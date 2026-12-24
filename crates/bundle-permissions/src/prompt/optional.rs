@@ -15,6 +15,7 @@ fn wording(p: Permission) -> Option<&'static str> {
     Some(match p {
         Permission::Network => "сеть, включая локальные службы",
         Permission::Wayland => "окна Wayland",
+        Permission::X11 => "общий X11-сервер: перехват ввода, чтение буфера обмена и содержимого окон других приложений, отправка событий ввода",
         Permission::DeviceDri => "графика DRI (все подходящие узлы рендеринга)",
         Permission::Audio => "звук, микрофон и запись системного звука",
         Permission::Notifications => "показ и закрытие уведомлений",

@@ -45,6 +45,8 @@ struct Scope {
 const QMap<QString, Scope> scopes{
     {"wayland", {"video-display", "Окна Wayland",
                  "Доступ к выбранному сокету Wayland. Без графических устройств отрисовка программная."}},
+    {"x11", {"video-display", "Общий X11-сервер",
+             "Приложение может перехватывать ввод, читать буфер обмена и содержимое окон других приложений, отправлять события ввода. Только подписанная доверенная сборка и локальный сеанс без выданной сети; отзыв действует для будущих запусков."}},
     {"device=dri", {"video-card", "Устройство рендеринга DRI",
              "Все узлы рендеринга /dev/dri/renderD*. Разрешены команды драйверов DRM."}},
     {"audio", {"audio-volume-high", "Воспроизведение и запись звука",
@@ -131,6 +133,11 @@ bool validPackage(const QJsonObject &data)
         } else if (!scopes.contains(name)) {
             return false;
         }
+        if (name == "x11" && !permission["required"].isBool())
+            return false;
+        if ((name == "x11" && seen.contains("wayland"))
+            || (name == "wayland" && seen.contains("x11")))
+            return false;
         if (seen.contains(name) || !permission["granted"].isBool()
             || (permission.contains("required") && !permission["required"].isBool()))
             return false;
@@ -284,6 +291,7 @@ private:
     QString path;
     QString digest;
     bool allowed = false;
+    bool signedPublisher = false;
     bool mutating = false;
     bool closeRequested = false;
 
@@ -507,7 +515,26 @@ private:
             button->setEnabled(false);
             button->setToolTip("Локальная политика блокирует запуск этой сборки.");
         }
+        if (name == "x11" && !signedPublisher && (verb == "grant" || verb == "retry")) {
+            button->setEnabled(false);
+            button->setToolTip("X11 доступен только подписанной сборке с доверенным издателем.");
+        }
         connect(button, &QPushButton::clicked, this, [this, args, verb, name] {
+            if (verb == "grant" && name == "x11") {
+                QMessageBox confirm(QMessageBox::Warning, "Разрешить доступ к общему X11-серверу?",
+                    "Приложение может перехватывать ввод, читать буфер обмена и содержимое окон "
+                    "других приложений, отправлять события ввода. Решение применяется к этой сборке; "
+                    "при выданной сети совместный доступ не предоставляется. Отзыв не завершает "
+                    "уже запущенные приложения.",
+                    QMessageBox::Yes | QMessageBox::Cancel, this);
+                confirm.setTextFormat(Qt::PlainText);
+                confirm.setDefaultButton(QMessageBox::Cancel);
+                confirm.setEscapeButton(QMessageBox::Cancel);
+                if (confirm.exec() != QMessageBox::Yes) {
+                    run();
+                    return;
+                }
+            }
             if (verb == "grant" && customDevice(name)) {
                 QMessageBox confirm(QMessageBox::Warning, "Разрешить все совпадающие устройства?",
                     "Это выдаст приложению широкий доступ по запросу " + name
@@ -533,6 +560,7 @@ private:
         digest = data["sha256"].toString();
         appId = data["id"].toString();
         allowed = data["allowed"].toBool();
+        signedPublisher = !data["publisher_sha256"].isNull();
         details = new QWidget;
         auto *panel = new QVBoxLayout(details);
         panel->setContentsMargins(0, 0, 0, 0);
@@ -659,6 +687,8 @@ private:
             const QString decision = permission["decision"].toString();
             QString state = documents ? (granted ? "Включено" : "Отключено")
                                       : (granted ? "Доступ есть" : "Нет доступа");
+            if (name == "x11")
+                state = granted ? "Разрешено" : "Не выдано";
             if (named) {
                 if (deviceMode == "all_matching")
                     state = "Все совпадающие";

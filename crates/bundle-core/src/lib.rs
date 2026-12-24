@@ -78,6 +78,9 @@ impl Manifest {
             return Err("unsupported manifest version".into());
         }
         validate_id(&self.id)?;
+        if self.permissions.contains(&Permission::X11) {
+            return Err("x11 must be declared in permission.required or permission.optional".into());
+        }
         if self.permissions.contains(&Permission::UserFonts) {
             return Err("user-fonts must be declared in permission.optional".into());
         }
@@ -143,6 +146,7 @@ impl Manifest {
 pub enum Permission {
     Network,
     Wayland,
+    X11,
     #[serde(rename = "device=dri")]
     DeviceDri,
     Audio,
@@ -165,6 +169,7 @@ impl Permission {
         match self {
             Self::Network => "network",
             Self::Wayland => "wayland",
+            Self::X11 => "x11",
             Self::DeviceDri => "device=dri",
             Self::Audio => "audio",
             Self::Documents => "documents",
@@ -180,6 +185,7 @@ impl Permission {
         match value {
             "network" => Ok(Self::Network),
             "wayland" => Ok(Self::Wayland),
+            "x11" => Ok(Self::X11),
             "--device=dri" | "device=dri" => Ok(Self::DeviceDri),
             "audio" => Ok(Self::Audio),
             "documents" => Ok(Self::Documents),

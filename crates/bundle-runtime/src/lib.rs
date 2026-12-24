@@ -437,6 +437,16 @@ fn launch(
     let optional = optional_key
         .map(|key| bundle_permissions::validate_optional_scope(&package.manifest, key))
         .transpose()?;
+    // A local display credential is only transferred to a signed, locally
+    // trusted build. Do not ask the user to approve an impossible required
+    // or explicitly requested X11 launch. Existing unsigned optional apps
+    // may still run without this resource, and state-only withdrawal remains.
+    if matches!(&action, Action::Launch(_))
+        && package.publisher.is_none()
+        && (package.manifest.required(Permission::X11) || optional == Some(Permission::X11))
+    {
+        return Err("x11 requires a signed, locally trusted publisher".into());
+    }
     if matches!(&action, Action::Launch(Launch::OpenFilePath(_)))
         && !package
             .manifest

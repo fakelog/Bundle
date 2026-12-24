@@ -1418,7 +1418,9 @@ pub fn inspect_system_profile(
     let mut report = CanonicalInspection::new();
     let scopes: BTreeSet<_> = required.iter().map(|p| p.name()).collect();
     if bundle_core::validate_id(app_id).is_err()
-        || required.iter().any(|p| !batch_scope_allowed(p.name()))
+        // X11 can have an ordinary, explicitly reviewed required decision.
+        // Observing this state does not add it to the preapproval/batch set.
+        || required.iter().any(|p| *p != Permission::X11 && !batch_scope_allowed(p.name()))
         || scopes.len() != required.len()
     {
         return report.account_unknown("canonical_inspection_input_invalid");

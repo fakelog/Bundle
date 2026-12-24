@@ -83,6 +83,7 @@ pub fn observe(
     manifest: &Manifest,
     granted: &BTreeSet<String>,
     device_modes: &BTreeMap<String, DeviceGrantMode>,
+    signed_package: bool,
 ) -> Resources {
     use Evidence::*;
     use Permission::*;
@@ -99,6 +100,27 @@ pub fn observe(
                     Candidate,
                     "wayland_socket_candidate",
                     "Current user's Wayland socket found; not connected.",
+                ),
+                Err(e) => {
+                    let (code, detail) = e.diagnostic();
+                    Observation::new(Unavailable, code, detail)
+                }
+            },
+            X11 if granted.contains(Network.name()) => Observation::new(
+                Unavailable,
+                "x11_network_conflict",
+                "Effective host networking conflicts with the exact local X11 socket boundary.",
+            ),
+            X11 if !signed_package => Observation::new(
+                Unavailable,
+                "x11_signed_publisher_required",
+                "Local X11 credential transfer requires a signed, locally trusted publisher.",
+            ),
+            X11 => match super::x11::observe() {
+                Ok(()) => Observation::new(
+                    Dynamic,
+                    "x11_authority_content_unchecked",
+                    "Local socket and authority metadata only; no cookie read, connection or X11 readiness check.",
                 ),
                 Err(e) => {
                     let (code, detail) = e.diagnostic();

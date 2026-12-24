@@ -5,6 +5,8 @@ use bundle_core::Result;
 use serde::Serialize;
 use std::{collections::BTreeMap, path::Path};
 
+/// The bulk reviewed-grant and system preapproval allowlist, not the full
+/// builtin scope inventory. X11 deliberately requires individual consent.
 pub fn batch_scope_allowed(key: &str) -> bool {
     matches!(
         key,

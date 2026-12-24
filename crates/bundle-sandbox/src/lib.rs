@@ -16,6 +16,7 @@ mod launch;
 mod limits;
 mod mount;
 mod supervisor;
+mod x11;
 use bundle_core::Result;
 pub use launch::{launch, launch_checked};
 pub use mount::enter_if_helper;

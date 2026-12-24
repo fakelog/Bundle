@@ -438,7 +438,13 @@ impl Policy {
     }
 
     pub fn lock_required_for_launch(&self) -> Result<Option<fs::File>> {
-        if self.required.is_empty() && self.devices.is_empty() {
+        // X11 is incompatible with effective host networking. Even an
+        // optional, saved X11 decision needs the same choices guard as a
+        // required scope for the entire staging/spawn transaction.
+        if self.required.is_empty()
+            && self.devices.is_empty()
+            && !self.requested.contains(&Permission::X11)
+        {
             return Ok(None);
         }
         let lock = self.choices_lock()?;
@@ -449,6 +455,11 @@ impl Policy {
     // Only the embedded launcher opts into manifest defaults. Serialize with
     // explicit changes so a concurrent revoke always wins over a default.
     pub fn grant_required_defaults(&self) -> Result<()> {
+        // X11 is intentionally not eligible for the bulk/default operation.
+        // Refuse the whole operation before writing even another scope.
+        if self.required.iter().any(|key| key == Permission::X11.name()) {
+            return Err("required X11 must be granted individually or through its own consent prompt".into());
+        }
         if self.required.is_empty() {
             return Ok(());
         }

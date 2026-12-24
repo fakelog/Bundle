@@ -139,9 +139,10 @@ Record record(const QVariant &v, bool verify) {
         if (oneOf(r.trust, {"unsigned_allowed","signature_required"})) need(!pub.isValid());
         r.scopes.emplace();
         QString last;
-        for (const auto &v : array(scopes, 12)) {
+        for (const auto &v : array(scopes, 13)) {
             auto s = str(v);
-            need(s > last && oneOf(s, {"audio","desktop-settings","device=custom","device=dri","document-folders","documents","documents-write","network","notifications","regional-settings","user-fonts","wayland"}));
+            need(s > last && oneOf(s, {"audio","desktop-settings","device=custom","device=dri","document-folders","documents","documents-write","network","notifications","regional-settings","user-fonts","wayland","x11"}));
+            need(s != "x11" || !r.scopes->contains("wayland"));
             r.scopes->append(s); last = s;
         }
     }

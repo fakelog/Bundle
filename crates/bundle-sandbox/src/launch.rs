@@ -151,6 +151,21 @@ pub fn launch_checked(
     let explicit = access.explicit_optional_scope();
     let optional = |p| resource_optional(manifest, p) && explicit != Some(p);
     let network = access.allows(Permission::Network)?;
+    // A host network grant would also expose the host's abstract AF_UNIX
+    // sockets, defeating the exact filesystem X11 socket boundary. Preserve
+    // both saved choices; never silently turn off network or use Wayland.
+    let x11 = if access.allows(Permission::X11)? {
+        let candidate = if network {
+            Err("x11: incompatible with effective host network access".into())
+        } else if !access.x11_has_signed_publisher() {
+            Err("x11: a signed, locally trusted publisher is required".into())
+        } else {
+            super::x11::Snapshot::prepare(uid).map_err(Into::into)
+        };
+        available(candidate, optional(Permission::X11))?
+    } else {
+        None
+    };
     let (path, kind) = driver;
     let mut command = super::mount_command(bwrap, path)?;
     // This setup-only duplicate is consumed by Bubblewrap after it verifies
@@ -162,6 +177,27 @@ pub fn launch_checked(
         .arg(super::mount::STAGED_BWRAP);
     super::mount::inherit(&mut command, mount_fd);
     command.args(["--cap-add", "CAP_SETFCAP"]);
+    if let Some(view) = &x11 {
+        // Only the authenticated socket pin and a sealed one-record copy
+        // cross the outer setup boundary. Never pass the host authority path
+        // or original credential file descriptor to either Bubblewrap stage.
+        let socket = super::bwrap::dup_setup(view.socket())?;
+        command.args([
+            "--ro-bind-fd",
+            &socket.as_raw_fd().to_string(),
+            "/bundle-x11-socket",
+        ]);
+        super::mount::inherit(&mut command, socket);
+        let auth = super::bwrap::dup_setup(view.authority())?;
+        command.args([
+            "--perms",
+            "0400",
+            "--ro-bind-data",
+            &auth.as_raw_fd().to_string(),
+            "/bundle-x11-authority",
+        ]);
+        super::mount::inherit(&mut command, auth);
+    }
     let notifications = access.allows(Permission::Notifications)?;
     let settings = access.allows(Permission::DesktopSettings)?;
     let proxy = if notifications || settings {
@@ -456,16 +492,47 @@ pub fn launch_checked(
             "GDK_BACKEND",
             "wayland",
         ]);
-        if !gpu {
-            command.args([
-                "--setenv",
-                "QT_QUICK_BACKEND",
-                "software",
-                "--setenv",
-                "LIBGL_ALWAYS_SOFTWARE",
-                "1",
-            ]);
-        }
+    }
+    if let Some(view) = &x11 {
+        let socket = format!("/tmp/.X11-unix/X{}", view.number());
+        let authority = format!("{runtime}/bundle-x11-authority");
+        // The fresh outer network namespace contains no host abstract
+        // sockets. The inner filesystem socket is a single read-only bind,
+        // and the local Xau record addresses this private UTS hostname.
+        command.args([
+            "--dir",
+            "/tmp/.X11-unix",
+            "--ro-bind",
+            "/bundle-x11-socket",
+            &socket,
+            "--ro-bind",
+            "/bundle-x11-authority",
+            &authority,
+            "--hostname",
+            super::x11::SANDBOX_HOSTNAME,
+            "--setenv",
+            "DISPLAY",
+            view.display(),
+            "--setenv",
+            "XAUTHORITY",
+            &authority,
+            "--setenv",
+            "QT_QPA_PLATFORM",
+            "xcb",
+            "--setenv",
+            "GDK_BACKEND",
+            "x11",
+        ]);
+    }
+    if (display.is_some() || x11.is_some()) && !gpu {
+        command.args([
+            "--setenv",
+            "QT_QUICK_BACKEND",
+            "software",
+            "--setenv",
+            "LIBGL_ALWAYS_SOFTWARE",
+            "1",
+        ]);
     }
     for (key, value) in &manifest.environment {
         command.args(["--setenv", key, value]);
@@ -490,13 +557,27 @@ pub fn launch_checked(
     command.stdin(image);
     super::bwrap::seal_exec(&mut command)?;
     let signals = super::supervisor::Signals::install()?;
-    let mut child = access.start_checked(required_signer, before_publisher, || {
+    let mut child = access.start_checked(required_signer, || {
+        before_publisher()?;
+        // Re-read the exact bounded authority and account outside the short
+        // publisher guard. A staged resource that changed is now a launch
+        // failure, not an opportunity to silently alter prepared arguments.
+        if let Some(view) = &x11 {
+            view.recheck()?;
+        }
+        Ok(())
+    }, || {
         bwrap.recheck()?;
         before_spawn()?;
+        if let Some(view) = &x11 {
+            view.recheck_metadata()?;
+        }
         Ok(command.spawn()?)
     })?;
-    // Release parent copies of setup descriptors, including sealed fonts.
+    // Release parent copies of setup descriptors, including sealed fonts
+    // and any host-only X11 proof or one-record transport.
     drop(command);
+    drop(x11);
     // Keep supervising even if optional registration fails. Only a real
     // spawned child can have an instance record, never a consent dialog.
     let lease =

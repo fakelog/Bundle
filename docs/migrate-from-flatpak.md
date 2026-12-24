@@ -60,6 +60,11 @@ Use the separate `bundle sdk metadata --help` workflow for desktop/AppStream val
 * Strict JSON only (no YAML, comments, duplicate object keys, trailing commas or multiple documents). Unknown fields are not executable. Both `id` and the deprecated `app-id` are accepted individually; supplying both is an error. The ID must be representable in Bundle's existing manifest format. Acceptance is not a full Flatpak Builder schema validation.
 * Source limit: 256 KiB; at most 32 nested levels below the root, 16,384 value nodes, 8,192 bytes per decoded string/key, 512 module entries and 2,048 source entries. Limits apply to the entire document, including ignored data, except module/source counts, which apply to the explicit module tree.
 * No YAML conversion, installed OSTree reading, `.flatpak` or `.flatpakref` parsing, reference expansion, SDK downloads, permission translation, or binary compatibility claim. Source-only plans require no Flatpak installation. No project, home, or XDG files are written by the planner.
+  In particular, Bundle's explicit [local X11 permission](x11.md) is not
+  a translation of Flatpak's `--socket=x11` or `--socket=fallback-x11`:
+  it cannot coexist with a Wayland declaration or effective network access,
+  accepts only a narrowly checked local authorization record, and provides
+  no automatic fallback. Review the workload and publisher recipe separately.
 
 ## Check a stock Builder's reading of the example
 

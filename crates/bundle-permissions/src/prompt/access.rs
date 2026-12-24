@@ -19,7 +19,18 @@ pub struct LaunchAccess<'p> {
     manifest: &'p Manifest,
     once: Option<OnceConsent<'p>>,
     _choices: Option<File>,
+    // Observed under the choices guard. Staging and spawn must agree,
+    // even when either scope is optional or a one-shot grant.
+    x11_network: Option<X11Choices>,
     selected: Option<StagedSelection<'p>>,
+}
+
+struct X11Choices {
+    x11: bool,
+    network: bool,
+    // X11 credential transport requires a signed build with an exact
+    // local publisher recheck, even when all choices are saved.
+    publisher: Option<[u8; 32]>,
 }
 
 struct StagedSelection<'p> {
@@ -242,18 +253,20 @@ impl Policy {
             observed,
             info,
         });
-        Ok(LaunchAccess {
+        LaunchAccess {
             policy: self,
             manifest,
             once: consent,
             _choices: Some(choices),
+            x11_network: None,
             selected: Some(StagedSelection {
                 receipt,
                 view,
                 virtual_files: vec![file],
                 _documents: documents,
             }),
-        })
+        }
+        .capture_x11_network(Some(publisher))
     }
 
     fn validate_launch_token(
@@ -312,13 +325,15 @@ impl Policy {
             }
         }
         if once.is_none() && selected.is_none() {
-            return Ok(LaunchAccess {
+            return LaunchAccess {
                 policy: self,
                 manifest,
                 once: None,
                 _choices: self.lock_required_for_launch()?,
+                x11_network: None,
                 selected: None,
-            });
+            }
+            .capture_x11_network(publisher);
         }
         let choices = self.choices_lock()?;
         let mut access = LaunchAccess {
@@ -326,6 +341,7 @@ impl Policy {
             manifest,
             once,
             _choices: Some(choices),
+            x11_network: None,
             selected: None,
         };
         access.check_required()?;
@@ -353,11 +369,37 @@ impl Policy {
                 _documents: lock,
             });
         }
-        Ok(access)
+        access.capture_x11_network(publisher)
     }
 }
 
 impl LaunchAccess<'_> {
+    fn capture_x11_network(mut self, publisher: Option<&[u8; 32]>) -> Result<Self> {
+        if self.manifest.builtins().any(|p| p == Permission::X11) {
+            let choices = self._choices.as_ref().ok_or("missing X11 choices guard")?;
+            self.policy.validate_lock("permission-choices.lock", choices)?;
+            self.x11_network = Some(X11Choices {
+                x11: self.effective_allows(Permission::X11)?,
+                network: self.effective_allows(Permission::Network)?,
+                publisher: publisher.copied(),
+            });
+        }
+        Ok(self)
+    }
+
+    fn check_x11_network(&self) -> Result<()> {
+        if let Some(observed) = &self.x11_network {
+            let choices = self._choices.as_ref().ok_or("missing X11 choices guard")?;
+            self.policy.validate_lock("permission-choices.lock", choices)?;
+            if observed.x11 != self.effective_allows(Permission::X11)?
+                || observed.network != self.effective_allows(Permission::Network)?
+            {
+                return Err("X11 or network decision changed during launch".into());
+            }
+        }
+        Ok(())
+    }
+
     fn check_required(&self) -> Result<()> {
         self.policy.check_launch_required(self.manifest, self.once.as_ref())
     }
@@ -448,7 +490,24 @@ impl LaunchAccess<'_> {
         self.manifest
     }
 
+    /// A verified signing key was supplied for this X11-declaring build.
+    /// The final spawn still rechecks existing local publisher trust.
+    pub fn x11_has_signed_publisher(&self) -> bool {
+        self.x11_network.as_ref().is_some_and(|rights| rights.publisher.is_some())
+    }
+
     pub fn allows(&self, p: Permission) -> Result<bool> {
+        if let Some(observed) = &self.x11_network {
+            match p {
+                Permission::X11 => return Ok(observed.x11),
+                Permission::Network => return Ok(observed.network),
+                _ => {}
+            }
+        }
+        self.effective_allows(p)
+    }
+
+    fn effective_allows(&self, p: Permission) -> Result<bool> {
         if self.once_covers(p.name())
             || self.once.as_ref().and_then(|t| t.system.as_ref())
                 .is_some_and(|approval| approval.scopes.contains_key(p.name()))
@@ -527,6 +586,21 @@ impl LaunchAccess<'_> {
             return Err("launch authority does not match required publisher".into());
         }
         let publisher = publisher.or_else(|| required_signer.map(Some));
+        let x11_publisher = self
+            .x11_network
+            .as_ref()
+            .filter(|rights| rights.x11)
+            .and_then(|rights| rights.publisher.as_ref())
+            .map(Some);
+        if let Some(key) = x11_publisher
+            && publisher.is_some_and(|current| current != key)
+        {
+            return Err("X11 launch authority does not match required publisher".into());
+        }
+        // Do not leave a signed X11-effective saved-grant launch outside
+        // the existing final trust guard. Unsigned X11 is not staged by
+        // the launcher; other allowed unsigned launch behavior is unchanged.
+        let publisher = publisher.or(x11_publisher);
         before_publisher()?;
         if let Some(key) = publisher {
             // Reverse of management's normal order: one nonblocking lock for
@@ -554,12 +628,14 @@ impl LaunchAccess<'_> {
                     s.receipt.authority().3.validate(self.policy, key)?;
                     self.check_receipt_marker(&s.receipt)?;
                 }
+                self.check_x11_network()?;
                 if let Some(optional) = self.once.as_ref().and_then(|t| t.optional.as_ref()) {
                     optional.consume(&self.policy.base)?;
                 }
                 spawn()
             })
         } else {
+            self.check_x11_network()?;
             spawn()
         }
     }

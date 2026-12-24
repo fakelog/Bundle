@@ -38,7 +38,13 @@ fn text(value: &OsStr) -> Result<&str> {
 fn permissions(requests: &[OsString]) -> Result<Vec<Permission>> {
     requests
         .iter()
-        .map(|value| Permission::parse(text(value)?))
+        .map(|value| {
+            let permission = Permission::parse(text(value)?)?;
+            if permission == Permission::X11 {
+                return Err("x11 requires an explicit grouped JSON or TOML manifest (--manifest)".into());
+            }
+            Ok(permission)
+        })
         .collect()
 }
 
@@ -126,11 +132,19 @@ fn change_permissions(path: &Path, expected: Option<&str>, name: &str, grant: bo
     }
     if grant {
         bundle_runtime::require_trust(&package)?;
+        if name == "x11" && package.publisher.is_none() {
+            return Err("x11 requires a signed, locally trusted publisher".into());
+        }
     }
     policy.change(name, grant)?;
     if grant && name == "audio" {
         eprintln!(
             "Warning: shared PulseAudio access includes microphone and system audio capture."
+        );
+    }
+    if grant && name == "x11" {
+        eprintln!(
+            "Warning: shared X11 access can expose other applications' input, clipboard and window contents; revoke to remove the permission for future launches."
         );
     }
     Ok(())
@@ -357,6 +371,9 @@ const HELP: &str = "Bundle — Linux application containers
   bundle uninstall --digest DIGEST
 
 audio grants shared PulseAudio access, including microphone and system audio capture.
+x11 requires a signed, locally trusted build and an explicit grouped manifest.
+x11 grants access to a shared local X server (input, clipboard and window contents);
+it cannot be used with effective network access or with a Wayland declaration.
 Use --device=dri for DRI, or grant/revoke --device=NAME declared in a JSON or TOML manifest.
 Open an application via its own executable or registered application entry.
 Only directly execute a portable .bundle from a source you trust.";

@@ -26,6 +26,7 @@ const BUILTINS: &[&str] = &[
     "regional-settings",
     "user-fonts",
     "wayland",
+    "x11",
 ];
 
 #[derive(Deserialize)]

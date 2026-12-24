@@ -137,7 +137,12 @@ pub fn explain_permissions_with_scratch(
     let system_app = diagnosis::observe(&input, file, &package);
     let manifest = &package.manifest;
     let legacy = manifest.permission.is_none();
+    let unsigned_required_x11 = package.publisher.is_none() && manifest.required(Permission::X11);
     let mut blockers = BTreeSet::new();
+    if unsigned_required_x11 {
+        // Runtime refuses this before asking for any permissions.
+        blockers.insert("x11_signed_publisher_required");
+    }
     let mut unknowns = BTreeSet::new();
 
     // The legacy ordinary publisher/view readers are not the strict,
@@ -302,7 +307,7 @@ pub fn explain_permissions_with_scratch(
         "managed_registration_and_pin",
     ]);
     let resources = if outside {
-        explain::observe(manifest, &granted, &device_modes)
+        explain::observe(manifest, &granted, &device_modes, package.publisher.is_some())
     } else {
         // Possible system input deserves a static policy/decision diagnosis,
         // not live device enumeration or inspection of granted host resources.
@@ -319,6 +324,13 @@ pub fn explain_permissions_with_scratch(
     let proxy_required = granted.contains(Permission::Notifications.name())
         && !explain::resource_optional(manifest, Permission::Notifications);
     for row in &mut rows {
+        if unsigned_required_x11 && row.scope == Permission::X11.name() {
+            row.fact = "unavailable";
+            row.effect = "known_blocker";
+            row.reason_code = "x11_signed_publisher_required";
+            row.detail = "Required X11 credential transfer is unavailable without a signed, locally trusted publisher.";
+            continue;
+        }
         let Some(resource) = resources.scopes.get(&row.scope) else {
             continue;
         };
@@ -401,6 +413,7 @@ pub fn explain_permissions_with_scratch(
     if pending {
         pinned.insert("required_pending_no_prompt");
         if !denied
+            && !unsigned_required_x11
             && consent_state_readable
             && host.bwrap_executable
             && matches!(publisher_status, "trusted" | "unsigned_allowed")

@@ -80,7 +80,8 @@ bundle ops policy check --policy /path/to/policy.json --verify --json
 - `allowed_scopes` ограничивает **запрошенные** обязательные и опциональные
   scopes, а не фактически выданные разрешения. Допустимы `audio`,
   `desktop-settings`, `device=dri`, `document-folders`, `documents`, `documents-write`,
-  `network`, `notifications`, `regional-settings`, `user-fonts`, `wayland`.
+  `network`, `notifications`, `regional-settings`, `user-fonts`, `wayland`, `x11`.
+  Допуск `x11` в списке запросов не выдаёт доступ к [общему X11-серверу](x11.md).
   Свои device-селекторы в схеме 1 всегда запрещены; в отчёте их наличие
   показано обобщённой меткой `device=custom`. Произвольный ярлык не может
   разрешить неизвестный класс оборудования. Ни проверка политики, ни
@@ -176,7 +177,8 @@ Bundle. Утверждаются лишь изначально не решённ
 `network`, `wayland`, `device=dri`, `audio`, `notifications`. Даже если
 `require_signed: false`, здесь неподписанное приложение не допускается.
 Одна подпись не является разрешением. Новый или неподдерживаемый required
-scope, любой custom device, явный отказ (`denied`) или поставленный
+scope (в том числе обязательный `x11`, даже если он уже выдан), любой custom
+device, явный отказ (`denied`) или поставленный
 пользователем повтор запроса (`retry_pending`) блокирует **всю** выдачу.
 Необязательные и legacy flat права перечислены как неизменяемые; команда не
 запрашивает порталы и не отзывает ранее выданных прав. Она не запускается

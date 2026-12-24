@@ -200,7 +200,9 @@ impl ScopeInput {
             "optional" | "legacy" => matches!(self.state.as_str(), "granted" | "not_granted"),
             _ => false,
         };
-        if !valid_state || (named && self.kind == "legacy") {
+        if !valid_state
+            || ((named || builtin == Some(Permission::X11)) && self.kind == "legacy")
+        {
             return Err("invalid expected scope kind or state".into());
         }
         let selected_paths = match (named, self.mode.as_deref(), self.selected_paths) {
