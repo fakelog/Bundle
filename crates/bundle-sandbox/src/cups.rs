@@ -571,8 +571,11 @@ impl NativeSocketProof {
         let proc = Proc::open().map_err(|_| NativeSocketError::Identity)?;
         proc.maps().map_err(|_| NativeSocketError::Identity)?;
         let literal_component = |name: &[u8]| {
-            !name.is_empty() && name != b"." && name != b".."
-                && !name.contains(&b'/') && !name.contains(&0)
+            !name.is_empty()
+                && name != b"."
+                && name != b".."
+                && !name.contains(&b'/')
+                && !name.contains(&0)
         };
         if !literal_component(directory) || !literal_component(leaf) {
             return Err(NativeSocketError::Socket);
@@ -717,11 +720,12 @@ fn unique_account(bytes: &[u8], user: User) -> io::Result<String> {
         let uid = decimal(fields[2], u32::MAX - 1).ok_or_else(invalid)?;
         let gid = decimal(fields[3], u32::MAX - 1).ok_or_else(invalid)?;
         *names.entry(fields[0]).or_insert(0usize) += 1;
-        if uid == user.uid {
-            if gid != user.gid || !safe_username(fields[0]) || selected.replace(fields[0]).is_some()
-            {
-                return Err(invalid());
-            }
+        if uid == user.uid
+            && (gid != user.gid
+                || !safe_username(fields[0])
+                || selected.replace(fields[0]).is_some())
+        {
+            return Err(invalid());
         }
     }
     let name = selected.ok_or_else(invalid)?;

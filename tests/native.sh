@@ -50,7 +50,7 @@ if "$auto" 'user argument'; then exit 1; fi
 "$auto" --bundle-grant-required
 "$auto" 'user argument' | grep -x granted
 "$cli" permissions "$auto" | grep -Fx 'audio: false'
-"$cli" permissions "$auto" | grep -Fx 'network: true (required)'
+"$cli" permissions "$auto" | grep -Fx 'network: true (required) [granted]'
 # 0.3.0 clients only remove the grant marker when revoking.
 digest=$("$cli" permissions "$auto" | awk 'NR == 1 {print $2}')
 unlink "$XDG_STATE_HOME/bundle/$digest/network"

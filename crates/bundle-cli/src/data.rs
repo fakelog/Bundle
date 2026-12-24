@@ -71,11 +71,13 @@ fn cache_command(args: &[OsString]) -> Result<()> {
             match bundle_runtime::reset_cache(&pkg)? {
                 Some(id) => println!(
                     "{} {}: cache reset; previous cache held as {id}",
-                    pkg.manifest.id, pkg.key()
+                    pkg.manifest.id,
+                    pkg.key()
                 ),
                 None => println!(
                     "{} {}: cache absent or empty; nothing changed",
-                    pkg.manifest.id, pkg.key()
+                    pkg.manifest.id,
+                    pkg.key()
                 ),
             }
         }
@@ -83,7 +85,11 @@ fn cache_command(args: &[OsString]) -> Result<()> {
             let id = text(id)?;
             let pkg = package(path(file)?, expected.as_deref())?;
             bundle_runtime::restore_cache(&pkg, id)?;
-            println!("{} {}: restored cache from {id}", pkg.manifest.id, pkg.key());
+            println!(
+                "{} {}: restored cache from {id}",
+                pkg.manifest.id,
+                pkg.key()
+            );
         }
         [file, id, confirm] if verb == "purge" && confirm == "--confirm" => {
             let digest = expected
@@ -94,7 +100,8 @@ fn cache_command(args: &[OsString]) -> Result<()> {
             let removed = bundle_runtime::purge_cache(&pkg, digest, id)?;
             println!(
                 "{} {}: purged {id}; {removed} entries removed (including the hold directory)",
-                pkg.manifest.id, pkg.key()
+                pkg.manifest.id,
+                pkg.key()
             );
         }
         _ => return Err(HELP.into()),
@@ -123,10 +130,18 @@ fn exchange(verb: &OsStr, args: &[OsString]) -> Result<()> {
     if verb == "import" {
         bundle_runtime::data_exchange::import(&pkg, &digest, source, target, allow_unsigned)?;
         let sandbox_target = Path::new("/home/app/data").join(target);
-        println!("{} {}: imported into {sandbox_target:?} (sandbox)", pkg.manifest.id, pkg.key());
+        println!(
+            "{} {}: imported into {sandbox_target:?} (sandbox)",
+            pkg.manifest.id,
+            pkg.key()
+        );
     } else {
         bundle_runtime::data_exchange::export(&pkg, &digest, source, target, allow_unsigned)?;
-        println!("{} {}: exported to {target:?} (host)", pkg.manifest.id, pkg.key());
+        println!(
+            "{} {}: exported to {target:?} (host)",
+            pkg.manifest.id,
+            pkg.key()
+        );
     }
     Ok(())
 }
@@ -178,13 +193,15 @@ pub fn command(args: &[OsString]) -> Result<()> {
             bundle_runtime::backup_profile(&pkg, dir, unsigned)?;
             println!(
                 "backed up {} profile bundle/{} to {dir:?} (data/config only)",
-                pkg.manifest.id, pkg.key()
+                pkg.manifest.id,
+                pkg.key()
             );
         } else {
             bundle_runtime::restore_profile(&pkg, dir, unsigned)?;
             println!(
                 "restored {} from {dir:?} to profile bundle/{} (data/config only; no grants or cache)",
-                pkg.manifest.id, pkg.key()
+                pkg.manifest.id,
+                pkg.key()
             );
         }
         return Ok(());
@@ -211,13 +228,17 @@ pub fn command(args: &[OsString]) -> Result<()> {
         bundle_runtime::restore_profile_to(&old, &new, dir)?;
         println!(
             "restored {} {} from {dir:?} to profile bundle/{} (data/config only; no grants or cache)",
-            old.manifest.id, old.key(), new.key()
+            old.manifest.id,
+            old.key(),
+            new.key()
         );
     } else {
         bundle_runtime::transfer_profile(&old, &new)?;
         println!(
             "copied {} profile bundle/{} to profile bundle/{} (data/config only; no grants or cache)",
-            old.manifest.id, old.key(), new.key()
+            old.manifest.id,
+            old.key(),
+            new.key()
         );
     }
     Ok(())

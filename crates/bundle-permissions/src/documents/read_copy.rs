@@ -1,12 +1,22 @@
 //! One explicitly accepted file copied to a sealed anonymous snapshot.
 //! Separate the host picker, metadata-only source preparation, and actual
 //! read so the permission caller can revalidate consent/trust in between.
-use super::{bus, filesystem, writable::selected::{
-    copy_source::{self, media::{MediaCopySource, validate_media_path}}, validate_path,
-}};
-use bundle_core::Result;
+use super::{
+    bus, filesystem,
+    writable::selected::{
+        copy_source::{
+            self,
+            media::{MediaCopySource, validate_media_path},
+        },
+        validate_path,
+    },
+};
 use crate::system_profile::User;
-use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
+use bundle_core::Result;
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 pub(crate) use copy_source::CopySnapshot;
 
@@ -45,7 +55,8 @@ pub(crate) struct ProposedCopy {
 /// Lexical validation only: preserve the exact raw path, without resolving,
 /// opening, reading, choosing or granting access to anything.
 pub(crate) fn validate_exact_copy_path(path: &Path) -> Result<()> {
-    validate_path(path).map_err(|_| "expected a normalized absolute path to one visible file".into())
+    validate_path(path)
+        .map_err(|_| "expected a normalized absolute path to one visible file".into())
 }
 
 /// O_PATH metadata pins only. The source can be read solely by consuming
@@ -57,13 +68,23 @@ pub(crate) struct PreparedCopy {
 pub(crate) fn select(label: &str, profile_inode: (u64, u64)) -> Result<PickedCopy> {
     let (path, user) = bus::run(PICK, copy_source::pick_once(label, profile_inode))
         .map_err(|_| "file copy selection cancelled, unavailable or unsafe; no source opened")?;
-    Ok(PickedCopy { path, user, profile: profile_inode })
+    Ok(PickedCopy {
+        path,
+        user,
+        profile: profile_inode,
+    })
 }
 
 pub(crate) fn prepare(picked: PickedCopy, state_root: PathBuf) -> Result<PreparedCopy> {
-    let source = bus::run(PREPARE, filesystem(move || {
-        copy_source::CopySource::prepare(picked.path, state_root, picked.profile, picked.user)
-    })).map_err(|_| "file copy source is unavailable, unsafe, changed or exceeds 64 MiB; no source read")?;
+    let source = bus::run(
+        PREPARE,
+        filesystem(move || {
+            copy_source::CopySource::prepare(picked.path, state_root, picked.profile, picked.user)
+        }),
+    )
+    .map_err(
+        |_| "file copy source is unavailable, unsafe, changed or exceeds 64 MiB; no source read",
+    )?;
     Ok(PreparedCopy { source })
 }
 
@@ -71,7 +92,9 @@ pub(crate) fn prepare(picked: PickedCopy, state_root: PathBuf) -> Result<Prepare
 /// Acquire metadata-only O_PATH pins for the original proposal, never file
 /// content and never a PreparedCopy before the independent chooser consent.
 pub(crate) fn prepare_proposed(
-    path: &Path, state_root: PathBuf, profile_inode: (u64, u64),
+    path: &Path,
+    state_root: PathBuf,
+    profile_inode: (u64, u64),
 ) -> Result<ProposedCopy> {
     validate_exact_copy_path(path)?;
     let path = path.to_owned();
@@ -128,18 +151,33 @@ pub(crate) fn select_media(label: &str, profile_inode: (u64, u64)) -> Result<Pic
     let (path, user) = bus::run(PICK, copy_source::pick_media_once(label, profile_inode))
         .map_err(|_| "media copy selection cancelled, unavailable or unsafe; no source opened")?;
     validate_exact_media_copy_path(&path)?;
-    Ok(PickedMediaCopy { path, user, profile: profile_inode })
+    Ok(PickedMediaCopy {
+        path,
+        user,
+        profile: profile_inode,
+    })
 }
 
-pub(crate) fn prepare_media(picked: PickedMediaCopy, state_root: PathBuf) -> Result<PreparedMediaCopy> {
-    let source = bus::run(PREPARE, filesystem(move || {
-        MediaCopySource::prepare(picked.path, state_root, picked.profile, picked.user)
-    })).map_err(|_| "media file source is unavailable, unsafe, changed or exceeds 64 MiB; no source read")?;
+pub(crate) fn prepare_media(
+    picked: PickedMediaCopy,
+    state_root: PathBuf,
+) -> Result<PreparedMediaCopy> {
+    let source = bus::run(
+        PREPARE,
+        filesystem(move || {
+            MediaCopySource::prepare(picked.path, state_root, picked.profile, picked.user)
+        }),
+    )
+    .map_err(
+        |_| "media file source is unavailable, unsafe, changed or exceeds 64 MiB; no source read",
+    )?;
     Ok(PreparedMediaCopy { source })
 }
 
 pub(crate) fn prepare_proposed_media(
-    path: &Path, state_root: PathBuf, profile_inode: (u64, u64),
+    path: &Path,
+    state_root: PathBuf,
+    profile_inode: (u64, u64),
 ) -> Result<ProposedMediaCopy> {
     validate_exact_media_copy_path(path)?;
     let path = path.to_owned();
@@ -150,7 +188,10 @@ pub(crate) fn prepare_proposed_media(
     Ok(ProposedMediaCopy { source })
 }
 
-pub(crate) fn confirm_proposed_media(label: &str, proposed: ProposedMediaCopy) -> Result<PreparedMediaCopy> {
+pub(crate) fn confirm_proposed_media(
+    label: &str,
+    proposed: ProposedMediaCopy,
+) -> Result<PreparedMediaCopy> {
     // The exact proposed proof survives the chooser. The backend matches
     // the accepted raw path and user before any alternate source lookup.
     let accepted = bus::run(PICK, proposed.source.confirm(label))
@@ -176,7 +217,11 @@ pub(crate) fn seal_media(prepared: PreparedMediaCopy) -> Result<CopySnapshot> {
 pub(crate) fn select_many(label: &str, profile_inode: (u64, u64)) -> Result<PickedCopies> {
     let (paths, user) = bus::run(PICK, copy_source::pick_many(label, profile_inode))
         .map_err(|_| "file copy selection cancelled, unavailable or unsafe; no sources opened")?;
-    Ok(PickedCopies { paths, user, profile: profile_inode })
+    Ok(PickedCopies {
+        paths,
+        user,
+        profile: profile_inode,
+    })
 }
 
 /// One bounded metadata-only worker for the entire ordered selection.
@@ -193,8 +238,11 @@ pub(crate) fn prepare_many(picked: PickedCopies, state_root: PathBuf) -> Result<
 /// complete sealed vector, never a prefix. All source authority is dropped.
 pub(crate) fn seal_many(prepared: PreparedCopies) -> Result<Vec<CopySnapshot>> {
     let deadline = Instant::now() + COPY;
-    bus::run(COPY, filesystem(move || copy_source::seal_many(prepared.sources, deadline)))
-        .map_err(|_| "file copies could not all be verified and sealed; launch refused".into())
+    bus::run(
+        COPY,
+        filesystem(move || copy_source::seal_many(prepared.sources, deadline)),
+    )
+    .map_err(|_| "file copies could not all be verified and sealed; launch refused".into())
 }
 
 /// Short metadata-only launch receipt verification. No original source,

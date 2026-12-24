@@ -40,7 +40,11 @@ impl SelectedCopy<'_> {
     pub(super) fn check_receipt(&self) -> Result<()> {
         if self.digest != self.policy.digest
             || self.manifest.id != self.policy.app_id
-            || !self.manifest.permission.as_ref().is_some_and(|r| r.optional.documents)
+            || !self
+                .manifest
+                .permission
+                .as_ref()
+                .is_some_and(|r| r.optional.documents)
             || self.manifest.required(SCOPE)
             || virtual_path(&self.snapshot)? != self.sandbox_path
         {
@@ -90,7 +94,11 @@ impl SelectedCopies<'_> {
     pub(super) fn check_receipts(&self) -> Result<()> {
         if self.digest != self.policy.digest
             || self.manifest.id != self.policy.app_id
-            || !self.manifest.permission.as_ref().is_some_and(|r| r.optional.documents)
+            || !self
+                .manifest
+                .permission
+                .as_ref()
+                .is_some_and(|r| r.optional.documents)
             || self.manifest.required(SCOPE)
             || !(1..=MAX_COPIES).contains(&self.snapshots.len())
             || self.snapshots.len() != self.sandbox_paths.len()
@@ -101,7 +109,8 @@ impl SelectedCopies<'_> {
         // distinct sealed memfd/FD identities, current user and exact offsets.
         // This is bounded metadata only, not any original source access.
         read_copy::validate_snapshots(&self.snapshots)?;
-        for (index, (snapshot, path)) in self.snapshots.iter().zip(&self.sandbox_paths).enumerate() {
+        for (index, (snapshot, path)) in self.snapshots.iter().zip(&self.sandbox_paths).enumerate()
+        {
             if numbered_virtual_path(index, snapshot)?.as_os_str() != path.as_os_str() {
                 return Err("numbered copy receipt changed or reordered".into());
             }
@@ -115,7 +124,9 @@ impl SelectedCopies<'_> {
 
     pub(super) fn verified_files(&self) -> Result<(File, Vec<File>)> {
         self.check_receipts()?;
-        let files = self.snapshots.iter()
+        let files = self
+            .snapshots
+            .iter()
             .map(|snapshot| snapshot.file().try_clone())
             .collect::<std::io::Result<Vec<File>>>()?;
         let mut files = files.into_iter();
@@ -132,7 +143,11 @@ impl SelectedCopies<'_> {
         if tail.len().checked_add(1) != Some(self.snapshots.len()) {
             return Err("incomplete staged document copy set".into());
         }
-        for (snapshot, file) in self.snapshots.iter().zip(std::iter::once(first).chain(tail)) {
+        for (snapshot, file) in self
+            .snapshots
+            .iter()
+            .zip(std::iter::once(first).chain(tail))
+        {
             check_batch_snapshot_stage(snapshot, file)?;
         }
         Ok(())
@@ -146,8 +161,23 @@ fn check_snapshot_stage(snapshot: &read_copy::CopySnapshot, staged: &File) -> Re
     // The staged descriptor is a clone of the exact sealed snapshot, not
     // a fresh name lookup. Compare the same metadata and mount identity.
     if Identity::read(original)? != Identity::read(staged)?
-        || (a.dev(), a.ino(), a.len(), a.mode(), a.nlink(), a.uid(), a.gid())
-            != (b.dev(), b.ino(), b.len(), b.mode(), b.nlink(), b.uid(), b.gid())
+        || (
+            a.dev(),
+            a.ino(),
+            a.len(),
+            a.mode(),
+            a.nlink(),
+            a.uid(),
+            a.gid(),
+        ) != (
+            b.dev(),
+            b.ino(),
+            b.len(),
+            b.mode(),
+            b.nlink(),
+            b.uid(),
+            b.gid(),
+        )
     {
         return Err("staged document copy changed".into());
     }
@@ -155,7 +185,8 @@ fn check_snapshot_stage(snapshot: &read_copy::CopySnapshot, staged: &File) -> Re
     // read of the shared open-file offset. The snapshot's revalidation
     // already confirms the seals on this identical inode.
     let flags = unsafe { libc::fcntl(staged.as_raw_fd(), libc::F_GETFD) };
-    if flags < 0 || flags & libc::FD_CLOEXEC == 0
+    if flags < 0
+        || flags & libc::FD_CLOEXEC == 0
         || unsafe { libc::lseek(staged.as_raw_fd(), 0, libc::SEEK_CUR) } != 0
     {
         return Err("staged document copy descriptor changed".into());
@@ -176,9 +207,12 @@ fn check_batch_snapshot_stage(snapshot: &read_copy::CopySnapshot, staged: &File)
     let original_seals = unsafe { libc::fcntl(original.as_raw_fd(), libc::F_GET_SEALS) };
     let staged_seals = unsafe { libc::fcntl(staged.as_raw_fd(), libc::F_GET_SEALS) };
     let required = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
-    if staged_flags < 0 || original_flags != staged_flags
-        || staged_flags & libc::O_ACCMODE != libc::O_RDWR || staged_flags & libc::O_PATH != 0
-        || staged_seals < 0 || original_seals != staged_seals
+    if staged_flags < 0
+        || original_flags != staged_flags
+        || staged_flags & libc::O_ACCMODE != libc::O_RDWR
+        || staged_flags & libc::O_PATH != 0
+        || staged_seals < 0
+        || original_seals != staged_seals
         || staged_seals & required != required
     {
         return Err("staged document copy status or seals changed".into());
@@ -194,7 +228,9 @@ fn virtual_path(snapshot: &read_copy::CopySnapshot) -> Result<PathBuf> {
     // SAFETY: geteuid takes no arguments. The selected snapshot also checks
     // the current non-root account identity.
     let uid = unsafe { libc::geteuid() };
-    Ok(PathBuf::from(format!("/run/user/{uid}/bundle-file-copy/{name}")))
+    Ok(PathBuf::from(format!(
+        "/run/user/{uid}/bundle-file-copy/{name}"
+    )))
 }
 
 fn numbered_virtual_path(index: usize, snapshot: &read_copy::CopySnapshot) -> Result<PathBuf> {
@@ -209,7 +245,10 @@ fn numbered_virtual_path(index: usize, snapshot: &read_copy::CopySnapshot) -> Re
     // binds the actual non-root user. Each response position is unique even
     // if two different accepted files have the same visible basename.
     let uid = unsafe { libc::geteuid() };
-    Ok(PathBuf::from(format!("/run/user/{uid}/bundle-file-copy/{:02}/{name}", index + 1)))
+    Ok(PathBuf::from(format!(
+        "/run/user/{uid}/bundle-file-copy/{:02}/{name}",
+        index + 1
+    )))
 }
 
 struct SelectionGuard {
@@ -226,7 +265,11 @@ impl SelectionGuard {
             let lock = native::lock_copy_documents(policy)?;
             let marker = native::copy_marker_pin(policy)?;
             let stamp = PublisherStamp::read(policy, Some(publisher))?;
-            Ok(Self { lock, marker, stamp })
+            Ok(Self {
+                lock,
+                marker,
+                stamp,
+            })
         })
     }
 
@@ -244,20 +287,31 @@ impl Policy {
         // SAFETY: credential queries take no arguments.
         let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
         manifest.validate()?;
-        if uid == 0 || uid != euid
-            || self.app_id != manifest.id || &self.digest != digest
-            || !manifest.permission.as_ref().is_some_and(|r| r.optional.documents)
+        if uid == 0
+            || uid != euid
+            || self.app_id != manifest.id
+            || &self.digest != digest
+            || !manifest
+                .permission
+                .as_ref()
+                .is_some_and(|r| r.optional.documents)
             || manifest.required(SCOPE)
             || !self.requested.contains(&SCOPE)
             || self.required.iter().any(|name| name == SCOPE.name())
         {
-            return Err("document copy requires the exact signed non-root build's optional documents scope".into());
+            return Err(
+                "document copy requires the exact signed non-root build's optional documents scope"
+                    .into(),
+            );
         }
         self.revalidate_system_profile()
     }
 
     fn copy_state_root(&self) -> Result<PathBuf> {
-        let literal = self.system.as_ref().map_or(self.base.as_path(), |proof| proof.base());
+        let literal = self
+            .system
+            .as_ref()
+            .map_or(self.base.as_path(), |proof| proof.base());
         Ok(literal.parent().ok_or("missing profile root")?.to_owned())
     }
 
@@ -309,7 +363,9 @@ impl Policy {
         let profile_inode = native::copy_profile_inode(self)?;
         let label = format!(
             "{} · Только чтение одной копии (до 64 МиБ) · Доверенный издатель SHA-256: {} · Сборка SHA-256: {}",
-            self.app_id, digest_key(publisher), digest_key(digest)
+            self.app_id,
+            digest_key(publisher),
+            digest_key(digest)
         );
         // System admission and the exact trust/marker witness are rechecked
         // before either showing the bare chooser or pinning a proposal.
@@ -347,8 +403,14 @@ impl Policy {
         before_commit()?;
         drop(guard.authorize(self, publisher)?);
         Ok(SelectedCopy {
-            policy: self, manifest, publisher: *publisher, stamp: guard.stamp,
-            digest: *digest, marker: guard.marker, snapshot, sandbox_path,
+            policy: self,
+            manifest,
+            publisher: *publisher,
+            stamp: guard.stamp,
+            digest: *digest,
+            marker: guard.marker,
+            snapshot,
+            sandbox_path,
         })
     }
 
@@ -376,7 +438,13 @@ impl Policy {
         exact: &Path,
         before_commit: impl Fn() -> Result<()>,
     ) -> Result<SelectedCopy<'p>> {
-        self.choose_media_copy_document_inner(manifest, digest, publisher, Some(exact), before_commit)
+        self.choose_media_copy_document_inner(
+            manifest,
+            digest,
+            publisher,
+            Some(exact),
+            before_commit,
+        )
     }
 
     fn choose_media_copy_document_inner<'p>(
@@ -400,7 +468,9 @@ impl Policy {
         let profile_inode = native::copy_profile_inode(self)?;
         let label = format!(
             "{} · Только чтение одной копии с уже смонтированного FAT/exFAT носителя (до 64 МиБ) · Доверенный издатель SHA-256: {} · Сборка SHA-256: {}",
-            self.app_id, digest_key(publisher), digest_key(digest)
+            self.app_id,
+            digest_key(publisher),
+            digest_key(digest)
         );
         before_commit()?;
         drop(guard.authorize(self, publisher)?);
@@ -431,8 +501,14 @@ impl Policy {
         before_commit()?;
         drop(guard.authorize(self, publisher)?);
         Ok(SelectedCopy {
-            policy: self, manifest, publisher: *publisher, stamp: guard.stamp,
-            digest: *digest, marker: guard.marker, snapshot, sandbox_path,
+            policy: self,
+            manifest,
+            publisher: *publisher,
+            stamp: guard.stamp,
+            digest: *digest,
+            marker: guard.marker,
+            snapshot,
+            sandbox_path,
         })
     }
 
@@ -453,7 +529,9 @@ impl Policy {
         let profile_inode = native::copy_profile_inode(self)?;
         let label = format!(
             "{} · Только чтение 1–16 копий (всего до 64 МиБ) · Доверенный издатель SHA-256: {} · Сборка SHA-256: {}",
-            self.app_id, digest_key(publisher), digest_key(digest)
+            self.app_id,
+            digest_key(publisher),
+            digest_key(digest)
         );
         before_commit()?;
         drop(guard.authorize(self, publisher)?);
@@ -470,7 +548,9 @@ impl Policy {
         if !(1..=MAX_COPIES).contains(&snapshots.len()) {
             return Err("invalid complete selected copy set".into());
         }
-        let sandbox_paths = snapshots.iter().enumerate()
+        let sandbox_paths = snapshots
+            .iter()
+            .enumerate()
             .map(|(index, snapshot)| numbered_virtual_path(index, snapshot))
             .collect::<Result<Vec<_>>>()?;
 
@@ -479,8 +559,14 @@ impl Policy {
         before_commit()?;
         drop(guard.authorize(self, publisher)?);
         Ok(SelectedCopies {
-            policy: self, manifest, publisher: *publisher, stamp: guard.stamp,
-            digest: *digest, marker: guard.marker, snapshots, sandbox_paths,
+            policy: self,
+            manifest,
+            publisher: *publisher,
+            stamp: guard.stamp,
+            digest: *digest,
+            marker: guard.marker,
+            snapshots,
+            sandbox_paths,
         })
     }
 }

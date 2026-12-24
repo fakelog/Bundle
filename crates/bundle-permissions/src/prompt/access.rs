@@ -537,15 +537,14 @@ impl<'p> LaunchAccess<'p> {
             )?;
             // Strict mode observes the selected marker through the held
             // profile FD, including a cancellation rendezvous if it exists.
-            if self.policy.system.is_some() {
-                if !self.policy.checked_local_marker(&format!(
+            if self.policy.system.is_some()
+                && (!self.policy.checked_local_marker(&format!(
                     "optional-request-{}",
                     optional.scope().name()
                 ))? || self.policy.checked_local_marker(optional.scope().name())?
-                    == optional.is_once()
-                {
-                    return Err("optional permission state changed".into());
-                }
+                    == optional.is_once())
+            {
+                return Err("optional permission state changed".into());
             }
         }
         Ok(())

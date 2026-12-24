@@ -3,7 +3,8 @@
 //! serializable nor reusable independently of its verified Policy/Manifest.
 use super::PublisherStamp;
 use crate::{
-    Policy, digest_key, documents::writable::{safe_basename, selected},
+    Policy, digest_key,
+    documents::writable::{safe_basename, selected},
     portal_scope,
     system_profile::{DirStamp, FileStamp, Identity, User, checked_lock_stamp, reopen_regular},
 };
@@ -12,7 +13,10 @@ use std::{
     ffi::{CStr, CString},
     fs::File,
     io,
-    os::{fd::{AsRawFd, FromRawFd}, unix::fs::{MetadataExt, PermissionsExt}},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::{MetadataExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -23,8 +27,7 @@ const LOCK: &str = "documents-write.lock";
 const CHOICES: &str = "permission-choices.lock";
 const COPY_LOCK: &str = "documents.lock";
 const COPY_MARKER: &CStr = c"documents";
-const NOT_CONFIRMED: &str =
-    "selected writable grant not confirmed; inspect or revoke this build's writable grants before retrying";
+const NOT_CONFIRMED: &str = "selected writable grant not confirmed; inspect or revoke this build's writable grants before retrying";
 
 /// Non-cloneable proof for this exact explicit write selection. The marker
 /// pin survives the release/reacquisition of the two document locks so a
@@ -46,7 +49,8 @@ impl SelectedWritable<'_> {
     }
 
     pub(super) fn check_receipt(&self) -> Result<()> {
-        if self.digest != self.policy.digest || self.manifest.id != self.policy.app_id
+        if self.digest != self.policy.digest
+            || self.manifest.id != self.policy.app_id
             || virtual_path(&self.export)? != self.sandbox_path
         {
             return Err("writable receipt does not match the selected export".into());
@@ -59,18 +63,33 @@ impl SelectedWritable<'_> {
     // The launch transaction already proves the held profile and both exact
     // lock names. Repeat only metadata of those held objects and marker.
     pub(super) fn check_launch_local(&self, choices: &File, lock: &File) -> Result<()> {
-        check_launch_selected(self.policy, CHOICES, choices, LOCK, lock, MARKER, Some(&self.marker))
+        check_launch_selected(
+            self.policy,
+            CHOICES,
+            choices,
+            LOCK,
+            lock,
+            MARKER,
+            Some(&self.marker),
+        )
     }
-
 }
 
 fn virtual_path(export: &selected::Export) -> Result<PathBuf> {
     let id = export.id();
-    let path = export.relative_path().to_str().ok_or("invalid writable receipt")?;
+    let path = export
+        .relative_path()
+        .to_str()
+        .ok_or("invalid writable receipt")?;
     let (first, name) = path.split_once('/').ok_or("invalid writable receipt")?;
     if first != id
-        || id.is_empty() || id.len() > 255 || id == "." || id == ".."
-        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        || id.is_empty()
+        || id.len() > 255
+        || id == "."
+        || id == ".."
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
         || name.contains('/')
         || safe_basename(Path::new(name))? != name
     {
@@ -78,17 +97,25 @@ fn virtual_path(export: &selected::Export) -> Result<PathBuf> {
     }
     // SAFETY: geteuid takes no arguments.
     let uid = unsafe { libc::geteuid() };
-    Ok(PathBuf::from(format!("/run/user/{uid}/bundle-writable-documents/{path}")))
+    Ok(PathBuf::from(format!(
+        "/run/user/{uid}/bundle-writable-documents/{path}"
+    )))
 }
 
 fn profile(policy: &Policy) -> Result<(&File, DirStamp)> {
-    let held = policy.profile.as_ref().ok_or("missing held writable permission profile")?;
+    let held = policy
+        .profile
+        .as_ref()
+        .ok_or("missing held writable permission profile")?;
     let uid = User::read()?.uid;
     // Native private profile, with no reopen/close of the leased directory.
     let stamp = DirStamp::read(held)?.require(uid, true, None)?;
     policy.validate_held_profile(held)?;
     if policy.system.is_none() {
-        let parent = policy.profile_parent.as_ref().ok_or("missing held writable permission parent")?;
+        let parent = policy
+            .profile_parent
+            .as_ref()
+            .ok_or("missing held writable permission parent")?;
         let root = DirStamp::read(parent)?.require(uid, true, None)?;
         let name = CString::new(digest_key(&policy.digest))?;
         if stamp.id.mount != root.id.mount
@@ -114,10 +141,15 @@ fn open_at(dir: &File, name: &CStr, flags: libc::c_int, mode: libc::mode_t) -> i
     how.mode = u64::from(mode);
     how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_XDEV;
     // SAFETY: initialized record, live directory FD, NUL-terminated leaf.
-    let fd = unsafe { libc::syscall(
-        libc::SYS_openat2, dir.as_raw_fd(), name.as_ptr(), &how,
-        std::mem::size_of_val(&how),
-    ) };
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            &how,
+            std::mem::size_of_val(&how),
+        )
+    };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -169,7 +201,8 @@ fn strict_lock(policy: &Policy, name: &str, wait: bool) -> Result<File> {
         Ok(pin) => reopen(pin)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             match open_at(
-                dir, &leaf,
+                dir,
+                &leaf,
                 libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_NONBLOCK,
                 0o600,
             ) {
@@ -181,8 +214,11 @@ fn strict_lock(policy: &Policy, name: &str, wait: bool) -> Result<File> {
                     }
                     let stamp = FileStamp::read(&file)?;
                     let meta = file.metadata()?;
-                    if stamp.id != id || stamp.uid != User::read()?.uid || stamp.links != 1
-                        || meta.len() != 0 || meta.mode() & 0o7777 & !0o600 != 0
+                    if stamp.id != id
+                        || stamp.uid != User::read()?.uid
+                        || stamp.links != 1
+                        || meta.len() != 0
+                        || meta.mode() & 0o7777 & !0o600 != 0
                         || FileStamp::at(dir, &leaf)? != Some(stamp)
                         || FileStamp::read(&file)? != stamp
                     {
@@ -191,7 +227,9 @@ fn strict_lock(policy: &Policy, name: &str, wait: bool) -> Result<File> {
                     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
                     file
                 }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => reopen(pin_named(dir, &leaf)?)?,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    reopen(pin_named(dir, &leaf)?)?
+                }
                 Err(e) => return Err(e.into()),
             }
         }
@@ -202,7 +240,8 @@ fn strict_lock(policy: &Policy, name: &str, wait: bool) -> Result<File> {
         // Choices is acquired before any publisher guard, just as before.
         file.lock()?;
     } else {
-        file.try_lock().map_err(|_| "selected writable permission or picker is busy")?;
+        file.try_lock()
+            .map_err(|_| "selected writable permission or picker is busy")?;
     }
     validate_lock(policy, name, &file)?;
     Ok(file)
@@ -248,32 +287,60 @@ fn same_marker_named(policy: &Policy, name: &CStr, expected: Option<&File>) -> R
     // replaced entry (including a directory alias) during launch validation.
     let (dir, stamp) = profile(policy)?;
     match expected {
-        Some(old) => { named_empty(dir, stamp.id.mount, name, old)?; }
+        Some(old) => {
+            named_empty(dir, stamp.id.mount, name, old)?;
+        }
         None if FileStamp::at(dir, name)?.is_none() => {}
         None => return Err("document marker changed; reopen the package".into()),
     }
     policy.validate_held_profile(dir)
-
 }
 
-pub(super) fn check_launch_selected(policy: &Policy, choices_name: &str, choices: &File,
-    lock_name: &str, lock: &File, marker: &CStr, expected: Option<&File>) -> Result<()> {
-    if marker != MARKER && marker != COPY_MARKER { return Err("invalid selected marker".into()); }
-    let dir = policy.profile.as_deref().ok_or("missing held selected profile")?;
+pub(super) fn check_launch_selected(
+    policy: &Policy,
+    choices_name: &str,
+    choices: &File,
+    lock_name: &str,
+    lock: &File,
+    marker: &CStr,
+    expected: Option<&File>,
+) -> Result<()> {
+    if marker != MARKER && marker != COPY_MARKER {
+        return Err("invalid selected marker".into());
+    }
+    let dir = policy
+        .profile
+        .as_deref()
+        .ok_or("missing held selected profile")?;
     let mount = DirStamp::read(dir)?.id.mount;
     // Exact selected-write/copy legacy lock contract remains 0600.
     named_empty(dir, mount, &CString::new(choices_name)?, choices)?;
     named_empty(dir, mount, &CString::new(lock_name)?, lock)?;
     match expected {
-        Some(old) => { named_empty(dir, mount, marker, old)?; }
+        Some(old) => {
+            named_empty(dir, mount, marker, old)?;
+        }
         None if FileStamp::at(dir, marker)?.is_none() => {}
         None => return Err("selected marker changed".into()),
     }
     Ok(())
 }
 
-pub(super) fn check_launch_copy(policy: &Policy, choices: &File, lock: &File, marker: Option<&File>) -> Result<()> {
-    check_launch_selected(policy, CHOICES, choices, COPY_LOCK, lock, COPY_MARKER, marker)
+pub(super) fn check_launch_copy(
+    policy: &Policy,
+    choices: &File,
+    lock: &File,
+    marker: Option<&File>,
+) -> Result<()> {
+    check_launch_selected(
+        policy,
+        CHOICES,
+        choices,
+        COPY_LOCK,
+        lock,
+        COPY_MARKER,
+        marker,
+    )
 }
 
 fn same_marker(policy: &Policy, expected: Option<&File>) -> Result<()> {
@@ -357,15 +424,21 @@ impl MarkerStage {
         let (dir, _) = profile(policy)?;
         let mut random = [0u8; 16];
         getrandom::fill(&mut random).map_err(|_| "cannot prepare writable permission marker")?;
-        let name = CString::new(format!(".bundle-writable-marker-{:032x}", u128::from_be_bytes(random)))?;
+        let name = CString::new(format!(
+            ".bundle-writable-marker-{:032x}",
+            u128::from_be_bytes(random)
+        ))?;
         let file = open_at(
-            dir, &name,
+            dir,
+            &name,
             libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_NONBLOCK,
             0o600,
         )?;
         let stage = Self { name, file };
         let prepared = (|| -> Result<()> {
-            stage.file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            stage
+                .file
+                .set_permissions(std::fs::Permissions::from_mode(0o600))?;
             stage.file.sync_all()?;
             stage.check(policy)?;
             // Make the containing digest entry durable in its exact held
@@ -408,8 +481,11 @@ impl MarkerStage {
             // Permit the originally exclusive empty stage to have a more
             // restrictive mode if preparation failed at fchmod. Never
             // unlink an unclassified leaf, nested mount or changed inode.
-            if stamp.id != id || stamp.uid != User::read()?.uid || stamp.links != 1
-                || meta.len() != 0 || meta.mode() & 0o7777 & !0o600 != 0
+            if stamp.id != id
+                || stamp.uid != User::read()?.uid
+                || stamp.links != 1
+                || meta.len() != 0
+                || meta.mode() & 0o7777 & !0o600 != 0
                 || FileStamp::at(dir, &self.name)? != Some(stamp)
                 || FileStamp::read(&self.file)? != stamp
             {
@@ -424,7 +500,12 @@ impl MarkerStage {
         let _ = discard();
     }
 
-    fn publish(self, policy: &Policy, guard: &SelectionGuard, attempted: &mut bool) -> Result<(File, bool)> {
+    fn publish(
+        self,
+        policy: &Policy,
+        guard: &SelectionGuard,
+        attempted: &mut bool,
+    ) -> Result<(File, bool)> {
         let checked = (|| -> Result<&File> {
             guard.check_local(policy)?;
             self.check(policy)?;
@@ -442,12 +523,16 @@ impl MarkerStage {
         // overwrite a marker or retry an uncertain rename. The caller
         // must not roll back any portal rights after this attempt, even if
         // the subsequent sync or exact marker confirmation fails.
-        let acknowledged = unsafe { libc::syscall(
-            libc::SYS_renameat2,
-            dir.as_raw_fd(), self.name.as_ptr(),
-            dir.as_raw_fd(), MARKER.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        ) } == 0;
+        let acknowledged = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                dir.as_raw_fd(),
+                self.name.as_ptr(),
+                dir.as_raw_fd(),
+                MARKER.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        } == 0;
         // Retain the original inode even after a nonzero/ambiguous return.
         // A safe post-attempt sync/observation cannot turn that into a
         // successful publication claim. Do not retry or unlink either name.
@@ -471,9 +556,16 @@ impl Policy {
         // SAFETY: credential queries take no arguments.
         let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
         manifest.validate()?;
-        if uid == 0 || uid != euid || self.app_id != manifest.id || &self.digest != digest
-            || !manifest.permission.as_ref().is_some_and(|r| r.optional.documents_write)
-            || manifest.required(SCOPE) || !self.requested.contains(&SCOPE)
+        if uid == 0
+            || uid != euid
+            || self.app_id != manifest.id
+            || &self.digest != digest
+            || !manifest
+                .permission
+                .as_ref()
+                .is_some_and(|r| r.optional.documents_write)
+            || manifest.required(SCOPE)
+            || !self.requested.contains(&SCOPE)
             || self.required.iter().any(|name| name == SCOPE.name())
         {
             return Err("selected write requires the verified signed non-root build's optional documents-write scope".into());
@@ -484,7 +576,10 @@ impl Policy {
         self.revalidate_system_profile()?;
         before_commit()?;
         let (app, _) = portal_scope(&self.portal_id, SCOPE)?;
-        let literal = self.system.as_ref().map_or(self.base.as_path(), |proof| proof.base());
+        let literal = self
+            .system
+            .as_ref()
+            .map_or(self.base.as_path(), |proof| proof.base());
         let state_root = literal.parent().ok_or("missing profile root")?.to_owned();
         // The legacy choose/reserve operations use this same picker lock.
         // This explicit exact-file path additionally holds the write-scope
@@ -495,14 +590,17 @@ impl Policy {
             let picker = strict_lock(self, PICKER, false)?;
             let documents = lock_documents(self)?;
             Ok(SelectionGuard {
-                picker, documents,
+                picker,
+                documents,
                 stamp: PublisherStamp::read(self, Some(publisher))?,
                 marker: marker_pin(self)?,
             })
         })?;
         let label = format!(
             "{} · Доверенный издатель SHA-256: {} · Сборка SHA-256: {}",
-            self.app_id, digest_key(publisher), digest_key(digest)
+            self.app_id,
+            digest_key(publisher),
+            digest_key(digest)
         );
         // No publisher lock during user interaction or full system admission.
         before_commit()?;
@@ -512,10 +610,10 @@ impl Policy {
         let leased = profile(self)?.0.metadata()?;
         let source = selected::select(&label, state_root, exact, (leased.dev(), leased.ino()))?;
         drop(guard.authorize(self, publisher)?);
-        let export = selected::commit(
-            &app, guard.marker.is_none(), source, &before_commit,
-            || guard.authorize(self, publisher),
-        )?;
+        let export =
+            selected::commit(&app, guard.marker.is_none(), source, &before_commit, || {
+                guard.authorize(self, publisher)
+            })?;
         // Construct all paths and revalidate the source/portal before
         // publishing the local marker. No slow work under publisher lock.
         let mut marker_stage = None;
@@ -531,7 +629,9 @@ impl Policy {
             let (marker, acknowledged) = if let Some(existing) = &guard.marker {
                 (existing.try_clone()?, true)
             } else {
-                marker_stage.take().ok_or("missing prepared writable marker")?
+                marker_stage
+                    .take()
+                    .ok_or("missing prepared writable marker")?
                     .publish(self, &guard, &mut attempted)?
             };
             drop(authority);
@@ -576,9 +676,14 @@ impl Policy {
             }
         };
         Ok(SelectedWritable {
-            policy: self, manifest, publisher: *publisher,
-            stamp: guard.stamp, export, digest: *digest,
-            marker, sandbox_path,
+            policy: self,
+            manifest,
+            publisher: *publisher,
+            stamp: guard.stamp,
+            export,
+            digest: *digest,
+            marker,
+            sandbox_path,
         })
     }
 }

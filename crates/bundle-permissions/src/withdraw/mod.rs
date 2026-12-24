@@ -1,19 +1,22 @@
 //! Explicit host-side withdrawal of persistent consent, never a launch path.
 //! An error in one independent group does not roll back a confirmed reduction.
-mod profile;
 mod document_item;
-pub use document_item::{
-    DocumentInspectReport, DocumentInventoryReport, DocumentRevokeReport,
-    document_inspect, document_inventory, document_revoke_if,
-};
+mod profile;
 use crate::{
     audit, device_grants, digest_key, document_portal_id, documents::withdraw as remote,
     portal_scope, withdraw_local as local,
 };
 use bundle_core::{Manifest, Permission, Result};
+pub use document_item::{
+    DocumentInspectReport, DocumentInventoryReport, DocumentRevokeReport, document_inspect,
+    document_inventory, document_revoke_if,
+};
 use profile::{Chain, Guard, LockResult};
 use serde::Serialize;
-use std::{collections::{BTreeMap, BTreeSet}, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 const CHOICES: &str = "permission-choices.lock";
 const PORTALS: [(Permission, &str); 3] = [
@@ -100,7 +103,12 @@ impl WithdrawalReport {
     }
 }
 
-fn observe(base: Option<&Path>, profile: Option<&std::fs::File>, row: &WithdrawalRow, serial_keys: &BTreeSet<String>) -> Result<&'static str> {
+fn observe(
+    base: Option<&Path>,
+    profile: Option<&std::fs::File>,
+    row: &WithdrawalRow,
+    serial_keys: &BTreeSet<String>,
+) -> Result<&'static str> {
     if row.group() == CHOICES {
         if serial_keys.contains(&row.scope) {
             // Do not describe an invalid legacy broad marker as effective
@@ -111,7 +119,9 @@ fn observe(base: Option<&Path>, profile: Option<&std::fs::File>, row: &Withdrawa
                 device_grants::DeviceGrantMode::SelectedPaths(_) => Ok("selected_paths"),
                 device_grants::DeviceGrantMode::None if decided => Ok("disabled"),
                 device_grants::DeviceGrantMode::None => Ok("not_granted"),
-                device_grants::DeviceGrantMode::AllMatching => Err("invalid typed serial state".into()),
+                device_grants::DeviceGrantMode::AllMatching => {
+                    Err("invalid typed serial state".into())
+                }
             };
         }
         return local::observe(base, &row.scope, row.required());
@@ -133,7 +143,11 @@ fn observe(base: Option<&Path>, profile: Option<&std::fs::File>, row: &Withdrawa
 // A double sample catches unlocked historical optional writers. Locks (even
 // absent ones) and the anchored chain are checked again before returning. No
 // entry is created or repaired. Busy groups don't hide independent rows.
-fn snapshot(chain: &Chain, rows: &[WithdrawalRow], serial_keys: &BTreeSet<String>) -> Vec<LockResult<&'static str>> {
+fn snapshot(
+    chain: &Chain,
+    rows: &[WithdrawalRow],
+    serial_keys: &BTreeSet<String>,
+) -> Vec<LockResult<&'static str>> {
     let base = chain.profile.as_ref().map(profile::at);
     let mut guards = BTreeMap::new();
     for group in std::iter::once(CHOICES).chain(PORTALS.iter().map(|(_, g)| *g)) {
@@ -149,9 +163,11 @@ fn snapshot(chain: &Chain, rows: &[WithdrawalRow], serial_keys: &BTreeSet<String
                     && let Some(dir) = chain.profile.as_ref()
                     && let Some(choices) = guard.held_file()
                 {
-                    crate::serial_state::authenticate_reduction_choice(dir, choices).map_err(|_| "unknown")?;
+                    crate::serial_state::authenticate_reduction_choice(dir, choices)
+                        .map_err(|_| "unknown")?;
                 }
-                observe(base.as_deref(), chain.profile.as_ref(), row, serial_keys).map_err(|_| "unknown")
+                observe(base.as_deref(), chain.profile.as_ref(), row, serial_keys)
+                    .map_err(|_| "unknown")
             })
             .collect::<Vec<_>>()
     };
@@ -182,7 +198,12 @@ fn snapshot(chain: &Chain, rows: &[WithdrawalRow], serial_keys: &BTreeSet<String
         .collect()
 }
 
-fn apply_local(chain: &Chain, rows: &mut [WithdrawalRow], serial_keys: &BTreeSet<String>, touched: &mut bool) {
+fn apply_local(
+    chain: &Chain,
+    rows: &mut [WithdrawalRow],
+    serial_keys: &BTreeSet<String>,
+    touched: &mut bool,
+) {
     if !rows.iter().any(|r| r.group() == CHOICES) {
         return;
     }
@@ -197,7 +218,8 @@ fn apply_local(chain: &Chain, rows: &mut [WithdrawalRow], serial_keys: &BTreeSet
                 let dir = chain.profile.as_ref().ok_or("unknown")?;
                 crate::serial_state::authenticate_reduction_fd(dir).map_err(|_| "unknown")?;
                 let choices = g.held_file().ok_or("unknown")?;
-                let exact_choices = crate::serial_state::authenticate_reduction_choice(dir, choices).is_ok();
+                let exact_choices =
+                    crate::serial_state::authenticate_reduction_choice(dir, choices).is_ok();
                 // A legacy private lock may be usable by the existing exact
                 // withdrawal guard yet fail the strict typed metadata proof.
                 // Confirm that original guard again before reducing access,
@@ -215,7 +237,9 @@ fn apply_local(chain: &Chain, rows: &mut [WithdrawalRow], serial_keys: &BTreeSet
                 withdrawal.map_err(|_| "unknown")?;
                 revision.map_err(|_| "unknown")?;
                 final_lock.map_err(|_| "unknown")?;
-            } else if row.required() && crate::system_profile::required_revision::eligible(&row.scope) {
+            } else if row.required()
+                && crate::system_profile::required_revision::eligible(&row.scope)
+            {
                 // This exact current required builtin may share a canonical
                 // profile with a system launch. Advance its non-authority
                 // generation even for repeated denials. An auxiliary
@@ -224,7 +248,9 @@ fn apply_local(chain: &Chain, rows: &mut [WithdrawalRow], serial_keys: &BTreeSet
                 let choices = g.held_file().ok_or("unknown")?;
                 *touched = true;
                 let revision = crate::system_profile::required_revision::bump(
-                    dir, choices, &row.scope,
+                    dir,
+                    choices,
+                    &row.scope,
                     || chain.revision_current(),
                     || chain.sync_revision_parent(),
                 );
@@ -236,7 +262,8 @@ fn apply_local(chain: &Chain, rows: &mut [WithdrawalRow], serial_keys: &BTreeSet
                 withdrawal.map_err(|_| "unknown")?;
                 revision.map_err(|_| "unknown")?;
             } else {
-                local::withdraw(base, &row.scope, row.required(), touched).map_err(|_| "unknown")?;
+                local::withdraw(base, &row.scope, row.required(), touched)
+                    .map_err(|_| "unknown")?;
             }
             g.current(chain)?;
             Ok(())

@@ -4,31 +4,30 @@
 //! opening and closing a duplicate of its inode would lose POSIX snapshot
 //! leases. All subsequent name observations use statx relative to pinned
 //! ancestors; all locks and marker lookups stay beneath the held descriptor.
-pub(crate) mod required_revision;
-mod reduction;
-mod required_retry;
-mod required_reaffirm;
 mod optional_reduction;
+mod reduction;
+mod required_reaffirm;
+mod required_retry;
+pub(crate) mod required_revision;
+use crate::{ReviewedState, ReviewedStates, batch_scope_allowed};
+use bundle_core::{Permission, Result};
 pub use optional_reduction::{
-    CanonicalOptionalReductionBinding, CanonicalOptionalReductionReceipt, CanonicalOptionalReductionReview,
-    review_optional_reduction, revoke_optional_reduction,
-};
-pub use required_reaffirm::{
-    CanonicalReaffirmBinding, CanonicalReaffirmReceipt, CanonicalReaffirmReview,
-    review_required_reaffirm, reaffirm_denied_revision,
-};
-pub use required_retry::{
-    CanonicalRetryBinding, CanonicalRetryReceipt, CanonicalRetryReview,
-    review_required_retry, retry_required_conditionally,
-    CanonicalGrantBinding, CanonicalGrantReceipt, CanonicalGrantReview,
-    review_required_grant, grant_required_conditionally,
+    CanonicalOptionalReductionBinding, CanonicalOptionalReductionReceipt,
+    CanonicalOptionalReductionReview, review_optional_reduction, revoke_optional_reduction,
 };
 pub use reduction::{
     CanonicalReductionBinding, CanonicalReductionReceipt, CanonicalReductionReview,
     review_required_reduction, revoke_required_reduction,
 };
-use crate::{ReviewedState, ReviewedStates, batch_scope_allowed};
-use bundle_core::{Permission, Result};
+pub use required_reaffirm::{
+    CanonicalReaffirmBinding, CanonicalReaffirmReceipt, CanonicalReaffirmReview,
+    reaffirm_denied_revision, review_required_reaffirm,
+};
+pub use required_retry::{
+    CanonicalGrantBinding, CanonicalGrantReceipt, CanonicalGrantReview, CanonicalRetryBinding,
+    CanonicalRetryReceipt, CanonicalRetryReview, grant_required_conditionally,
+    retry_required_conditionally, review_required_grant, review_required_retry,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
@@ -139,7 +138,12 @@ fn fd_stat(file: &File, mask: u32) -> Result<libc::statx> {
 fn at_stat(parent: &File, name: &CStr, mask: u32) -> Result<Option<libc::statx>> {
     // Observe the name without activating an automount at its terminal
     // leaf. Compare that unopened entry to the already held authority.
-    match stat(parent.as_raw_fd(), name, libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT, mask) {
+    match stat(
+        parent.as_raw_fd(),
+        name,
+        libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT,
+        mask,
+    ) {
         Ok(info) => Ok(Some(info)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
@@ -263,8 +267,12 @@ impl FileStamp {
         // Actual ordinary launch does not require one fixed owner access
         // mode. No non-owner access, special bits, links or foreign mount.
         let stamp = self;
-        if stamp.id.kind != libc::S_IFREG || stamp.uid != uid || stamp.links != 1
-            || stamp.id.mount != mount || stamp.mode & 0o7077 != 0 || stamp.bytes != len
+        if stamp.id.kind != libc::S_IFREG
+            || stamp.uid != uid
+            || stamp.links != 1
+            || stamp.id.mount != mount
+            || stamp.mode & 0o7077 != 0
+            || stamp.bytes != len
         {
             return Err("unexpected launch authority file length".into());
         }
@@ -277,7 +285,9 @@ impl FileStamp {
         }
         if strict {
             self.private(uid, mount)?;
-            if self.mode & 0o7777 != 0o600 { return Err("invalid private launch marker".into()); }
+            if self.mode & 0o7777 != 0o600 {
+                return Err("invalid private launch marker".into());
+            }
         }
         Ok(())
     }
@@ -375,26 +385,44 @@ impl std::error::Error for LaunchDataUnavailable {}
 // reclassify the new FD before any error can drop it. Mount IDs alone cannot
 // distinguish bind aliases of a leased inode.
 fn guarded_proc_open(
-    parent: RawFd, name: &CStr, flags: i32, kind: u32, leased: Option<Identity>,
+    parent: RawFd,
+    name: &CStr,
+    flags: i32,
+    kind: u32,
+    leased: Option<Identity>,
 ) -> Result<File> {
     guarded_proc_open_exact(parent, name, flags, kind, leased, None)
 }
 
 fn guarded_proc_open_exact(
-    parent: RawFd, name: &CStr, flags: i32, kind: u32, leased: Option<Identity>,
+    parent: RawFd,
+    name: &CStr,
+    flags: i32,
+    kind: u32,
+    leased: Option<Identity>,
     expected: Option<Identity>,
 ) -> Result<File> {
-    let Some(leased) = leased else { return Ok(open_at(parent, name, flags)?); };
-    let stat_flags = libc::AT_NO_AUTOMOUNT |
-        if flags & libc::O_NOFOLLOW != 0 { libc::AT_SYMLINK_NOFOLLOW } else { 0 };
+    let Some(leased) = leased else {
+        return Ok(open_at(parent, name, flags)?);
+    };
+    let stat_flags = libc::AT_NO_AUTOMOUNT
+        | if flags & libc::O_NOFOLLOW != 0 {
+            libc::AT_SYMLINK_NOFOLLOW
+        } else {
+            0
+        };
     let before = Identity::from_stat(&stat(parent, name, stat_flags, ID_MASK)?);
     if before.kind != kind || before.same_inode(leased) || expected.is_some_and(|id| id != before) {
         return Err(CHANGED.into());
     }
     let file = match open_at(parent, name, flags) {
         Ok(file) => file,
-        Err(e) if expected.is_some() && flags & libc::O_ACCMODE == libc::O_RDONLY
-            && e.raw_os_error().is_some_and(|errno| matches!(errno, libc::EACCES | libc::EPERM | libc::EIO)) =>
+        Err(e)
+            if expected.is_some()
+                && flags & libc::O_ACCMODE == libc::O_RDONLY
+                && e.raw_os_error().is_some_and(|errno| {
+                    matches!(errno, libc::EACCES | libc::EPERM | libc::EIO)
+                }) =>
         {
             return Err(LaunchDataUnavailable(e).into());
         }
@@ -407,22 +435,33 @@ fn guarded_proc_open_exact(
             return Err(CHANGED.into());
         }
     };
-    if actual != before ||
-        Identity::from_stat(&stat(parent, name, stat_flags, ID_MASK)?) != before {
+    if actual != before || Identity::from_stat(&stat(parent, name, stat_flags, ID_MASK)?) != before
+    {
         return Err(CHANGED.into());
     }
     Ok(file)
 }
 
 pub(super) fn launch_directory_at(parent: RawFd, name: &CStr, leased: Identity) -> Result<File> {
-    let dir = guarded_proc_open(parent, name, libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY,
-        libc::S_IFDIR, Some(leased))?;
+    let dir = guarded_proc_open(
+        parent,
+        name,
+        libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY,
+        libc::S_IFDIR,
+        Some(leased),
+    )?;
     reject_launch_fs(&dir)?;
     Ok(dir)
 }
 
 pub(super) fn launch_symlink_at(parent: RawFd, name: &CStr, leased: Identity) -> Result<File> {
-    let link = guarded_proc_open(parent, name, libc::O_PATH | libc::O_NOFOLLOW, libc::S_IFLNK, Some(leased))?;
+    let link = guarded_proc_open(
+        parent,
+        name,
+        libc::O_PATH | libc::O_NOFOLLOW,
+        libc::S_IFLNK,
+        Some(leased),
+    )?;
     reject_launch_fs(&link)?;
     Ok(link)
 }
@@ -452,11 +491,18 @@ impl Proc {
     fn open_checked(leased: Option<Identity>, launch_native: bool) -> Result<Self> {
         let dir_flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW;
         let root = guarded_proc_open(libc::AT_FDCWD, c"/", dir_flags, libc::S_IFDIR, leased)?;
-        if launch_native { reject_launch_fs(&root)?; }
+        if launch_native {
+            reject_launch_fs(&root)?;
+        }
         let proc = guarded_proc_open(root.as_raw_fd(), c"proc", dir_flags, libc::S_IFDIR, leased)?;
         let mount = require_proc(&proc, None, libc::S_IFDIR)?.mount;
-        let link = guarded_proc_open(proc.as_raw_fd(), c"self", libc::O_PATH | libc::O_NOFOLLOW,
-            libc::S_IFLNK, leased)?;
+        let link = guarded_proc_open(
+            proc.as_raw_fd(),
+            c"self",
+            libc::O_PATH | libc::O_NOFOLLOW,
+            libc::S_IFLNK,
+            leased,
+        )?;
         let link_id = require_proc(&link, Some(mount), libc::S_IFLNK)?;
         let pid = read_link(&link)?;
         if pid.len() > 10
@@ -470,11 +516,28 @@ impl Proc {
         {
             return Err(UNSAFE.into());
         }
-        let process = guarded_proc_open(proc.as_raw_fd(), &CString::new(pid.as_slice())?,
-            dir_flags, libc::S_IFDIR, leased)?;
+        let process = guarded_proc_open(
+            proc.as_raw_fd(),
+            &CString::new(pid.as_slice())?,
+            dir_flags,
+            libc::S_IFDIR,
+            leased,
+        )?;
         let id = require_proc(&process, Some(mount), libc::S_IFDIR)?;
-        let followed = guarded_proc_open(proc.as_raw_fd(), c"self", libc::O_PATH | libc::O_DIRECTORY, libc::S_IFDIR, leased)?;
-        let again = guarded_proc_open(proc.as_raw_fd(), c"self", libc::O_PATH | libc::O_NOFOLLOW, libc::S_IFLNK, leased)?;
+        let followed = guarded_proc_open(
+            proc.as_raw_fd(),
+            c"self",
+            libc::O_PATH | libc::O_DIRECTORY,
+            libc::S_IFDIR,
+            leased,
+        )?;
+        let again = guarded_proc_open(
+            proc.as_raw_fd(),
+            c"self",
+            libc::O_PATH | libc::O_NOFOLLOW,
+            libc::S_IFLNK,
+            leased,
+        )?;
         if require_proc(&followed, Some(mount), libc::S_IFDIR)? != id
             || require_proc(&again, Some(mount), libc::S_IFLNK)? != link_id
             || read_link(&again)? != pid
@@ -496,8 +559,13 @@ impl Proc {
 
     pub(super) fn full_maps(&self) -> Result<()> {
         for name in [c"uid_map", c"gid_map"] {
-            let pin = guarded_proc_open(self.process.as_raw_fd(), name,
-                libc::O_PATH | libc::O_NOFOLLOW, libc::S_IFREG, self.leased)?;
+            let pin = guarded_proc_open(
+                self.process.as_raw_fd(),
+                name,
+                libc::O_PATH | libc::O_NOFOLLOW,
+                libc::S_IFREG,
+                self.leased,
+            )?;
             let id = require_proc(&pin, Some(self.mount), libc::S_IFREG)?;
             let stamp = FileStamp::read(&pin)?;
             let file = if self.leased.is_some() {
@@ -527,8 +595,13 @@ impl Proc {
     }
 
     fn fd_dir_with_lease(&self, leased: Option<Identity>) -> Result<File> {
-        let dir = guarded_proc_open(self.process.as_raw_fd(), c"fd",
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW, libc::S_IFDIR, leased)?;
+        let dir = guarded_proc_open(
+            self.process.as_raw_fd(),
+            c"fd",
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            libc::S_IFDIR,
+            leased,
+        )?;
         require_proc(&dir, Some(self.mount), libc::S_IFDIR)?;
         Ok(dir)
     }
@@ -538,8 +611,13 @@ impl Proc {
     }
 
     fn link_with_lease(&self, dir: &File, name: &CStr, leased: Option<Identity>) -> Result<File> {
-        let link = guarded_proc_open(dir.as_raw_fd(), name,
-            libc::O_PATH | libc::O_NOFOLLOW, libc::S_IFLNK, leased)?;
+        let link = guarded_proc_open(
+            dir.as_raw_fd(),
+            name,
+            libc::O_PATH | libc::O_NOFOLLOW,
+            libc::S_IFLNK,
+            leased,
+        )?;
         require_proc(&link, Some(self.mount), libc::S_IFLNK)?;
         Ok(link)
     }
@@ -573,7 +651,12 @@ impl Proc {
     // walking a fresh /proc path or re-reading account maps/passwd.
     fn verify_named_anchors(&self) -> Result<()> {
         let id_at = |dir: RawFd, name: &CStr, flags: i32| -> Result<Identity> {
-            Ok(Identity::from_stat(&stat(dir, name, flags | libc::AT_NO_AUTOMOUNT, ID_MASK)?))
+            Ok(Identity::from_stat(&stat(
+                dir,
+                name,
+                flags | libc::AT_NO_AUTOMOUNT,
+                ID_MASK,
+            )?))
         };
         reject_launch_fs(&self._root)?;
         let root = Identity::read(&self._root)?;
@@ -585,7 +668,8 @@ impl Proc {
             || id_at(self._proc.as_raw_fd(), c"self", libc::AT_SYMLINK_NOFOLLOW)? != slink
             || id_at(self._proc.as_raw_fd(), &self.pid, libc::AT_SYMLINK_NOFOLLOW)? != process
             || id_at(self._proc.as_raw_fd(), c"self", 0)? != process
-            || read_link(&self._self_link)? != self.pid.as_bytes() {
+            || read_link(&self._self_link)? != self.pid.as_bytes()
+        {
             return Err(CHANGED.into());
         }
         Ok(())
@@ -600,13 +684,24 @@ impl Proc {
         self.verify_profile_link_pinned(&dir, profile, stamp, base)
     }
 
-    fn verify_profile_link_pinned(&self, dir: &File, profile: &File, stamp: DirStamp, base: &Path) -> Result<()> {
+    fn verify_profile_link_pinned(
+        &self,
+        dir: &File,
+        profile: &File,
+        stamp: DirStamp,
+        base: &Path,
+    ) -> Result<()> {
         self.verify_named_anchors()?;
         let fd_id = require_proc(dir, Some(self.mount), libc::S_IFDIR)?;
         let check_fd_dir = || -> Result<()> {
-            if Identity::from_stat(&stat(self.process.as_raw_fd(), c"fd",
-                libc::AT_NO_AUTOMOUNT | libc::AT_SYMLINK_NOFOLLOW, ID_MASK)?) != fd_id
-                || require_proc(dir, Some(self.mount), libc::S_IFDIR)? != fd_id {
+            if Identity::from_stat(&stat(
+                self.process.as_raw_fd(),
+                c"fd",
+                libc::AT_NO_AUTOMOUNT | libc::AT_SYMLINK_NOFOLLOW,
+                ID_MASK,
+            )?) != fd_id
+                || require_proc(dir, Some(self.mount), libc::S_IFDIR)? != fd_id
+            {
                 return Err(CHANGED.into());
             }
             Ok(())
@@ -634,8 +729,13 @@ impl Proc {
 
 pub(super) fn require_launch_mkdir_mode(leased: Identity) -> Result<()> {
     let proc = Proc::open_for_launch(leased)?;
-    let pin = guarded_proc_open(proc.process.as_raw_fd(), c"status",
-        libc::O_PATH | libc::O_NOFOLLOW, libc::S_IFREG, Some(leased))?;
+    let pin = guarded_proc_open(
+        proc.process.as_raw_fd(),
+        c"status",
+        libc::O_PATH | libc::O_NOFOLLOW,
+        libc::S_IFREG,
+        Some(leased),
+    )?;
     let id = require_proc(&pin, Some(proc.mount), libc::S_IFREG)?;
     let stamp = FileStamp::read(&pin)?;
     let file = reopen_regular_with_proc(&proc, &pin, stamp, libc::O_RDONLY)?;
@@ -651,7 +751,10 @@ pub(super) fn require_launch_mkdir_mode(leased: Identity) -> Result<()> {
     for line in prefix.split(|&b| b == b'\n') {
         if let Some(field) = line.strip_prefix(b"Umask:") {
             let field = std::str::from_utf8(field)?.trim();
-            if mode.is_some() || field.len() != 4 || !field.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            if mode.is_some()
+                || field.len() != 4
+                || !field.bytes().all(|b| matches!(b, b'0'..=b'7'))
+            {
                 return Err("launch umask unavailable".into());
             }
             mode = Some(u32::from_str_radix(field, 8)?);
@@ -670,13 +773,22 @@ pub(super) fn reopen_regular(pin: &File, stamp: FileStamp, flags: i32) -> Result
     reopen_regular_with_proc(&proc, pin, stamp, flags)
 }
 
-pub(super) fn reopen_launch_regular(pin: &File, stamp: FileStamp, flags: i32, leased: Identity) -> Result<File> {
+pub(super) fn reopen_launch_regular(
+    pin: &File,
+    stamp: FileStamp,
+    flags: i32,
+    leased: Identity,
+) -> Result<File> {
     let proc = Proc::open_for_launch(leased)?;
     reopen_regular_with_proc(&proc, pin, stamp, flags)
 }
 
 fn reopen_regular_with_proc(proc: &Proc, pin: &File, stamp: FileStamp, flags: i32) -> Result<File> {
-    if stamp.id.kind != libc::S_IFREG || proc.leased.is_some_and(|leased| leased.same_inode(stamp.id)) {
+    if stamp.id.kind != libc::S_IFREG
+        || proc
+            .leased
+            .is_some_and(|leased| leased.same_inode(stamp.id))
+    {
         return Err(UNSAFE.into());
     }
     let dir = proc.fd_dir()?;
@@ -687,27 +799,44 @@ fn reopen_regular_with_proc(proc: &Proc, pin: &File, stamp: FileStamp, flags: i3
     if FileStamp::from_stat(&stat(dir.as_raw_fd(), &name, 0, FILE_MASK)?) != stamp {
         return Err(CHANGED.into());
     }
-    let text = if proc.leased.is_some() { Some(read_link(&link)?) } else { None };
+    let text = if proc.leased.is_some() {
+        Some(read_link(&link)?)
+    } else {
+        None
+    };
     let validate_link = || -> Result<()> {
         let again = proc.link(&dir, &name)?;
         if require_proc(&again, Some(proc.mount), libc::S_IFLNK)? != link_id
-            || FileStamp::read(pin)? != stamp {
+            || FileStamp::read(pin)? != stamp
+        {
             return Err(CHANGED.into());
         }
         if let Some(text) = &text {
-            if read_link(&again)? != *text || read_link(&link)? != *text
+            if read_link(&again)? != *text
+                || read_link(&link)? != *text
                 || FileStamp::from_stat(&stat(dir.as_raw_fd(), &name, 0, FILE_MASK)?) != stamp
-                || Identity::from_stat(&stat(proc.process.as_raw_fd(), c"fd",
-                    libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT, ID_MASK)?) != dir_id
-                || require_proc(&dir, Some(proc.mount), libc::S_IFDIR)? != dir_id {
+                || Identity::from_stat(&stat(
+                    proc.process.as_raw_fd(),
+                    c"fd",
+                    libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT,
+                    ID_MASK,
+                )?) != dir_id
+                || require_proc(&dir, Some(proc.mount), libc::S_IFDIR)? != dir_id
+            {
                 return Err(CHANGED.into());
             }
             proc.verify_named_anchors()?;
         }
         Ok(())
     };
-    let file = match guarded_proc_open_exact(dir.as_raw_fd(), &name, flags | libc::O_NONBLOCK,
-        libc::S_IFREG, proc.leased, Some(stamp.id)) {
+    let file = match guarded_proc_open_exact(
+        dir.as_raw_fd(),
+        &name,
+        flags | libc::O_NONBLOCK,
+        libc::S_IFREG,
+        proc.leased,
+        Some(stamp.id),
+    ) {
         Ok(file) => file,
         Err(e) if e.is::<LaunchDataUnavailable>() => {
             // Stable record I/O failure may be Unknown only after the exact
@@ -717,7 +846,9 @@ fn reopen_regular_with_proc(proc: &Proc, pin: &File, stamp: FileStamp, flags: i3
         }
         Err(e) => return Err(e),
     };
-    if FileStamp::read(&file)? != stamp { return Err(CHANGED.into()); }
+    if FileStamp::read(&file)? != stamp {
+        return Err(CHANGED.into());
+    }
     validate_link()?;
     Ok(file)
 }
@@ -787,7 +918,10 @@ impl Chain {
         let root = &self.dirs[0];
         let current_root = || -> Result<DirStamp> {
             Ok(DirStamp::from_stat(&stat(
-                libc::AT_FDCWD, c"/", libc::AT_SYMLINK_NOFOLLOW, MODE_MASK,
+                libc::AT_FDCWD,
+                c"/",
+                libc::AT_SYMLINK_NOFOLLOW,
+                MODE_MASK,
             )?))
         };
         if current_root()? != root.stamp || DirStamp::read_launch(&root.file)? != root.stamp {
@@ -1015,7 +1149,9 @@ fn mkdir_if_missing(parent: &File, name: &CStr) -> Result<()> {
 }
 
 fn recheck_dir(parent: &File, name: &CStr, pin: &DirPin) -> Result<()> {
-    if DirStamp::read_launch(&pin.file)? != pin.stamp || DirStamp::at(parent, name)? != Some(pin.stamp) {
+    if DirStamp::read_launch(&pin.file)? != pin.stamp
+        || DirStamp::at(parent, name)? != Some(pin.stamp)
+    {
         return Err(CHANGED.into());
     }
     Ok(())
@@ -1079,7 +1215,11 @@ impl Publisher {
     }
 
     fn lock_anchored(
-        &self, bundle: &DirPin, uid: u32, nonblocking: bool, leased: Option<Identity>,
+        &self,
+        bundle: &DirPin,
+        uid: u32,
+        nonblocking: bool,
+        leased: Option<Identity>,
     ) -> Result<File> {
         let fresh = if let Some(leased) = leased {
             // A runtime may already hold a POSIX lease on its digest inode.
@@ -1092,8 +1232,11 @@ impl Publisher {
             {
                 return Err(CHANGED.into());
             }
-            let file = open_at(bundle.file.as_raw_fd(), c"publishers",
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)?;
+            let file = open_at(
+                bundle.file.as_raw_fd(),
+                c"publishers",
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            )?;
             let id = match Identity::read(&file) {
                 Ok(id) if !id.same_inode(leased) => id,
                 _ => {
@@ -1101,12 +1244,16 @@ impl Publisher {
                     return Err(CHANGED.into());
                 }
             };
-            if id != expected.id || DirStamp::read(&file)? != expected
+            if id != expected.id
+                || DirStamp::read(&file)? != expected
                 || DirStamp::at(&bundle.file, c"publishers")? != Some(expected)
             {
                 return Err(CHANGED.into());
             }
-            DirPin { file, stamp: expected }
+            DirPin {
+                file,
+                stamp: expected,
+            }
         } else {
             open_private_dir(bundle, c"publishers", uid, true)?
         };
@@ -1226,8 +1373,16 @@ impl SystemProfile {
         let profile = open_private_dir(bundle, &digest_name, account.user.uid, true)?;
         let base = account.home.join(".local/state/bundle").join(digest);
         let fd_path = PathBuf::from(format!("/proc/self/fd/{}", profile.file.as_raw_fd()));
-        for fd in [&proc._root, &proc._proc, &proc._self_link, &proc.process, &proc_fd] {
-            if Identity::read(fd)?.same_inode(profile.stamp.id) { return Err(CHANGED.into()); }
+        for fd in [
+            &proc._root,
+            &proc._proc,
+            &proc._self_link,
+            &proc.process,
+            &proc_fd,
+        ] {
+            if Identity::read(fd)?.same_inode(profile.stamp.id) {
+                return Err(CHANGED.into());
+            }
         }
         proc.leased = Some(profile.stamp.id);
         let result = Self {
@@ -1279,7 +1434,12 @@ impl SystemProfile {
         {
             return Err(CHANGED.into());
         }
-        self.proc.verify_profile_link_pinned(&self.proc_fd, &self.profile, self.profile_stamp, &self.base)?;
+        self.proc.verify_profile_link_pinned(
+            &self.proc_fd,
+            &self.profile,
+            self.profile_stamp,
+            &self.base,
+        )?;
         for (name, pin) in self.resources.lock().map_err(|_| CHANGED)?.iter() {
             recheck_dir(&self.profile, &component(name.as_bytes())?, pin)?;
         }
@@ -1288,7 +1448,8 @@ impl SystemProfile {
 
     pub fn revalidate(&self) -> Result<()> {
         self.revalidate_metadata()?;
-        self.account.revalidate_account_with_lease(Some(self.profile_stamp.id))?;
+        self.account
+            .revalidate_account_with_lease(Some(self.profile_stamp.id))?;
         self.publisher.revalidate_bytes(self.state.end())?;
         self.revalidate_metadata()
     }
@@ -1408,18 +1569,24 @@ impl SystemProfile {
 
     pub(crate) fn try_publisher_guard(&self) -> Result<File> {
         self.revalidate_metadata()?;
-        let guard = self
-            .publisher
-            .lock_anchored(self.state.end(), self.account.user.uid, true, Some(self.profile_stamp.id))?;
+        let guard = self.publisher.lock_anchored(
+            self.state.end(),
+            self.account.user.uid,
+            true,
+            Some(self.profile_stamp.id),
+        )?;
         self.revalidate_metadata()?;
         Ok(guard)
     }
 
     pub(crate) fn publisher_guard(&self) -> Result<File> {
         self.revalidate_metadata()?;
-        let guard = self
-            .publisher
-            .lock_anchored(self.state.end(), self.account.user.uid, false, Some(self.profile_stamp.id))?;
+        let guard = self.publisher.lock_anchored(
+            self.state.end(),
+            self.account.user.uid,
+            false,
+            Some(self.profile_stamp.id),
+        )?;
         self.revalidate_metadata()?;
         Ok(guard)
     }
@@ -1879,16 +2046,16 @@ pub fn inspect_system_profile(
     if let Err(code) = ObservedPin::confirm(pin.as_ref(), &dir, &key_name) {
         return report.trust_unknown(code);
     }
-    if let Ok(observed) = &profile {
-        if let Err(code) = observed.confirm(bundle, &digest_name, account.user, required) {
-            profile = Err(code);
-        }
+    if let Ok(observed) = &profile
+        && let Err(code) = observed.confirm(bundle, &digest_name, account.user, required)
+    {
+        profile = Err(code);
     }
     // Release both guards before a final full account byte check.
-    if let Ok(observed) = &profile {
-        if let Err(code) = observed.unlock() {
-            profile = Err(code);
-        }
+    if let Ok(observed) = &profile
+        && let Err(code) = observed.unlock()
+    {
+        profile = Err(code);
     }
     if dir.file.unlock().is_err() {
         return report.trust_unknown(PUBLISHER_UNVERIFIED);

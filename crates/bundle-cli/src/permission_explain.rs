@@ -73,22 +73,40 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
         );
         println!(
             "  Slot: {} · policy: {} · local decisions: {} · trust: {}",
-            system.slot_status, system.root_policy_match, system.local_decisions_status, system.local_trust
+            system.slot_status,
+            system.root_policy_match,
+            system.local_decisions_status,
+            system.local_trust
         );
         if let Some(hash) = &system.policy_sha256 {
             println!("  Policy SHA-256: {hash}");
         }
         if let Some(rule) = &system.selected_rule {
-            println!("  Matched build: {} · publisher {}", rule.digest, rule.publisher);
-            println!("  Allowed requests: {}", rule.allowed_requested_scopes.join(", "));
-            println!("  Preapproved required: {}", rule.preapproved_required.join(", "));
+            println!(
+                "  Matched build: {} · publisher {}",
+                rule.digest, rule.publisher
+            );
+            println!(
+                "  Allowed requests: {}",
+                rule.allowed_requested_scopes.join(", ")
+            );
+            println!(
+                "  Preapproved required: {}",
+                rule.preapproved_required.join(", ")
+            );
         }
-        println!("  Account: {} · profile: {}", system.account_status, system.profile_status);
+        println!(
+            "  Account: {} · profile: {}",
+            system.account_status, system.profile_status
+        );
         for reason in system.blockers.iter().chain(&system.unknowns) {
             println!("  {reason}");
         }
         for row in &system.required {
-            println!("  {} [{}]: {} ({})", row.scope, row.saved_decision, row.prospective_effect, row.reason_code);
+            println!(
+                "  {} [{}]: {} ({})",
+                row.scope, row.saved_decision, row.prospective_effect, row.reason_code
+            );
         }
         println!("{}", system.limitations);
     }

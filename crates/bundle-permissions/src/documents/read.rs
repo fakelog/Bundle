@@ -4,10 +4,10 @@
 mod batch;
 mod existing;
 pub(crate) mod folder;
-pub(crate) use existing::{Existing, open_existing};
-pub use existing::validate_existing_document_id;
 pub(super) use batch::decode_many;
 pub(crate) use batch::{commit_many, launch_views, rollback_many, select_many};
+pub use existing::validate_existing_document_id;
+pub(crate) use existing::{Existing, open_existing};
 
 use super::{
     DOC_PATH, DOCUMENTS, Results, Selection, activate, bus, choose, export_args, filesystem,
@@ -144,12 +144,11 @@ fn same_file(a: &File, b: &File) -> Result<()> {
 impl Source {
     fn same_source(&self, other: &File) -> Result<()> {
         same_file(&self.file, other)?;
-        if let Some(expected) = self.expected_mount {
-            if crate::protected_paths::mount(&self.file)? != expected
-                || crate::protected_paths::mount(other)? != expected
-            {
-                return Err("selected file mount changed".into());
-            }
+        if let Some(expected) = self.expected_mount
+            && (crate::protected_paths::mount(&self.file)? != expected
+                || crate::protected_paths::mount(other)? != expected)
+        {
+            return Err("selected file mount changed".into());
         }
         Ok(())
     }

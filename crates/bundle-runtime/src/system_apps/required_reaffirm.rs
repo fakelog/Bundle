@@ -37,7 +37,9 @@ impl<'a> SystemRequiredReaffirmRequest<'a> {
         }
     }
     fn binding<'b>(
-        &'b self, root_witness: &'b [u8; 32], preapproved: bool,
+        &'b self,
+        root_witness: &'b [u8; 32],
+        preapproved: bool,
     ) -> CanonicalReaffirmBinding<'b> {
         CanonicalReaffirmBinding {
             id: self.id,
@@ -52,8 +54,12 @@ impl<'a> SystemRequiredReaffirmRequest<'a> {
 }
 
 fn valid_token(value: Option<&str>) -> bool {
-    value.is_some_and(|value| value.len() == 64
-        && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    value.is_some_and(|value| {
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 fn known_decision(value: &str) -> bool {
@@ -104,7 +110,9 @@ impl SystemRequiredReaffirmReview {
         }
     }
     fn from_local(
-        request: &SystemRequiredReductionRequest<'_>, preapproved: bool, review: CanonicalReaffirmReview,
+        request: &SystemRequiredReductionRequest<'_>,
+        preapproved: bool,
+        review: CanonicalReaffirmReview,
     ) -> Self {
         let mut report = Self {
             schema: 1,
@@ -141,7 +149,8 @@ impl SystemRequiredReaffirmReview {
                 && observation_status(report.profile_status)
                 && observation_status(report.choices_lock_status)
                 && observation_status(report.prompt_lock_status)
-                && (revision_status(report.revision_status) || report.revision_status == "not_checked")
+                && (revision_status(report.revision_status)
+                    || report.revision_status == "not_checked")
                 && (report.status == "blocked"
                     || (report.saved_decision == "unknown"
                         && matches!(report.profile_status, "unknown" | "not_checked")
@@ -194,7 +203,11 @@ impl SystemRequiredReaffirmReceipt {
             schema: 1,
             operation: "required_permission_reaffirm_denied_revision",
             identity: RequestedIdentity::new(request),
-            status: if failure.status == "unknown" { "error" } else { failure.status },
+            status: if failure.status == "unknown" {
+                "error"
+            } else {
+                failure.status
+            },
             preapproved_by_rule: None,
             before: None,
             revision_before: None,
@@ -208,7 +221,9 @@ impl SystemRequiredReaffirmReceipt {
         }
     }
     fn from_local(
-        request: &SystemRequiredReductionRequest<'_>, preapproved: bool, receipt: CanonicalReaffirmReceipt,
+        request: &SystemRequiredReductionRequest<'_>,
+        preapproved: bool,
+        receipt: CanonicalReaffirmReceipt,
     ) -> Self {
         let mut report = Self {
             schema: 1,
@@ -226,24 +241,30 @@ impl SystemRequiredReaffirmReceipt {
             reason_code: receipt.reason_code,
             execution_origin: "unchecked",
         };
-        let valid = !report.permission_marker_mutation_attempted && if report.status == "confirmed" {
-            report.before == Some("denied")
-                && report.revision_before == Some("missing")
-                && report.after == Some("denied")
-                && report.revision_after == Some("valid")
-                && report.revision_initialization == "initialized"
-                && report.reason_code.is_none()
-        } else {
-            matches!(report.status, "blocked" | "stale" | "error" | "unconfirmed")
-                && report.after.is_none() && report.revision_after.is_none()
-                && report.reason_code.is_some()
-                && matches!(report.revision_initialization, "not_attempted" | "initialized" | "unconfirmed")
-                && (report.status == "unconfirmed") == report.attempted()
-                && report.before.is_none_or(known_decision)
-                && report.revision_before.is_none_or(revision_status)
-                && (!report.attempted()
-                    || (report.before == Some("denied") && report.revision_before == Some("missing")))
-        };
+        let valid = !report.permission_marker_mutation_attempted
+            && if report.status == "confirmed" {
+                report.before == Some("denied")
+                    && report.revision_before == Some("missing")
+                    && report.after == Some("denied")
+                    && report.revision_after == Some("valid")
+                    && report.revision_initialization == "initialized"
+                    && report.reason_code.is_none()
+            } else {
+                matches!(report.status, "blocked" | "stale" | "error" | "unconfirmed")
+                    && report.after.is_none()
+                    && report.revision_after.is_none()
+                    && report.reason_code.is_some()
+                    && matches!(
+                        report.revision_initialization,
+                        "not_attempted" | "initialized" | "unconfirmed"
+                    )
+                    && (report.status == "unconfirmed") == report.attempted()
+                    && report.before.is_none_or(known_decision)
+                    && report.revision_before.is_none_or(revision_status)
+                    && (!report.attempted()
+                        || (report.before == Some("denied")
+                            && report.revision_before == Some("missing")))
+            };
         if !valid {
             report.invalidate(INITIALIZATION_UNCONFIRMED);
         }
@@ -256,7 +277,11 @@ impl SystemRequiredReaffirmReceipt {
         // Even without marker writes by this command a publication can
         // already have occurred, and another actor could change the state.
         // Preserve historical before and initialization flags only.
-        self.status = if self.attempted() { "unconfirmed" } else { "error" };
+        self.status = if self.attempted() {
+            "unconfirmed"
+        } else {
+            "error"
+        };
         self.preapproved_by_rule = None;
         self.after = None;
         self.revision_after = None;
@@ -276,11 +301,21 @@ pub fn review_system_required_reaffirm(
     root_request.validate()?;
     let proof = match RootProof::prepare(&root_request, scratch, &check_scratch) {
         Ok(proof) => proof,
-        Err(failure) => return Ok(SystemRequiredReaffirmReview::failure(&root_request, failure)),
+        Err(failure) => {
+            return Ok(SystemRequiredReaffirmReview::failure(
+                &root_request,
+                failure,
+            ));
+        }
     };
     let witness = match proof.retry_witness(request.id, &check_scratch) {
         Ok(witness) => witness,
-        Err(_) => return Ok(SystemRequiredReaffirmReview::failure(&root_request, Failure::stale(ROOT_CHANGED))),
+        Err(_) => {
+            return Ok(SystemRequiredReaffirmReview::failure(
+                &root_request,
+                Failure::stale(ROOT_CHANGED),
+            ));
+        }
     };
     let binding = request.binding(&witness, proof.preapproved);
     let local = review_required_reaffirm(
@@ -288,7 +323,8 @@ pub fn review_system_required_reaffirm(
         || proof.full(request.id, &check_scratch),
         || proof.retry_metadata(request.id),
     );
-    let mut report = SystemRequiredReaffirmReview::from_local(&root_request, proof.preapproved, local);
+    let mut report =
+        SystemRequiredReaffirmReview::from_local(&root_request, proof.preapproved, local);
     if proof.full(request.id, &check_scratch).is_err() {
         report.invalidate(ROOT_CHANGED);
     }
@@ -296,7 +332,8 @@ pub fn review_system_required_reaffirm(
 }
 
 pub fn reaffirm_system_required_denied_revision(
-    request: &SystemRequiredReaffirmRequest<'_>, token: &[u8; 32],
+    request: &SystemRequiredReaffirmRequest<'_>,
+    token: &[u8; 32],
     scratch: impl FnOnce() -> Option<File>,
     check_scratch: impl Fn() -> Result<()>,
 ) -> Result<SystemRequiredReaffirmReceipt> {
@@ -304,19 +341,31 @@ pub fn reaffirm_system_required_denied_revision(
     root_request.validate()?;
     let proof = match RootProof::prepare(&root_request, scratch, &check_scratch) {
         Ok(proof) => proof,
-        Err(failure) => return Ok(SystemRequiredReaffirmReceipt::failure(&root_request, failure)),
+        Err(failure) => {
+            return Ok(SystemRequiredReaffirmReceipt::failure(
+                &root_request,
+                failure,
+            ));
+        }
     };
     let witness = match proof.retry_witness(request.id, &check_scratch) {
         Ok(witness) => witness,
-        Err(_) => return Ok(SystemRequiredReaffirmReceipt::failure(&root_request, Failure::stale(ROOT_CHANGED))),
+        Err(_) => {
+            return Ok(SystemRequiredReaffirmReceipt::failure(
+                &root_request,
+                Failure::stale(ROOT_CHANGED),
+            ));
+        }
     };
     let binding = request.binding(&witness, proof.preapproved);
     let local = reaffirm_denied_revision(
-        &binding, token,
+        &binding,
+        token,
         || proof.full(request.id, &check_scratch),
         || proof.retry_metadata(request.id),
     );
-    let mut report = SystemRequiredReaffirmReceipt::from_local(&root_request, proof.preapproved, local);
+    let mut report =
+        SystemRequiredReaffirmReceipt::from_local(&root_request, proof.preapproved, local);
     if proof.full(request.id, &check_scratch).is_err() {
         report.invalidate(ROOT_CHANGED);
     }

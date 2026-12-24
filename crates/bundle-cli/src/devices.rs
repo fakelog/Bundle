@@ -31,7 +31,9 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
             };
             match args {
                 [file, name] => list(file, name, expected.as_deref(), false),
-                [file, name, flag] if flag == "--json" => list(file, name, expected.as_deref(), true),
+                [file, name, flag] if flag == "--json" => {
+                    list(file, name, expected.as_deref(), true)
+                }
                 _ => Err(HELP.into()),
             }
         }
@@ -45,10 +47,15 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
             let (if_state, args) = match args {
                 [flag, token, rest @ ..] if flag == "--if-state" => {
                     let token = super::text(token)?;
-                    if expected.is_none() || token.len() != 64
-                        || !token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    if expected.is_none()
+                        || token.len() != 64
+                        || !token
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                     {
-                        return Err("expected --sha256 DIGEST and a canonical --if-state TOKEN".into());
+                        return Err(
+                            "expected --sha256 DIGEST and a canonical --if-state TOKEN".into()
+                        );
                     }
                     (Some(token), rest)
                 }

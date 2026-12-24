@@ -25,15 +25,27 @@ impl SerialStdio {
         }
     }
     fn qualify(self) -> QualifiedSerialStdio {
-        let stdout = self.stdout.as_ref().and_then(|f| super::serial::safe_output(f.as_raw_fd()));
-        let stderr = self.stderr.as_ref().and_then(|f| super::serial::safe_output(f.as_raw_fd()));
+        let stdout = self
+            .stdout
+            .as_ref()
+            .and_then(|f| super::serial::safe_output(f.as_raw_fd()));
+        let stderr = self
+            .stderr
+            .as_ref()
+            .and_then(|f| super::serial::safe_output(f.as_raw_fd()));
         let warning_tty = if stderr.is_none() {
-            self.stderr.as_ref().and_then(|f| super::serial::safe_warning_tty(f.as_raw_fd()))
+            self.stderr
+                .as_ref()
+                .and_then(|f| super::serial::safe_warning_tty(f.as_raw_fd()))
         } else {
             None
         };
         // Drop both unqualified original duplicates before staging any app.
-        QualifiedSerialStdio { stdout, stderr, warning_tty }
+        QualifiedSerialStdio {
+            stdout,
+            stderr,
+            warning_tty,
+        }
     }
 }
 #[derive(Default)]
@@ -170,10 +182,15 @@ pub fn resource_optional(manifest: &Manifest, permission: Permission) -> bool {
 fn check_copy_batch(copies: &[(&File, &Path)], uid: u32, gid: u32, runtime: &str) -> Result<()> {
     use std::{collections::BTreeSet, mem::MaybeUninit};
     const MAX_BATCH_BYTES: u64 = 64 * 1024 * 1024;
-    const REQUIRED_SEALS: libc::c_int = libc::F_SEAL_WRITE | libc::F_SEAL_GROW
-        | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
-    const ID_MASK: u32 = libc::STATX_TYPE | libc::STATX_MODE | libc::STATX_INO
-        | libc::STATX_NLINK | libc::STATX_UID | libc::STATX_GID | libc::STATX_SIZE
+    const REQUIRED_SEALS: libc::c_int =
+        libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+    const ID_MASK: u32 = libc::STATX_TYPE
+        | libc::STATX_MODE
+        | libc::STATX_INO
+        | libc::STATX_NLINK
+        | libc::STATX_UID
+        | libc::STATX_GID
+        | libc::STATX_SIZE
         | libc::STATX_MNT_ID;
     const TMPFS: libc::c_long = 0x0102_1994;
     let invalid = "invalid complete sealed file-copy batch";
@@ -184,11 +201,21 @@ fn check_copy_batch(copies: &[(&File, &Path)], uid: u32, gid: u32, runtime: &str
     let mut inodes = BTreeSet::new();
     let mut total = 0u64;
     for (index, (file, path)) in copies.iter().enumerate() {
-        let name = path.file_name().and_then(|name| name.to_str()).ok_or(invalid)?;
-        if name.trim().is_empty() || name.starts_with('.') || name.len() > 255
-            || !name.chars().all(|c| c == ' ' || c.is_ascii_graphic()
-                || c.escape_debug().eq(std::iter::once(c)))
-            || path.as_os_str() != root.join(format!("{:02}", index + 1)).join(name).as_os_str()
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(invalid)?;
+        if name.trim().is_empty()
+            || name.starts_with('.')
+            || name.len() > 255
+            || !name.chars().all(|c| {
+                c == ' ' || c.is_ascii_graphic() || c.escape_debug().eq(std::iter::once(c))
+            })
+            || path.as_os_str()
+                != root
+                    .join(format!("{:02}", index + 1))
+                    .join(name)
+                    .as_os_str()
         {
             return Err(invalid.into());
         }
@@ -197,17 +224,27 @@ fn check_copy_batch(copies: &[(&File, &Path)], uid: u32, gid: u32, runtime: &str
         let mut fs = MaybeUninit::<libc::statfs>::zeroed();
         // SAFETY: these only query the exact live FD, not a pathname. No
         // data read, offset reset, or file mutation; statx/fstatfs fill records.
-        if unsafe { libc::statx(fd, c"".as_ptr(),
-                libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW, ID_MASK, stat.as_mut_ptr()) } != 0
+        if unsafe {
+            libc::statx(
+                fd,
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,
+                ID_MASK,
+                stat.as_mut_ptr(),
+            )
+        } != 0
             || unsafe { libc::fstatfs(fd, fs.as_mut_ptr()) } != 0
         {
             return Err(invalid.into());
         }
         let s = unsafe { stat.assume_init() };
         let kind = unsafe { fs.assume_init() }.f_type as libc::c_long;
-        if s.stx_mask & ID_MASK != ID_MASK || kind != TMPFS
+        if s.stx_mask & ID_MASK != ID_MASK
+            || kind != TMPFS
             || u32::from(s.stx_mode) != (libc::S_IFREG | 0o400)
-            || s.stx_nlink != 0 || s.stx_uid != uid || s.stx_gid != gid
+            || s.stx_nlink != 0
+            || s.stx_uid != uid
+            || s.stx_gid != gid
             || !inodes.insert((s.stx_dev_major, s.stx_dev_minor, s.stx_ino))
         {
             // Treat repeat device/inode as duplicate, even if statx recorded
@@ -220,14 +257,21 @@ fn check_copy_batch(copies: &[(&File, &Path)], uid: u32, gid: u32, runtime: &str
         let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        if seals < 0 || seals & REQUIRED_SEALS != REQUIRED_SEALS
-            || flags < 0 || flags & libc::O_PATH != 0 || flags & libc::O_ACCMODE != libc::O_RDWR
-            || fd_flags < 0 || fd_flags & libc::FD_CLOEXEC == 0
+        if seals < 0
+            || seals & REQUIRED_SEALS != REQUIRED_SEALS
+            || flags < 0
+            || flags & libc::O_PATH != 0
+            || flags & libc::O_ACCMODE != libc::O_RDWR
+            || fd_flags < 0
+            || fd_flags & libc::FD_CLOEXEC == 0
             || unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) } != 0
         {
             return Err(invalid.into());
         }
-        total = total.checked_add(s.stx_size).filter(|n| *n <= MAX_BATCH_BYTES).ok_or(invalid)?;
+        total = total
+            .checked_add(s.stx_size)
+            .filter(|n| *n <= MAX_BATCH_BYTES)
+            .ok_or(invalid)?;
     }
     Ok(())
 }
@@ -258,6 +302,7 @@ pub fn launch(
 /// Preserve the staged launch and its consent locks. Full observations run
 /// before the short publisher guard; the final hook checks only the pinned
 /// metadata witnesses immediately before the actual spawn.
+#[allow(clippy::too_many_arguments)] // Preserve the explicit launch inputs and independent authorization hooks.
 pub fn launch_checked(
     bwrap: &super::CheckedBwrap,
     kind: super::FuseKind,
@@ -271,17 +316,27 @@ pub fn launch_checked(
     before_spawn: impl FnOnce() -> Result<()>,
 ) -> Result<i32> {
     launch_checked_with_serial_stdio(
-        bwrap, kind, image, original, bounds, access, args, required_signer,
+        bwrap,
+        kind,
+        image,
+        original,
+        bounds,
+        access,
+        args,
+        required_signer,
         // A compatibility wrapper cannot know when its caller acquired
         // this access token or reused a previously closed output FD. Do not
         // capture late; typed serial outputs fail closed to null.
-        None, before_publisher, before_spawn,
+        None,
+        before_publisher,
+        before_spawn,
     )
 }
 
 /// Runtime entry can supply the early output witness, taken before the
 /// package/profile setup. An absent witness fails closed to null if a typed
 /// serial stage is actually selected.
+#[allow(clippy::too_many_arguments)] // The early serial witness remains distinct from the launch authorization hooks.
 pub fn launch_checked_with_serial_stdio(
     bwrap: &super::CheckedBwrap,
     kind: super::FuseKind,
@@ -317,24 +372,33 @@ pub fn launch_checked_with_serial_stdio(
     access.validate_portal_local()?;
     let selected_copies = access.selected_copies();
     let copy_setup = if let Some(copies) = selected_copies.as_deref() {
-        if explicit.is_some() || !args.is_empty() || access.selected_copy().is_some()
-            || access.selected_document_view().is_some() || access.selected_folder().is_some()
+        if explicit.is_some()
+            || !args.is_empty()
+            || access.selected_copy().is_some()
+            || access.selected_document_view().is_some()
+            || access.selected_folder().is_some()
             || access.selected_writable().is_some()
         {
-            return Err("explicit file-copy batch accepts no other action or application arguments".into());
+            return Err(
+                "explicit file-copy batch accepts no other action or application arguments".into(),
+            );
         }
         check_copy_batch(copies, uid, gid, &runtime)?;
         // All setup-only duplicates must exist before adding any batch
         // staging arguments. Failure drops the complete vector, never a
         // prefix/subset; the receipt retains the exact original clones.
-        copies.iter().map(|(file, _)| super::bwrap::dup_setup(file))
+        copies
+            .iter()
+            .map(|(file, _)| super::bwrap::dup_setup(file))
             .collect::<std::io::Result<Vec<_>>>()?
     } else {
         Vec::new()
     };
     let optional = |p| resource_optional(manifest, p) && explicit != Some(p);
     let network = access.allows(Permission::Network)?;
-    let serial_declaration = manifest.devices().find(|(_, selector, _)| selector.is_serial());
+    let serial_declaration = manifest
+        .devices()
+        .find(|(_, selector, _)| selector.is_serial());
     // Merely capturing the original FDs earlier did not inspect any
     // filesystem or device. Qualify outputs only for typed declarations.
     let serial_stdio = if serial_declaration.is_some() {
@@ -344,21 +408,29 @@ pub fn launch_checked_with_serial_stdio(
         None
     };
     let serial = if let Some((name, _, required)) = serial_declaration {
-        if required || manifest.devices().count() != 1
+        if required
+            || manifest.devices().count() != 1
             || manifest.builtins().any(|p| p == Permission::DeviceDri)
         {
-            return Err("typed serial cannot be required or mixed with another hardware selector".into());
+            return Err(
+                "typed serial cannot be required or mixed with another hardware selector".into(),
+            );
         }
         let key = format!("device={name}");
         match access.device_mode(&key) {
             Ok(bundle_permissions::DeviceGrantMode::None) => None,
             Ok(bundle_permissions::DeviceGrantMode::SelectedPaths(paths)) => {
-                let candidate: Result<super::serial::Selection> = if !access.serial_has_signed_publisher() {
+                let candidate: Result<super::serial::Selection> = if !access
+                    .serial_has_signed_publisher()
+                {
                     Err("serial_signed_publisher_required: typed serial needs a signed, locally trusted publisher".into())
                 } else if network {
                     Err("serial_network_conflict: effective host networking conflicts with typed serial".into())
                 } else if access.allows(Permission::X11)? {
-                    Err("serial_x11_conflict: effective X11 access conflicts with typed serial".into())
+                    Err(
+                        "serial_x11_conflict: effective X11 access conflicts with typed serial"
+                            .into(),
+                    )
                 } else {
                     super::serial::Selection::open(&paths)
                         .map_err(|_| "serial_selected_paths_unavailable: complete typed serial selection cannot be authenticated".into())
@@ -458,8 +530,11 @@ pub fn launch_checked_with_serial_stdio(
                 .map_err(|_| "filtered session proxy setup descriptor unavailable")?;
             Ok((view, socket))
         };
-        available(prepare(), (!notifications || optional(Permission::Notifications))
-            && (!settings || optional(Permission::DesktopSettings)))?
+        available(
+            prepare(),
+            (!notifications || optional(Permission::Notifications))
+                && (!settings || optional(Permission::DesktopSettings)),
+        )?
     } else {
         None
     };
@@ -551,13 +626,21 @@ pub fn launch_checked_with_serial_stdio(
     let selected_writable = access.selected_writable();
     let selected_copy = access.selected_copy();
     if selected_copy.is_some()
-        && (selected.is_some() || selected_folder.is_some() || selected_writable.is_some()
-            || !args.is_empty() || explicit.is_some())
+        && (selected.is_some()
+            || selected_folder.is_some()
+            || selected_writable.is_some()
+            || !args.is_empty()
+            || explicit.is_some())
     {
-        return Err("explicit file copy accepts only one sealed copy and no extra action/arguments".into());
+        return Err(
+            "explicit file copy accepts only one sealed copy and no extra action/arguments".into(),
+        );
     }
     if selected_writable.is_some()
-        && (selected.is_some() || selected_folder.is_some() || !args.is_empty() || explicit.is_some())
+        && (selected.is_some()
+            || selected_folder.is_some()
+            || !args.is_empty()
+            || explicit.is_some())
     {
         return Err("explicit edit accepts only one confirmed writable document and no extra action/arguments".into());
     }
@@ -587,11 +670,16 @@ pub fn launch_checked_with_serial_stdio(
     if let Some((copy, virtual_path)) = selected_copy {
         use std::os::unix::fs::MetadataExt;
         let directory = format!("{runtime}/bundle-file-copy");
-        let basename = virtual_path.file_name().and_then(|name| name.to_str())
+        let basename = virtual_path
+            .file_name()
+            .and_then(|name| name.to_str())
             .ok_or("invalid selected file-copy filename")?;
-        if basename.trim().is_empty() || basename.starts_with('.') || basename.len() > 255
-            || !basename.chars().all(|c| c == ' ' || c.is_ascii_graphic()
-                || c.escape_debug().eq(std::iter::once(c)))
+        if basename.trim().is_empty()
+            || basename.starts_with('.')
+            || basename.len() > 255
+            || !basename.chars().all(|c| {
+                c == ' ' || c.is_ascii_graphic() || c.escape_debug().eq(std::iter::once(c))
+            })
             || virtual_path.as_os_str() != Path::new(&directory).join(basename).as_os_str()
         {
             return Err("invalid selected file-copy sandbox path".into());
@@ -600,20 +688,28 @@ pub fn launch_checked_with_serial_stdio(
         // sealed descriptor here: the exact setup-only duplicate is read by
         // Bubblewrap from offset zero. The original selected source is gone.
         let meta = copy.metadata()?;
-        let required_seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW
-            | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+        let required_seals =
+            libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
         // SAFETY: both calls only query the live sealed copy descriptor.
         let seals = unsafe { libc::fcntl(copy.as_raw_fd(), libc::F_GET_SEALS) };
         let offset = unsafe { libc::lseek(copy.as_raw_fd(), 0, libc::SEEK_CUR) };
-        if !meta.is_file() || meta.nlink() != 0 || meta.uid() != uid
-            || meta.mode() & 0o7777 != 0o400 || meta.len() > 64 * 1024 * 1024
-            || seals < 0 || seals & required_seals != required_seals || offset != 0
+        if !meta.is_file()
+            || meta.nlink() != 0
+            || meta.uid() != uid
+            || meta.mode() & 0o7777 != 0o400
+            || meta.len() > 64 * 1024 * 1024
+            || seals < 0
+            || seals & required_seals != required_seals
+            || offset != 0
         {
             return Err("selected file copy is not a verified sealed snapshot".into());
         }
         let pin = super::bwrap::dup_setup(copy)?;
         command.args([
-            "--perms", "0400", "--ro-bind-data", &pin.as_raw_fd().to_string(),
+            "--perms",
+            "0400",
+            "--ro-bind-data",
+            &pin.as_raw_fd().to_string(),
             "/bundle-file-copy",
         ]);
         super::mount::inherit(&mut command, pin);
@@ -626,7 +722,10 @@ pub fn launch_checked_with_serial_stdio(
         command.args(["--perms", "0700", "--dir", "/bundle-file-copies"]);
         for (index, pin) in copy_setup.into_iter().enumerate() {
             command.args([
-                "--perms", "0400", "--ro-bind-data", &pin.as_raw_fd().to_string(),
+                "--perms",
+                "0400",
+                "--ro-bind-data",
+                &pin.as_raw_fd().to_string(),
                 &format!("/bundle-file-copies/{:02}", index + 1),
             ]);
             super::mount::inherit(&mut command, pin);
@@ -663,11 +762,16 @@ pub fn launch_checked_with_serial_stdio(
     let writable = if let Some((view, id, virtual_path)) = selected_writable {
         bundle_permissions::validate_existing_document_id(id)?;
         let directory = format!("{runtime}/bundle-writable-documents/{id}");
-        let basename = virtual_path.file_name().and_then(|name| name.to_str())
+        let basename = virtual_path
+            .file_name()
+            .and_then(|name| name.to_str())
             .ok_or("invalid selected writable filename")?;
-        if basename.trim().is_empty() || basename.starts_with('.') || basename.len() > 255
-            || !basename.chars().all(|c| c == ' ' || c.is_ascii_graphic()
-                || c.escape_debug().eq(std::iter::once(c)))
+        if basename.trim().is_empty()
+            || basename.starts_with('.')
+            || basename.len() > 255
+            || !basename.chars().all(|c| {
+                c == ' ' || c.is_ascii_graphic() || c.escape_debug().eq(std::iter::once(c))
+            })
             || virtual_path.as_os_str() != Path::new(&directory).join(basename).as_os_str()
         {
             return Err("invalid selected writable sandbox path".into());
@@ -676,11 +780,19 @@ pub fn launch_checked_with_serial_stdio(
         // host source, real parent, aggregate recipient and original FDs
         // never enter either sandbox; bwrap consumes this setup-only dup.
         let pin = super::bwrap::dup_setup(view)?;
-        command.args(["--bind-fd", &pin.as_raw_fd().to_string(), "/bundle-writable-selected"]);
+        command.args([
+            "--bind-fd",
+            &pin.as_raw_fd().to_string(),
+            "/bundle-writable-selected",
+        ]);
         super::mount::inherit(&mut command, pin);
         None
     } else {
-        available(access.writable_document_view(), optional(Permission::DocumentsWrite))?.flatten()
+        available(
+            access.writable_document_view(),
+            optional(Permission::DocumentsWrite),
+        )?
+        .flatten()
     };
     if let Some(view) = &writable {
         // bwrap verifies the mounted inode against the supplied descriptor.
@@ -701,11 +813,15 @@ pub fn launch_checked_with_serial_stdio(
     let (nodes, device_pins) = super::devices::collect(&access)?;
     if let Some(selection) = &serial {
         if !nodes.is_empty() || !device_pins.is_empty() || network || x11.is_some() {
-            return Err("typed serial stage must not share another hardware or host-session profile".into());
+            return Err(
+                "typed serial stage must not share another hardware or host-session profile".into(),
+            );
         }
         command.args(["--dir", "/run/bundle-serial"]);
         for (path, _, _) in selection.nodes() {
-            let leaf = path.strip_prefix("/dev/").ok_or("invalid typed serial path")?;
+            let leaf = path
+                .strip_prefix("/dev/")
+                .ok_or("invalid typed serial path")?;
             // bwrap has no dev-bind-fd. Retain each O_PATH inode pin and
             // require the exact staged dev/ino/rdev and class plan in the
             // trusted outer helper before mounting any application image.
@@ -785,7 +901,10 @@ pub fn launch_checked_with_serial_stdio(
         .arg(abi.encode())
         .arg(driver.encode())
         .arg(network.to_string())
-        .arg(serial.as_ref().map_or_else(|| super::devices::identities(&nodes), |selection| selection.plan()))
+        .arg(serial.as_ref().map_or_else(
+            || super::devices::identities(&nodes),
+            |selection| selection.plan(),
+        ))
         .arg(driver.kind().key())
         .arg(bounds.0.to_string())
         .arg(bounds.1.to_string())
@@ -825,7 +944,9 @@ pub fn launch_checked_with_serial_stdio(
     super::gpu::bind_metadata(&mut command, &nodes);
     if let Some(selection) = &serial {
         for (path, _, _) in selection.nodes() {
-            let leaf = path.strip_prefix("/dev/").ok_or("invalid typed serial path")?;
+            let leaf = path
+                .strip_prefix("/dev/")
+                .ok_or("invalid typed serial path")?;
             command.args(["--dev-bind", &format!("/run/bundle-serial/{leaf}"), path]);
         }
     } else {
@@ -846,7 +967,14 @@ pub fn launch_checked_with_serial_stdio(
     }
     if let Some((_, virtual_path)) = selected_copy {
         let root = format!("{runtime}/bundle-file-copy");
-        command.args(["--perms", "0700", "--dir", &root, "--ro-bind", "/bundle-file-copy"]);
+        command.args([
+            "--perms",
+            "0700",
+            "--dir",
+            &root,
+            "--ro-bind",
+            "/bundle-file-copy",
+        ]);
         command.arg(virtual_path);
         // No BUNDLE_DOCUMENTS or broad recipient mount for this copy.
     }
@@ -878,9 +1006,16 @@ pub fn launch_checked_with_serial_stdio(
         let root = format!("{runtime}/bundle-writable-documents");
         let target = format!("{root}/{id}");
         command.args([
-            "--perms", "0700", "--dir", &root,
-            "--bind", "/bundle-writable-selected", &target,
-            "--setenv", "BUNDLE_WRITABLE_DOCUMENTS", &root,
+            "--perms",
+            "0700",
+            "--dir",
+            &root,
+            "--bind",
+            "/bundle-writable-selected",
+            &target,
+            "--setenv",
+            "BUNDLE_WRITABLE_DOCUMENTS",
+            &root,
         ]);
     } else if writable.is_some() {
         let target = format!("{runtime}/bundle-writable-documents");
@@ -913,12 +1048,25 @@ pub fn launch_checked_with_serial_stdio(
         // is already part of the exact existing data mount, not a fourth
         // store, another inherited FD or a broader home-directory bind.
         command.args([
-            "--perms", "0700", "--dir", "/home/app/.local",
-            "--symlink", "config", "/home/app/.config",
-            "--symlink", "cache", "/home/app/.cache",
-            "--symlink", "../data", "/home/app/.local/share",
-            "--symlink", "../data/.bundle-xdg-state-v1", "/home/app/.local/state",
-            "--setenv", "XDG_STATE_HOME", "/home/app/.local/state",
+            "--perms",
+            "0700",
+            "--dir",
+            "/home/app/.local",
+            "--symlink",
+            "config",
+            "/home/app/.config",
+            "--symlink",
+            "cache",
+            "/home/app/.cache",
+            "--symlink",
+            "../data",
+            "/home/app/.local/share",
+            "--symlink",
+            "../data/.bundle-xdg-state-v1",
+            "/home/app/.local/state",
+            "--setenv",
+            "XDG_STATE_HOME",
+            "/home/app/.local/state",
         ]);
     }
     for (key, value) in [
@@ -1100,65 +1248,69 @@ pub fn launch_checked_with_serial_stdio(
     command.stdin(image);
     super::bwrap::seal_exec(&mut command)?;
     let signals = super::supervisor::Signals::install()?;
-    let mut child = access.start_checked(required_signer, || {
-        before_publisher()?;
-        // Re-read the exact bounded authority and account outside the short
-        // publisher guard. A staged resource that changed is now a launch
-        // failure, not an opportunity to silently alter prepared arguments.
-        if let Some(view) = &x11 {
-            view.recheck()?;
-        }
-        if let Some(view) = &cups {
-            view.recheck()?;
-        }
-        if let Some(view) = &pcsc {
-            view.recheck()?;
-        }
-        if let Some(selection) = &serial {
-            selection.recheck()?;
-        }
-        if let Some(view) = &proxy {
-            view.recheck()?;
-        }
-        if let Some(home) = &private_home {
-            home.recheck()?;
-        }
-        // Last host ABI path/topology checkpoint BEFORE the global
-        // publisher guard. Even fixed existing /usr paths may reside on a
-        // filesystem with blocking metadata operations. The pinned /usr
-        // setup source and immutable plan, not another host pathname
-        // traversal under that guard, feed the outer helper. It reopens
-        // and compares the exact staged paths before starting the driver
-        // and again before constructing/spawning the inner sandbox.
-        abi.recheck()?;
-        // The selected exact driver, higher-priority absence proofs and
-        // authenticated regular ELF/capability observations can involve
-        // filesystem I/O. Keep that out of the global publisher guard.
-        driver.recheck()?;
-        Ok(())
-    }, || {
-        bwrap.recheck()?;
-        before_spawn()?;
-        if let Some(view) = &x11 {
-            view.recheck_metadata()?;
-        }
-        if let Some(view) = &cups {
-            view.recheck_metadata()?;
-        }
-        if let Some(view) = &pcsc {
-            view.recheck_metadata()?;
-        }
-        if let Some(selection) = &serial {
-            selection.recheck_metadata()?;
-        }
-        if let Some(view) = &proxy {
-            view.recheck_metadata()?;
-        }
-        if let Some(home) = &private_home {
-            home.recheck_metadata()?;
-        }
-        Ok(command.spawn()?)
-    })?;
+    let mut child = access.start_checked(
+        required_signer,
+        || {
+            before_publisher()?;
+            // Re-read the exact bounded authority and account outside the short
+            // publisher guard. A staged resource that changed is now a launch
+            // failure, not an opportunity to silently alter prepared arguments.
+            if let Some(view) = &x11 {
+                view.recheck()?;
+            }
+            if let Some(view) = &cups {
+                view.recheck()?;
+            }
+            if let Some(view) = &pcsc {
+                view.recheck()?;
+            }
+            if let Some(selection) = &serial {
+                selection.recheck()?;
+            }
+            if let Some(view) = &proxy {
+                view.recheck()?;
+            }
+            if let Some(home) = &private_home {
+                home.recheck()?;
+            }
+            // Last host ABI path/topology checkpoint BEFORE the global
+            // publisher guard. Even fixed existing /usr paths may reside on a
+            // filesystem with blocking metadata operations. The pinned /usr
+            // setup source and immutable plan, not another host pathname
+            // traversal under that guard, feed the outer helper. It reopens
+            // and compares the exact staged paths before starting the driver
+            // and again before constructing/spawning the inner sandbox.
+            abi.recheck()?;
+            // The selected exact driver, higher-priority absence proofs and
+            // authenticated regular ELF/capability observations can involve
+            // filesystem I/O. Keep that out of the global publisher guard.
+            driver.recheck()?;
+            Ok(())
+        },
+        || {
+            bwrap.recheck()?;
+            before_spawn()?;
+            if let Some(view) = &x11 {
+                view.recheck_metadata()?;
+            }
+            if let Some(view) = &cups {
+                view.recheck_metadata()?;
+            }
+            if let Some(view) = &pcsc {
+                view.recheck_metadata()?;
+            }
+            if let Some(selection) = &serial {
+                selection.recheck_metadata()?;
+            }
+            if let Some(view) = &proxy {
+                view.recheck_metadata()?;
+            }
+            if let Some(home) = &private_home {
+                home.recheck_metadata()?;
+            }
+            Ok(command.spawn()?)
+        },
+    )?;
     // Release parent copies of setup descriptors, including sealed fonts,
     // X11 proof/transport, CUPS proof/account records and the PC/SC socket proof.
     drop(command);

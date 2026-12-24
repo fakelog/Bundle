@@ -12,11 +12,15 @@
 //! grant and temporary request rendezvous, without required decision writes.
 use bundle_core::{Permission, Result};
 use bundle_runtime::{
-    SystemOptionalReductionRequest, SystemRequiredGrantRequest, SystemRequiredReaffirmRequest, SystemRequiredReductionRequest,
-    SystemRequiredRetryRequest,
+    SystemOptionalReductionRequest, SystemRequiredGrantRequest, SystemRequiredReaffirmRequest,
+    SystemRequiredReductionRequest, SystemRequiredRetryRequest,
 };
 use serde::Serialize;
-use std::{cell::RefCell, ffi::OsString, io::{self, Write}};
+use std::{
+    cell::RefCell,
+    ffi::OsString,
+    io::{self, Write},
+};
 
 const HELP: &str = "bundle system-apps list --json\nbundle system-apps inspect ID --json\nbundle system-apps permissions --help";
 const PERMISSIONS_HELP: &str = "bundle system-apps permissions review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions revoke --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-state TOKEN ID SCOPE --json\nbundle system-apps permissions retry-review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions retry --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-retry-state TOKEN ID SCOPE --json\nbundle system-apps permissions grant-review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions grant --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-grant-state TOKEN --confirm-persistent-grant ID SCOPE --json\nbundle system-apps permissions reaffirm-denied-review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions reaffirm-denied-revision --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-reaffirm-state TOKEN ID SCOPE --json\nbundle system-apps permissions optional-review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions optional-revoke --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-optional-state TOKEN ID SCOPE --json";
@@ -67,26 +71,59 @@ fn exact_sha(arg: &OsString) -> Result<[u8; 32]> {
 fn reduction_args(args: &[OsString]) -> Result<ReductionArgs<'_>> {
     let (digest, publisher, policy, id, scope, token) = match args {
         [verb, a, digest, b, publisher, c, policy, id, scope, json]
-            if verb == "review" && a == "--sha256" && b == "--publisher-sha256"
-                && c == "--policy-sha256" && json == "--json" =>
+            if verb == "review"
+                && a == "--sha256"
+                && b == "--publisher-sha256"
+                && c == "--policy-sha256"
+                && json == "--json" =>
         {
             (digest, publisher, policy, id, scope, None)
         }
-        [verb, a, digest, b, publisher, c, policy, d, token, id, scope, json]
-            if verb == "revoke" && a == "--sha256" && b == "--publisher-sha256"
-                && c == "--policy-sha256" && d == "--if-state" && json == "--json" =>
+        [
+            verb,
+            a,
+            digest,
+            b,
+            publisher,
+            c,
+            policy,
+            d,
+            token,
+            id,
+            scope,
+            json,
+        ] if verb == "revoke"
+            && a == "--sha256"
+            && b == "--publisher-sha256"
+            && c == "--policy-sha256"
+            && d == "--if-state"
+            && json == "--json" =>
         {
-            (digest, publisher, policy, id, scope, Some(exact_sha(token)?))
+            (
+                digest,
+                publisher,
+                policy,
+                id,
+                scope,
+                Some(exact_sha(token)?),
+            )
         }
         _ => return Err(PERMISSIONS_HELP.into()),
     };
-    let id = id.to_str().ok_or("expected canonical system application ID")?;
+    let id = id
+        .to_str()
+        .ok_or("expected canonical system application ID")?;
     bundle_runtime::validate_system_slot_id(id)?;
     let scope = bundle_runtime::validate_system_reduction_scope(
-        scope.to_str().ok_or("expected canonical required scope")?)?;
+        scope.to_str().ok_or("expected canonical required scope")?,
+    )?;
     Ok(ReductionArgs {
-        id, digest: exact_sha(digest)?, publisher: exact_sha(publisher)?,
-        policy: exact_sha(policy)?, scope, token,
+        id,
+        digest: exact_sha(digest)?,
+        publisher: exact_sha(publisher)?,
+        policy: exact_sha(policy)?,
+        scope,
+        token,
     })
 }
 
@@ -104,26 +141,61 @@ fn retry_args(args: &[OsString]) -> Result<RetryArgs<'_>> {
     // token; no alias for reduction --if-state and no generic retry path.
     let (digest, publisher, policy, id, scope, retry_token) = match args {
         [verb, a, digest, b, publisher, c, policy, id, scope, json]
-            if verb == "retry-review" && a == "--sha256" && b == "--publisher-sha256"
-                && c == "--policy-sha256" && json == "--json" =>
+            if verb == "retry-review"
+                && a == "--sha256"
+                && b == "--publisher-sha256"
+                && c == "--policy-sha256"
+                && json == "--json" =>
         {
             (digest, publisher, policy, id, scope, None)
         }
-        [verb, a, digest, b, publisher, c, policy, d, token, id, scope, json]
-            if verb == "retry" && a == "--sha256" && b == "--publisher-sha256"
-                && c == "--policy-sha256" && d == "--if-retry-state" && json == "--json" =>
+        [
+            verb,
+            a,
+            digest,
+            b,
+            publisher,
+            c,
+            policy,
+            d,
+            token,
+            id,
+            scope,
+            json,
+        ] if verb == "retry"
+            && a == "--sha256"
+            && b == "--publisher-sha256"
+            && c == "--policy-sha256"
+            && d == "--if-retry-state"
+            && json == "--json" =>
         {
-            (digest, publisher, policy, id, scope, Some(exact_sha(token)?))
+            (
+                digest,
+                publisher,
+                policy,
+                id,
+                scope,
+                Some(exact_sha(token)?),
+            )
         }
         _ => return Err(PERMISSIONS_HELP.into()),
     };
-    let id = id.to_str().ok_or("expected canonical system application ID")?;
+    let id = id
+        .to_str()
+        .ok_or("expected canonical system application ID")?;
     bundle_runtime::validate_system_slot_id(id)?;
     let scope = bundle_runtime::validate_system_reduction_scope(
-        scope.to_str().ok_or("expected canonical grouped required scope")?)?;
+        scope
+            .to_str()
+            .ok_or("expected canonical grouped required scope")?,
+    )?;
     Ok(RetryArgs {
-        id, digest: exact_sha(digest)?, publisher: exact_sha(publisher)?,
-        policy: exact_sha(policy)?, scope, retry_token,
+        id,
+        digest: exact_sha(digest)?,
+        publisher: exact_sha(publisher)?,
+        policy: exact_sha(policy)?,
+        scope,
+        retry_token,
     })
 }
 
@@ -133,8 +205,11 @@ fn retry_permissions(args: &[OsString]) -> Result<()> {
     // throughout signature verification, review, mutation and receipt.
     let args = retry_args(args)?;
     let request = SystemRequiredRetryRequest {
-        id: args.id, digest: &args.digest, publisher: &args.publisher,
-        policy_sha256: &args.policy, scope: args.scope,
+        id: args.id,
+        digest: &args.digest,
+        publisher: &args.publisher,
+        policy_sha256: &args.policy,
+        scope: args.scope,
     };
     let scratch = RefCell::new(None::<crate::ops::DiagnosticScratch>);
     let provide = || {
@@ -151,14 +226,15 @@ fn retry_permissions(args: &[OsString]) -> Result<()> {
         Ok(())
     };
     if let Some(token) = &args.retry_token {
-        let mut report = bundle_runtime::retry_system_required_permission(&request, token, provide, &check)?;
+        let mut report =
+            bundle_runtime::retry_system_required_permission(&request, token, provide, check)?;
         if check().is_err() {
             report.invalidate_scratch();
         }
         let ok = report.status == "confirmed";
         output(&report, INSPECT_LIMIT, ok)
     } else {
-        let mut report = bundle_runtime::review_system_required_retry(&request, provide, &check)?;
+        let mut report = bundle_runtime::review_system_required_retry(&request, provide, check)?;
         if check().is_err() {
             report.invalidate_scratch();
         }
@@ -182,27 +258,63 @@ fn grant_args(args: &[OsString]) -> Result<GrantArgs<'_>> {
     // grammar, not inferred from a review or any other scope selection.
     let (digest, publisher, policy, id, scope, grant_token) = match args {
         [verb, a, digest, b, publisher, c, policy, id, scope, json]
-            if verb == "grant-review" && a == "--sha256" && b == "--publisher-sha256"
-                && c == "--policy-sha256" && json == "--json" =>
+            if verb == "grant-review"
+                && a == "--sha256"
+                && b == "--publisher-sha256"
+                && c == "--policy-sha256"
+                && json == "--json" =>
         {
             (digest, publisher, policy, id, scope, None)
         }
-        [verb, a, digest, b, publisher, c, policy, d, token, confirm, id, scope, json]
-            if verb == "grant" && a == "--sha256" && b == "--publisher-sha256"
-                && c == "--policy-sha256" && d == "--if-grant-state"
-                && confirm == "--confirm-persistent-grant" && json == "--json" =>
+        [
+            verb,
+            a,
+            digest,
+            b,
+            publisher,
+            c,
+            policy,
+            d,
+            token,
+            confirm,
+            id,
+            scope,
+            json,
+        ] if verb == "grant"
+            && a == "--sha256"
+            && b == "--publisher-sha256"
+            && c == "--policy-sha256"
+            && d == "--if-grant-state"
+            && confirm == "--confirm-persistent-grant"
+            && json == "--json" =>
         {
-            (digest, publisher, policy, id, scope, Some(exact_sha(token)?))
+            (
+                digest,
+                publisher,
+                policy,
+                id,
+                scope,
+                Some(exact_sha(token)?),
+            )
         }
         _ => return Err(PERMISSIONS_HELP.into()),
     };
-    let id = id.to_str().ok_or("expected canonical system application ID")?;
+    let id = id
+        .to_str()
+        .ok_or("expected canonical system application ID")?;
     bundle_runtime::validate_system_slot_id(id)?;
     let scope = bundle_runtime::validate_system_reduction_scope(
-        scope.to_str().ok_or("expected canonical grouped required scope")?)?;
+        scope
+            .to_str()
+            .ok_or("expected canonical grouped required scope")?,
+    )?;
     Ok(GrantArgs {
-        id, digest: exact_sha(digest)?, publisher: exact_sha(publisher)?,
-        policy: exact_sha(policy)?, scope, grant_token,
+        id,
+        digest: exact_sha(digest)?,
+        publisher: exact_sha(publisher)?,
+        policy: exact_sha(policy)?,
+        scope,
+        grant_token,
     })
 }
 
@@ -211,8 +323,11 @@ fn grant_permissions(args: &[OsString]) -> Result<()> {
     // ID, one required builtin key and (for grant) acknowledgement match.
     let args = grant_args(args)?;
     let request = SystemRequiredGrantRequest {
-        id: args.id, digest: &args.digest, publisher: &args.publisher,
-        policy_sha256: &args.policy, scope: args.scope,
+        id: args.id,
+        digest: &args.digest,
+        publisher: &args.publisher,
+        policy_sha256: &args.policy,
+        scope: args.scope,
     };
     let scratch = RefCell::new(None::<crate::ops::DiagnosticScratch>);
     let provide = || {
@@ -229,14 +344,15 @@ fn grant_permissions(args: &[OsString]) -> Result<()> {
         Ok(())
     };
     if let Some(token) = &args.grant_token {
-        let mut report = bundle_runtime::grant_system_required_permission(&request, token, provide, &check)?;
+        let mut report =
+            bundle_runtime::grant_system_required_permission(&request, token, provide, check)?;
         if check().is_err() {
             report.invalidate_scratch();
         }
         let ok = report.status == "confirmed";
         output(&report, INSPECT_LIMIT, ok)
     } else {
-        let mut report = bundle_runtime::review_system_required_grant(&request, provide, &check)?;
+        let mut report = bundle_runtime::review_system_required_grant(&request, provide, check)?;
         if check().is_err() {
             report.invalidate_scratch();
         }
@@ -259,26 +375,61 @@ fn reaffirm_args(args: &[OsString]) -> Result<ReaffirmArgs<'_>> {
     // consumes a reduction, retry or grant token.
     let (digest, publisher, policy, id, scope, reaffirm_token) = match args {
         [verb, a, digest, b, publisher, c, policy, id, scope, json]
-            if verb == "reaffirm-denied-review" && a == "--sha256" && b == "--publisher-sha256"
-                && c == "--policy-sha256" && json == "--json" =>
+            if verb == "reaffirm-denied-review"
+                && a == "--sha256"
+                && b == "--publisher-sha256"
+                && c == "--policy-sha256"
+                && json == "--json" =>
         {
             (digest, publisher, policy, id, scope, None)
         }
-        [verb, a, digest, b, publisher, c, policy, d, token, id, scope, json]
-            if verb == "reaffirm-denied-revision" && a == "--sha256" && b == "--publisher-sha256"
-                && c == "--policy-sha256" && d == "--if-reaffirm-state" && json == "--json" =>
+        [
+            verb,
+            a,
+            digest,
+            b,
+            publisher,
+            c,
+            policy,
+            d,
+            token,
+            id,
+            scope,
+            json,
+        ] if verb == "reaffirm-denied-revision"
+            && a == "--sha256"
+            && b == "--publisher-sha256"
+            && c == "--policy-sha256"
+            && d == "--if-reaffirm-state"
+            && json == "--json" =>
         {
-            (digest, publisher, policy, id, scope, Some(exact_sha(token)?))
+            (
+                digest,
+                publisher,
+                policy,
+                id,
+                scope,
+                Some(exact_sha(token)?),
+            )
         }
         _ => return Err(PERMISSIONS_HELP.into()),
     };
-    let id = id.to_str().ok_or("expected canonical system application ID")?;
+    let id = id
+        .to_str()
+        .ok_or("expected canonical system application ID")?;
     bundle_runtime::validate_system_slot_id(id)?;
     let scope = bundle_runtime::validate_system_reduction_scope(
-        scope.to_str().ok_or("expected canonical grouped required scope")?)?;
+        scope
+            .to_str()
+            .ok_or("expected canonical grouped required scope")?,
+    )?;
     Ok(ReaffirmArgs {
-        id, digest: exact_sha(digest)?, publisher: exact_sha(publisher)?,
-        policy: exact_sha(policy)?, scope, reaffirm_token,
+        id,
+        digest: exact_sha(digest)?,
+        publisher: exact_sha(publisher)?,
+        policy: exact_sha(policy)?,
+        scope,
+        reaffirm_token,
     })
 }
 
@@ -288,8 +439,11 @@ fn reaffirm_permissions(args: &[OsString]) -> Result<()> {
     // live for all prepublication/postpublication checks and output.
     let args = reaffirm_args(args)?;
     let request = SystemRequiredReaffirmRequest {
-        id: args.id, digest: &args.digest, publisher: &args.publisher,
-        policy_sha256: &args.policy, scope: args.scope,
+        id: args.id,
+        digest: &args.digest,
+        publisher: &args.publisher,
+        policy_sha256: &args.policy,
+        scope: args.scope,
     };
     let scratch = RefCell::new(None::<crate::ops::DiagnosticScratch>);
     let provide = || {
@@ -306,14 +460,16 @@ fn reaffirm_permissions(args: &[OsString]) -> Result<()> {
         Ok(())
     };
     if let Some(token) = &args.reaffirm_token {
-        let mut report = bundle_runtime::reaffirm_system_required_denied_revision(&request, token, provide, &check)?;
+        let mut report = bundle_runtime::reaffirm_system_required_denied_revision(
+            &request, token, provide, check,
+        )?;
         if check().is_err() {
             report.invalidate_scratch();
         }
         let ok = report.status == "confirmed";
         output(&report, INSPECT_LIMIT, ok)
     } else {
-        let mut report = bundle_runtime::review_system_required_reaffirm(&request, provide, &check)?;
+        let mut report = bundle_runtime::review_system_required_reaffirm(&request, provide, check)?;
         if check().is_err() {
             report.invalidate_scratch();
         }
@@ -336,26 +492,61 @@ fn optional_args(args: &[OsString]) -> Result<OptionalArgs<'_>> {
     // reduction; no route to a required, portal or positive writer.
     let (digest, publisher, policy, id, scope, optional_token) = match args {
         [verb, a, digest, b, publisher, c, policy, id, scope, json]
-            if verb == "optional-review" && a == "--sha256" && b == "--publisher-sha256"
-                && c == "--policy-sha256" && json == "--json" =>
+            if verb == "optional-review"
+                && a == "--sha256"
+                && b == "--publisher-sha256"
+                && c == "--policy-sha256"
+                && json == "--json" =>
         {
             (digest, publisher, policy, id, scope, None)
         }
-        [verb, a, digest, b, publisher, c, policy, d, token, id, scope, json]
-            if verb == "optional-revoke" && a == "--sha256" && b == "--publisher-sha256"
-                && c == "--policy-sha256" && d == "--if-optional-state" && json == "--json" =>
+        [
+            verb,
+            a,
+            digest,
+            b,
+            publisher,
+            c,
+            policy,
+            d,
+            token,
+            id,
+            scope,
+            json,
+        ] if verb == "optional-revoke"
+            && a == "--sha256"
+            && b == "--publisher-sha256"
+            && c == "--policy-sha256"
+            && d == "--if-optional-state"
+            && json == "--json" =>
         {
-            (digest, publisher, policy, id, scope, Some(exact_sha(token)?))
+            (
+                digest,
+                publisher,
+                policy,
+                id,
+                scope,
+                Some(exact_sha(token)?),
+            )
         }
         _ => return Err(PERMISSIONS_HELP.into()),
     };
-    let id = id.to_str().ok_or("expected canonical system application ID")?;
+    let id = id
+        .to_str()
+        .ok_or("expected canonical system application ID")?;
     bundle_runtime::validate_system_slot_id(id)?;
     let scope = bundle_runtime::validate_system_optional_reduction_scope(
-        scope.to_str().ok_or("expected canonical grouped optional scope")?)?;
+        scope
+            .to_str()
+            .ok_or("expected canonical grouped optional scope")?,
+    )?;
     Ok(OptionalArgs {
-        id, digest: exact_sha(digest)?, publisher: exact_sha(publisher)?,
-        policy: exact_sha(policy)?, scope, optional_token,
+        id,
+        digest: exact_sha(digest)?,
+        publisher: exact_sha(publisher)?,
+        policy: exact_sha(policy)?,
+        scope,
+        optional_token,
     })
 }
 
@@ -365,8 +556,11 @@ fn optional_permissions(args: &[OsString]) -> Result<()> {
     // immutable verification's scratch proof through the final receipt.
     let args = optional_args(args)?;
     let request = SystemOptionalReductionRequest {
-        id: args.id, digest: &args.digest, publisher: &args.publisher,
-        policy_sha256: &args.policy, scope: args.scope,
+        id: args.id,
+        digest: &args.digest,
+        publisher: &args.publisher,
+        policy_sha256: &args.policy,
+        scope: args.scope,
     };
     let scratch = RefCell::new(None::<crate::ops::DiagnosticScratch>);
     let provide = || {
@@ -383,14 +577,16 @@ fn optional_permissions(args: &[OsString]) -> Result<()> {
         Ok(())
     };
     if let Some(token) = &args.optional_token {
-        let mut report = bundle_runtime::revoke_system_optional_permission(&request, token, provide, &check)?;
+        let mut report =
+            bundle_runtime::revoke_system_optional_permission(&request, token, provide, check)?;
         if check().is_err() {
             report.invalidate_scratch();
         }
         let ok = report.status == "confirmed";
         output(&report, INSPECT_LIMIT, ok)
     } else {
-        let mut report = bundle_runtime::review_system_optional_permission(&request, provide, &check)?;
+        let mut report =
+            bundle_runtime::review_system_optional_permission(&request, provide, check)?;
         if check().is_err() {
             report.invalidate_scratch();
         }
@@ -404,23 +600,38 @@ fn required_permissions(args: &[OsString]) -> Result<()> {
         println!("{PERMISSIONS_HELP}");
         return Ok(());
     }
-    if args.first().is_some_and(|verb| verb == "retry-review" || verb == "retry") {
+    if args
+        .first()
+        .is_some_and(|verb| verb == "retry-review" || verb == "retry")
+    {
         return retry_permissions(args);
     }
-    if args.first().is_some_and(|verb| verb == "grant-review" || verb == "grant") {
+    if args
+        .first()
+        .is_some_and(|verb| verb == "grant-review" || verb == "grant")
+    {
         return grant_permissions(args);
     }
-    if args.first().is_some_and(|verb| verb == "reaffirm-denied-review" || verb == "reaffirm-denied-revision") {
+    if args
+        .first()
+        .is_some_and(|verb| verb == "reaffirm-denied-review" || verb == "reaffirm-denied-revision")
+    {
         return reaffirm_permissions(args);
     }
-    if args.first().is_some_and(|verb| verb == "optional-review" || verb == "optional-revoke") {
+    if args
+        .first()
+        .is_some_and(|verb| verb == "optional-review" || verb == "optional-revoke")
+    {
         return optional_permissions(args);
     }
     // Check every argument before ever observing a slot or policy.
     let args = reduction_args(args)?;
     let request = SystemRequiredReductionRequest {
-        id: args.id, digest: &args.digest, publisher: &args.publisher,
-        policy_sha256: &args.policy, scope: args.scope,
+        id: args.id,
+        digest: &args.digest,
+        publisher: &args.publisher,
+        policy_sha256: &args.policy,
+        scope: args.scope,
     };
     // The original checked scratch witness outlives immutable verification,
     // and this mandatory callback is reused BEFORE any local mutation as
@@ -440,14 +651,16 @@ fn required_permissions(args: &[OsString]) -> Result<()> {
         Ok(())
     };
     if let Some(token) = &args.token {
-        let mut report = bundle_runtime::revoke_system_required_permission(&request, token, provide, &check)?;
+        let mut report =
+            bundle_runtime::revoke_system_required_permission(&request, token, provide, check)?;
         if check().is_err() {
             report.invalidate_scratch();
         }
         let ok = report.status == "confirmed";
         output(&report, INSPECT_LIMIT, ok)
     } else {
-        let mut report = bundle_runtime::review_system_required_permission(&request, provide, &check)?;
+        let mut report =
+            bundle_runtime::review_system_required_permission(&request, provide, check)?;
         if check().is_err() {
             report.invalidate_scratch();
         }
@@ -458,8 +671,14 @@ fn required_permissions(args: &[OsString]) -> Result<()> {
 
 pub(super) fn command(args: &[OsString]) -> Result<()> {
     match args {
-        [] => { println!("{HELP}"); Ok(()) }
-        [help] if help == "--help" || help == "-h" => { println!("{HELP}"); Ok(()) }
+        [] => {
+            println!("{HELP}");
+            Ok(())
+        }
+        [help] if help == "--help" || help == "-h" => {
+            println!("{HELP}");
+            Ok(())
+        }
         [verb, rest @ ..] if verb == "permissions" => required_permissions(rest),
         [verb, json] if verb == "list" && json == "--json" => {
             let report = bundle_runtime::list_system_slots();
@@ -467,7 +686,9 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
             output(&report, LIST_LIMIT, ok)
         }
         [verb, id, json] if verb == "inspect" && json == "--json" => {
-            let id = id.to_str().ok_or("expected canonical system application ID")?;
+            let id = id
+                .to_str()
+                .ok_or("expected canonical system application ID")?;
             // Invalid arguments are refused before any filesystem probe.
             bundle_runtime::validate_system_slot_id(id)?;
             let mut scratch = None;

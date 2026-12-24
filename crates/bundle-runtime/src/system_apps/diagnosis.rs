@@ -10,7 +10,11 @@ use bundle_format::Package;
 use bundle_permissions::ReviewedState;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{collections::{BTreeMap, BTreeSet}, fs::File, io};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io,
+};
 
 pub(crate) use super::origin::InspectionInput as Input;
 
@@ -55,9 +59,12 @@ impl SystemAppExplanation {
             InputKind::Outside => ("outside", "not_checked"),
             InputKind::Unknown => ("unknown_fd_target", "unknown"),
             InputKind::Malformed => ("malformed_reserved_fd_target", "blocked"),
-            InputKind::Reserved if input.slot_matched() => ("reserved_fd_target", "observed_matching_slot"),
-            InputKind::Reserved if input.issue == Some("system_inspector_identity_maps_unverified")
-                || input.issue == Some("system_slot_observation_changed") =>
+            InputKind::Reserved if input.slot_matched() => {
+                ("reserved_fd_target", "observed_matching_slot")
+            }
+            InputKind::Reserved
+                if input.issue == Some("system_inspector_identity_maps_unverified")
+                    || input.issue == Some("system_slot_observation_changed") =>
             {
                 ("reserved_fd_target", "unknown")
             }
@@ -116,7 +123,9 @@ pub(crate) fn authenticated(input: &Input) -> bool {
 }
 
 pub(crate) fn check_outside(input: &Input, file: &File) -> bundle_core::Result<()> {
-    input.revalidate(file).map_err(|_| "input location changed during explanation".into())
+    input
+        .revalidate(file)
+        .map_err(|_| "input location changed during explanation".into())
 }
 
 fn saved(state: ReviewedState) -> &'static str {
@@ -148,10 +157,14 @@ fn ordinary_local(
                     _ => "system_local_trust_not_confirmed",
                 });
             }
-            Some(snapshot.rows.into_iter()
-                .filter(|r| r.kind == "required")
-                .map(|r| (r.name, r.state))
-                .collect())
+            Some(
+                snapshot
+                    .rows
+                    .into_iter()
+                    .filter(|r| r.kind == "required")
+                    .map(|r| (r.name, r.state))
+                    .collect(),
+            )
         }
         Err(error) => {
             report.local_trust = "unknown";
@@ -174,7 +187,10 @@ fn canonical_local(
         return None;
     };
     let observed = bundle_permissions::inspect_system_profile(
-        &package.manifest.id, &package.digest, publisher, required,
+        &package.manifest.id,
+        &package.digest,
+        publisher,
+        required,
     );
     report.account_status = observed.account_status;
     report.profile_status = observed.profile_status;
@@ -188,7 +204,12 @@ fn canonical_local(
     } else {
         "unknown"
     };
-    observed.states.map(|states| states.into_iter().map(|(key, state)| (key, saved(state))).collect())
+    observed.states.map(|states| {
+        states
+            .into_iter()
+            .map(|(key, state)| (key, saved(state)))
+            .collect()
+    })
 }
 
 fn required_rows(
@@ -223,7 +244,10 @@ fn required_rows(
     required.sort_by_key(|p| p.name());
     for scope in required {
         let preapproved = rule.preapproved.contains(&scope);
-        let decision = states.and_then(|s| s.get(scope.name())).copied().unwrap_or("unknown");
+        let decision = states
+            .and_then(|s| s.get(scope.name()))
+            .copied()
+            .unwrap_or("unknown");
         let (effect, reason) = match decision {
             "denied" => ("blocked", "required_explicitly_denied"),
             "retry_pending" => ("user_consent_required", "required_retry_user_consent_only"),
@@ -284,12 +308,16 @@ pub(crate) fn observe(
         Ok(pin) => pin,
         Err(error) => {
             report.root_policy_match = "blocked";
-            report.blockers.insert(if error.downcast_ref::<io::Error>()
-                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) {
-                "system_policy_missing"
-            } else {
-                "system_policy_unavailable_or_unsafe"
-            });
+            report.blockers.insert(
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+                {
+                    "system_policy_missing"
+                } else {
+                    "system_policy_unavailable_or_unsafe"
+                },
+            );
             if input.revalidate(file).is_err() {
                 report.invalidate(true);
             }
@@ -300,7 +328,9 @@ pub(crate) fn observe(
         Ok(bytes) => bytes,
         Err(_) => {
             report.root_policy_match = "unknown";
-            report.unknowns.insert("system_policy_unreadable_or_changed");
+            report
+                .unknowns
+                .insert("system_policy_unreadable_or_changed");
             if input.revalidate(file).is_err() {
                 report.invalidate(true);
             }
@@ -328,7 +358,9 @@ pub(crate) fn observe(
         allowed_requested_scopes: matched.allowed.clone(),
         preapproved_required: matched.preapproved.iter().map(|p| p.name()).collect(),
     });
-    let required: Vec<_> = package.manifest.builtins()
+    let required: Vec<_> = package
+        .manifest
+        .builtins()
         .filter(|p| package.manifest.required(*p))
         .collect();
     let states = if matched.preapproved.is_empty() {

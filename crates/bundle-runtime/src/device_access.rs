@@ -55,7 +55,9 @@ pub fn device_inventory_pinned(
     let (selector, required) = declaration(&package.manifest, name)?;
     let key = format!("device={name}");
     let (mode, publisher_sha256, serial_state_sha256) = if selector.is_serial() {
-        let publisher = package.publisher.as_ref()
+        let publisher = package
+            .publisher
+            .as_ref()
             .ok_or("typed serial inventory requires a signed, locally trusted publisher")?;
         check_serial_publisher(&package.manifest.id, publisher)?;
         let state = observe_serial_state(&package.digest, &package.manifest, publisher, &key).ok();
@@ -65,7 +67,10 @@ pub fn device_inventory_pinned(
         if state.is_none() {
             check_serial_publisher(&package.manifest.id, publisher)?;
         }
-        let fingerprint = publisher.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let fingerprint = publisher
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
         let (mode, token) = match state {
             Some(seen) => (Some(seen.mode), Some(seen.token)),
             None => (None, None),
@@ -80,7 +85,9 @@ pub fn device_inventory_pinned(
         .into_iter()
         .collect();
     let stored_absent_paths = match &mode {
-        Some(DeviceGrantMode::SelectedPaths(stored)) => stored.difference(&eligible).cloned().collect(),
+        Some(DeviceGrantMode::SelectedPaths(stored)) => {
+            stored.difference(&eligible).cloned().collect()
+        }
         _ => Vec::new(),
     };
     let candidates = eligible
@@ -133,8 +140,12 @@ pub fn grant_device_paths_conditional(
     name: &str,
     paths: &BTreeSet<String>,
 ) -> Result<()> {
-    if let Some(token) = if_state && (expected.is_none() || token.len() != 64
-        || !token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    if let Some(token) = if_state
+        && (expected.is_none()
+            || token.len() != 64
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
     {
         return Err("expected --sha256 DIGEST and a canonical --if-state token".into());
     }
@@ -147,7 +158,9 @@ pub fn grant_device_paths_conditional(
         if expected.is_none() {
             return Err("typed serial grant-paths requires the reviewed --sha256 DIGEST".into());
         }
-        let publisher = package.publisher.as_ref()
+        let publisher = package
+            .publisher
+            .as_ref()
             .ok_or("typed serial requires a signed, locally trusted publisher")?;
         // SAFETY: credential queries take no arguments.
         let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
@@ -164,16 +177,21 @@ pub fn grant_device_paths_conditional(
             // empty profile or choices lock. The CAS is repeated under the
             // actual grant transaction's locks; this first sample is not
             // permission authority and never creates state.
-            let observation = observe_serial_state(&package.digest, &package.manifest, publisher, &key)
-                .map_err(|_| "typed serial state unavailable; reload current inventory")?;
+            let observation =
+                observe_serial_state(&package.digest, &package.manifest, publisher, &key)
+                    .map_err(|_| "typed serial state unavailable; reload current inventory")?;
             if observation.token != expected_state {
                 return Err("typed serial state changed; reload current inventory".into());
             }
         }
         let policy = Policy::open(&package.digest, &package.manifest)?;
         return policy.grant_serial_paths_conditional(
-            &key, paths, publisher, if_state,
-            || selection.recheck(), || selection.recheck_metadata(),
+            &key,
+            paths,
+            publisher,
+            if_state,
+            || selection.recheck(),
+            || selection.recheck_metadata(),
         );
     }
     super::require_trust(&package)?;

@@ -8,7 +8,10 @@ use std::{
     io::{self, Read},
     os::{
         fd::{AsRawFd, FromRawFd, RawFd},
-        unix::{ffi::OsStrExt, fs::{MetadataExt, OpenOptionsExt}},
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+        },
     },
     path::Path,
 };
@@ -52,7 +55,11 @@ pub fn open_profile(path: &Path) -> Result<File> {
 
 pub fn open_dir(profile: &File) -> Result<Option<File>> {
     check_dir(profile)?;
-    let dir = match open_at(profile, OsStr::new(DIR), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK) {
+    let dir = match open_at(
+        profile,
+        OsStr::new(DIR),
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    ) {
         Ok(dir) => dir,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
@@ -63,16 +70,21 @@ pub fn open_dir(profile: &File) -> Result<Option<File>> {
 
 pub fn check_file(file: &File) -> Result<Metadata> {
     let m = file.metadata()?;
-    if !m.is_file() || m.uid() != uid() || m.nlink() != 1 || m.mode() & 0o7777 != 0o600 || m.len() != 0 {
+    if !m.is_file()
+        || m.uid() != uid()
+        || m.nlink() != 1
+        || m.mode() & 0o7777 != 0o600
+        || m.len() != 0
+    {
         return Err("invalid private supervisor lease".into());
     }
     Ok(m)
 }
 
 pub fn lease_name(name: &OsStr) -> bool {
-    name.as_bytes().strip_prefix(b"lease-").is_some_and(|tail| {
-        tail.len() == 16 && tail.iter().all(u8::is_ascii_alphanumeric)
-    })
+    name.as_bytes()
+        .strip_prefix(b"lease-")
+        .is_some_and(|tail| tail.len() == 16 && tail.iter().all(u8::is_ascii_alphanumeric))
 }
 
 fn record(file: &File, command: i32, start: i64, len: i64) -> io::Result<libc::flock> {
@@ -102,12 +114,20 @@ fn owner(file: &File, start: i64, len: i64) -> Result<Option<Owner>> {
         return Ok(None);
     }
     // SAFETY: getpid has no preconditions.
-    if i32::from(lock.l_type) != libc::F_WRLCK || i32::from(lock.l_whence) != libc::SEEK_SET
-        || lock.l_len != 1 || lock.l_pid <= 1 || lock.l_pid == unsafe { libc::getpid() }
-        || (start == 0 && lock.l_start != 0) || (start == 3 && lock.l_start < 3) {
+    if i32::from(lock.l_type) != libc::F_WRLCK
+        || i32::from(lock.l_whence) != libc::SEEK_SET
+        || lock.l_len != 1
+        || lock.l_pid <= 1
+        || lock.l_pid == unsafe { libc::getpid() }
+        || (start == 0 && lock.l_start != 0)
+        || (start == 3 && lock.l_start < 3)
+    {
         return Err("unexpected supervisor lock record".into());
     }
-    Ok(Some(Owner { pid: lock.l_pid, offset: RawFd::try_from(lock.l_start)? }))
+    Ok(Some(Owner {
+        pid: lock.l_pid,
+        offset: RawFd::try_from(lock.l_start)?,
+    }))
 }
 
 pub fn supervisor(file: &File) -> Result<Option<Owner>> {
@@ -146,7 +166,11 @@ impl Peer {
     }
 
     pub fn exited(&self) -> io::Result<bool> {
-        let mut p = libc::pollfd { fd: self.pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let mut p = libc::pollfd {
+            fd: self.pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
         // SAFETY: a single live pollfd; zero timeout.
         let result = unsafe { libc::poll(&mut p, 1, 0) };
         if result < 0 {
@@ -165,14 +189,24 @@ impl Peer {
         if uid == 0 || self.exited()? || self.proc.metadata()?.uid() != uid {
             return Err("peer is not a live supervisor of this user".into());
         }
-        let status = open_at(&self.proc, OsStr::new("status"), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK)?;
+        let status = open_at(
+            &self.proc,
+            OsStr::new("status"),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )?;
         let mut raw = String::new();
         status.take(65537).read_to_string(&mut raw)?;
         if raw.len() > 65536 {
             return Err("peer status too large".into());
         }
-        let line = raw.lines().find_map(|line| line.strip_prefix("Uid:")).ok_or("missing peer UIDs")?;
-        let uids: Vec<_> = line.split_whitespace().map(str::parse::<u32>).collect::<std::result::Result<_, _>>()?;
+        let line = raw
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))
+            .ok_or("missing peer UIDs")?;
+        let uids: Vec<_> = line
+            .split_whitespace()
+            .map(str::parse::<u32>)
+            .collect::<std::result::Result<_, _>>()?;
         if uids.as_slice() != [uid; 4] {
             return Err("peer credentials differ".into());
         }
@@ -189,13 +223,20 @@ impl Peer {
             return Err("invalid snapshot descriptor".into());
         }
         let pin = open_at(&self.proc, OsStr::new(&format!("fd/{fd}")), libc::O_PATH)?;
-        let info = open_at(&self.proc, OsStr::new(&format!("fdinfo/{fd}")), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK)?;
+        let info = open_at(
+            &self.proc,
+            OsStr::new(&format!("fdinfo/{fd}")),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )?;
         let mut raw = String::new();
         info.take(65537).read_to_string(&mut raw)?;
         if raw.len() > 65536 {
             return Err("snapshot fdinfo too large".into());
         }
-        let flags = raw.lines().find_map(|line| line.strip_prefix("flags:")).ok_or("missing snapshot flags")?;
+        let flags = raw
+            .lines()
+            .find_map(|line| line.strip_prefix("flags:"))
+            .ok_or("missing snapshot flags")?;
         if u32::from_str_radix(flags.trim(), 8)? & libc::O_CLOEXEC as u32 == 0 {
             return Err("snapshot descriptor is inherited".into());
         }
@@ -232,7 +273,9 @@ impl SupervisorLease {
             }
         }
         let dir = open_dir(profile)?.ok_or("instance directory disappeared")?;
-        let file = tempfile::Builder::new().prefix("lease-").rand_bytes(16)
+        let file = tempfile::Builder::new()
+            .prefix("lease-")
+            .rand_bytes(16)
             .tempfile_in(format!("/proc/self/fd/{}", dir.as_raw_fd()))?;
         check_file(file.as_file())?;
         // SAFETY: F_GETFD queries the newly opened tempfile descriptor.
@@ -248,7 +291,9 @@ impl SupervisorLease {
     /// unexpected requester is not treated as a request to stop.
     pub fn stop_requested(&self) -> Result<bool> {
         let file = self.file.as_file();
-        let Some(request) = owner(file, 0, 1)? else { return Ok(false) };
+        let Some(request) = owner(file, 0, 1)? else {
+            return Ok(false);
+        };
         check_file(file)?;
         let peer = Peer::open(request.pid);
         // If the requester died before we finished checking, the withdrawn

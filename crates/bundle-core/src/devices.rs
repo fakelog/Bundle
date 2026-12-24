@@ -151,7 +151,9 @@ impl Requests {
                     .values()
                     .any(|device| matches!(device, Device::Serial { serial: true })))
         {
-            return Err("typed serial must be optional and the only active device declaration".into());
+            return Err(
+                "typed serial must be optional and the only active device declaration".into(),
+            );
         }
         if (self.required.x11 || self.optional.x11)
             && (self.required.wayland || self.optional.wayland)

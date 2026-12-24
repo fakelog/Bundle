@@ -23,7 +23,11 @@ struct Declared {
 fn names(permissions: impl Iterator<Item = Permission>) -> Vec<&'static str> {
     // Normalize canonical built-in names, not a reserialization of the
     // possibly repetitive legacy list or any private named-device selector.
-    permissions.map(Permission::name).collect::<BTreeSet<_>>().into_iter().collect()
+    permissions
+        .map(Permission::name)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 impl Declared {
@@ -31,9 +35,18 @@ impl Declared {
         let legacy = names(manifest.permissions.iter().copied());
         let (required, optional) = manifest.permission.as_ref().map_or_else(
             || (Vec::new(), Vec::new()),
-            |requests| (names(requests.required.builtins()), names(requests.optional.builtins())),
+            |requests| {
+                (
+                    names(requests.required.builtins()),
+                    names(requests.optional.builtins()),
+                )
+            },
         );
-        Self { legacy, required, optional }
+        Self {
+            legacy,
+            required,
+            optional,
+        }
     }
 }
 
@@ -53,8 +66,11 @@ pub(super) struct Evidence {
 
 impl Evidence {
     fn read(
-        package: &Package, digest: String, publisher: &[u8; 32],
-        candidate: &SystemPolicy, exact_bytes: &[u8],
+        package: &Package,
+        digest: String,
+        publisher: &[u8; 32],
+        candidate: &SystemPolicy,
+        exact_bytes: &[u8],
     ) -> Self {
         // The same complete strict policy parser/evaluator used for the
         // actual package in launch admission. No shadow evaluator: a valid
@@ -66,8 +82,16 @@ impl Evidence {
             signature_verified: true,
             declared: Declared::read(&package.manifest),
             named_devices_detected: package.manifest.devices().next().is_some(),
-            status: if compatible { "verified_compatible" } else { "verified_blocked" },
-            reason: if compatible { None } else { Some("blocked_by_policy") },
+            status: if compatible {
+                "verified_compatible"
+            } else {
+                "verified_blocked"
+            },
+            reason: if compatible {
+                None
+            } else {
+                Some("blocked_by_policy")
+            },
         }
     }
 
@@ -87,19 +111,26 @@ pub(super) struct CollectedEvidence {
 impl CollectedEvidence {
     pub(super) fn check(&self) -> Result<()> {
         if let Some(scratch) = &self.scratch {
-            scratch.check().map_err(|_| "artifact verification scratch changed")?;
+            scratch
+                .check()
+                .map_err(|_| "artifact verification scratch changed")?;
         }
         Ok(())
     }
 }
 
 pub(super) fn collect(
-    files: &[OsString], candidate: &SystemPolicy, exact_bytes: &[u8],
+    files: &[OsString],
+    candidate: &SystemPolicy,
+    exact_bytes: &[u8],
 ) -> Result<CollectedEvidence> {
     if files.len() > MAX_FILES {
         return Err("select at most 32 explicit Bundle artifacts for policy review".into());
     }
-    let mut evidence = CollectedEvidence { rows: BTreeMap::new(), scratch: None };
+    let mut evidence = CollectedEvidence {
+        rows: BTreeMap::new(),
+        scratch: None,
+    };
     if !files.is_empty() {
         // SAFETY: credential queries take no arguments. Independently
         // enforce the review operation's non-root identity at this boundary.
@@ -114,16 +145,30 @@ pub(super) fn collect(
         // Reuse the existing strictly opened immutable package verifier,
         // including safe pinned scratch for large input. Do not invoke
         // the candidate-generation publisher/trust or policy-building path.
-        let package = package(Path::new(selected), &mut evidence.scratch)
-            .map_err(|_| format!("artifact {ordinal}: cannot verify explicitly selected Bundle input"))?;
+        let package = package(Path::new(selected), &mut evidence.scratch).map_err(|_| {
+            format!("artifact {ordinal}: cannot verify explicitly selected Bundle input")
+        })?;
         if package.manifest.id != candidate.id {
-            return Err(format!("artifact {ordinal}: application ID does not match candidate policy").into());
+            return Err(format!(
+                "artifact {ordinal}: application ID does not match candidate policy"
+            )
+            .into());
         }
-        let publisher = package.publisher.as_ref()
+        let publisher = package
+            .publisher
+            .as_ref()
             .ok_or_else(|| format!("artifact {ordinal}: signed Bundle required"))?;
         let digest = package.key();
-        if candidate.builds.iter().filter(|build| build.digest == digest).count() != 1 {
-            return Err(format!("artifact {ordinal}: digest is not an exact candidate build").into());
+        if candidate
+            .builds
+            .iter()
+            .filter(|build| build.digest == digest)
+            .count()
+            != 1
+        {
+            return Err(
+                format!("artifact {ordinal}: digest is not an exact candidate build").into(),
+            );
         }
         if evidence.rows.contains_key(&digest) {
             return Err(format!("artifact {ordinal}: duplicate candidate build artifact").into());

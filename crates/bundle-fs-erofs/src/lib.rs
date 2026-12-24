@@ -49,13 +49,7 @@ impl FilesystemBackend for Erofs {
         Ok(())
     }
     fn check_entry(&self, image: std::fs::File, offset: u64, size: u64, entry: &str) -> Result<()> {
-        bundle_sandbox::check_fuse(
-            bundle_sandbox::FuseKind::Erofs,
-            image,
-            offset,
-            size,
-            entry,
-        )
+        bundle_sandbox::check_fuse(bundle_sandbox::FuseKind::Erofs, image, offset, size, entry)
     }
 }
 
@@ -74,5 +68,7 @@ pub fn pack_tool() -> Result<std::path::PathBuf> {
 
 /// Passive diagnostic only; execution uses the pinned sandbox driver.
 pub fn driver_path() -> Result<std::path::PathBuf> {
-    Ok(bundle_sandbox::passive_driver_path(bundle_sandbox::FuseKind::Erofs)?)
+    Ok(bundle_sandbox::passive_driver_path(
+        bundle_sandbox::FuseKind::Erofs,
+    )?)
 }

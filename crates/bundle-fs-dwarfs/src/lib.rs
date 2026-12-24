@@ -78,19 +78,15 @@ impl FilesystemBackend for Dwarfs {
     }
 
     fn check_entry(&self, image: File, offset: u64, size: u64, entry: &str) -> Result<()> {
-        bundle_sandbox::check_fuse(
-            bundle_sandbox::FuseKind::Dwarfs,
-            image,
-            offset,
-            size,
-            entry,
-        )
+        bundle_sandbox::check_fuse(bundle_sandbox::FuseKind::Dwarfs, image, offset, size, entry)
     }
 }
 
 /// Passive diagnostic only; execution uses the pinned sandbox driver.
 pub fn driver_path() -> Result<PathBuf> {
-    Ok(bundle_sandbox::passive_driver_path(bundle_sandbox::FuseKind::Dwarfs)?)
+    Ok(bundle_sandbox::passive_driver_path(
+        bundle_sandbox::FuseKind::Dwarfs,
+    )?)
 }
 
 #[cfg(test)]

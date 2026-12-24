@@ -469,7 +469,10 @@ impl Roots {
                     || fields[2] != tuple.as_bytes()
                     || fields[3] != b"/"
                     || fields[4] != *point
-                    || (i == 0 && fields[5].split(|&b| b == b',').any(|option| option == b"nodev"))
+                    || (i == 0
+                        && fields[5]
+                            .split(|&b| b == b',')
+                            .any(|option| option == b"nodev"))
                     || fields[dash + 1] != *kind
                 {
                     return Err(invalid());
@@ -952,10 +955,10 @@ pub(super) fn candidates() -> Vec<String> {
     for prefix in ["ttyACM", "ttyUSB"] {
         for n in 0..=255 {
             let path = format!("/dev/{prefix}{n}");
-            if let Ok(node) = Node::open(&host, &path) {
-                if node.check_full(&host).is_ok() {
-                    result.push(path);
-                }
+            if let Ok(node) = Node::open(&host, &path)
+                && node.check_full(&host).is_ok()
+            {
+                result.push(path);
             }
         }
     }
@@ -1082,10 +1085,11 @@ fn stage_entries(dir: &File, names: &BTreeSet<Vec<u8>>) -> io::Result<()> {
             }
             let text = &buf[offset + 19..offset + len];
             let name = &text[..text.iter().position(|b| *b == 0).ok_or_else(invalid)?];
-            if name != b"." && name != b".." {
-                if !names.contains(name) || !found.insert(name.to_vec()) {
-                    return Err(invalid());
-                }
+            if name != b"."
+                && name != b".."
+                && (!names.contains(name) || !found.insert(name.to_vec()))
+            {
+                return Err(invalid());
             }
             offset += len;
         }
@@ -1141,7 +1145,9 @@ pub(super) fn verify_staged(plan: &str, root: &Path) -> Result<()> {
 pub(super) fn capture_fd(fd: RawFd) -> Option<File> {
     // SAFETY: duplicate an existing FD or fail, never reopen its pathname.
     let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
-    if duplicate < 0 { return None; }
+    if duplicate < 0 {
+        return None;
+    }
     Some(unsafe { File::from_raw_fd(duplicate) })
 }
 
@@ -1154,12 +1160,15 @@ pub(super) fn safe_warning_tty(fd: RawFd) -> Option<File> {
     let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
     let fdflags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
     let m = file.metadata().ok()?;
-    if flags < 0 || fdflags < 0 || fdflags & libc::FD_CLOEXEC == 0
+    if flags < 0
+        || fdflags < 0
+        || fdflags & libc::FD_CLOEXEC == 0
         || flags & libc::O_PATH != 0
         || !matches!(flags & libc::O_ACCMODE, libc::O_WRONLY | libc::O_RDWR)
         || !m.file_type().is_char_device()
         || !matches!(libc::major(m.rdev()), 136..=143)
-        || fs_kind(&file).ok()? != 0x1cd1 // DEVPTS_SUPER_MAGIC
+        || fs_kind(&file).ok()? != 0x1cd1
+    // DEVPTS_SUPER_MAGIC
     {
         return None;
     }

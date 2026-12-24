@@ -739,13 +739,12 @@ fn unique_home(bytes: &[u8], uid: u32, home: &[u8]) -> io::Result<()> {
         if fields[5] == home {
             home_count += 1;
         }
-        if account_uid == uid {
-            if fields[0] == b"root"
+        if account_uid == uid
+            && (fields[0] == b"root"
                 || fields[5] != home
-                || selected_name.replace(fields[0]).is_some()
-            {
-                return Err(invalid());
-            }
+                || selected_name.replace(fields[0]).is_some())
+        {
+            return Err(invalid());
         }
     }
     let name = selected_name.ok_or_else(invalid)?;
@@ -831,13 +830,13 @@ impl Probe {
             for part in &parts[3..parts.len() - 1] {
                 dirs.push(step(part, Rule::Private(uid), false));
             }
-            let file = Chain::open(Plan::new(
+
+            Chain::open(Plan::new(
                 dirs,
                 parts.last().ok_or(X11Error::AuthorityLocation)?,
                 Leaf::Authority(uid),
             ))
-            .map_err(|_| X11Error::AuthorityMetadata)?;
-            file
+            .map_err(|_| X11Error::AuthorityMetadata)?
         } else {
             // Explicit invalid XAUTHORITY never falls back to HOME; only
             // absence or an exact account-home filename enters this branch.

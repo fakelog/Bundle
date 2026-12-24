@@ -9,7 +9,10 @@ use std::{
     io::ErrorKind,
     os::{
         fd::AsRawFd,
-        unix::{ffi::OsStrExt, fs::{DirBuilderExt, MetadataExt, OpenOptionsExt}},
+        unix::{
+            ffi::OsStrExt,
+            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        },
     },
     path::{Path, PathBuf},
 };
@@ -109,7 +112,10 @@ impl Chain {
         // missing anchor may have been provisioned by an explicit apply).
         let location = pins::Protection::resolve_consent_state(&self.state_path)?;
         location.native_consent_authority()?;
-        for held in [&self.state, &self.root, &self.profile].into_iter().flatten() {
+        for held in [&self.state, &self.root, &self.profile]
+            .into_iter()
+            .flatten()
+        {
             crate::system_profile::DirStamp::read(held)?;
         }
         self.current()?;
@@ -149,7 +155,9 @@ impl Chain {
         let c = DirStamp::read(profile)?.require(uid, true, Some(b.id.mount))?;
         let path = CString::new(self.state_path.as_os_str().as_bytes())?;
         let key = CString::new(self.key.as_bytes())?;
-        if a.id == b.id || a.id == c.id || b.id == c.id
+        if a.id == b.id
+            || a.id == c.id
+            || b.id == c.id
             || DirStamp::at(state, &path)? != Some(a)
             || DirStamp::at(state, c"bundle")? != Some(b)
             || DirStamp::at(root, &key)? != Some(c)
@@ -161,7 +169,10 @@ impl Chain {
 
     pub(super) fn sync_revision_parent(&self) -> Result<()> {
         self.revision_current()?;
-        self.root.as_ref().ok_or("missing held profile parent")?.sync_all()?;
+        self.root
+            .as_ref()
+            .ok_or("missing held profile parent")?
+            .sync_all()?;
         self.revision_current()
     }
 

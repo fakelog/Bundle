@@ -193,8 +193,8 @@ pub(super) fn selected() -> Selected {
 
 impl Selected {
     pub(super) fn environment(&self) -> impl Iterator<Item = (&'static str, &str)> {
-        let fallback = (!self.locales.iter().any(|(key, _)| *key == "LANG"))
-            .then_some(("LANG", DEFAULT_LANG));
+        let fallback =
+            (!self.locales.iter().any(|(key, _)| *key == "LANG")).then_some(("LANG", DEFAULT_LANG));
         self.locales
             .iter()
             .map(|(key, value)| (*key, value.as_str()))

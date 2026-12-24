@@ -9,7 +9,10 @@ use std::{
     ffi::CString,
     fs::File,
     io,
-    os::{fd::{AsRawFd, FromRawFd}, unix::fs::MetadataExt},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::MetadataExt,
+    },
     sync::Arc,
 };
 
@@ -41,27 +44,42 @@ impl Chain {
         // Do not let later stdin/stdout/stderr setup replace this pin.
         let file = if file.as_raw_fd() < 3 {
             let raw = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
-            if raw < 0 { return Err(io::Error::last_os_error().into()); }
+            if raw < 0 {
+                return Err(io::Error::last_os_error().into());
+            }
             // SAFETY: successful F_DUPFD_CLOEXEC returns an owned descriptor.
             unsafe { File::from_raw_fd(raw) }
-        } else { file };
+        } else {
+            file
+        };
         let stamp = FileStamp::read(&file)?;
         let meta = file.metadata()?;
         if stamp.id.kind != libc::S_IFREG
             || stamp.id.mount != bin.id.mount
-            || stamp.uid != 0 || stamp.links != 1
-            || !meta.is_file() || meta.uid() != 0 || meta.nlink() != 1
-            || meta.mode() & 0o6022 != 0 || meta.mode() & 0o111 == 0
+            || stamp.uid != 0
+            || stamp.links != 1
+            || !meta.is_file()
+            || meta.uid() != 0
+            || meta.nlink() != 1
+            || meta.mode() & 0o6022 != 0
+            || meta.mode() & 0o111 == 0
         {
             return Err(BAD.into());
         }
-        if FileStamp::read(&file)? != stamp { return Err(CHANGED.into()); }
-        Ok(Self { dirs, file: Arc::new(file), stamp })
+        if FileStamp::read(&file)? != stamp {
+            return Err(CHANGED.into());
+        }
+        Ok(Self {
+            dirs,
+            file: Arc::new(file),
+            stamp,
+        })
     }
 
     fn recheck(&self) -> Result<()> {
         let now = Self::open()?;
-        if self.dirs.len() != now.dirs.len() || self.stamp != now.stamp
+        if self.dirs.len() != now.dirs.len()
+            || self.stamp != now.stamp
             || FileStamp::read(&self.file)? != self.stamp
         {
             return Err(CHANGED.into());
@@ -86,12 +104,18 @@ pub struct ProxyExecutableProof {
 
 impl ProxyExecutableProof {
     pub fn open() -> Result<Self> {
-        let proof = Self { user: User::read()?, proc: Proc::open()?, chain: Chain::open()? };
+        let proof = Self {
+            user: User::read()?,
+            proc: Proc::open()?,
+            chain: Chain::open()?,
+        };
         proof.recheck()?;
         Ok(proof)
     }
 
-    pub fn file(&self) -> &Arc<File> { &self.chain.file }
+    pub fn file(&self) -> &Arc<File> {
+        &self.chain.file
+    }
 
     // Reopen for metadata only (xattr). The authenticated numeric magic
     // link must identify exactly our protected regular inode before O_RDONLY.
@@ -111,8 +135,15 @@ impl ProxyExecutableProof {
             return Err(CHANGED.into());
         }
         // SAFETY: X_OK on the exact O_PATH FD incl. caller DAC/ACL/noexec.
-        if unsafe { libc::syscall(libc::SYS_faccessat2, self.chain.file.as_raw_fd(),
-            c"".as_ptr(), libc::X_OK, libc::AT_EMPTY_PATH | libc::AT_EACCESS) } != 0
+        if unsafe {
+            libc::syscall(
+                libc::SYS_faccessat2,
+                self.chain.file.as_raw_fd(),
+                c"".as_ptr(),
+                libc::X_OK,
+                libc::AT_EMPTY_PATH | libc::AT_EACCESS,
+            )
+        } != 0
         {
             return Err(BAD.into());
         }
@@ -127,14 +158,25 @@ impl ProxyExecutableProof {
             return Err(CHANGED.into());
         }
         // SAFETY: query only the size of this exact file's capability xattr.
-        let n = unsafe { libc::fgetxattr(read.as_raw_fd(), c"security.capability".as_ptr(),
-            std::ptr::null_mut(), 0) };
-        if n >= 0 || !matches!(io::Error::last_os_error().raw_os_error(),
-            Some(libc::ENODATA) | Some(libc::ENOTSUP))
+        let n = unsafe {
+            libc::fgetxattr(
+                read.as_raw_fd(),
+                c"security.capability".as_ptr(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if n >= 0
+            || !matches!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::ENODATA) | Some(libc::ENOTSUP)
+            )
         {
             return Err(BAD.into());
         }
-        if FileStamp::read(&read)? != self.chain.stamp { return Err(CHANGED.into()); }
+        if FileStamp::read(&read)? != self.chain.stamp {
+            return Err(CHANGED.into());
+        }
         Ok(())
     }
 
@@ -147,10 +189,14 @@ impl ProxyExecutableProof {
 
     /// Short final checkpoint for the already established full proof.
     pub fn recheck_metadata(&self) -> Result<()> {
-        if User::read()? != self.user { return Err(CHANGED.into()); }
+        if User::read()? != self.user {
+            return Err(CHANGED.into());
+        }
         self.proc.revalidate_proc()?;
         self.chain.recheck()?;
-        if User::read()? != self.user { return Err(CHANGED.into()); }
+        if User::read()? != self.user {
+            return Err(CHANGED.into());
+        }
         Ok(())
     }
 }

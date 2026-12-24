@@ -1,6 +1,9 @@
 use crate::session_bus::SessionBusProof;
 use bundle_core::Result;
-use std::{sync::Arc, time::{Duration, Instant}};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use zbus::{Connection, DynamicType, Message, message::Type};
 
 pub(super) const DBUS: &str = "org.freedesktop.DBus";
@@ -84,13 +87,16 @@ pub(super) async fn connect_pinned_with_timeout(
     let stream = tokio::net::UnixStream::connect(target)
         .await
         .map_err(|_| "cannot connect to the authenticated local session-bus socket")?;
-    let peer = stream.peer_cred()
+    let peer = stream
+        .peer_cred()
         .map_err(|_| "cannot authenticate the local session-bus peer")?;
     if peer.uid() != proof.uid() || !peer.pid().is_some_and(|pid| pid > 0) {
         return Err("unexpected local session-bus peer identity".into());
     }
     recheck_pinned(proof).await?;
-    let stream = stream.into_std().map_err(|_| "cannot prepare local session-bus stream")?;
+    let stream = stream
+        .into_std()
+        .map_err(|_| "cannot prepare local session-bus stream")?;
     let conn = zbus::connection::Builder::unix_stream(stream)
         .auth_mechanism(zbus::connection::AuthMechanism::External)
         .method_timeout(method_timeout)
@@ -100,7 +106,10 @@ pub(super) async fn connect_pinned_with_timeout(
     // The stream builder performs SASL/Hello without an address GUID
     // parameter. Check an explicitly supplied canonical GUID before any
     // portal method can use the connection.
-    if proof.expected_guid().is_some_and(|guid| conn.server_guid().as_str() != guid) {
+    if proof
+        .expected_guid()
+        .is_some_and(|guid| conn.server_guid().as_str() != guid)
+    {
         return Err("local session-bus GUID mismatch".into());
     }
     recheck_pinned(proof).await?;

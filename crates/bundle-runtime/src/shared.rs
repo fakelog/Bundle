@@ -76,8 +76,12 @@ pub(super) fn validated_snapshot(pin: &File, expected_len: Option<u64>) -> Resul
     let len = meta.len();
     // SAFETY: geteuid takes no arguments.
     let uid = unsafe { libc::geteuid() };
-    if !meta.is_file() || meta.nlink() != 0 || meta.uid() != uid || len < 64
-        || expected_len.is_some_and(|expected| expected != len) {
+    if !meta.is_file()
+        || meta.nlink() != 0
+        || meta.uid() != uid
+        || len < 64
+        || expected_len.is_some_and(|expected| expected != len)
+    {
         return Ok(None);
     }
     let image = File::open(format!("/proc/self/fd/{}", pin.as_raw_fd()))?;
@@ -107,11 +111,16 @@ pub(super) fn acquire(
         let observed = verify(source)?;
         let preapproved = check(source, &observed)?;
         let system = if use_preapproval && !preapproved.is_empty() {
-            let publisher = observed.publisher.as_ref().ok_or("system application must be signed")?;
+            let publisher = observed
+                .publisher
+                .as_ref()
+                .ok_or("system application must be signed")?;
             // Validate canonical account and existing publisher pin before
             // creating only this actual launch's digest directory.
             Some(Arc::new(SystemProfile::acquire(
-                &observed.manifest.id, &observed.digest, publisher,
+                &observed.manifest.id,
+                &observed.digest,
+                publisher,
             )?))
         } else {
             None

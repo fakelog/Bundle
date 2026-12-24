@@ -1,7 +1,10 @@
 //! Exact transition comparison of two independently SHA-pinned schema-1
 //! policy documents. Structural expansion is not a grant or a statement
 //! about current trust, placement, permissions or execution.
-use super::{MAX_FILES, PinnedPolicy, is_digest, load_pinned_policy, review_evidence::{self, Evidence}};
+use super::{
+    MAX_FILES, PinnedPolicy, is_digest, load_pinned_policy,
+    review_evidence::{self, Evidence},
+};
 use bundle_core::Result;
 use bundle_runtime::{SystemPolicy, SystemPolicyBuild};
 use serde::Serialize;
@@ -35,7 +38,9 @@ fn policy_path(value: &OsString) -> Result<&Path> {
 fn pin(value: &OsString) -> Result<&str> {
     let sha = value.to_str().ok_or(USAGE)?;
     if !is_digest(sha) {
-        return Err("expected exact lowercase SHA-256 of the independently reviewed policy bytes".into());
+        return Err(
+            "expected exact lowercase SHA-256 of the independently reviewed policy bytes".into(),
+        );
     }
     Ok(sha)
 }
@@ -48,7 +53,9 @@ fn selection(args: &[OsString]) -> Result<Review<'_>> {
             if !(1..=MAX_FILES).contains(&files.len())
                 || files.iter().any(|file| file.is_empty() || file == "--")
             {
-                return Err("select 1 to 32 explicit Bundle files after --, or omit the delimiter".into());
+                return Err(
+                    "select 1 to 32 explicit Bundle files after --, or omit the delimiter".into(),
+                );
             }
             if files.iter().collect::<BTreeSet<_>>().len() != files.len() {
                 return Err("duplicate explicit artifact input".into());
@@ -75,7 +82,9 @@ fn selection(args: &[OsString]) -> Result<Review<'_>> {
                 candidate_sha = Some(pin(flags.next().ok_or(USAGE)?)?);
             }
             Some("--require-no-expansion") if !no_expansion => no_expansion = true,
-            Some("--require-expanded-artifacts") if !expanded_artifacts => expanded_artifacts = true,
+            Some("--require-expanded-artifacts") if !expanded_artifacts => {
+                expanded_artifacts = true
+            }
             Some("--json") if !json => json = true,
             _ => return Err(USAGE.into()),
         }
@@ -96,11 +105,16 @@ fn selection(args: &[OsString]) -> Result<Review<'_>> {
 // noncanonical values. This is ordering normalization for comparison only.
 // The raw original candidate bytes, not this map, go to the launch evaluator.
 fn normalized(policy: &SystemPolicy) -> BTreeMap<String, SystemPolicyBuild> {
-    policy.builds.iter().cloned().map(|mut build| {
-        build.allowed_requested_scopes.sort_unstable();
-        build.preapproved_required.sort_unstable();
-        (build.digest.clone(), build)
-    }).collect()
+    policy
+        .builds
+        .iter()
+        .cloned()
+        .map(|mut build| {
+            build.allowed_requested_scopes.sort_unstable();
+            build.preapproved_required.sort_unstable();
+            (build.digest.clone(), build)
+        })
+        .collect()
 }
 
 fn difference(a: &[String], b: &[String]) -> Vec<String> {
@@ -126,23 +140,40 @@ struct Changed {
 impl Changed {
     fn compare(before: &SystemPolicyBuild, after: &SystemPolicyBuild) -> Option<Self> {
         let publisher_changed = before.publisher != after.publisher;
-        let allowed_requested_scopes_added = difference(&after.allowed_requested_scopes, &before.allowed_requested_scopes);
-        let allowed_requested_scopes_removed = difference(&before.allowed_requested_scopes, &after.allowed_requested_scopes);
-        let preapproved_required_added = difference(&after.preapproved_required, &before.preapproved_required);
-        let preapproved_required_removed = difference(&before.preapproved_required, &after.preapproved_required);
+        let allowed_requested_scopes_added = difference(
+            &after.allowed_requested_scopes,
+            &before.allowed_requested_scopes,
+        );
+        let allowed_requested_scopes_removed = difference(
+            &before.allowed_requested_scopes,
+            &after.allowed_requested_scopes,
+        );
+        let preapproved_required_added =
+            difference(&after.preapproved_required, &before.preapproved_required);
+        let preapproved_required_removed =
+            difference(&before.preapproved_required, &after.preapproved_required);
         // A replacement signer removes one identity AND admits another.
         // Do not silently interpret a changed fingerprint as key rotation.
-        let expansion = publisher_changed || !allowed_requested_scopes_added.is_empty()
+        let expansion = publisher_changed
+            || !allowed_requested_scopes_added.is_empty()
             || !preapproved_required_added.is_empty();
-        let reduction = publisher_changed || !allowed_requested_scopes_removed.is_empty()
+        let reduction = publisher_changed
+            || !allowed_requested_scopes_removed.is_empty()
             || !preapproved_required_removed.is_empty();
         if !expansion && !reduction {
             return None;
         }
         Some(Self {
-            digest: before.digest.clone(), before: before.clone(), after: after.clone(),
-            publisher_changed, allowed_requested_scopes_added, allowed_requested_scopes_removed,
-            preapproved_required_added, preapproved_required_removed, expansion, reduction,
+            digest: before.digest.clone(),
+            before: before.clone(),
+            after: after.clone(),
+            publisher_changed,
+            allowed_requested_scopes_added,
+            allowed_requested_scopes_removed,
+            preapproved_required_added,
+            preapproved_required_removed,
+            expansion,
+            reduction,
         })
     }
 }
@@ -164,7 +195,13 @@ impl Gate {
     fn new(requested: bool, condition: bool) -> Self {
         Self {
             requested,
-            status: if !requested { "not_requested" } else if condition { "passed" } else { "failed" },
+            status: if !requested {
+                "not_requested"
+            } else if condition {
+                "passed"
+            } else {
+                "failed"
+            },
         }
     }
     fn failed(&self) -> bool {
@@ -207,10 +244,16 @@ fn compare<'a>(
 ) -> Report<'a> {
     // BTreeMap ordering fixes every row order independently of input JSON,
     // parser order, whitespace or supplied file argument order.
-    let added: Vec<_> = after.iter().filter(|(digest, _)| !before.contains_key(*digest))
-        .map(|(_, build)| build.clone()).collect();
-    let retired: Vec<_> = before.iter().filter(|(digest, _)| !after.contains_key(*digest))
-        .map(|(_, build)| build.clone()).collect();
+    let added: Vec<_> = after
+        .iter()
+        .filter(|(digest, _)| !before.contains_key(*digest))
+        .map(|(_, build)| build.clone())
+        .collect();
+    let retired: Vec<_> = before
+        .iter()
+        .filter(|(digest, _)| !after.contains_key(*digest))
+        .map(|(_, build)| build.clone())
+        .collect();
     let mut changed = Vec::new();
     let mut unchanged_retained_count = 0;
     let mut expanding = BTreeSet::new();
@@ -232,30 +275,56 @@ fn compare<'a>(
     }
     let expansion = !expanding.is_empty();
     let reduction = !retired.is_empty() || changed.iter().any(|delta| delta.reduction);
-    let candidate_artifacts: Vec<_> = after.values().map(|row| {
-        let artifact = evidence.get(&row.digest);
-        let status = match artifact {
-            None => "not_supplied",
-            Some(artifact) if artifact.compatible() => "verified_compatible",
-            Some(_) => "verified_blocked",
-        };
-        CandidateArtifact { digest: &row.digest, publisher: &row.publisher, status, artifact }
-    }).collect();
-    let expanded_artifacts_missing: Vec<_> = expanding.into_iter()
-        .filter(|digest| !evidence.contains_key(*digest)).collect();
-    let blocked_artifacts: Vec<_> = evidence.iter().filter(|(_, artifact)| !artifact.compatible())
-        .map(|(digest, _)| digest.as_str()).collect();
+    let candidate_artifacts: Vec<_> = after
+        .values()
+        .map(|row| {
+            let artifact = evidence.get(&row.digest);
+            let status = match artifact {
+                None => "not_supplied",
+                Some(artifact) if artifact.compatible() => "verified_compatible",
+                Some(_) => "verified_blocked",
+            };
+            CandidateArtifact {
+                digest: &row.digest,
+                publisher: &row.publisher,
+                status,
+                artifact,
+            }
+        })
+        .collect();
+    let expanded_artifacts_missing: Vec<_> = expanding
+        .into_iter()
+        .filter(|digest| !evidence.contains_key(*digest))
+        .collect();
+    let blocked_artifacts: Vec<_> = evidence
+        .iter()
+        .filter(|(_, artifact)| !artifact.compatible())
+        .map(|(digest, _)| digest.as_str())
+        .collect();
     let gates = Gates {
         require_no_expansion: Gate::new(choice.require_no_expansion, !expansion),
-        require_expanded_artifacts: Gate::new(choice.require_expanded_artifacts,
-            expanded_artifacts_missing.is_empty() && blocked_artifacts.is_empty()),
+        require_expanded_artifacts: Gate::new(
+            choice.require_expanded_artifacts,
+            expanded_artifacts_missing.is_empty() && blocked_artifacts.is_empty(),
+        ),
     };
     let failed = gates.require_no_expansion.failed() || gates.require_expanded_artifacts.failed();
     Report {
-        schema: 1, operation: "system_policy_review", id,
-        base_sha256: choice.base.1, candidate_sha256: choice.candidate.1,
-        unchanged_retained_count, added, retired, changed, expansion, reduction,
-        candidate_artifacts, expanded_artifacts_missing, blocked_artifacts, gates,
+        schema: 1,
+        operation: "system_policy_review",
+        id,
+        base_sha256: choice.base.1,
+        candidate_sha256: choice.candidate.1,
+        unchanged_retained_count,
+        added,
+        retired,
+        changed,
+        expansion,
+        reduction,
+        candidate_artifacts,
+        expanded_artifacts_missing,
+        blocked_artifacts,
+        gates,
         status: if failed { "gate_failed" } else { "passed" },
     }
 }
@@ -273,16 +342,27 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
         return Err("system policy review requires the target non-root user".into());
     }
     let base = load_pinned_policy(choice.base.0, choice.base.1, "base")?;
-    let PinnedPolicy { bytes: candidate_bytes, policy: candidate } =
-        load_pinned_policy(choice.candidate.0, choice.candidate.1, "candidate")?;
+    let PinnedPolicy {
+        bytes: candidate_bytes,
+        policy: candidate,
+    } = load_pinned_policy(choice.candidate.0, choice.candidate.1, "candidate")?;
     if base.policy.id != candidate.id || base.policy.schema != candidate.schema {
-        return Err("base and candidate system policies must have the same application ID and schema".into());
+        return Err(
+            "base and candidate system policies must have the same application ID and schema"
+                .into(),
+        );
     }
     let evidence = review_evidence::collect(choice.files, &candidate, &candidate_bytes)?;
     let before = normalized(&base.policy);
     let after = normalized(&candidate);
     let report = compare(&choice, &candidate.id, &before, &after, &evidence.rows);
-    let code = if report.gates.require_no_expansion.failed() || report.gates.require_expanded_artifacts.failed() { 2 } else { 0 };
+    let code = if report.gates.require_no_expansion.failed()
+        || report.gates.require_expanded_artifacts.failed()
+    {
+        2
+    } else {
+        0
+    };
     // No stdout at all until all document/artifact validation, report
     // construction, hard size bound and final scratch proof have passed.
     let mut bytes = serde_json::to_vec(&report)?;

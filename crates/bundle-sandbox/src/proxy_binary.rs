@@ -1,7 +1,7 @@
 //! Check and launch the same system-provided binary, never a PATH override.
 use bundle_core::Result;
-use bundle_permissions::session_bus::ProxyExecutableProof;
 pub use bundle_permissions::session_bus::PROXY_PATH;
+use bundle_permissions::session_bus::ProxyExecutableProof;
 use std::{
     ffi::{CString, OsStr},
     fs::File,
@@ -29,7 +29,9 @@ pub(super) fn waitable_children() -> io::Result<()> {
     }
     let action = unsafe { action.assume_init() };
     if action.sa_sigaction != libc::SIG_DFL || action.sa_flags & libc::SA_NOCLDWAIT != 0 {
-        return Err(io::Error::other("cannot safely wait for a session-bus proxy child"));
+        return Err(io::Error::other(
+            "cannot safely wait for a session-bus proxy child",
+        ));
     }
     Ok(())
 }
@@ -40,7 +42,7 @@ pub(super) fn waitable_children() -> io::Result<()> {
 pub(super) fn stop_owned_child(child: &mut Child) -> bool {
     match child.try_wait() {
         Ok(Some(_)) => return true,
-        Ok(None) if waitable_children().is_ok() => {},
+        Ok(None) if waitable_children().is_ok() => {}
         _ => return false,
     }
     // Even if the one termination request fails, no second PID signal.
@@ -58,10 +60,14 @@ pub(super) fn stop_owned_child(child: &mut Child) -> bool {
 }
 
 pub(super) fn setup_stream(stream: UnixStream) -> Result<UnixStream> {
-    if stream.as_raw_fd() >= 3 { return Ok(stream); }
+    if stream.as_raw_fd() >= 3 {
+        return Ok(stream);
+    }
     // SAFETY: live socketpair FD, independent close-on-exec duplicate.
     let fd = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
-    if fd < 0 { return Err(io::Error::last_os_error().into()); }
+    if fd < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
     Ok(UnixStream::from(unsafe { OwnedFd::from_raw_fd(fd) }))
 }
 
@@ -69,8 +75,15 @@ pub(super) fn setup_stream(stream: UnixStream) -> Result<UnixStream> {
 // allocations, environment lookup or name-based open in the child.
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct ExecWitness {
-    dev: u64, ino: u64, mode: u32, uid: u32, gid: u32, links: u64,
-    size: i64, mtime: (i64, i64), ctime: (i64, i64),
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    links: u64,
+    size: i64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
 }
 impl ExecWitness {
     #[allow(clippy::unnecessary_cast)]
@@ -82,9 +95,14 @@ impl ExecWitness {
         }
         let s = unsafe { buf.assume_init() };
         Ok(Self {
-            dev: s.st_dev as u64, ino: s.st_ino as u64, mode: s.st_mode as u32,
-            uid: s.st_uid, gid: s.st_gid, links: s.st_nlink as u64,
-            size: s.st_size as i64, mtime: (s.st_mtime as i64, s.st_mtime_nsec as i64),
+            dev: s.st_dev as u64,
+            ino: s.st_ino as u64,
+            mode: s.st_mode as u32,
+            uid: s.st_uid,
+            gid: s.st_gid,
+            links: s.st_nlink as u64,
+            size: s.st_size as i64,
+            mtime: (s.st_mtime as i64, s.st_mtime_nsec as i64),
             ctime: (s.st_ctime as i64, s.st_ctime_nsec as i64),
         })
     }
@@ -109,12 +127,19 @@ unsafe impl Send for ExecArgs {}
 unsafe impl Sync for ExecArgs {}
 impl ExecArgs {
     fn new(cmd: &Command) -> io::Result<Self> {
-        let words = std::iter::once(cmd.get_program()).chain(cmd.get_args())
+        let words = std::iter::once(cmd.get_program())
+            .chain(cmd.get_args())
             .map(|word| CString::new(word.as_bytes()))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let pointers = words.iter().map(|word| word.as_ptr())
-            .chain(std::iter::once(std::ptr::null())).collect();
-        Ok(Self { _words: words, pointers })
+        let pointers = words
+            .iter()
+            .map(|word| word.as_ptr())
+            .chain(std::iter::once(std::ptr::null()))
+            .collect();
+        Ok(Self {
+            _words: words,
+            pointers,
+        })
     }
     fn exec(&self, file: &File, witness: ExecWitness) -> io::Result<()> {
         witness.recheck(file)?;
@@ -126,14 +151,30 @@ impl ExecArgs {
         unsafe {
             // The pinned exec FD stays live until exec but no unexpected
             // inherited launcher descriptor survives into the host proxy.
-            if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX,
-                libc::CLOSE_RANGE_CLOEXEC) != 0
-                || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1 as libc::c_ulong,
-                    0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) != 0 {
+            if libc::syscall(
+                libc::SYS_close_range,
+                3u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            ) != 0
+                || libc::prctl(
+                    libc::PR_SET_NO_NEW_PRIVS,
+                    1 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                ) != 0
+            {
                 return Err(io::Error::last_os_error());
             }
-            libc::syscall(libc::SYS_execveat, file.as_raw_fd(), c"".as_ptr(),
-                self.pointers.as_ptr(), env.as_ptr(), libc::AT_EMPTY_PATH);
+            libc::syscall(
+                libc::SYS_execveat,
+                file.as_raw_fd(),
+                c"".as_ptr(),
+                self.pointers.as_ptr(),
+                env.as_ptr(),
+                libc::AT_EMPTY_PATH,
+            );
         }
         Err(io::Error::last_os_error())
     }
@@ -162,7 +203,9 @@ impl ProxyBinary {
 
     pub(super) fn recheck_metadata(&self) -> Result<()> {
         self.proof.recheck_metadata()?;
-        self.witness.recheck(self.proof.file()).map_err(|_| CHANGED.into())
+        self.witness
+            .recheck(self.proof.file())
+            .map_err(|_| CHANGED.into())
     }
 
     pub(super) fn command(&self) -> Result<Command> {
@@ -176,7 +219,8 @@ impl ProxyBinary {
     /// Keep the exact pin alive until the child has replaced itself.
     pub(super) fn seal_command(&self, cmd: &mut Command) -> Result<()> {
         if cmd.get_program() != OsStr::new(PROXY_PATH)
-            || cmd.get_envs().next().is_some() || cmd.get_current_dir() != Some(Path::new("/"))
+            || cmd.get_envs().next().is_some()
+            || cmd.get_current_dir() != Some(Path::new("/"))
         {
             return Err("invalid pinned proxy command".into());
         }
@@ -187,7 +231,9 @@ impl ProxyBinary {
         let witness = self.witness;
         // SAFETY: the pre-exec callback uses only fstat, close_range, prctl,
         // execveat and errno; backing storage was allocated in the parent.
-        unsafe { cmd.pre_exec(move || args.exec(&file, witness)); }
+        unsafe {
+            cmd.pre_exec(move || args.exec(&file, witness));
+        }
         Ok(())
     }
 
@@ -199,7 +245,9 @@ impl ProxyBinary {
         let tx = setup_stream(tx)?;
         rx.set_nonblocking(true)?;
         let mut cmd = self.command()?;
-        cmd.arg("--version").stdin(Stdio::null()).stderr(Stdio::null())
+        cmd.arg("--version")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
             .stdout(OwnedFd::from(tx));
         self.seal_command(&mut cmd)?;
         waitable_children()?;

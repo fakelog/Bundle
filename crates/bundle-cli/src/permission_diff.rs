@@ -24,7 +24,9 @@ enum Selector {
         vendor: String,
         product: String,
     },
-    Serial { serial: bool },
+    Serial {
+        serial: bool,
+    },
 }
 
 impl Selector {

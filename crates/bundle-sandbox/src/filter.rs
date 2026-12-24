@@ -162,29 +162,29 @@ fn compile(profile: Profile) -> Vec<sock_filter> {
                     // are application-wide, not per-FD, and never fall back
                     // to the broad Custom or DRM ioctl family.
                     requests.extend([
-                        0x5402, // TCSETS
-                        0x5403, // TCSETSW
-                        0x5404, // TCSETSF
+                        0x5402,     // TCSETS
+                        0x5403,     // TCSETSW
+                        0x5404,     // TCSETSF
                         0x802c542a, // TCGETS2
                         0x402c542b, // TCSETS2
                         0x402c542c, // TCSETSW2
                         0x402c542d, // TCSETSF2
-                        0x5409, // TCSBRK
-                        0x540a, // TCXONC
-                        0x540b, // TCFLSH
-                        0x540c, // TIOCEXCL
-                        0x540d, // TIOCNXCL
-                        0x5411, // TIOCOUTQ
-                        0x5415, // TIOCMGET
-                        0x5416, // TIOCMBIS
-                        0x5417, // TIOCMBIC
-                        0x5418, // TIOCMSET
-                        0x5425, // TCSBRKP
-                        0x5427, // TIOCSBRK
-                        0x5428, // TIOCCBRK
+                        0x5409,     // TCSBRK
+                        0x540a,     // TCXONC
+                        0x540b,     // TCFLSH
+                        0x540c,     // TIOCEXCL
+                        0x540d,     // TIOCNXCL
+                        0x5411,     // TIOCOUTQ
+                        0x5415,     // TIOCMGET
+                        0x5416,     // TIOCMBIS
+                        0x5417,     // TIOCMBIC
+                        0x5418,     // TIOCMSET
+                        0x5425,     // TCSBRKP
+                        0x5427,     // TIOCSBRK
+                        0x5428,     // TIOCCBRK
                         0x80045440, // TIOCGEXCL
-                        0x545c, // TIOCMIWAIT
-                        0x545d, // TIOCGICOUNT
+                        0x545c,     // TIOCMIWAIT
+                        0x545d,     // TIOCGICOUNT
                     ]);
                 }
                 DeviceAccess::Custom => rule(&mut out, SYS_ioctl, |b| {

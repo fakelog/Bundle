@@ -1,9 +1,6 @@
 //! A read-only witness for one literal grant/decision leaf. The caller already
 //! holds the choices lock and the leased digest directory; neither is reopened.
-use super::{
-    CHANGED, DirMark, FileMark, INVALID, PIN, Proc, RECORD_MAX, down, legacy_private,
-    reopen_regular,
-};
+use super::{CHANGED, DirMark, FileMark, INVALID, PIN, RECORD_MAX, down, legacy_private};
 use crate::system_profile::{FileStamp, Identity, LaunchDataUnavailable, reopen_launch_regular};
 use bundle_core::Result;
 use std::{ffi::CString, fs::File, os::unix::fs::FileExt};

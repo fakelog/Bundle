@@ -70,7 +70,13 @@ fn pin(parent: RawFd, name: &OsStr, flags: i32, resolve: u64) -> io::Result<File
     how.resolve = resolve;
     // SAFETY: name and how remain live for the duration of the call.
     opened(unsafe {
-        libc::syscall(libc::SYS_openat2, parent, name.as_ptr(), &how, size_of_val(&how))
+        libc::syscall(
+            libc::SYS_openat2,
+            parent,
+            name.as_ptr(),
+            &how,
+            size_of_val(&how),
+        )
     })
 }
 
@@ -126,9 +132,7 @@ fn plausible(h: &[u8; 12], len: u64, ext: &str) -> bool {
         n > 0 && 12 + 4 * u64::from(n) + trailer + 12 <= len
     } else {
         let n = u16::from_be_bytes([h[4], h[5]]);
-        (&h[..4] == b"OTTO" || h[..4] == [0, 1, 0, 0])
-            && n > 0
-            && 12 + 16 * u64::from(n) <= len
+        (&h[..4] == b"OTTO" || h[..4] == [0, 1, 0, 0]) && n > 0 && 12 + 16 * u64::from(n) <= len
     }
 }
 
@@ -169,7 +173,8 @@ impl Scan {
         let next = match pin(dir.as_raw_fd(), OsStr::new(name), libc::O_DIRECTORY, DOWN) {
             Ok(f) => f,
             Err(e)
-                if excluded(&e) || matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) =>
+                if excluded(&e)
+                    || matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) =>
             {
                 return unchanged(&before, &dir.metadata()?);
             }
@@ -309,7 +314,8 @@ impl Snapshot {
 
         // Stable across renames, directory traversal order and duplicate
         // aliases: the view and its names depend only on the content set.
-        scan.fonts.sort_unstable_by_key(|f| (f.digest, f.ext, f.len));
+        scan.fonts
+            .sort_unstable_by_key(|f| (f.digest, f.ext, f.len));
         scan.fonts.dedup_by_key(|f| (f.digest, f.ext, f.len));
         let mut hash = Sha256::new();
         hash.update(b"Bundle user fonts v1\0");
@@ -327,7 +333,8 @@ impl Snapshot {
         };
         // Only constants, a decimal uid and a hexadecimal digest enter XML.
         // Place our runtime-only cache first, before included cache entries.
-        let xml = format!(r#"<?xml version="1.0"?>
+        let xml = format!(
+            r#"<?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
 <fontconfig>
   <cachedir>{cache}</cachedir>
@@ -336,7 +343,8 @@ impl Snapshot {
   <dir>/home/app/data/fonts</dir>
   <dir>{target}/files</dir>
 </fontconfig>
-"#);
+"#
+        );
         let mut config = memfd()?;
         config.write_all(xml.as_bytes())?;
         seal(&mut config)?;

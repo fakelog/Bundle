@@ -3,13 +3,11 @@
 //! Denied -> Granted: it is not admission, publisher authorization, a launch
 //! or a live resource check. Bind the distinct grant token to the same exact
 //! protected leaf and directory witness as the conditional retry route.
-use super::reduction::{
-    Failure, RequestedIdentity, RootProof, SystemRequiredReductionRequest,
-};
+use super::reduction::{Failure, RequestedIdentity, RootProof, SystemRequiredReductionRequest};
 use bundle_core::{Permission, Result};
 use bundle_permissions::{
     CanonicalGrantBinding, CanonicalGrantReceipt, CanonicalGrantReview,
-    review_required_grant, grant_required_conditionally,
+    grant_required_conditionally, review_required_grant,
 };
 use serde::Serialize;
 use std::fs::File;
@@ -41,7 +39,11 @@ impl<'a> SystemRequiredGrantRequest<'a> {
             scope: self.scope,
         }
     }
-    fn binding<'b>(&'b self, root_witness: &'b [u8; 32], preapproved: bool) -> CanonicalGrantBinding<'b> {
+    fn binding<'b>(
+        &'b self,
+        root_witness: &'b [u8; 32],
+        preapproved: bool,
+    ) -> CanonicalGrantBinding<'b> {
         CanonicalGrantBinding {
             id: self.id,
             digest: self.digest,
@@ -60,20 +62,34 @@ impl<'a> SystemRequiredGrantRequest<'a> {
 fn scope_risk(scope: Permission) -> Result<&'static str> {
     Ok(match scope {
         Permission::Network => "Host network access, including local services; no domain filter.",
-        Permission::Wayland => "Current Wayland compositor and its permitted window/input/clipboard protocols; not per-application clipboard isolation.",
+        Permission::Wayland => {
+            "Current Wayland compositor and its permitted window/input/clipboard protocols; not per-application clipboard isolation."
+        }
         Permission::Audio => "Shared audio service: playback, microphone and system audio capture.",
-        Permission::Notifications => "Filtered notification method access; outgoing destinationless D-Bus broadcasts may also be possible.",
+        Permission::Notifications => {
+            "Filtered notification method access; outgoing destinationless D-Bus broadcasts may also be possible."
+        }
         Permission::DeviceDri => "All exposed DRI render nodes and their driver interfaces.",
-        Permission::X11 => "Shared X11 may expose other applications' input, clipboard and window contents and allow input event injection; conflicts with effective host networking.",
-        Permission::Cups => "Discloses local account name and UID/GID; shared CUPS scheduler may permit job/queue inspection, printing, administration and remote backends, not print-only.",
-        Permission::Pcsc => "Shared PC/SC service and all daemon-authorized cards/tokens; may read/write data, authenticate, sign, use unlocked cards, issue reader control and PIN attempts including card lock; per-operation consent is not guaranteed.",
+        Permission::X11 => {
+            "Shared X11 may expose other applications' input, clipboard and window contents and allow input event injection; conflicts with effective host networking."
+        }
+        Permission::Cups => {
+            "Discloses local account name and UID/GID; shared CUPS scheduler may permit job/queue inspection, printing, administration and remote backends, not print-only."
+        }
+        Permission::Pcsc => {
+            "Shared PC/SC service and all daemon-authorized cards/tokens; may read/write data, authenticate, sign, use unlocked cards, issue reader control and PIN attempts including card lock; per-operation consent is not guaranteed."
+        }
         _ => return Err("expected canonical grouped required builtin grant scope".into()),
     })
 }
 
 fn valid_token(value: Option<&str>) -> bool {
-    value.is_some_and(|value| value.len() == 64
-        && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    value.is_some_and(|value| {
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 #[derive(Serialize)]
@@ -95,7 +111,11 @@ pub struct SystemRequiredGrantReview {
     execution_origin: &'static str,
 }
 impl SystemRequiredGrantReview {
-    fn failure(request: &SystemRequiredReductionRequest<'_>, risk: &'static str, failure: Failure) -> Self {
+    fn failure(
+        request: &SystemRequiredReductionRequest<'_>,
+        risk: &'static str,
+        failure: Failure,
+    ) -> Self {
         Self {
             schema: 1,
             operation: "required_permission_grant_review",
@@ -114,7 +134,10 @@ impl SystemRequiredGrantReview {
         }
     }
     fn from_local(
-        request: &SystemRequiredReductionRequest<'_>, risk: &'static str, preapproved: bool, review: CanonicalGrantReview,
+        request: &SystemRequiredReductionRequest<'_>,
+        risk: &'static str,
+        preapproved: bool,
+        review: CanonicalGrantReview,
     ) -> Self {
         let mut report = Self {
             schema: 1,
@@ -189,13 +212,21 @@ pub struct SystemRequiredGrantReceipt {
     execution_origin: &'static str,
 }
 impl SystemRequiredGrantReceipt {
-    fn failure(request: &SystemRequiredReductionRequest<'_>, risk: &'static str, failure: Failure) -> Self {
+    fn failure(
+        request: &SystemRequiredReductionRequest<'_>,
+        risk: &'static str,
+        failure: Failure,
+    ) -> Self {
         Self {
             schema: 1,
             operation: "required_permission_grant",
             identity: RequestedIdentity::new(request),
             scope_risk: risk,
-            status: if failure.status == "unknown" { "error" } else { failure.status },
+            status: if failure.status == "unknown" {
+                "error"
+            } else {
+                failure.status
+            },
             preapproved_by_rule: None,
             before: None,
             after: None,
@@ -208,7 +239,10 @@ impl SystemRequiredGrantReceipt {
         }
     }
     fn from_local(
-        request: &SystemRequiredReductionRequest<'_>, risk: &'static str, preapproved: bool, receipt: CanonicalGrantReceipt,
+        request: &SystemRequiredReductionRequest<'_>,
+        risk: &'static str,
+        preapproved: bool,
+        receipt: CanonicalGrantReceipt,
     ) -> Self {
         let mut report = Self {
             schema: 1,
@@ -255,7 +289,11 @@ impl SystemRequiredGrantReceipt {
         // final root or scratch proof is lost. Preserve the precise attempt
         // flags and historical before, never present stale success or a
         // no-change guarantee.
-        self.status = if self.attempted() { "unconfirmed" } else { "error" };
+        self.status = if self.attempted() {
+            "unconfirmed"
+        } else {
+            "error"
+        };
         self.preapproved_by_rule = None;
         self.after = None;
         if self.local_trust != "not_checked" {
@@ -278,11 +316,23 @@ pub fn review_system_required_grant(
     let risk = scope_risk(request.scope)?;
     let proof = match RootProof::prepare(&root_request, scratch, &check_scratch) {
         Ok(proof) => proof,
-        Err(failure) => return Ok(SystemRequiredGrantReview::failure(&root_request, risk, failure)),
+        Err(failure) => {
+            return Ok(SystemRequiredGrantReview::failure(
+                &root_request,
+                risk,
+                failure,
+            ));
+        }
     };
     let witness = match proof.retry_witness(request.id, &check_scratch) {
         Ok(witness) => witness,
-        Err(_) => return Ok(SystemRequiredGrantReview::failure(&root_request, risk, Failure::stale(ROOT_CHANGED))),
+        Err(_) => {
+            return Ok(SystemRequiredGrantReview::failure(
+                &root_request,
+                risk,
+                Failure::stale(ROOT_CHANGED),
+            ));
+        }
     };
     let binding = request.binding(&witness, proof.preapproved);
     let local = review_required_grant(
@@ -290,7 +340,8 @@ pub fn review_system_required_grant(
         || proof.full(request.id, &check_scratch),
         || proof.retry_metadata(request.id),
     );
-    let mut report = SystemRequiredGrantReview::from_local(&root_request, risk, proof.preapproved, local);
+    let mut report =
+        SystemRequiredGrantReview::from_local(&root_request, risk, proof.preapproved, local);
     if proof.full(request.id, &check_scratch).is_err() {
         report.invalidate(ROOT_CHANGED);
     }
@@ -298,7 +349,8 @@ pub fn review_system_required_grant(
 }
 
 pub fn grant_system_required_permission(
-    request: &SystemRequiredGrantRequest<'_>, token: &[u8; 32],
+    request: &SystemRequiredGrantRequest<'_>,
+    token: &[u8; 32],
     scratch: impl FnOnce() -> Option<File>,
     check_scratch: impl Fn() -> Result<()>,
 ) -> Result<SystemRequiredGrantReceipt> {
@@ -307,19 +359,33 @@ pub fn grant_system_required_permission(
     let risk = scope_risk(request.scope)?;
     let proof = match RootProof::prepare(&root_request, scratch, &check_scratch) {
         Ok(proof) => proof,
-        Err(failure) => return Ok(SystemRequiredGrantReceipt::failure(&root_request, risk, failure)),
+        Err(failure) => {
+            return Ok(SystemRequiredGrantReceipt::failure(
+                &root_request,
+                risk,
+                failure,
+            ));
+        }
     };
     let witness = match proof.retry_witness(request.id, &check_scratch) {
         Ok(witness) => witness,
-        Err(_) => return Ok(SystemRequiredGrantReceipt::failure(&root_request, risk, Failure::stale(ROOT_CHANGED))),
+        Err(_) => {
+            return Ok(SystemRequiredGrantReceipt::failure(
+                &root_request,
+                risk,
+                Failure::stale(ROOT_CHANGED),
+            ));
+        }
     };
     let binding = request.binding(&witness, proof.preapproved);
     let local = grant_required_conditionally(
-        &binding, token,
+        &binding,
+        token,
         || proof.full(request.id, &check_scratch),
         || proof.retry_metadata(request.id),
     );
-    let mut report = SystemRequiredGrantReceipt::from_local(&root_request, risk, proof.preapproved, local);
+    let mut report =
+        SystemRequiredGrantReceipt::from_local(&root_request, risk, proof.preapproved, local);
     if proof.full(request.id, &check_scratch).is_err() {
         report.invalidate(ROOT_CHANGED);
     }

@@ -98,7 +98,7 @@ required="$HOME/required.bundle"
 "$bundle" pack "$HOME/gui" --manifest "$HOME/required.toml" -o "$required" >/dev/null
 "$required" --bundle-grant-required
 timeout 15 "$required"
-"$bundle" permissions "$required" | grep -Fx 'wayland: true (required)'
+"$bundle" permissions "$required" | grep -Fx 'wayland: true (required) [granted]'
 "$bundle" permissions "$required" | grep -Fx 'network: false'
 "$bundle" permissions "$required" | grep -Fx 'notifications: false'
 echo "Standalone Wayland with explicit consent OK"

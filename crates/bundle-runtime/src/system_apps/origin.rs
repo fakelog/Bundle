@@ -3,11 +3,13 @@
 //! No symlink traversal is allowed in either administrator-owned path. Only
 //! the authenticated procfs self/exe magic links are deliberately followed.
 mod inventory;
-pub use inventory::{SlotList, SlotRow};
-pub(crate) use inventory::reopen_anonymous_inspection_snapshot;
-pub(super) use inventory::{ObservedSlot, SlotFailure, list_slots, open_observed_slot, validate_slot_id};
 use super::policy::MAX_POLICY_BYTES;
 use bundle_core::{Result, validate_id};
+pub(crate) use inventory::reopen_anonymous_inspection_snapshot;
+pub(super) use inventory::{
+    ObservedSlot, SlotFailure, list_slots, open_observed_slot, validate_slot_id,
+};
+pub use inventory::{SlotList, SlotRow};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::{CStr, CString},
@@ -410,11 +412,17 @@ impl InputPin {
         same_anchors(&anchors, &proc_anchors()?)?;
         anchors.push((fd_dir, dir_id));
         anchors.push((link, link_id));
-        Ok(Self { anchors, actual, path })
+        Ok(Self {
+            anchors,
+            actual,
+            path,
+        })
     }
 
     fn same(&self, fresh: &Self) -> Result<()> {
-        if self.path != fresh.path || Identity::read(&self.actual)? != Identity::read(&fresh.actual)? {
+        if self.path != fresh.path
+            || Identity::read(&self.actual)? != Identity::read(&fresh.actual)?
+        {
             return Err(CHANGED.into());
         }
         same_anchors(&self.anchors, &fresh.anchors)
@@ -455,7 +463,9 @@ pub(crate) fn open_inspection_input(path: &Path) -> Result<File> {
         .open(path)
         .map_err(|_| "cannot open bundle input")?;
     let input = InputPin::open(&pin).map_err(|_| "cannot authenticate regular bundle input")?;
-    input.reopen(&pin).map_err(|_| "cannot safely read authenticated bundle input".into())
+    input
+        .reopen(&pin)
+        .map_err(|_| "cannot safely read authenticated bundle input".into())
 }
 
 /// Candidate inputs are explicit ordinary files, not a lookup service.
@@ -476,7 +486,10 @@ pub(super) fn open_candidate_input(path: &Path) -> Result<File> {
     // Path::components normalizes repeated separators and dot components;
     // check raw bytes instead so malformed requests never select another file.
     if relative.split(|&byte| byte == b'/').any(|component| {
-        component.is_empty() || component == b"." || component == b".." || component.len() > NAME_MAX
+        component.is_empty()
+            || component == b"."
+            || component == b".."
+            || component.len() > NAME_MAX
     }) {
         return Err(INVALID.into());
     }
@@ -588,9 +601,15 @@ impl RetryWitness {
         self.0.update((bytes.len() as u64).to_be_bytes());
         self.0.update(bytes);
     }
-    fn u32(&mut self, value: u32) { self.field(&value.to_be_bytes()); }
-    fn u64(&mut self, value: u64) { self.field(&value.to_be_bytes()); }
-    fn i64(&mut self, value: i64) { self.field(&value.to_be_bytes()); }
+    fn u32(&mut self, value: u32) {
+        self.field(&value.to_be_bytes());
+    }
+    fn u64(&mut self, value: u64) {
+        self.field(&value.to_be_bytes());
+    }
+    fn i64(&mut self, value: i64) {
+        self.field(&value.to_be_bytes());
+    }
     fn identity(&mut self, identity: Identity) {
         self.u64(identity.mount);
         self.u32(identity.dev.0);
@@ -616,7 +635,9 @@ impl RetryWitness {
         self.i64(stamp.ctime.0);
         self.u32(stamp.ctime.1);
     }
-    fn finish(self) -> [u8; 32] { self.0.finalize().into() }
+    fn finish(self) -> [u8; 32] {
+        self.0.finalize().into()
+    }
 }
 
 fn no_caps(file: &File) -> Result<()> {
@@ -700,7 +721,10 @@ impl RootLeaf {
     // stamps. The fixed path kind and framed count disambiguate chains
     // without adding pathname strings to the witness.
     fn append_retry_witness(&self, hash: &mut RetryWitness) {
-        hash.field(match self.kind { Kind::Slot => b"slot", Kind::Policy => b"policy" });
+        hash.field(match self.kind {
+            Kind::Slot => b"slot",
+            Kind::Policy => b"policy",
+        });
         hash.u64(self.directories.len() as u64);
         for (_, stamp) in &self.directories {
             hash.directory(*stamp);
@@ -898,14 +922,16 @@ impl InspectionInput {
                 }
             }
             Err(error) => {
-                observation.issue = Some(if error
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
-                {
-                    "system_slot_missing"
-                } else {
-                    "system_slot_unavailable_or_unsafe"
-                });
+                observation.issue = Some(
+                    if error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+                    {
+                        "system_slot_missing"
+                    } else {
+                        "system_slot_unavailable_or_unsafe"
+                    },
+                );
             }
         }
         observation

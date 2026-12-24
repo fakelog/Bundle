@@ -1,15 +1,23 @@
 //! Exact portal-record review. Local marker observation and the portal's
 //! saved per-recipient rights are deliberately separate. This path never
 //! grants access, creates a permission marker, or starts an application.
-use super::{PORTALS, profile::{self, Chain, Guard}};
+use super::{
+    PORTALS,
+    profile::{self, Chain, Guard},
+};
 use crate::{
-    digest_key, documents::review::{self, NamedId, Observed, RevokeOutcome},
-    protected_paths, system_profile::{DirStamp, FileStamp, Proc, User, checked_lock_stamp},
+    digest_key,
+    documents::review::{self, NamedId, Observed, RevokeOutcome},
+    protected_paths,
+    system_profile::{DirStamp, FileStamp, Proc, User, checked_lock_stamp},
     validate_existing_document_id, withdraw_local,
 };
 use bundle_core::{Manifest, Permission, Result};
 use serde::Serialize;
-use std::{ffi::{CString, OsStr}, io::ErrorKind};
+use std::{
+    ffi::{CString, OsStr},
+    io::ErrorKind,
+};
 
 const PICKER: &str = "documents-write-picker.lock";
 const CHANGED: &str = "exact document entry local guard changed or is unavailable";
@@ -63,13 +71,18 @@ fn target(manifest: &Manifest, scope: Permission) -> Result<&'static str> {
     if !manifest.builtins().any(|p| p == scope) {
         return Err("portal scope was not requested by this build".into());
     }
-    PORTALS.iter().find(|(p, _)| *p == scope).map(|(_, name)| *name)
+    PORTALS
+        .iter()
+        .find(|(p, _)| *p == scope)
+        .map(|(_, name)| *name)
         .ok_or_else(|| "expected an exact declared document scope".into())
 }
 
 fn valid_state(token: &str) -> bool {
     token.len() == 64
-        && token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 // The existing anchored Chain/Guard uses numeric procfd reopens. Before
@@ -102,13 +115,22 @@ fn guard_current(proc: &Proc, user: User, c: &Chain, guard: &Guard, name: &str) 
     match (c.profile.as_ref(), guard.held_file()) {
         (None, None) => {}
         (Some(profile), held) => {
-            let mount = DirStamp::read(profile)?.require(user.uid, false, None)?.id.mount;
+            let mount = DirStamp::read(profile)?
+                .require(user.uid, false, None)?
+                .id
+                .mount;
             let leaf = CString::new(name)?;
-            let expected = held.map(|f| checked_lock_stamp(f, user.uid, mount)).transpose()?;
+            let expected = held
+                .map(|f| checked_lock_stamp(f, user.uid, mount))
+                .transpose()?;
             if FileStamp::at(profile, &leaf)? != expected {
                 return Err(CHANGED.into());
             }
-            if held.map(|f| checked_lock_stamp(f, user.uid, mount)).transpose()? != expected {
+            if held
+                .map(|f| checked_lock_stamp(f, user.uid, mount))
+                .transpose()?
+                != expected
+            {
                 return Err(CHANGED.into());
             }
         }
@@ -119,7 +141,14 @@ fn guard_current(proc: &Proc, user: User, c: &Chain, guard: &Guard, name: &str) 
     proc_current(proc, user)
 }
 
-fn acquire(proc: &Proc, user: User, c: &Chain, name: &'static str, write: bool, touched: &mut bool) -> Result<Guard> {
+fn acquire(
+    proc: &Proc,
+    user: User,
+    c: &Chain,
+    name: &'static str,
+    write: bool,
+    touched: &mut bool,
+) -> Result<Guard> {
     proc_current(proc, user)?;
     c.native_current()?;
     let guard = Guard::acquire(c, name, write, touched).map_err(|_| CHANGED)?;
@@ -128,8 +157,13 @@ fn acquire(proc: &Proc, user: User, c: &Chain, name: &'static str, write: bool, 
 }
 
 fn marker_sample(c: &Chain, user: User, scope: Permission) -> Result<Option<FileStamp>> {
-    let Some(dir) = c.profile.as_ref() else { return Ok(None); };
-    let mount = DirStamp::read(dir)?.require(user.uid, false, None)?.id.mount;
+    let Some(dir) = c.profile.as_ref() else {
+        return Ok(None);
+    };
+    let mount = DirStamp::read(dir)?
+        .require(user.uid, false, None)?
+        .id
+        .mount;
     let name = scope.name();
     let leaf = CString::new(name)?;
     let present = withdraw_local::marker_present(&profile::at(dir), name)?;
@@ -168,20 +202,37 @@ fn local_enabled(key: &str, scope: Permission, name: &'static str) -> Option<boo
 
 /// Caller supplies the manifest/digest of an immutable verified package.
 /// The local observation is noncreating; List is the only portal inventory.
-pub fn document_inventory(manifest: &Manifest, digest: &[u8; 32], scope: Permission) -> Result<DocumentInventoryReport> {
+pub fn document_inventory(
+    manifest: &Manifest,
+    digest: &[u8; 32],
+    scope: Permission,
+) -> Result<DocumentInventoryReport> {
     let lock_name = target(manifest, scope)?;
     let sha256 = digest_key(digest);
     let local_enabled = local_enabled(&sha256, scope, lock_name);
     let entries = review::inventory(&manifest.id, digest, scope).ok();
     Ok(DocumentInventoryReport {
-        schema: 1, operation: "document_inventory", id: manifest.id.clone(), sha256,
-        scope: scope.name(), local_enabled,
-        portal_status: if entries.is_some() { "ok" } else { "unavailable" },
+        schema: 1,
+        operation: "document_inventory",
+        id: manifest.id.clone(),
+        sha256,
+        scope: scope.name(),
+        local_enabled,
+        portal_status: if entries.is_some() {
+            "ok"
+        } else {
+            "unavailable"
+        },
         entries,
     })
 }
 
-pub fn document_inspect(manifest: &Manifest, digest: &[u8; 32], scope: Permission, id: &str) -> Result<DocumentInspectReport> {
+pub fn document_inspect(
+    manifest: &Manifest,
+    digest: &[u8; 32],
+    scope: Permission,
+    id: &str,
+) -> Result<DocumentInspectReport> {
     let lock_name = target(manifest, scope)?;
     validate_existing_document_id(id)?;
     let sha256 = digest_key(digest);
@@ -192,12 +243,25 @@ pub fn document_inspect(manifest: &Manifest, digest: &[u8; 32], scope: Permissio
         Err(_) => ("unknown", None),
     };
     Ok(DocumentInspectReport {
-        schema: 1, operation: "document_inspect", id: manifest.id.clone(), sha256,
-        scope: scope.name(), local_enabled, status, entry,
+        schema: 1,
+        operation: "document_inspect",
+        id: manifest.id.clone(),
+        sha256,
+        scope: scope.name(),
+        local_enabled,
+        status,
+        entry,
     })
 }
 
-fn apply(manifest: &Manifest, digest: &[u8; 32], scope: Permission, id: &str, expected: &str, name: &'static str) -> Result<RevokeOutcome> {
+fn apply(
+    manifest: &Manifest,
+    digest: &[u8; 32],
+    scope: Permission,
+    id: &str,
+    expected: &str,
+    name: &'static str,
+) -> Result<RevokeOutcome> {
     let user = User::read()?;
     let proc = Proc::open()?;
     let mut chain = anchored_chain(&proc, user, &digest_key(digest))?;
@@ -226,25 +290,49 @@ fn apply(manifest: &Manifest, digest: &[u8; 32], scope: Permission, id: &str, ex
         guard_current(&proc, user, &chain, &guard, name)
     };
     current()?;
-    Ok(review::revoke_if(&manifest.id, digest, scope, id, expected, &current, &current))
+    Ok(review::revoke_if(
+        &manifest.id,
+        digest,
+        scope,
+        id,
+        expected,
+        current,
+        current,
+    ))
 }
 
 /// Recompute this exact recipient's recorded token under the existing
 /// anchored scope/picker locks. At most one reduction, never a retry or
 /// marker mutation. A lost response is not evidence of absence.
-pub fn document_revoke_if(manifest: &Manifest, digest: &[u8; 32], scope: Permission, id: &str, expected: &str) -> Result<DocumentRevokeReport> {
+pub fn document_revoke_if(
+    manifest: &Manifest,
+    digest: &[u8; 32],
+    scope: Permission,
+    id: &str,
+    expected: &str,
+) -> Result<DocumentRevokeReport> {
     let lock_name = target(manifest, scope)?;
     validate_existing_document_id(id)?;
     if !valid_state(expected) {
         return Err("expected a canonical lowercase entry-state SHA-256".into());
     }
-    let outcome = apply(manifest, digest, scope, id, expected, lock_name).unwrap_or(RevokeOutcome {
-        status: "blocked", mutation_attempted: false, method_acknowledged: None, selected_absent: None,
-    });
+    let outcome =
+        apply(manifest, digest, scope, id, expected, lock_name).unwrap_or(RevokeOutcome {
+            status: "blocked",
+            mutation_attempted: false,
+            method_acknowledged: None,
+            selected_absent: None,
+        });
     Ok(DocumentRevokeReport {
-        schema: 1, operation: "document_revoke", id: manifest.id.clone(), sha256: digest_key(digest),
-        scope: scope.name(), document_id: id.to_owned(), status: outcome.status,
-        mutation_attempted: outcome.mutation_attempted, method_acknowledged: outcome.method_acknowledged,
+        schema: 1,
+        operation: "document_revoke",
+        id: manifest.id.clone(),
+        sha256: digest_key(digest),
+        scope: scope.name(),
+        document_id: id.to_owned(),
+        status: outcome.status,
+        mutation_attempted: outcome.mutation_attempted,
+        method_acknowledged: outcome.method_acknowledged,
         selected_absent: outcome.selected_absent,
     })
 }

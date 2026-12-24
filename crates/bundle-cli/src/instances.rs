@@ -37,15 +37,23 @@ pub fn command(stop: bool, args: &[OsString]) -> Result<()> {
         if json {
             println!("{}", serde_json::to_string(&report)?);
         } else {
-            println!("{}: {} verified supervisor(s), {} unknown record(s), {} stale record(s) ignored",
-                report.sha256, report.verified, report.unknown, report.stale_ignored);
-            println!("Snapshot lease: {}. Count is a lower bound, not a process inventory.", report.snapshot_lease);
+            println!(
+                "{}: {} verified supervisor(s), {} unknown record(s), {} stale record(s) ignored",
+                report.sha256, report.verified, report.unknown, report.stale_ignored
+            );
+            println!(
+                "Snapshot lease: {}. Count is a lower bound, not a process inventory.",
+                report.snapshot_lease
+            );
         }
     }
     Ok(())
 }
 
 fn file_target(path: &OsString, expected: Option<&str>) -> Result<InstanceTarget> {
-    let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
     InstanceTarget::file(&mut file, expected)
 }

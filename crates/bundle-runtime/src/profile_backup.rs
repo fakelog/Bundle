@@ -211,7 +211,8 @@ fn restore_from(source_build: &Package, target_build: &Package, path: &Path) -> 
         .map_err(|e| format!("backup directory busy: {e}"))?;
     if read_identity(&source)? != expected {
         return Err(
-            "backup does not match the verified source application ID, revision and publisher".into(),
+            "backup does not match the verified source application ID, revision and publisher"
+                .into(),
         );
     }
 

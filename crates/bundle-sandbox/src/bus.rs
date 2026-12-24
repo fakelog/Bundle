@@ -8,10 +8,7 @@ use std::{
     fs::File,
     io::Read,
     net::Shutdown,
-    os::{
-        fd::OwnedFd,
-        unix::net::UnixStream,
-    },
+    os::{fd::OwnedFd, unix::net::UnixStream},
     process::{Child, Stdio},
     time::Duration,
 };
@@ -121,7 +118,7 @@ impl Proxy {
             .control
             .read_exact(&mut ready)
             .map_err(|_| "D-Bus proxy did not become ready")?;
-        if ready != [b'x'] {
+        if ready != *b"x" {
             return Err("bus proxy returned unexpected startup readiness".into());
         }
         proxy.alive()?;
@@ -154,7 +151,11 @@ impl Proxy {
 
     /// Exact O_PATH endpoint for a trusted setup bind; not a host pathname.
     pub fn socket(&self) -> Result<&File> {
-        Ok(self.socket.as_ref().ok_or("proxy endpoint not pinned")?.socket())
+        Ok(self
+            .socket
+            .as_ref()
+            .ok_or("proxy endpoint not pinned")?
+            .socket())
     }
 
     /// Full proofs only outside the publisher-policy guard; no connection

@@ -21,7 +21,8 @@ use std::{
 };
 
 const STATE: &CStr = c".bundle-xdg-state-v1";
-const UNSAFE: &str = "xdg-v1 requires distinct native private profile and storage directories (0700)";
+const UNSAFE: &str =
+    "xdg-v1 requires distinct native private profile and storage directories (0700)";
 const CHANGED: &str = "xdg-v1 profile or pinned storage directory changed";
 const DURABILITY: &str = "xdg-v1 storage directory durability was not confirmed; launch refused";
 
@@ -40,18 +41,25 @@ struct Location {
 }
 impl Location {
     fn at(parent: RawFd, name: &CStr, flags: i32) -> io::Result<Self> {
-        let mask = libc::STATX_TYPE | libc::STATX_MODE | libc::STATX_INO
-            | libc::STATX_UID | libc::STATX_GID | libc::STATX_MNT_ID;
+        let mask = libc::STATX_TYPE
+            | libc::STATX_MODE
+            | libc::STATX_INO
+            | libc::STATX_UID
+            | libc::STATX_GID
+            | libc::STATX_MNT_ID;
         let mut s = MaybeUninit::<libc::statx>::zeroed();
         // SAFETY: metadata only; the live parent FD, NUL-terminated name and
         // writable result remain valid for the syscall. No directory open.
         if unsafe {
             libc::statx(
-                parent, name.as_ptr(),
+                parent,
+                name.as_ptr(),
                 flags | libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT,
-                mask, s.as_mut_ptr(),
+                mask,
+                s.as_mut_ptr(),
             )
-        } != 0 {
+        } != 0
+        {
             return Err(io::Error::last_os_error());
         }
         let s = unsafe { s.assume_init() };
@@ -67,7 +75,11 @@ impl Location {
         })
     }
     fn path(path: &Path) -> Result<Self> {
-        Ok(Self::at(libc::AT_FDCWD, &CString::new(path.as_os_str().as_bytes())?, 0)?)
+        Ok(Self::at(
+            libc::AT_FDCWD,
+            &CString::new(path.as_os_str().as_bytes())?,
+            0,
+        )?)
     }
     fn fd(file: &File) -> Result<Self> {
         Ok(Self::at(file.as_raw_fd(), c"", libc::AT_EMPTY_PATH)?)
@@ -83,7 +95,9 @@ impl Location {
         self.mode & libc::S_IFMT == libc::S_IFDIR
     }
     fn require(self, uid: u32, mount: Option<u64>) -> Result<Self> {
-        if !self.is_dir() || self.uid != uid || self.mode & 0o7777 != 0o700
+        if !self.is_dir()
+            || self.uid != uid
+            || self.mode & 0o7777 != 0o700
             || mount.is_some_and(|m| m != self.mount)
         {
             return Err(UNSAFE.into());
@@ -93,7 +107,11 @@ impl Location {
 }
 
 fn literal(policy: &Policy) -> &Path {
-    policy.system.as_ref().map(|s| s.base()).unwrap_or(&policy.base)
+    policy
+        .system
+        .as_ref()
+        .map(|s| s.base())
+        .unwrap_or(&policy.base)
 }
 
 /// The existing system verifier checks its canonical native chain. Before
@@ -101,7 +119,8 @@ fn literal(policy: &Policy) -> &Path {
 /// currently leased profile among the names that verifier will reopen.
 fn route_preflight(policy: &Policy, leased: Inode) -> Result<()> {
     let path = literal(policy);
-    if !path.is_absolute() || path.as_os_str().as_bytes().len() > 4096
+    if !path.is_absolute()
+        || path.as_os_str().as_bytes().len() > 4096
         || path.components().count() > 128
     {
         return Err(UNSAFE.into());
@@ -154,8 +173,11 @@ impl ProfileWitness {
         }
         let parent_path = path.parent().ok_or(UNSAFE)?;
         let root = Location::path(parent_path)?.require(user.uid, Some(held.mount))?;
-        let root_stamp = DirStamp::at(profile, c"..")?
-            .ok_or(CHANGED)?.require(user.uid, true, Some(held.mount))?;
+        let root_stamp = DirStamp::at(profile, c"..")?.ok_or(CHANGED)?.require(
+            user.uid,
+            true,
+            Some(held.mount),
+        )?;
         if root.inode == held.inode
             || Location::at(profile.as_raw_fd(), c"..", 0)? != root
             || Location::path(path)? != held
@@ -182,7 +204,8 @@ impl ProfileWitness {
         // The same existing authority check used for required decisions,
         // including canonical system metadata when applicable.
         policy.validate_held_profile(profile)?;
-        if Location::fd(profile)? != held || Location::path(path)? != held
+        if Location::fd(profile)? != held
+            || Location::path(path)? != held
             || DirStamp::read(profile)? != profile_stamp
             || Location::path(parent_path)? != root
             || Location::at(profile.as_raw_fd(), c"..", 0)? != root
@@ -191,7 +214,13 @@ impl ProfileWitness {
         {
             return Err(CHANGED.into());
         }
-        Ok(Self { user, profile: held, profile_stamp, root, root_stamp })
+        Ok(Self {
+            user,
+            profile: held,
+            profile_stamp,
+            root,
+            root_stamp,
+        })
     }
 
     fn check(self, policy: &Policy, profile: &File) -> Result<()> {
@@ -224,7 +253,10 @@ fn distinct_open(file: File, leased: Inode) -> Result<(File, Location)> {
 
 impl Pin {
     fn acquire(
-        parent: &File, name: &CStr, witness: ProfileWitness, forbidden: &[Inode],
+        parent: &File,
+        name: &CStr,
+        witness: ProfileWitness,
+        forbidden: &[Inode],
     ) -> Result<Self> {
         let existing = Location::named(parent, name)?;
         let stamp = DirStamp::at(parent, name)?;
@@ -243,8 +275,12 @@ impl Pin {
         }
         let mount = Some(witness.profile.mount);
         let uid = witness.user.uid;
-        let before = Location::named(parent, name)?.ok_or(CHANGED)?.require(uid, mount)?;
-        let stamp_before = DirStamp::at(parent, name)?.ok_or(CHANGED)?.require(uid, true, mount)?;
+        let before = Location::named(parent, name)?
+            .ok_or(CHANGED)?
+            .require(uid, mount)?;
+        let stamp_before = DirStamp::at(parent, name)?
+            .ok_or(CHANGED)?
+            .require(uid, true, mount)?;
         if existing.is_some_and(|s| s != before)
             || stamp.is_some_and(|s| s != stamp_before)
             || forbidden.contains(&before.inode)
@@ -263,7 +299,11 @@ impl Pin {
         if after != before || stamp != stamp_before || forbidden.contains(&after.inode) {
             return Err(CHANGED.into());
         }
-        let pin = Self { file, location: before, stamp };
+        let pin = Self {
+            file,
+            location: before,
+            stamp,
+        };
         pin.check(parent, name)?;
         Ok(pin)
     }
@@ -284,7 +324,11 @@ impl Pin {
         // Open only "." on the exact pinned, proven distinct child, not its
         // mutable name and never the digest inode or a duplicate of its FD.
         let (file, location) = distinct_open(
-            open_at(self.file.as_raw_fd(), c".", libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW)?,
+            open_at(
+                self.file.as_raw_fd(),
+                c".",
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            )?,
             leased,
         )?;
         if location != self.location || DirStamp::read(&file)? != self.stamp {
@@ -334,7 +378,15 @@ impl<'p> PrivateHome<'p> {
         witness.check(policy, profile)?;
         data.check(profile, c"data")?;
         let state = Pin::acquire(&data.file, STATE, witness, &forbidden)?;
-        let result = Self { policy, profile, witness, data, config, cache, state };
+        let result = Self {
+            policy,
+            profile,
+            witness,
+            data,
+            config,
+            cache,
+            state,
+        };
         result.recheck_metadata()?;
 
         // Persist the directory tree bottom-up, also covering EEXIST races
@@ -346,7 +398,9 @@ impl<'p> PrivateHome<'p> {
         result.config.sync(profile, c"config", leased)?;
         result.cache.sync(profile, c"cache", leased)?;
         result.recheck_metadata()?;
-        policy.sync_required_directory(profile).map_err(|_| DURABILITY)?;
+        policy
+            .sync_required_directory(profile)
+            .map_err(|_| DURABILITY)?;
         result.recheck()?;
         Ok(result)
     }
@@ -378,9 +432,12 @@ impl<'p> PrivateHome<'p> {
         self.cache.check(self.profile, c"cache")?;
         self.state.check(&self.data.file, STATE)?;
         let all = [
-            self.witness.profile.inode, self.witness.root.inode,
-            self.data.location.inode, self.config.location.inode,
-            self.cache.location.inode, self.state.location.inode,
+            self.witness.profile.inode,
+            self.witness.root.inode,
+            self.data.location.inode,
+            self.config.location.inode,
+            self.cache.location.inode,
+            self.state.location.inode,
         ];
         for (i, inode) in all.iter().enumerate() {
             if all[..i].contains(inode) {

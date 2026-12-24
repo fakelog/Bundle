@@ -7,8 +7,8 @@ use super::{
 };
 use bundle_core::{Permission, Result};
 use bundle_permissions::{
-    CanonicalOptionalReductionBinding, CanonicalOptionalReductionReview, CanonicalOptionalReductionReceipt,
-    review_optional_reduction, revoke_optional_reduction,
+    CanonicalOptionalReductionBinding, CanonicalOptionalReductionReceipt,
+    CanonicalOptionalReductionReview, review_optional_reduction, revoke_optional_reduction,
 };
 use serde::Serialize;
 use std::fs::File;
@@ -24,11 +24,21 @@ const NO_TRUST_CHECK: &str = "not_checked_for_reduction";
 /// a key alone or allow aliases, named devices, documents or required scopes.
 pub fn validate_system_optional_reduction_scope(key: &str) -> Result<Permission> {
     let scope = Permission::parse(key)?;
-    if scope.name() != key || !matches!(scope,
-        Permission::Network | Permission::Wayland | Permission::Audio
-        | Permission::Notifications | Permission::X11 | Permission::Cups
-        | Permission::Pcsc | Permission::DeviceDri | Permission::DesktopSettings
-        | Permission::RegionalSettings | Permission::UserFonts)
+    if scope.name() != key
+        || !matches!(
+            scope,
+            Permission::Network
+                | Permission::Wayland
+                | Permission::Audio
+                | Permission::Notifications
+                | Permission::X11
+                | Permission::Cups
+                | Permission::Pcsc
+                | Permission::DeviceDri
+                | Permission::DesktopSettings
+                | Permission::RegionalSettings
+                | Permission::UserFonts
+        )
     {
         return Err("expected canonical grouped nonportal optional builtin scope".into());
     }
@@ -73,11 +83,19 @@ impl<'a> SystemOptionalReductionRequest<'a> {
 }
 
 fn valid_token(value: Option<&str>) -> bool {
-    value.is_some_and(|value| value.len() == 64
-        && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    value.is_some_and(|value| {
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
-fn known_saved(value: &str) -> bool { matches!(value, "granted" | "disabled") }
-fn known_request(value: &str) -> bool { matches!(value, "present" | "absent") }
+fn known_saved(value: &str) -> bool {
+    matches!(value, "granted" | "disabled")
+}
+fn known_request(value: &str) -> bool {
+    matches!(value, "present" | "absent")
+}
 
 #[derive(Serialize)]
 pub struct SystemOptionalPermissionReview {
@@ -116,7 +134,10 @@ impl SystemOptionalPermissionReview {
             execution_origin: "unchecked",
         }
     }
-    fn from_local(request: &SystemRequiredReductionRequest<'_>, local: CanonicalOptionalReductionReview) -> Self {
+    fn from_local(
+        request: &SystemRequiredReductionRequest<'_>,
+        local: CanonicalOptionalReductionReview,
+    ) -> Self {
         let mut report = Self {
             schema: 1,
             operation: "optional_permission_review",
@@ -137,29 +158,38 @@ impl SystemOptionalPermissionReview {
         // not a grant. The comparison token is useful if either of the two
         // exact markers exists. Proven absence is distinct from unknown.
         let valid = if report.status == "observed" {
-            let any_marker = report.saved_decision == "granted" || report.request_marker_status == "present";
+            let any_marker =
+                report.saved_decision == "granted" || report.request_marker_status == "present";
             known_saved(report.saved_decision)
                 && known_request(report.request_marker_status)
                 && report.revocable == Some(any_marker)
-                && ((report.profile_status == "existing" && report.choices_lock_status == "existing")
-                    || (report.profile_status == "absent" && report.choices_lock_status == "not_checked"
+                && ((report.profile_status == "existing"
+                    && report.choices_lock_status == "existing")
+                    || (report.profile_status == "absent"
+                        && report.choices_lock_status == "not_checked"
                         && !any_marker))
-                && (if any_marker { valid_token(report.optional_state_sha256.as_deref()) }
-                    else { report.optional_state_sha256.is_none() })
+                && (if any_marker {
+                    valid_token(report.optional_state_sha256.as_deref())
+                } else {
+                    report.optional_state_sha256.is_none()
+                })
                 && report.reason_code.is_none()
         } else {
             matches!(report.status, "blocked" | "stale" | "unknown")
-                && report.revocable.is_none() && report.optional_state_sha256.is_none()
-                && report.reason_code.is_some() && report.saved_decision == "unknown"
-                && (if report.status == "blocked" && report.profile_status == "existing"
+                && report.revocable.is_none()
+                && report.optional_state_sha256.is_none()
+                && report.reason_code.is_some()
+                && report.saved_decision == "unknown"
+                && (if report.status == "blocked"
+                    && report.profile_status == "existing"
                     && report.choices_lock_status == "absent"
-                    {
-                        matches!(report.request_marker_status, "unknown" | "not_checked")
-                    } else {
-                        matches!(report.profile_status, "unknown" | "not_checked")
-                            && matches!(report.choices_lock_status, "unknown" | "not_checked")
-                            && matches!(report.request_marker_status, "unknown" | "not_checked")
-                    })
+                {
+                    matches!(report.request_marker_status, "unknown" | "not_checked")
+                } else {
+                    matches!(report.profile_status, "unknown" | "not_checked")
+                        && matches!(report.choices_lock_status, "unknown" | "not_checked")
+                        && matches!(report.request_marker_status, "unknown" | "not_checked")
+                })
         };
         if !valid {
             report.invalidate(REVIEW_UNCONFIRMED);
@@ -177,7 +207,9 @@ impl SystemOptionalPermissionReview {
         self.optional_state_sha256 = None;
         self.reason_code = Some(reason);
     }
-    pub fn invalidate_scratch(&mut self) { self.invalidate("system_optional_scratch_changed"); }
+    pub fn invalidate_scratch(&mut self) {
+        self.invalidate("system_optional_scratch_changed");
+    }
 }
 
 #[derive(Serialize)]
@@ -204,7 +236,11 @@ impl SystemOptionalPermissionRevoke {
             schema: 1,
             operation: "optional_permission_revoke",
             identity: RequestedIdentity::new(request),
-            status: if failure.status == "unknown" { "error" } else { failure.status },
+            status: if failure.status == "unknown" {
+                "error"
+            } else {
+                failure.status
+            },
             canonical_rule_confirmed: None,
             before: None,
             request_marker_before: None,
@@ -217,7 +253,10 @@ impl SystemOptionalPermissionRevoke {
             execution_origin: "unchecked",
         }
     }
-    fn from_local(request: &SystemRequiredReductionRequest<'_>, local: CanonicalOptionalReductionReceipt) -> Self {
+    fn from_local(
+        request: &SystemRequiredReductionRequest<'_>,
+        local: CanonicalOptionalReductionReceipt,
+    ) -> Self {
         let mut report = Self {
             schema: 1,
             operation: "optional_permission_revoke",
@@ -237,19 +276,26 @@ impl SystemOptionalPermissionRevoke {
         let before_known = report.before.is_some_and(known_saved)
             && report.request_marker_before.is_some_and(known_request);
         let valid = if report.status == "confirmed" {
-            before_known && report.attempted()
-                && report.request_cancellation_attempted == (report.request_marker_before == Some("present"))
+            before_known
+                && report.attempted()
+                && report.request_cancellation_attempted
+                    == (report.request_marker_before == Some("present"))
                 && report.grant_removal_attempted == (report.before == Some("granted"))
-                && report.after == Some("disabled") && report.request_marker_after == Some("absent")
+                && report.after == Some("disabled")
+                && report.request_marker_after == Some("absent")
                 && report.reason_code.is_none()
         } else {
             matches!(report.status, "blocked" | "stale" | "error" | "unconfirmed")
-                && report.after.is_none() && report.request_marker_after.is_none()
+                && report.after.is_none()
+                && report.request_marker_after.is_none()
                 && report.reason_code.is_some()
                 && (report.status == "unconfirmed") == report.attempted()
-                && (before_known || (!report.attempted()
-                    && report.before.is_none() && report.request_marker_before.is_none()))
-                && (!report.request_cancellation_attempted || report.request_marker_before == Some("present"))
+                && (before_known
+                    || (!report.attempted()
+                        && report.before.is_none()
+                        && report.request_marker_before.is_none()))
+                && (!report.request_cancellation_attempted
+                    || report.request_marker_before == Some("present"))
                 && (!report.grant_removal_attempted || report.before == Some("granted"))
         };
         if !valid {
@@ -264,13 +310,19 @@ impl SystemOptionalPermissionRevoke {
         // Never discard actual attempted flags or historic before if the
         // final root or scratch proof is lost. No assertion of unchanged
         // permission markers or current denial after an uncertain action.
-        self.status = if self.attempted() { "unconfirmed" } else { "error" };
+        self.status = if self.attempted() {
+            "unconfirmed"
+        } else {
+            "error"
+        };
         self.canonical_rule_confirmed = None;
         self.after = None;
         self.request_marker_after = None;
         self.reason_code = Some(reason);
     }
-    pub fn invalidate_scratch(&mut self) { self.invalidate("system_optional_scratch_changed"); }
+    pub fn invalidate_scratch(&mut self) {
+        self.invalidate("system_optional_scratch_changed");
+    }
 }
 
 pub fn review_system_optional_permission(
@@ -282,11 +334,21 @@ pub fn review_system_optional_permission(
     let root_request = request.root_request();
     let proof = match RootProof::prepare_optional(&root_request, scratch, &check_scratch) {
         Ok(proof) => proof,
-        Err(failure) => return Ok(SystemOptionalPermissionReview::failure(&root_request, failure)),
+        Err(failure) => {
+            return Ok(SystemOptionalPermissionReview::failure(
+                &root_request,
+                failure,
+            ));
+        }
     };
     let witness = match proof.retry_witness(request.id, &check_scratch) {
         Ok(witness) => witness,
-        Err(_) => return Ok(SystemOptionalPermissionReview::failure(&root_request, Failure::stale(ROOT_CHANGED))),
+        Err(_) => {
+            return Ok(SystemOptionalPermissionReview::failure(
+                &root_request,
+                Failure::stale(ROOT_CHANGED),
+            ));
+        }
     };
     let binding = request.binding(&witness);
     let local = review_optional_reduction(
@@ -302,7 +364,8 @@ pub fn review_system_optional_permission(
 }
 
 pub fn revoke_system_optional_permission(
-    request: &SystemOptionalReductionRequest<'_>, token: &[u8; 32],
+    request: &SystemOptionalReductionRequest<'_>,
+    token: &[u8; 32],
     scratch: impl FnOnce() -> Option<File>,
     check_scratch: impl Fn() -> Result<()>,
 ) -> Result<SystemOptionalPermissionRevoke> {
@@ -310,15 +373,26 @@ pub fn revoke_system_optional_permission(
     let root_request = request.root_request();
     let proof = match RootProof::prepare_optional(&root_request, scratch, &check_scratch) {
         Ok(proof) => proof,
-        Err(failure) => return Ok(SystemOptionalPermissionRevoke::failure(&root_request, failure)),
+        Err(failure) => {
+            return Ok(SystemOptionalPermissionRevoke::failure(
+                &root_request,
+                failure,
+            ));
+        }
     };
     let witness = match proof.retry_witness(request.id, &check_scratch) {
         Ok(witness) => witness,
-        Err(_) => return Ok(SystemOptionalPermissionRevoke::failure(&root_request, Failure::stale(ROOT_CHANGED))),
+        Err(_) => {
+            return Ok(SystemOptionalPermissionRevoke::failure(
+                &root_request,
+                Failure::stale(ROOT_CHANGED),
+            ));
+        }
     };
     let binding = request.binding(&witness);
     let local = revoke_optional_reduction(
-        &binding, token,
+        &binding,
+        token,
         || proof.full(request.id, &check_scratch),
         || proof.retry_metadata(request.id),
     );

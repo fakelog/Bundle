@@ -15,13 +15,23 @@ fn wording(p: Permission) -> Option<&'static str> {
     Some(match p {
         Permission::Network => "сеть, включая локальные службы",
         Permission::Wayland => "окна Wayland",
-        Permission::X11 => "общий X11-сервер: перехват ввода, чтение буфера обмена и содержимого окон других приложений, отправка событий ввода",
-        Permission::Cups => "общий планировщик CUPS: приложению передаются имя пользователя и UID/GID; по политике сервера возможны просмотр очередей и заданий, печать, управление принтерами и настройками. Сервер может использовать свои учётные данные для удалённых принтеров",
-        Permission::Pcsc => "общий PC/SC-сервис и доступные ему смарт-карты и токены: чтение и изменение данных, аутентификация, подпись, использование разблокированных карт, команды управления и PIN-коды (риск блокировки карты); отдельное подтверждение каждой операции не гарантируется",
+        Permission::X11 => {
+            "общий X11-сервер: перехват ввода, чтение буфера обмена и содержимого окон других приложений, отправка событий ввода"
+        }
+        Permission::Cups => {
+            "общий планировщик CUPS: приложению передаются имя пользователя и UID/GID; по политике сервера возможны просмотр очередей и заданий, печать, управление принтерами и настройками. Сервер может использовать свои учётные данные для удалённых принтеров"
+        }
+        Permission::Pcsc => {
+            "общий PC/SC-сервис и доступные ему смарт-карты и токены: чтение и изменение данных, аутентификация, подпись, использование разблокированных карт, команды управления и PIN-коды (риск блокировки карты); отдельное подтверждение каждой операции не гарантируется"
+        }
         Permission::DeviceDri => "графика DRI (все подходящие узлы рендеринга)",
         Permission::Audio => "звук, микрофон и запись системного звука",
-        Permission::Notifications => "показ и закрытие уведомлений через фильтрованную шину D-Bus, возможны исходящие широковещательные сигналы без адресата",
-        Permission::DesktopSettings => "чтение опубликованных настроек рабочего стола и получение сигналов изменений через фильтрованную шину D-Bus; возможны исходящие широковещательные сигналы без адресата",
+        Permission::Notifications => {
+            "показ и закрытие уведомлений через фильтрованную шину D-Bus, возможны исходящие широковещательные сигналы без адресата"
+        }
+        Permission::DesktopSettings => {
+            "чтение опубликованных настроек рабочего стола и получение сигналов изменений через фильтрованную шину D-Bus; возможны исходящие широковещательные сигналы без адресата"
+        }
         Permission::RegionalSettings => "язык, региональные форматы и часовой пояс",
         Permission::UserFonts => "чтение копий пользовательских шрифтов",
         _ => return None,
@@ -34,9 +44,10 @@ pub fn validate_optional_scope(manifest: &Manifest, key: &str) -> Result<Permiss
     let p = Permission::parse(key)?;
     if p.name() != key
         || wording(p).is_none()
-        || !manifest.permission.as_ref().is_some_and(|r| {
-            r.optional.builtins().any(|item| item == p) && !manifest.required(p)
-        })
+        || !manifest
+            .permission
+            .as_ref()
+            .is_some_and(|r| r.optional.builtins().any(|item| item == p) && !manifest.required(p))
     {
         return Err("expected one declared non-portal optional builtin permission".into());
     }
@@ -44,8 +55,7 @@ pub fn validate_optional_scope(manifest: &Manifest, key: &str) -> Result<Permiss
 }
 
 pub(crate) fn optional_request_key(key: &str) -> bool {
-    Permission::parse(key)
-        .is_ok_and(|p| p.name() == key && wording(p).is_some())
+    Permission::parse(key).is_ok_and(|p| p.name() == key && wording(p).is_some())
 }
 
 fn active_path(base: &Path, key: &str) -> PathBuf {
@@ -135,14 +145,16 @@ impl Pending {
         Ok(())
     }
 
-    // Used after a negative/unanswered notification. The prompt lock is held,
+    // Used after a negative/unanswered consent request. The prompt lock is held,
     // but a concurrent host writer may already have removed this marker.
     fn cleanup(&self, policy: &Policy) {
         let Ok(lock) = policy.private_lock_file("permission-choices.lock") else {
             return;
         };
         if lock.try_lock().is_ok()
-            && policy.validate_lock("permission-choices.lock", &lock).is_ok()
+            && policy
+                .validate_lock("permission-choices.lock", &lock)
+                .is_ok()
             && self.validate(&policy.base).is_ok()
         {
             let _ = cancel_optional_request(&policy.base, self.scope.name());
@@ -179,20 +191,28 @@ impl Consent {
         let uid = unsafe { libc::geteuid() };
         let same = |name: &str, held: Option<&File>| -> Result<()> {
             let name = CString::new(name)?;
-            let expected = held.map(|fd| {
-                checked(fd)?;
-                FileStamp::read(fd)?.launch_regular(uid, mount, 0)
-            }).transpose()?;
+            let expected = held
+                .map(|fd| {
+                    checked(fd)?;
+                    FileStamp::read(fd)?.launch_regular(uid, mount, 0)
+                })
+                .transpose()?;
             if FileStamp::at(profile, &name)? != expected {
                 return Err("optional permission choice changed; reopen the package".into());
             }
             Ok(())
         };
-        same(&format!("optional-request-{}", self.scope().name()), Some(&self.pending.active))?;
-        same(self.scope().name(), match &self.grant {
-            Grant::Once => None,
-            Grant::Persistent(grant) => Some(grant),
-        })
+        same(
+            &format!("optional-request-{}", self.scope().name()),
+            Some(&self.pending.active),
+        )?;
+        same(
+            self.scope().name(),
+            match &self.grant {
+                Grant::Once => None,
+                Grant::Persistent(grant) => Some(grant),
+            },
+        )
     }
 
     // Exact cooperative cancellation rendezvous, not a grant or a retry.
@@ -222,8 +242,7 @@ impl Policy {
     ) -> Result<OnceConsent<'p>> {
         // SAFETY: identity queries have no preconditions.
         let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
-        if uid == 0 || uid != euid || self.app_id != manifest.id || &self.digest != digest
-        {
+        if uid == 0 || uid != euid || self.app_id != manifest.id || &self.digest != digest {
             return Err("optional request requires the verified package and non-root user".into());
         }
         validate_optional_scope(manifest, scope.name())?;
@@ -269,7 +288,10 @@ impl Policy {
             }
         };
         let check_required = || -> Result<()> {
-            if self.next_request_with_system(manifest, &token.scopes, token.system.as_ref())?.is_some() {
+            if self
+                .next_request_with_system(manifest, &token.scopes, token.system.as_ref())?
+                .is_some()
+            {
                 return Err("required permission still awaiting consent".into());
             }
             Ok(())

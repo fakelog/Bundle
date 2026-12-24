@@ -5,9 +5,10 @@
 //! durability protocol. Neither removes the tombstone, initializes a profile,
 //! choices or trust directory, or launches an app. All locks are nonblocking.
 use super::{
-    DirPin, DirStamp, FileStamp, ObservedChoices, Publisher, RequiredMarkers, ReviewedState,
-    User, checked_lock_stamp, component, open_at, reopen_regular,
+    DirPin, DirStamp, FileStamp, ObservedChoices, Publisher, RequiredMarkers, ReviewedState, User,
+    checked_lock_stamp, component, open_at,
     reduction::{Context, Token, open_profile_mode},
+    reopen_regular,
     required_revision::{self, RevisionObservation, RevisionReader, pin_leaf},
 };
 use bundle_core::{Permission, Result};
@@ -16,7 +17,10 @@ use sha2::{Digest, Sha256};
 use std::{
     ffi::CStr,
     fs::{File, Permissions},
-    os::{fd::AsRawFd, unix::{ffi::OsStrExt, fs::PermissionsExt}},
+    os::{
+        fd::AsRawFd,
+        unix::{ffi::OsStrExt, fs::PermissionsExt},
+    },
 };
 
 const INVALID: &str = "canonical_retry_input_invalid";
@@ -111,7 +115,10 @@ pub struct CanonicalGrantReceipt {
 // Action is private and chosen exclusively by the distinct typed entry
 // points, never inferred from a token, path, marker name or caller string.
 #[derive(Clone, Copy)]
-enum Action { Retry, Grant }
+enum Action {
+    Retry,
+    Grant,
+}
 impl Action {
     fn domain(self) -> &'static [u8] {
         match self {
@@ -138,13 +145,18 @@ impl Action {
         }
     }
     fn marker(self, markers: RequiredMarkers) -> Option<FileStamp> {
-        match self { Self::Retry => markers.1, Self::Grant => markers.0 }
+        match self {
+            Self::Retry => markers.1,
+            Self::Grant => markers.0,
+        }
     }
     fn reason(self, reason: &'static str) -> &'static str {
         // Keep every existing retry code unchanged; map only action-specific
         // codes at the grant wire boundary. Shared account/lock errors retain
         // their established codes and meaning.
-        if matches!(self, Self::Retry) { return reason; }
+        if matches!(self, Self::Retry) {
+            return reason;
+        }
         match reason {
             INVALID => "canonical_grant_input_invalid",
             ROOT => "canonical_grant_root_unverified",
@@ -175,16 +187,26 @@ struct PositiveBinding<'a> {
 impl<'a> PositiveBinding<'a> {
     fn retry(binding: &CanonicalRetryBinding<'a>) -> Self {
         Self {
-            action: Action::Retry, id: binding.id, digest: binding.digest,
-            publisher: binding.publisher, policy_sha256: binding.policy_sha256,
-            scope: binding.scope, preapproved: binding.preapproved, root_witness: binding.root_witness,
+            action: Action::Retry,
+            id: binding.id,
+            digest: binding.digest,
+            publisher: binding.publisher,
+            policy_sha256: binding.policy_sha256,
+            scope: binding.scope,
+            preapproved: binding.preapproved,
+            root_witness: binding.root_witness,
         }
     }
     fn grant(binding: &CanonicalGrantBinding<'a>) -> Self {
         Self {
-            action: Action::Grant, id: binding.id, digest: binding.digest,
-            publisher: binding.publisher, policy_sha256: binding.policy_sha256,
-            scope: binding.scope, preapproved: binding.preapproved, root_witness: binding.root_witness,
+            action: Action::Grant,
+            id: binding.id,
+            digest: binding.digest,
+            publisher: binding.publisher,
+            policy_sha256: binding.policy_sha256,
+            scope: binding.scope,
+            preapproved: binding.preapproved,
+            root_witness: binding.root_witness,
         }
     }
 }
@@ -213,12 +235,35 @@ struct PositiveReceipt {
 }
 
 #[derive(Clone, Copy)]
-struct Failure { status: &'static str, reason: &'static str }
+struct Failure {
+    status: &'static str,
+    reason: &'static str,
+}
 type Step<T> = std::result::Result<T, Failure>;
-fn blocked(reason: &'static str) -> Failure { Failure { status: "blocked", reason } }
-fn stale(reason: &'static str) -> Failure { Failure { status: "stale", reason } }
-fn unknown(reason: &'static str) -> Failure { Failure { status: "unknown", reason } }
-fn failed(reason: &'static str) -> Failure { Failure { status: "error", reason } }
+fn blocked(reason: &'static str) -> Failure {
+    Failure {
+        status: "blocked",
+        reason,
+    }
+}
+fn stale(reason: &'static str) -> Failure {
+    Failure {
+        status: "stale",
+        reason,
+    }
+}
+fn unknown(reason: &'static str) -> Failure {
+    Failure {
+        status: "unknown",
+        reason,
+    }
+}
+fn failed(reason: &'static str) -> Failure {
+    Failure {
+        status: "error",
+        reason,
+    }
+}
 
 fn allowed(binding: &PositiveBinding<'_>) -> bool {
     bundle_core::validate_id(binding.id).is_ok()
@@ -238,34 +283,54 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 #[derive(Clone, Copy)]
-enum LockMode { Shared, Exclusive }
+enum LockMode {
+    Shared,
+    Exclusive,
+}
 impl LockMode {
     fn acquire(self, file: &File, busy: &'static str) -> Step<()> {
         match self {
             Self::Shared => file.try_lock_shared(),
             Self::Exclusive => file.try_lock(),
-        }.map_err(|_| blocked(busy))
+        }
+        .map_err(|_| blocked(busy))
     }
     fn flags(self) -> i32 {
-        match self { Self::Shared => libc::O_RDONLY, Self::Exclusive => libc::O_RDWR }
+        match self {
+            Self::Shared => libc::O_RDONLY,
+            Self::Exclusive => libc::O_RDWR,
+        }
     }
 }
 
 // Observe the exact existing regular leaf before any I/O-capable open. Do
 // not open a mutable lock name as data or follow a mount/symlink there.
 fn read_lock(
-    profile: &DirPin, user: User, name: &CStr, mode: LockMode, reason: &'static str,
+    profile: &DirPin,
+    user: User,
+    name: &CStr,
+    mode: LockMode,
+    reason: &'static str,
 ) -> Step<Option<ObservedChoices>> {
     let Some(stamp) = FileStamp::at(&profile.file, name).map_err(|_| unknown(reason))? else {
-        if FileStamp::at(&profile.file, name).map_err(|_| unknown(reason))?.is_some() {
+        if FileStamp::at(&profile.file, name)
+            .map_err(|_| unknown(reason))?
+            .is_some()
+        {
             return Err(stale(STALE));
         }
         return Ok(None);
     };
-    stamp.private(user.uid, profile.stamp.id.mount).map_err(|_| unknown(reason))?;
-    if stamp.mode & 0o7777 != 0o600 || stamp.bytes != 0 { return Err(unknown(reason)); }
+    stamp
+        .private(user.uid, profile.stamp.id.mount)
+        .map_err(|_| unknown(reason))?;
+    if stamp.mode & 0o7777 != 0o600 || stamp.bytes != 0 {
+        return Err(unknown(reason));
+    }
     let pin = pin_leaf(&profile.file, name).map_err(|_| unknown(reason))?;
-    if checked_lock_stamp(&pin, user.uid, profile.stamp.id.mount).map_err(|_| unknown(reason))? != stamp {
+    if checked_lock_stamp(&pin, user.uid, profile.stamp.id.mount).map_err(|_| unknown(reason))?
+        != stamp
+    {
         return Err(stale(STALE));
     }
     let lock = reopen_regular(&pin, stamp, mode.flags()).map_err(|_| unknown(reason))?;
@@ -274,16 +339,22 @@ fn read_lock(
     Ok(Some(observed))
 }
 fn confirm_lock(
-    profile: &DirPin, user: User, name: &CStr, lock: Option<&ObservedChoices>, reason: &'static str,
+    profile: &DirPin,
+    user: User,
+    name: &CStr,
+    lock: Option<&ObservedChoices>,
+    reason: &'static str,
 ) -> Step<()> {
     let expected = lock.map(|value| value.stamp);
     if FileStamp::at(&profile.file, name).map_err(|_| unknown(reason))? != expected {
         return Err(stale(STALE));
     }
-    if let Some(lock) = lock {
-        if checked_lock_stamp(&lock.lock, user.uid, profile.stamp.id.mount).map_err(|_| unknown(reason))? != lock.stamp {
-            return Err(stale(STALE));
-        }
+    if let Some(lock) = lock
+        && checked_lock_stamp(&lock.lock, user.uid, profile.stamp.id.mount)
+            .map_err(|_| unknown(reason))?
+            != lock.stamp
+    {
+        return Err(stale(STALE));
     }
     if FileStamp::at(&profile.file, name).map_err(|_| unknown(reason))? != expected {
         return Err(stale(STALE));
@@ -315,42 +386,84 @@ struct Proof {
 }
 impl Proof {
     fn read(
-        binding: &PositiveBinding<'_>, mode: LockMode,
-        check_root: &impl Fn() -> Result<()>, check_root_metadata: &impl Fn() -> Result<()>,
+        binding: &PositiveBinding<'_>,
+        mode: LockMode,
+        check_root: &impl Fn() -> Result<()>,
+        check_root_metadata: &impl Fn() -> Result<()>,
         local_trust: &mut &'static str,
     ) -> Step<Self> {
-        if !allowed(binding) { return Err(blocked(INVALID)); }
-        if User::read().is_err() { return Err(blocked("canonical_user_identity_required")); }
+        if !allowed(binding) {
+            return Err(blocked(INVALID));
+        }
+        if User::read().is_err() {
+            return Err(blocked("canonical_user_identity_required"));
+        }
         check_root().map_err(|_| blocked(ROOT))?;
         let ctx = Context::read_digest(binding.digest).map_err(unknown)?;
         ctx.full(check_root).map_err(unknown)?;
-        let stamp = DirStamp::at(&ctx.bundle().file, &ctx.digest_name).map_err(|_| unknown(PROFILE))?
+        let stamp = DirStamp::at(&ctx.bundle().file, &ctx.digest_name)
+            .map_err(|_| unknown(PROFILE))?
             .ok_or(blocked(PROFILE))?;
         // Review pins only O_PATH; apply opens the sole IO-capable digest FD.
         let profile = open_profile_mode(&ctx, stamp, matches!(mode, LockMode::Exclusive))
             .map_err(|_| unknown(PROFILE))?;
-        let choices = read_lock(&profile, ctx.account.user, ObservedChoices::NAME, mode, CHOICES)?
-            .ok_or(blocked(CHOICES))?;
+        let choices = read_lock(
+            &profile,
+            ctx.account.user,
+            ObservedChoices::NAME,
+            mode,
+            CHOICES,
+        )?
+        .ok_or(blocked(CHOICES))?;
         check_root_metadata().map_err(|_| stale(ROOT))?;
         mode.acquire(&choices.lock, CHOICE_BUSY)?;
-        confirm_lock(&profile, ctx.account.user, ObservedChoices::NAME, Some(&choices), CHOICES)?;
+        confirm_lock(
+            &profile,
+            ctx.account.user,
+            ObservedChoices::NAME,
+            Some(&choices),
+            CHOICES,
+        )?;
         let prompt = read_lock(&profile, ctx.account.user, PROMPT_NAME, mode, PROMPT)?;
         if let Some(prompt) = &prompt {
-            if prompt.stamp.id == choices.stamp.id { return Err(stale(STALE)); }
+            if prompt.stamp.id == choices.stamp.id {
+                return Err(stale(STALE));
+            }
             mode.acquire(&prompt.lock, PROMPT_BUSY)?;
         }
-        confirm_lock(&profile, ctx.account.user, PROMPT_NAME, prompt.as_ref(), PROMPT)?;
+        confirm_lock(
+            &profile,
+            ctx.account.user,
+            PROMPT_NAME,
+            prompt.as_ref(),
+            PROMPT,
+        )?;
         // Full root/account/proc reads happen outside the publisher lock.
         ctx.full(check_root).map_err(unknown)?;
-        let revision = RevisionReader::open(&profile.file, binding.scope.name()).map_err(|_| unknown(REVISION))?;
+        let revision = RevisionReader::open(&profile.file, binding.scope.name())
+            .map_err(|_| unknown(REVISION))?;
         // Cache only the digest of the already authenticated account bytes
         // outside the short publisher guard. Full proof rechecks those bytes.
         let passwd_sha256: [u8; 32] = Sha256::digest(&ctx.account.bytes).into();
         // Real, existing canonical trust authority only; never provision.
         *local_trust = "not_confirmed";
-        let publisher = Publisher::acquire(ctx.bundle(), ctx.account.user, binding.id, binding.publisher)
-            .map_err(|_| blocked(TRUST))?;
-        let proof = Self { ctx, profile, choices, prompt, publisher, revision, passwd_sha256, scope: binding.scope };
+        let publisher = Publisher::acquire(
+            ctx.bundle(),
+            ctx.account.user,
+            binding.id,
+            binding.publisher,
+        )
+        .map_err(|_| blocked(TRUST))?;
+        let proof = Self {
+            ctx,
+            profile,
+            choices,
+            prompt,
+            publisher,
+            revision,
+            passwd_sha256,
+            scope: binding.scope,
+        };
         proof.check(check_root_metadata)?;
         Ok(proof)
     }
@@ -359,21 +472,44 @@ impl Proof {
         check_root_metadata().map_err(|_| stale(ROOT))?;
         self.ctx.metadata().map_err(stale)?;
         self.ctx.profile_link(Some(&self.profile)).map_err(stale)?;
-        confirm_lock(&self.profile, self.ctx.account.user, ObservedChoices::NAME, Some(&self.choices), CHOICES)?;
-        self.publisher.revalidate_bytes(self.ctx.bundle()).map_err(|_| stale(TRUST))?;
+        confirm_lock(
+            &self.profile,
+            self.ctx.account.user,
+            ObservedChoices::NAME,
+            Some(&self.choices),
+            CHOICES,
+        )?;
+        self.publisher
+            .revalidate_bytes(self.ctx.bundle())
+            .map_err(|_| stale(TRUST))?;
         self.ctx.profile_link(Some(&self.profile)).map_err(stale)
     }
     fn check(&self, check_root_metadata: &impl Fn() -> Result<()>) -> Step<()> {
         self.check_without_prompt(check_root_metadata)?;
-        if self.prompt.as_ref().is_some_and(|prompt| prompt.stamp.id == self.choices.stamp.id) {
+        if self
+            .prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.stamp.id == self.choices.stamp.id)
+        {
             return Err(stale(STALE));
         }
-        confirm_lock(&self.profile, self.ctx.account.user, PROMPT_NAME, self.prompt.as_ref(), PROMPT)?;
+        confirm_lock(
+            &self.profile,
+            self.ctx.account.user,
+            PROMPT_NAME,
+            self.prompt.as_ref(),
+            PROMPT,
+        )?;
         check_root_metadata().map_err(|_| stale(ROOT))
     }
     fn markers(&self) -> Step<RequiredMarkers> {
-        let markers = RequiredMarkers::observe(&self.profile.file, self.ctx.account.user.uid,
-            self.profile.stamp.id.mount, self.scope.name()).map_err(|_| unknown(MARKER))?;
+        let markers = RequiredMarkers::observe(
+            &self.profile.file,
+            self.ctx.account.user.uid,
+            self.profile.stamp.id.mount,
+            self.scope.name(),
+        )
+        .map_err(|_| unknown(MARKER))?;
         markers.decision().map_err(|_| unknown(MARKER))?;
         Ok(markers)
     }
@@ -382,27 +518,52 @@ impl Proof {
         let markers = self.markers()?;
         // Same authenticated procfd proof and tiny bounded nonce data; no
         // passwd/root policy reads or any fsync under the publisher guard.
-        let revision = self.revision.observe(&self.profile.file).map_err(|_| unknown(REVISION))?;
-        if self.markers()? != markers { return Err(stale(STALE)); }
+        let revision = self
+            .revision
+            .observe(&self.profile.file)
+            .map_err(|_| unknown(REVISION))?;
+        if self.markers()? != markers {
+            return Err(stale(STALE));
+        }
         self.check(check_root_metadata)?;
-        Ok(Observation { markers, revision, prompt: self.prompt.as_ref().map(|p| p.stamp) })
+        Ok(Observation {
+            markers,
+            revision,
+            prompt: self.prompt.as_ref().map(|p| p.stamp),
+        })
     }
-    fn confirm(&self, expected: Observation, check_root_metadata: &impl Fn() -> Result<()>) -> Step<()> {
-        if self.sample(check_root_metadata)? != expected { return Err(stale(STALE)); }
+    fn confirm(
+        &self,
+        expected: Observation,
+        check_root_metadata: &impl Fn() -> Result<()>,
+    ) -> Step<()> {
+        if self.sample(check_root_metadata)? != expected {
+            return Err(stale(STALE));
+        }
         Ok(())
     }
-    fn confirm_markers(&self, markers: RequiredMarkers, check_root_metadata: &impl Fn() -> Result<()>) -> Step<()> {
+    fn confirm_markers(
+        &self,
+        markers: RequiredMarkers,
+        check_root_metadata: &impl Fn() -> Result<()>,
+    ) -> Step<()> {
         // The revision publisher calls this while replacing its own nonce;
         // it checks that exact old/new revision independently.
         self.check(check_root_metadata)?;
-        if self.markers()? != markers { return Err(stale(STALE)); }
+        if self.markers()? != markers {
+            return Err(stale(STALE));
+        }
         self.check(check_root_metadata)?;
-        if self.markers()? != markers { return Err(stale(STALE)); }
+        if self.markers()? != markers {
+            return Err(stale(STALE));
+        }
         Ok(())
     }
     fn publisher_guard(&self, check_root_metadata: &impl Fn() -> Result<()>) -> Step<File> {
         self.check(check_root_metadata)?;
-        let guard = self.publisher.lock(self.ctx.bundle(), self.ctx.account.user.uid, true)
+        let guard = self
+            .publisher
+            .lock(self.ctx.bundle(), self.ctx.account.user.uid, true)
             .map_err(|_| blocked(TRUST))?;
         self.check(check_root_metadata)?;
         Ok(guard)
@@ -416,7 +577,9 @@ impl Proof {
     fn relock_shared(&self, check_root_metadata: &impl Fn() -> Result<()>) -> Step<()> {
         self.check(check_root_metadata)?;
         LockMode::Shared.acquire(&self.choices.lock, CHOICE_BUSY)?;
-        if let Some(prompt) = &self.prompt { LockMode::Shared.acquire(&prompt.lock, PROMPT_BUSY)?; }
+        if let Some(prompt) = &self.prompt {
+            LockMode::Shared.acquire(&prompt.lock, PROMPT_BUSY)?;
+        }
         self.check(check_root_metadata)
     }
 
@@ -424,14 +587,24 @@ impl Proof {
     // reopen/close the digest inode and never create anything in this path.
     fn sync_parent(&self, check: &impl Fn() -> Step<()>) -> Step<()> {
         let parent = self.ctx.bundle();
-        if parent.stamp.id == self.profile.stamp.id { return Err(stale(STALE)); }
+        if parent.stamp.id == self.profile.stamp.id {
+            return Err(stale(STALE));
+        }
         check()?;
-        let file = open_at(parent.file.as_raw_fd(), c".", libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .map_err(|_| failed(DURABLE))?;
-        if DirStamp::read(&file).map_err(|_| failed(DURABLE))? != parent.stamp { return Err(stale(STALE)); }
+        let file = open_at(
+            parent.file.as_raw_fd(),
+            c".",
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )
+        .map_err(|_| failed(DURABLE))?;
+        if DirStamp::read(&file).map_err(|_| failed(DURABLE))? != parent.stamp {
+            return Err(stale(STALE));
+        }
         check()?;
         file.sync_all().map_err(|_| failed(DURABLE))?;
-        if DirStamp::read(&file).map_err(|_| failed(DURABLE))? != parent.stamp { return Err(stale(STALE)); }
+        if DirStamp::read(&file).map_err(|_| failed(DURABLE))? != parent.stamp {
+            return Err(stale(STALE));
+        }
         check()
     }
 }
@@ -487,12 +660,19 @@ fn token(binding: &PositiveBinding<'_>, proof: &Proof, observed: Observation) ->
 /// existing locks and local witnesses must survive both guarded snapshots
 /// with the full root/account proof outside the publisher guard.
 fn review_positive(
-    binding: &PositiveBinding<'_>, check_root: impl Fn() -> Result<()>,
+    binding: &PositiveBinding<'_>,
+    check_root: impl Fn() -> Result<()>,
     check_root_metadata: impl Fn() -> Result<()>,
 ) -> PositiveReview {
     let mut trust = "not_checked";
     let result = (|| -> Step<(Observation, [u8; 32])> {
-        let proof = Proof::read(binding, LockMode::Shared, &check_root, &check_root_metadata, &mut trust)?;
+        let proof = Proof::read(
+            binding,
+            LockMode::Shared,
+            &check_root,
+            &check_root_metadata,
+            &mut trust,
+        )?;
         proof.ctx.full(&check_root).map_err(stale)?;
         let guard = proof.publisher_guard(&check_root_metadata)?;
         let observation = proof.sample(&check_root_metadata)?;
@@ -526,31 +706,58 @@ fn review_positive(
                     RevisionObservation::Missing => "missing",
                     RevisionObservation::Unknown => "unknown",
                 },
-                prompt_lock_status: if observed.prompt.is_some() { "existing" } else { "absent" },
+                prompt_lock_status: if observed.prompt.is_some() {
+                    "existing"
+                } else {
+                    "absent"
+                },
                 local_trust: "trusted",
                 state_sha256: eligible.then(|| hex(&sha)),
-                reason_code: if eligible { None } else if !valid { Some(REVISION) } else { Some(DENIED) },
+                reason_code: if eligible {
+                    None
+                } else if !valid {
+                    Some(REVISION)
+                } else {
+                    Some(DENIED)
+                },
             }
         }
         Err(error) => PositiveReview {
-            status: error.status, saved_decision: "unknown", profile_status: "unknown",
-            revision_status: "unknown", prompt_lock_status: "unknown", local_trust: trust,
-            state_sha256: None, reason_code: Some(error.reason),
+            status: error.status,
+            saved_decision: "unknown",
+            profile_status: "unknown",
+            revision_status: "unknown",
+            prompt_lock_status: "unknown",
+            local_trust: trust,
+            state_sha256: None,
+            reason_code: Some(error.reason),
         },
     }
 }
 
 fn original_matches(
-    binding: &PositiveBinding<'_>, proof: &Proof, original: Observation, actual: Observation,
-    expected: &[u8; 32], own_prompt: bool,
+    binding: &PositiveBinding<'_>,
+    proof: &Proof,
+    original: Observation,
+    actual: Observation,
+    expected: &[u8; 32],
+    own_prompt: bool,
 ) -> Step<()> {
     // Normalize only the new current prompt inode created by this call,
     // never a changed existing lock, marker, pin, or revision.
     let normalized = if own_prompt {
-        if original.prompt.is_some() || actual.prompt.is_none() { return Err(stale(STALE)); }
-        Observation { prompt: None, ..actual }
-    } else { actual };
-    if normalized != original || normalized.decision()? != ReviewedState::Denied
+        if original.prompt.is_some() || actual.prompt.is_none() {
+            return Err(stale(STALE));
+        }
+        Observation {
+            prompt: None,
+            ..actual
+        }
+    } else {
+        actual
+    };
+    if normalized != original
+        || normalized.decision()? != ReviewedState::Denied
         || !matches!(normalized.revision, RevisionObservation::Valid { .. })
         || token(binding, proof, normalized) != *expected
     {
@@ -562,19 +769,29 @@ fn original_matches(
 // Exact freshly exclusive-created empty inode, never an existing leaf. The
 // temporary relaxed mode check is only for a restrictive process umask.
 fn created_stamp(file: &File, proof: &Proof, name: &CStr, reason: &'static str) -> Step<FileStamp> {
-    let stamp = FileStamp::read(file).map_err(|_| failed(reason))?
-        .private(proof.ctx.account.user.uid, proof.profile.stamp.id.mount).map_err(|_| failed(reason))?;
-    if stamp.bytes != 0 || FileStamp::at(&proof.profile.file, name).map_err(|_| failed(reason))? != Some(stamp) {
+    let stamp = FileStamp::read(file)
+        .map_err(|_| failed(reason))?
+        .private(proof.ctx.account.user.uid, proof.profile.stamp.id.mount)
+        .map_err(|_| failed(reason))?;
+    if stamp.bytes != 0
+        || FileStamp::at(&proof.profile.file, name).map_err(|_| failed(reason))? != Some(stamp)
+    {
         return Err(stale(STALE));
     }
     Ok(stamp)
 }
 fn create_prompt(
-    binding: &PositiveBinding<'_>, proof: &mut Proof, original: Observation, expected: &[u8; 32],
-    receipt: &mut PositiveReceipt, check_root: &impl Fn() -> Result<()>,
+    binding: &PositiveBinding<'_>,
+    proof: &mut Proof,
+    original: Observation,
+    expected: &[u8; 32],
+    receipt: &mut PositiveReceipt,
+    check_root: &impl Fn() -> Result<()>,
     check_root_metadata: &impl Fn() -> Result<()>,
 ) -> Step<Observation> {
-    if proof.prompt.is_some() || original.prompt.is_some() { return Err(stale(STALE)); }
+    if proof.prompt.is_some() || original.prompt.is_some() {
+        return Err(stale(STALE));
+    }
     proof.ctx.full(check_root).map_err(stale)?;
     let guard = proof.publisher_guard(check_root_metadata)?;
     let current = proof.sample(check_root_metadata)?;
@@ -586,28 +803,52 @@ fn create_prompt(
     proof.confirm(original, check_root_metadata)?;
     receipt.prompt_lock_provisioning = "unconfirmed";
     // Exactly one exclusive named creation, no wait/adoption/cleanup.
-    let file = open_at(proof.profile.file.as_raw_fd(), PROMPT_NAME,
-        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .map_err(|_| failed(PROMPT))?;
+    let file = open_at(
+        proof.profile.file.as_raw_fd(),
+        PROMPT_NAME,
+        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    )
+    .map_err(|_| failed(PROMPT))?;
     let mut stamp = created_stamp(&file, proof, PROMPT_NAME, PROMPT)?;
-    if stamp.id == proof.choices.stamp.id { return Err(stale(STALE)); }
+    if stamp.id == proof.choices.stamp.id {
+        return Err(stale(STALE));
+    }
     LockMode::Exclusive.acquire(&file, PROMPT_BUSY)?;
     if stamp.mode & 0o7777 != 0o600 {
         proof.check_without_prompt(check_root_metadata)?;
         if created_stamp(&file, proof, PROMPT_NAME, PROMPT)? != stamp
             || proof.markers()? != original.markers
-            || proof.revision.observe(&proof.profile.file).map_err(|_| unknown(REVISION))? != original.revision
-        { return Err(stale(STALE)); }
-        file.set_permissions(Permissions::from_mode(0o600)).map_err(|_| failed(PROMPT))?;
+            || proof
+                .revision
+                .observe(&proof.profile.file)
+                .map_err(|_| unknown(REVISION))?
+                != original.revision
+        {
+            return Err(stale(STALE));
+        }
+        file.set_permissions(Permissions::from_mode(0o600))
+            .map_err(|_| failed(PROMPT))?;
         let changed = created_stamp(&file, proof, PROMPT_NAME, PROMPT)?;
-        if changed.id != stamp.id { return Err(stale(STALE)); }
+        if changed.id != stamp.id {
+            return Err(stale(STALE));
+        }
         stamp = changed;
     }
-    if checked_lock_stamp(&file, proof.ctx.account.user.uid, proof.profile.stamp.id.mount).map_err(|_| failed(PROMPT))? != stamp {
+    if checked_lock_stamp(
+        &file,
+        proof.ctx.account.user.uid,
+        proof.profile.stamp.id.mount,
+    )
+    .map_err(|_| failed(PROMPT))?
+        != stamp
+    {
         return Err(failed(PROMPT));
     }
     proof.prompt = Some(ObservedChoices { lock: file, stamp });
-    let actual = Observation { prompt: Some(stamp), ..original };
+    let actual = Observation {
+        prompt: Some(stamp),
+        ..original
+    };
     proof.ctx.full(check_root).map_err(stale)?;
     let guard = proof.publisher_guard(check_root_metadata)?;
     proof.confirm(actual, check_root_metadata)?;
@@ -621,19 +862,26 @@ fn create_prompt(
 
 // The old denial remains linked and durable before either positive marker.
 fn sync_denial(
-    proof: &Proof, current: Observation, own_prompt: bool,
+    proof: &Proof,
+    current: Observation,
+    own_prompt: bool,
     check_root_metadata: &impl Fn() -> Result<()>,
 ) -> Step<()> {
     let decided = current.markers.2.ok_or(blocked(DENIED))?;
-    let name = component(format!("decided-{}", proof.scope.name()).as_bytes()).map_err(|_| blocked(INVALID))?;
+    let name = component(format!("decided-{}", proof.scope.name()).as_bytes())
+        .map_err(|_| blocked(INVALID))?;
     let check = || proof.confirm(current, check_root_metadata);
     check()?;
     let pin = pin_leaf(&proof.profile.file, &name).map_err(|_| failed(MARKER))?;
-    if FileStamp::read(&pin).map_err(|_| failed(MARKER))? != decided { return Err(stale(STALE)); }
+    if FileStamp::read(&pin).map_err(|_| failed(MARKER))? != decided {
+        return Err(stale(STALE));
+    }
     let file = reopen_regular(&pin, decided, libc::O_RDONLY).map_err(|_| failed(MARKER))?;
     check()?;
     file.sync_all().map_err(|_| failed(DURABLE))?;
-    if FileStamp::read(&file).map_err(|_| failed(MARKER))? != decided { return Err(stale(STALE)); }
+    if FileStamp::read(&file).map_err(|_| failed(MARKER))? != decided {
+        return Err(stale(STALE));
+    }
     check()?;
     if own_prompt {
         let prompt = proof.prompt.as_ref().ok_or(failed(PROMPT))?;
@@ -643,44 +891,75 @@ fn sync_denial(
     proof.profile.file.sync_all().map_err(|_| failed(DURABLE))?;
     check()?;
     proof.sync_parent(&check)?;
-    if FileStamp::read(&file).map_err(|_| failed(MARKER))? != decided { return Err(stale(STALE)); }
+    if FileStamp::read(&file).map_err(|_| failed(MARKER))? != decided {
+        return Err(stale(STALE));
+    }
     check()
 }
 
 fn publish_marker(
-    action: Action, proof: &Proof, current: Observation, receipt: &mut PositiveReceipt,
+    action: Action,
+    proof: &Proof,
+    current: Observation,
+    receipt: &mut PositiveReceipt,
     check_root_metadata: &impl Fn() -> Result<()>,
 ) -> Step<(File, Observation)> {
     proof.confirm(current, check_root_metadata)?;
-    if current.decision()? != ReviewedState::Denied { return Err(stale(STALE)); }
-    let name = action.marker_name(proof.scope).map_err(|_| blocked(INVALID))?;
+    if current.decision()? != ReviewedState::Denied {
+        return Err(stale(STALE));
+    }
+    let name = action
+        .marker_name(proof.scope)
+        .map_err(|_| blocked(INVALID))?;
     // The caller holds the exact short publisher guard plus exclusive local
     // locks. There is no replacement, no removal, and no retry after error.
     receipt.marker_attempted = true;
-    let file = open_at(proof.profile.file.as_raw_fd(), &name,
-        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .map_err(|_| failed(MARKER))?;
+    let file = open_at(
+        proof.profile.file.as_raw_fd(),
+        &name,
+        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    )
+    .map_err(|_| failed(MARKER))?;
     let mut stamp = created_stamp(&file, proof, &name, MARKER)?;
-    let mut after = Observation { markers: action.with_marker(stamp, current.markers.2), ..current };
+    let mut after = Observation {
+        markers: action.with_marker(stamp, current.markers.2),
+        ..current
+    };
     proof.confirm(after, check_root_metadata)?;
     if stamp.mode & 0o7777 != 0o600 {
-        file.set_permissions(Permissions::from_mode(0o600)).map_err(|_| failed(MARKER))?;
+        file.set_permissions(Permissions::from_mode(0o600))
+            .map_err(|_| failed(MARKER))?;
         let changed = created_stamp(&file, proof, &name, MARKER)?;
-        if changed.id != stamp.id { return Err(stale(STALE)); }
+        if changed.id != stamp.id {
+            return Err(stale(STALE));
+        }
         stamp = changed;
         after.markers = action.with_marker(stamp, current.markers.2);
     }
-    if stamp.mode & 0o7777 != 0o600 { return Err(failed(MARKER)); }
-    if after.decision()? != action.destination() { return Err(failed(MARKER)); }
+    if stamp.mode & 0o7777 != 0o600 {
+        return Err(failed(MARKER));
+    }
+    if after.decision()? != action.destination() {
+        return Err(failed(MARKER));
+    }
     proof.confirm(after, check_root_metadata)?;
     Ok((file, after))
 }
 
 fn apply(
-    binding: &PositiveBinding<'_>, expected: &[u8; 32], receipt: &mut PositiveReceipt,
-    check_root: &impl Fn() -> Result<()>, check_root_metadata: &impl Fn() -> Result<()>,
+    binding: &PositiveBinding<'_>,
+    expected: &[u8; 32],
+    receipt: &mut PositiveReceipt,
+    check_root: &impl Fn() -> Result<()>,
+    check_root_metadata: &impl Fn() -> Result<()>,
 ) -> Step<()> {
-    let mut proof = Proof::read(binding, LockMode::Exclusive, check_root, check_root_metadata, &mut receipt.local_trust)?;
+    let mut proof = Proof::read(
+        binding,
+        LockMode::Exclusive,
+        check_root,
+        check_root_metadata,
+        &mut receipt.local_trust,
+    )?;
     proof.ctx.full(check_root).map_err(stale)?;
     let guard = proof.publisher_guard(check_root_metadata)?;
     let original = proof.sample(check_root_metadata)?;
@@ -691,8 +970,18 @@ fn apply(
     proof.confirm(original, check_root_metadata)?;
     let own_prompt = original.prompt.is_none();
     let current = if own_prompt {
-        create_prompt(binding, &mut proof, original, expected, receipt, check_root, check_root_metadata)?
-    } else { original };
+        create_prompt(
+            binding,
+            &mut proof,
+            original,
+            expected,
+            receipt,
+            check_root,
+            check_root_metadata,
+        )?
+    } else {
+        original
+    };
     sync_denial(&proof, current, own_prompt, check_root_metadata)?;
     // A fresh short publisher check immediately before version publication;
     // no global publisher lock is held across staging or any fsync.
@@ -706,20 +995,47 @@ fn apply(
     receipt.revision_change = "unconfirmed";
     let confirm_markers = || proof.confirm_markers(current.markers, check_root_metadata);
     let published = required_revision::bump_expected_retry(
-        &proof.profile.file, &proof.choices.lock, proof.scope.name(), current.revision,
+        &proof.profile.file,
+        &proof.choices.lock,
+        proof.scope.name(),
+        current.revision,
         || confirm_markers().map_err(|error| error.reason.into()),
-        || proof.sync_parent(&confirm_markers).map_err(|error| error.reason.into()),
-    ).map_err(|_| failed(REVISION))?;
+        || {
+            proof
+                .sync_parent(&confirm_markers)
+                .map_err(|error| error.reason.into())
+        },
+    )
+    .map_err(|_| failed(REVISION))?;
     if !matches!(published, RevisionObservation::Valid { .. }) || current.revision == published {
         return Err(failed(REVISION));
     }
     receipt.revision_change = "advanced";
-    let advanced = Observation { revision: published, ..current };
+    let advanced = Observation {
+        revision: published,
+        ..current
+    };
     proof.ctx.full(check_root).map_err(stale)?;
     let guard = proof.publisher_guard(check_root_metadata)?;
     proof.confirm(advanced, check_root_metadata)?;
-    original_matches(binding, &proof, original, Observation { revision: current.revision, ..advanced }, expected, own_prompt)?;
-    let (file, after) = publish_marker(binding.action, &proof, advanced, receipt, check_root_metadata)?;
+    original_matches(
+        binding,
+        &proof,
+        original,
+        Observation {
+            revision: current.revision,
+            ..advanced
+        },
+        expected,
+        own_prompt,
+    )?;
+    let (file, after) = publish_marker(
+        binding.action,
+        &proof,
+        advanced,
+        receipt,
+        check_root_metadata,
+    )?;
     drop(guard);
     // Full scratch/root/account confirmation after the only marker
     // attempt is outside the global publisher guard. On failure the
@@ -731,44 +1047,72 @@ fn apply(
     let marker_stamp = binding.action.marker(after.markers).ok_or(failed(MARKER))?;
     check()?;
     file.sync_all().map_err(|_| failed(DURABLE))?;
-    if FileStamp::read(&file).map_err(|_| failed(MARKER))? != marker_stamp { return Err(stale(STALE)); }
+    if FileStamp::read(&file).map_err(|_| failed(MARKER))? != marker_stamp {
+        return Err(stale(STALE));
+    }
     check()?;
     proof.profile.file.sync_all().map_err(|_| failed(DURABLE))?;
     check()?;
     proof.sync_parent(&check)?;
-    if FileStamp::read(&file).map_err(|_| failed(MARKER))? != marker_stamp { return Err(stale(STALE)); }
+    if FileStamp::read(&file).map_err(|_| failed(MARKER))? != marker_stamp {
+        return Err(stale(STALE));
+    }
     check()?;
     proof.unlock_local()?;
     proof.ctx.full(check_root).map_err(stale)?;
     proof.relock_shared(check_root_metadata)?;
     let guard = proof.publisher_guard(check_root_metadata)?;
     proof.confirm(after, check_root_metadata)?;
-    if FileStamp::read(&file).map_err(|_| failed(MARKER))? != marker_stamp { return Err(stale(STALE)); }
+    if FileStamp::read(&file).map_err(|_| failed(MARKER))? != marker_stamp {
+        return Err(stale(STALE));
+    }
     drop(guard);
     proof.unlock_local()?;
     proof.ctx.full(check_root).map_err(stale)?;
     proof.confirm(after, check_root_metadata)?;
-    if FileStamp::read(&file).map_err(|_| failed(MARKER))? != marker_stamp { return Err(stale(STALE)); }
+    if FileStamp::read(&file).map_err(|_| failed(MARKER))? != marker_stamp {
+        return Err(stale(STALE));
+    }
     receipt.after = Some(state_name(binding.action.destination()));
     receipt.local_trust = "trusted";
     Ok(())
 }
 
 fn apply_positive(
-    binding: &PositiveBinding<'_>, expected: &[u8; 32],
-    check_root: impl Fn() -> Result<()>, check_root_metadata: impl Fn() -> Result<()>,
+    binding: &PositiveBinding<'_>,
+    expected: &[u8; 32],
+    check_root: impl Fn() -> Result<()>,
+    check_root_metadata: impl Fn() -> Result<()>,
 ) -> PositiveReceipt {
     let mut receipt = PositiveReceipt {
-        status: "error", before: None, after: None, revision_change: "not_attempted",
-        prompt_lock_provisioning: "not_attempted", marker_attempted: false,
-        local_trust: "not_checked", reason_code: None,
+        status: "error",
+        before: None,
+        after: None,
+        revision_change: "not_attempted",
+        prompt_lock_provisioning: "not_attempted",
+        marker_attempted: false,
+        local_trust: "not_checked",
+        reason_code: None,
     };
-    match apply(binding, expected, &mut receipt, &check_root, &check_root_metadata) {
+    match apply(
+        binding,
+        expected,
+        &mut receipt,
+        &check_root,
+        &check_root_metadata,
+    ) {
         Ok(()) => receipt.status = "confirmed",
         Err(error) => {
             receipt.status = if receipt.prompt_lock_provisioning != "not_attempted"
-                || receipt.revision_change != "not_attempted" || receipt.marker_attempted
-            { "unconfirmed" } else if error.status == "unknown" { "error" } else { error.status };
+                || receipt.revision_change != "not_attempted"
+                || receipt.marker_attempted
+            {
+                "unconfirmed"
+            } else if error.status == "unknown" {
+                "error"
+            } else {
+                error.status
+            };
             receipt.after = None;
             receipt.reason_code = Some(error.reason);
         }
@@ -779,29 +1123,49 @@ fn apply_positive(
 /// Passive retry review, retaining the exact original token framing.
 /// Neither the review nor its token grants access or re-arms a prompt.
 pub fn review_required_retry(
-    binding: &CanonicalRetryBinding<'_>, check_root: impl Fn() -> Result<()>,
+    binding: &CanonicalRetryBinding<'_>,
+    check_root: impl Fn() -> Result<()>,
     check_root_metadata: impl Fn() -> Result<()>,
 ) -> CanonicalRetryReview {
-    let review = review_positive(&PositiveBinding::retry(binding), check_root, check_root_metadata);
+    let review = review_positive(
+        &PositiveBinding::retry(binding),
+        check_root,
+        check_root_metadata,
+    );
     CanonicalRetryReview {
-        status: review.status, saved_decision: review.saved_decision,
-        profile_status: review.profile_status, revision_status: review.revision_status,
-        prompt_lock_status: review.prompt_lock_status, local_trust: review.local_trust,
-        retry_state_sha256: review.state_sha256, reason_code: review.reason_code,
+        status: review.status,
+        saved_decision: review.saved_decision,
+        profile_status: review.profile_status,
+        revision_status: review.revision_status,
+        prompt_lock_status: review.prompt_lock_status,
+        local_trust: review.local_trust,
+        retry_state_sha256: review.state_sha256,
+        reason_code: review.reason_code,
     }
 }
 
 /// One conditional retry; never grants access or removes the decided marker.
 /// The receipt confirms only the durable retry marker and successor revision.
 pub fn retry_required_conditionally(
-    binding: &CanonicalRetryBinding<'_>, expected: &[u8; 32],
-    check_root: impl Fn() -> Result<()>, check_root_metadata: impl Fn() -> Result<()>,
+    binding: &CanonicalRetryBinding<'_>,
+    expected: &[u8; 32],
+    check_root: impl Fn() -> Result<()>,
+    check_root_metadata: impl Fn() -> Result<()>,
 ) -> CanonicalRetryReceipt {
-    let receipt = apply_positive(&PositiveBinding::retry(binding), expected, check_root, check_root_metadata);
+    let receipt = apply_positive(
+        &PositiveBinding::retry(binding),
+        expected,
+        check_root,
+        check_root_metadata,
+    );
     CanonicalRetryReceipt {
-        status: receipt.status, before: receipt.before, after: receipt.after,
-        revision_change: receipt.revision_change, prompt_lock_provisioning: receipt.prompt_lock_provisioning,
-        retry_marker_attempted: receipt.marker_attempted, local_trust: receipt.local_trust,
+        status: receipt.status,
+        before: receipt.before,
+        after: receipt.after,
+        revision_change: receipt.revision_change,
+        prompt_lock_provisioning: receipt.prompt_lock_provisioning,
+        retry_marker_attempted: receipt.marker_attempted,
+        local_trust: receipt.local_trust,
         reason_code: receipt.reason_code,
     }
 }
@@ -809,16 +1173,26 @@ pub fn retry_required_conditionally(
 /// Read-only, explicit persistent-grant review for one already denied scope.
 /// Its separate comparison domain cannot be used to perform a retry.
 pub fn review_required_grant(
-    binding: &CanonicalGrantBinding<'_>, check_root: impl Fn() -> Result<()>,
+    binding: &CanonicalGrantBinding<'_>,
+    check_root: impl Fn() -> Result<()>,
     check_root_metadata: impl Fn() -> Result<()>,
 ) -> CanonicalGrantReview {
-    let review = review_positive(&PositiveBinding::grant(binding), check_root, check_root_metadata);
+    let review = review_positive(
+        &PositiveBinding::grant(binding),
+        check_root,
+        check_root_metadata,
+    );
     CanonicalGrantReview {
-        status: review.status, saved_decision: review.saved_decision,
-        profile_status: review.profile_status, revision_status: review.revision_status,
-        prompt_lock_status: review.prompt_lock_status, local_trust: review.local_trust,
+        status: review.status,
+        saved_decision: review.saved_decision,
+        profile_status: review.profile_status,
+        revision_status: review.revision_status,
+        prompt_lock_status: review.prompt_lock_status,
+        local_trust: review.local_trust,
         grant_state_sha256: review.state_sha256,
-        reason_code: review.reason_code.map(|reason| Action::Grant.reason(reason)),
+        reason_code: review
+            .reason_code
+            .map(|reason| Action::Grant.reason(reason)),
     }
 }
 
@@ -826,14 +1200,27 @@ pub fn review_required_grant(
 /// after the reviewed denial, trust and valid successor revision are proven.
 /// Never remove the decided marker, create a retry marker or launch an app.
 pub fn grant_required_conditionally(
-    binding: &CanonicalGrantBinding<'_>, expected: &[u8; 32],
-    check_root: impl Fn() -> Result<()>, check_root_metadata: impl Fn() -> Result<()>,
+    binding: &CanonicalGrantBinding<'_>,
+    expected: &[u8; 32],
+    check_root: impl Fn() -> Result<()>,
+    check_root_metadata: impl Fn() -> Result<()>,
 ) -> CanonicalGrantReceipt {
-    let receipt = apply_positive(&PositiveBinding::grant(binding), expected, check_root, check_root_metadata);
+    let receipt = apply_positive(
+        &PositiveBinding::grant(binding),
+        expected,
+        check_root,
+        check_root_metadata,
+    );
     CanonicalGrantReceipt {
-        status: receipt.status, before: receipt.before, after: receipt.after,
-        revision_change: receipt.revision_change, prompt_lock_provisioning: receipt.prompt_lock_provisioning,
-        grant_marker_attempted: receipt.marker_attempted, local_trust: receipt.local_trust,
-        reason_code: receipt.reason_code.map(|reason| Action::Grant.reason(reason)),
+        status: receipt.status,
+        before: receipt.before,
+        after: receipt.after,
+        revision_change: receipt.revision_change,
+        prompt_lock_provisioning: receipt.prompt_lock_provisioning,
+        grant_marker_attempted: receipt.marker_attempted,
+        local_trust: receipt.local_trust,
+        reason_code: receipt
+            .reason_code
+            .map(|reason| Action::Grant.reason(reason)),
     }
 }

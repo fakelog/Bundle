@@ -39,7 +39,11 @@ struct Tree {
 
 impl Tree {
     fn state(state: &'static str) -> Self {
-        Self { state, counts: None, reasons: Reasons::new() }
+        Self {
+            state,
+            counts: None,
+            reasons: Reasons::new(),
+        }
     }
 
     fn issue(state: &'static str, reason: &'static str) -> Self {
@@ -55,8 +59,11 @@ impl Tree {
     fn display(&self, f: &mut fmt::Formatter<'_>, label: &str) -> fmt::Result {
         write!(f, "{label}: {}", self.state)?;
         if let Some(c) = &self.counts {
-            write!(f, ", {} entries, {} logical bytes, {} estimated allocated bytes",
-                c.entries, c.logical_bytes, c.allocated_bytes_estimate)?;
+            write!(
+                f,
+                ", {} entries, {} logical bytes, {} estimated allocated bytes",
+                c.entries, c.logical_bytes, c.allocated_bytes_estimate
+            )?;
         }
         reasons(f, &self.reasons)
     }
@@ -71,7 +78,11 @@ struct Holds {
 
 impl Holds {
     fn state(state: &'static str) -> Self {
-        Self { state, items: BTreeMap::new(), reasons: Reasons::new() }
+        Self {
+            state,
+            items: BTreeMap::new(),
+            reasons: Reasons::new(),
+        }
     }
 
     fn issue(state: &'static str, reason: &'static str) -> Self {
@@ -105,11 +116,29 @@ fn reasons(f: &mut fmt::Formatter<'_>, values: &Reasons) -> fmt::Result {
 
 impl fmt::Display for Usage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {}: profile {}, {}{}",
-            self.id, self.digest, self.profile, if self.complete { "complete" } else { "incomplete" },
-            if self.approximate { " (approximate)" } else { "" })?;
+        write!(
+            f,
+            "{} {}: profile {}, {}{}",
+            self.id,
+            self.digest,
+            self.profile,
+            if self.complete {
+                "complete"
+            } else {
+                "incomplete"
+            },
+            if self.approximate {
+                " (approximate)"
+            } else {
+                ""
+            }
+        )?;
         reasons(f, &self.reasons)?;
-        for (label, tree) in [("data", &self.data), ("config", &self.config), ("cache", &self.cache)] {
+        for (label, tree) in [
+            ("data", &self.data),
+            ("config", &self.config),
+            ("cache", &self.cache),
+        ] {
             writeln!(f)?;
             tree.display(f, label)?;
         }
@@ -147,8 +176,10 @@ impl Budget {
 }
 
 fn unchanged(a: &Metadata, b: &Metadata) -> bool {
-    a.dev() == b.dev() && a.ino() == b.ino()
-        && a.ctime() == b.ctime() && a.ctime_nsec() == b.ctime_nsec()
+    a.dev() == b.dev()
+        && a.ino() == b.ino()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
 }
 
 struct Meter<'a> {
@@ -172,8 +203,9 @@ impl Meter<'_> {
         }
         let logical = if dir { 0 } else { meta.len() };
         let totals = self.counts.logical_bytes.checked_add(logical).zip(
-            meta.blocks().checked_mul(512)
-                .and_then(|n| self.counts.allocated_bytes_estimate.checked_add(n))
+            meta.blocks()
+                .checked_mul(512)
+                .and_then(|n| self.counts.allocated_bytes_estimate.checked_add(n)),
         );
         if let Some((logical, allocated)) = totals {
             self.counts.logical_bytes = logical;
@@ -186,7 +218,10 @@ impl Meter<'_> {
         }
         let children = match fs::read_dir(fd_path(pin)) {
             Ok(entries) => entries,
-            Err(e) => { self.reasons.insert(error_reason(&e)); return; }
+            Err(e) => {
+                self.reasons.insert(error_reason(&e));
+                return;
+            }
         };
         for child in children {
             if !self.budget.take() {
@@ -197,7 +232,10 @@ impl Meter<'_> {
             self.counts.entries += 1;
             let name = match child {
                 Ok(entry) => entry.file_name(),
-                Err(e) => { self.reasons.insert(error_reason(&e)); break; }
+                Err(e) => {
+                    self.reasons.insert(error_reason(&e));
+                    break;
+                }
             };
             if depth >= MAX_DEPTH {
                 self.reasons.insert("depth_limit");
@@ -205,7 +243,9 @@ impl Meter<'_> {
             }
             match pin_child(pin, &name).and_then(|child| Ok((child.metadata()?, child))) {
                 Ok((meta, child)) => self.visit(&child, &meta, depth + 1),
-                Err(e) => { self.reasons.insert(error_reason(&e)); }
+                Err(e) => {
+                    self.reasons.insert(error_reason(&e));
+                }
             }
         }
         if !pin.metadata().is_ok_and(|after| unchanged(meta, &after)) {
@@ -218,7 +258,9 @@ impl Meter<'_> {
 fn measure(parent: &File, name: &OsStr, budget: &mut Budget, enumerated: bool) -> Tree {
     let pin = match pin_child(parent, name) {
         Ok(pin) => pin,
-        Err(e) if e.kind() == io::ErrorKind::NotFound && !enumerated => return Tree::state("missing"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !enumerated => {
+            return Tree::state("missing");
+        }
         Err(e) => return Tree::issue("unavailable", error_reason(&e)),
     };
     let meta = match pin.metadata() {
@@ -227,14 +269,24 @@ fn measure(parent: &File, name: &OsStr, budget: &mut Budget, enumerated: bool) -
         Err(e) => return Tree::issue("unavailable", error_reason(&e)),
     };
     let mut meter = Meter {
-        counts: Counts::default(), reasons: Reasons::new(), links: HashSet::new(), budget,
+        counts: Counts::default(),
+        reasons: Reasons::new(),
+        links: HashSet::new(),
+        budget,
     };
     meter.visit(&pin, &meta, 0);
-    if !pin_child(parent, name).and_then(|p| p.metadata()).is_ok_and(|after| unchanged(&meta, &after)) {
+    if !pin_child(parent, name)
+        .and_then(|p| p.metadata())
+        .is_ok_and(|after| unchanged(&meta, &after))
+    {
         meter.reasons.insert("tree_changed");
     }
     Tree {
-        state: if meter.reasons.is_empty() { "present" } else { "incomplete" },
+        state: if meter.reasons.is_empty() {
+            "present"
+        } else {
+            "incomplete"
+        },
         counts: Some(meter.counts),
         reasons: meter.reasons,
     }
@@ -273,7 +325,10 @@ fn holds(profile: &File, budget: &mut Budget) -> Holds {
         }
         let name = match entry {
             Ok(entry) => entry.file_name(),
-            Err(e) => { result.reasons.insert(error_reason(&e)); break; }
+            Err(e) => {
+                result.reasons.insert(error_reason(&e));
+                break;
+            }
         };
         let Some(id) = name.to_str().filter(|id| valid_id(id)) else {
             result.reasons.insert("unrecognized_hold_entry");
@@ -289,8 +344,10 @@ fn holds(profile: &File, budget: &mut Budget) -> Holds {
             result.items.insert(id.to_owned(), tree);
         }
     }
-    if !pin_child(profile, OsStr::new(HOLD_ROOT)).and_then(|p| p.metadata())
-        .is_ok_and(|after| unchanged(&meta, &after)) {
+    if !pin_child(profile, OsStr::new(HOLD_ROOT))
+        .and_then(|p| p.metadata())
+        .is_ok_and(|after| unchanged(&meta, &after))
+    {
         result.reasons.insert("tree_changed");
     }
     if !result.reasons.is_empty() {
@@ -304,9 +361,16 @@ impl Usage {
         let missing = profile == "absent";
         let state = if missing { "missing" } else { "unavailable" };
         Self {
-            schema: 1, id: p.manifest.id.clone(), digest: p.key(), profile,
-            approximate: !missing, complete: missing, reasons: why.into_iter().collect(),
-            data: Tree::state(state), config: Tree::state(state), cache: Tree::state(state),
+            schema: 1,
+            id: p.manifest.id.clone(),
+            digest: p.key(),
+            profile,
+            approximate: !missing,
+            complete: missing,
+            reasons: why.into_iter().collect(),
+            data: Tree::state(state),
+            config: Tree::state(state),
+            cache: Tree::state(state),
             holds: Holds::state(state),
         }
     }
@@ -324,7 +388,9 @@ pub fn usage(p: &Package) -> Result<Usage> {
     let source = &profile.file;
     match source.try_lock_shared() {
         Ok(()) => (),
-        Err(TryLockError::WouldBlock) => return Ok(Usage::blank(p, "busy", Some("profile_locked"))),
+        Err(TryLockError::WouldBlock) => {
+            return Ok(Usage::blank(p, "busy", Some("profile_locked")));
+        }
         Err(_) => return Ok(Usage::blank(p, "unknown", Some("lock_unavailable"))),
     }
     if profile.current().is_err() {
@@ -342,11 +408,18 @@ pub fn usage(p: &Package) -> Result<Usage> {
     report.cache = fixed(source, "cache", &mut budget);
     report.holds = holds(source, &mut budget);
     if profile.current().is_err()
-        || !before.is_ok_and(|meta| source.metadata().is_ok_and(|after| unchanged(&meta, &after))) {
+        || !before.is_ok_and(|meta| {
+            source
+                .metadata()
+                .is_ok_and(|after| unchanged(&meta, &after))
+        })
+    {
         report.reasons.insert("profile_changed");
     }
     report.complete = report.reasons.is_empty()
-        && report.data.complete() && report.config.complete() && report.cache.complete()
+        && report.data.complete()
+        && report.config.complete()
+        && report.cache.complete()
         && matches!(report.holds.state, "missing" | "present");
     report.approximate = live || !report.complete;
     Ok(report)

@@ -7,8 +7,8 @@ use super::safe_basename;
 use crate::{
     account_home_path,
     documents::{
-        self as portal, DESKTOP, DESKTOP_PATH, DOC_PATH, DOCUMENTS, REQUEST, Results,
-        Selection, activate, bus, bus_id, filesystem, needs_version, printable_id,
+        self as portal, DESKTOP, DESKTOP_PATH, DOC_PATH, DOCUMENTS, REQUEST, Results, Selection,
+        activate, bus, bus_id, filesystem, needs_version, printable_id,
     },
     managed_data_home,
     protected_paths::{components, pin_child},
@@ -52,8 +52,7 @@ const MAX_MOUNTINFO: u64 = 8 * 1024 * 1024;
 const FUSE_MAGIC: libc::c_long = 0x65735546;
 const PIN: i32 = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 const SAFE: u64 = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS;
-const FAILED: &str =
-    "selected writable document not confirmed; inspect or revoke this build's documents before retrying";
+const FAILED: &str = "selected writable document not confirmed; inspect or revoke this build's documents before retrying";
 const CHANGED: &str = "selected file or portal session changed";
 const INVALID: &str = "unsafe existing writable file selection";
 
@@ -80,8 +79,11 @@ fn down(parent: &File, name: &CStr, flags: i32, cross: bool) -> Result<File> {
     how.resolve = SAFE | if cross { 0 } else { libc::RESOLVE_NO_XDEV };
     let fd = unsafe {
         libc::syscall(
-            libc::SYS_openat2, parent.as_raw_fd(), name.as_ptr(),
-            &how as *const libc::open_how, std::mem::size_of_val(&how),
+            libc::SYS_openat2,
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            &how as *const libc::open_how,
+            std::mem::size_of_val(&how),
         )
     };
     if fd < 0 {
@@ -95,10 +97,14 @@ fn fd_access(file: &File, mode: i32) -> Result<()> {
     // content read/write, creation, truncation or metadata mutation.
     if unsafe {
         libc::syscall(
-            libc::SYS_faccessat2, file.as_raw_fd(), c"".as_ptr(), mode,
+            libc::SYS_faccessat2,
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            mode,
             libc::AT_EACCESS | libc::AT_EMPTY_PATH,
         )
-    } != 0 {
+    } != 0
+    {
         return Err(INVALID.into());
     }
     Ok(())
@@ -136,10 +142,14 @@ impl Location {
         // SAFETY: statx observes only name/descriptor metadata (no open).
         if unsafe {
             libc::statx(
-                parent, name.as_ptr(), flags | libc::AT_NO_AUTOMOUNT | libc::AT_SYMLINK_NOFOLLOW,
-                mask, s.as_mut_ptr(),
+                parent,
+                name.as_ptr(),
+                flags | libc::AT_NO_AUTOMOUNT | libc::AT_SYMLINK_NOFOLLOW,
+                mask,
+                s.as_mut_ptr(),
             )
-        } != 0 {
+        } != 0
+        {
             return Err(io::Error::last_os_error().into());
         }
         let s = unsafe { s.assume_init() };
@@ -153,7 +163,11 @@ impl Location {
         })
     }
     fn path(path: &Path) -> Result<Self> {
-        Ok(Self::at(libc::AT_FDCWD, &CString::new(path.as_os_str().as_bytes())?, 0)?)
+        Self::at(
+            libc::AT_FDCWD,
+            &CString::new(path.as_os_str().as_bytes())?,
+            0,
+        )
     }
     fn fd(file: &File) -> Result<Self> {
         Self::at(file.as_raw_fd(), c"", libc::AT_EMPTY_PATH)
@@ -173,7 +187,8 @@ impl Exclusion {
     // dangling symlinks, permission failures or ambiguous path components.
     // Unlike that helper, do not open the canonical nearest existing anchor.
     fn read(path: &Path) -> Result<Self> {
-        if !path.is_absolute() || path.as_os_str().as_bytes().len() > MAX_PATH
+        if !path.is_absolute()
+            || path.as_os_str().as_bytes().len() > MAX_PATH
             || path.components().count() > 128
         {
             return Err(INVALID.into());
@@ -187,14 +202,19 @@ impl Exclusion {
                         return Err(INVALID.into());
                     }
                     let stamp = Location::path(&real)?;
-                    if stamp.kind != libc::S_IFDIR || fs::canonicalize(prefix)? != real
+                    if stamp.kind != libc::S_IFDIR
+                        || fs::canonicalize(prefix)? != real
                         || Location::path(&real)? != stamp
                     {
                         return Err(CHANGED.into());
                     }
                     missing.reverse();
                     return Ok(Self {
-                        configured: path.to_owned(), prefix: prefix.to_owned(), real, stamp, missing,
+                        configured: path.to_owned(),
+                        prefix: prefix.to_owned(),
+                        real,
+                        stamp,
+                        missing,
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -219,7 +239,10 @@ impl Exclusion {
         Ok(())
     }
     fn check_path(&self, selected: &Path) -> Result<()> {
-        let target = self.missing.iter().fold(self.real.clone(), |p, n| p.join(n));
+        let target = self
+            .missing
+            .iter()
+            .fold(self.real.clone(), |p, n| p.join(n));
         let overlaps = |other: &Path| selected.starts_with(other) || other.starts_with(selected);
         if overlaps(&self.configured) || overlaps(&target) {
             return Err(INVALID.into());
@@ -234,16 +257,28 @@ impl Exclusion {
         }
         Ok(())
     }
-    fn excludes(&self, home: &File, parents: &[(OsString, File)], leaf: &OsString, selected: &Path) -> Result<()> {
+    fn excludes(
+        &self,
+        home: &File,
+        parents: &[(OsString, File)],
+        leaf: &OsString,
+        selected: &Path,
+    ) -> Result<()> {
         self.check_current()?;
         self.check_path(selected)?;
         let root = Location::fd(home)?;
         if root.inode.0 == self.stamp.inode.0 && root.mount != self.stamp.mount {
             return Err(INVALID.into());
         }
-        let names: Vec<_> = parents.iter().map(|(s, _)| s.as_os_str())
-            .chain(std::iter::once(leaf.as_os_str())).collect();
-        for (i, file) in std::iter::once(home).chain(parents.iter().map(|(_, f)| f)).enumerate() {
+        let names: Vec<_> = parents
+            .iter()
+            .map(|(s, _)| s.as_os_str())
+            .chain(std::iter::once(leaf.as_os_str()))
+            .collect();
+        for (i, file) in std::iter::once(home)
+            .chain(parents.iter().map(|(_, f)| f))
+            .enumerate()
+        {
             if Location::fd(file)?.inode == self.stamp.inode {
                 // Missing routes may be casefolded or Unicode-normalized.
                 // Do not claim safe separation for ambiguous sibling names.
@@ -251,7 +286,11 @@ impl Exclusion {
                     let (a, b) = (a.as_bytes(), b.as_bytes());
                     a.eq_ignore_ascii_case(b) || !a.is_ascii() || !b.is_ascii()
                 };
-                if names[i..].iter().zip(&self.missing).all(|(a,b)| possible_equal(a,b)) {
+                if names[i..]
+                    .iter()
+                    .zip(&self.missing)
+                    .all(|(a, b)| possible_equal(a, b))
+                {
                     return Err(INVALID.into());
                 }
             }
@@ -265,7 +304,11 @@ impl Exclusion {
 // not closed by this process: abort and preserve only that descriptor until
 // exit, rather than silently surrendering the caller's existing POSIX lease.
 fn guarded_dir(
-    parent: &File, name: &CStr, cross: bool, profile: Inode, excluded: &[Exclusion],
+    parent: &File,
+    name: &CStr,
+    cross: bool,
+    profile: Inode,
+    excluded: &[Exclusion],
 ) -> Result<File> {
     let before = Location::at(parent.as_raw_fd(), name, 0)?;
     if before.kind != libc::S_IFDIR || before.inode == profile {
@@ -307,12 +350,21 @@ impl SourceMark {
         native(file)?;
         let identity = Identity::read(file)?;
         let p = file.metadata()?;
-        if !p.is_file() || p.uid() != user.uid || p.nlink() != 1
-            || p.mode() & 0o6111 != 0 || identity.kind != libc::S_IFREG
+        if !p.is_file()
+            || p.uid() != user.uid
+            || p.nlink() != 1
+            || p.mode() & 0o6111 != 0
+            || identity.kind != libc::S_IFREG
         {
             return Err(INVALID.into());
         }
-        Ok(Self { identity, uid: p.uid(), gid: p.gid(), mode: p.mode(), links: p.nlink() })
+        Ok(Self {
+            identity,
+            uid: p.uid(),
+            gid: p.gid(),
+            mode: p.mode(),
+            links: p.nlink(),
+        })
     }
 }
 struct HomePins {
@@ -324,9 +376,15 @@ impl HomePins {
     fn open(user: User, profile: Inode, excluded: &[Exclusion]) -> Result<Self> {
         let home = account_home_path(user.uid)?;
         validate_path(&home)?;
-        let raw = home.as_os_str().as_bytes().strip_prefix(b"/").ok_or(INVALID)?;
-        let names: Vec<CString> = components(raw, true)?.iter()
-            .map(|n| CString::new(n.as_os_str().as_bytes())).collect::<std::result::Result<_, _>>()?;
+        let raw = home
+            .as_os_str()
+            .as_bytes()
+            .strip_prefix(b"/")
+            .ok_or(INVALID)?;
+        let names: Vec<CString> = components(raw, true)?
+            .iter()
+            .map(|n| CString::new(n.as_os_str().as_bytes()))
+            .collect::<std::result::Result<_, _>>()?;
         // Root cannot be this non-root private digest inode, but check
         // anyway before holding another source FD.
         if Location::path(Path::new("/"))?.inode == profile {
@@ -337,7 +395,13 @@ impl HomePins {
         let mut dirs = vec![(root, stamp)];
         let mut reached_user = false;
         for (i, n) in names.iter().enumerate() {
-            let f = guarded_dir(&dirs.last().ok_or(INVALID)?.0, n, !reached_user, profile, excluded)?;
+            let f = guarded_dir(
+                &dirs.last().ok_or(INVALID)?.0,
+                n,
+                !reached_user,
+                profile,
+                excluded,
+            )?;
             let uid = f.metadata()?.uid();
             if (i + 1 == names.len() && uid != user.uid)
                 || (uid != 0 && uid != user.uid)
@@ -356,7 +420,8 @@ impl HomePins {
     }
     fn check(&self, user: User, profile: Inode, excluded: &[Exclusion]) -> Result<()> {
         let fresh = Self::open(user, profile, excluded)?;
-        if fresh.home.as_os_str() != self.home.as_os_str() || fresh.names != self.names
+        if fresh.home.as_os_str() != self.home.as_os_str()
+            || fresh.names != self.names
             || fresh.dirs.len() != self.dirs.len()
         {
             return Err(CHANGED.into());
@@ -386,7 +451,13 @@ struct WriteSource {
     store_path: PathBuf,
     profile: Inode,
 }
-fn source_link(proc: &Proc, file: &File, path: &Path, mark: SourceMark, user: User) -> Result<File> {
+fn source_link(
+    proc: &Proc,
+    file: &File,
+    path: &Path,
+    mark: SourceMark,
+    user: User,
+) -> Result<File> {
     proc.revalidate_proc()?;
     let mount = Some(proc.mount_id());
     let dir = proc.fd_dir()?;
@@ -401,7 +472,8 @@ fn source_link(proc: &Proc, file: &File, path: &Path, mark: SourceMark, user: Us
     // authenticated numeric kernel FD link, and only with O_PATH.
     let actual = open_at(dir.as_raw_fd(), &name, libc::O_PATH)?;
     let again = proc.link(&dir, &name)?;
-    if SourceMark::read(file, user)? != mark || SourceMark::read(&actual, user)? != mark
+    if SourceMark::read(file, user)? != mark
+        || SourceMark::read(&actual, user)? != mark
         || require_proc(&again, mount, libc::S_IFLNK)? != id
         || read_link(&again)? != path.as_os_str().as_bytes()
         || read_link(&link)? != path.as_os_str().as_bytes()
@@ -419,7 +491,9 @@ impl WriteSource {
     // Copy-only callers may refuse the actual HOME mount before descending
     // below it. The existing writer uses the original no-op check.
     fn open_checked(
-        path: PathBuf, state_root: PathBuf, profile: Inode,
+        path: PathBuf,
+        state_root: PathBuf,
+        profile: Inode,
         home_check: impl FnOnce(&File) -> Result<()>,
     ) -> Result<Self> {
         validate_path(&path)?;
@@ -432,9 +506,12 @@ impl WriteSource {
             e.check_path(&path)?;
         }
         let home = HomePins::open(user, profile, &excluded)?;
-        let relative = path.as_os_str().as_bytes()
+        let relative = path
+            .as_os_str()
+            .as_bytes()
             .strip_prefix(home.home.as_os_str().as_bytes())
-            .and_then(|p| p.strip_prefix(b"/")).ok_or(INVALID)?;
+            .and_then(|p| p.strip_prefix(b"/"))
+            .ok_or(INVALID)?;
         let mut parts = components(relative, true)?;
         let leaf = parts.pop().ok_or(INVALID)?;
         let (home_dir, home_stamp) = home.end();
@@ -443,8 +520,15 @@ impl WriteSource {
         let mut parent_stamps = Vec::new();
         for name in parts {
             let parent = parents.last().map(|p| &p.1).unwrap_or(home_dir);
-            let pin = guarded_dir(parent, &CString::new(name.as_os_str().as_bytes())?, false, profile, &excluded)?;
-            let stamp = DirStamp::read(&pin)?.require(user.uid, false, Some(home_stamp.id.mount))?;
+            let pin = guarded_dir(
+                parent,
+                &CString::new(name.as_os_str().as_bytes())?,
+                false,
+                profile,
+                &excluded,
+            )?;
+            let stamp =
+                DirStamp::read(&pin)?.require(user.uid, false, Some(home_stamp.id.mount))?;
             parents.push((name, pin));
             parent_stamps.push(stamp);
         }
@@ -459,8 +543,18 @@ impl WriteSource {
         }
         let export = source_link(&proc, &pin, &path, mark, user)?;
         let source = Self {
-            user, proc, home, parents, parent_stamps, leaf, path, export, mark,
-            excluded, store_path, profile,
+            user,
+            proc,
+            home,
+            parents,
+            parent_stamps,
+            leaf,
+            path,
+            export,
+            mark,
+            excluded,
+            store_path,
+            profile,
         };
         source.check(false)?;
         Ok(source)
@@ -477,8 +571,15 @@ impl WriteSource {
         let (home, root_stamp) = self.home.end();
         let mut parent = home;
         for ((name, pin), stamp) in self.parents.iter().zip(&self.parent_stamps) {
-            let fresh = guarded_dir(parent, &CString::new(name.as_os_str().as_bytes())?, false, self.profile, &self.excluded)?;
-            if DirStamp::read(&fresh)?.require(self.user.uid, false, Some(root_stamp.id.mount))? != *stamp
+            let fresh = guarded_dir(
+                parent,
+                &CString::new(name.as_os_str().as_bytes())?,
+                false,
+                self.profile,
+                &self.excluded,
+            )?;
+            if DirStamp::read(&fresh)?.require(self.user.uid, false, Some(root_stamp.id.mount))?
+                != *stamp
                 || DirStamp::read(pin)? != *stamp
             {
                 return Err(CHANGED.into());
@@ -536,12 +637,16 @@ struct PickerEpoch {
     profile: Inode,
 }
 fn hex32(s: &str) -> bool {
-    s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == 32
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 // Before calling helpers that acquire the native session-bus directory
 // chain, rule out an exact leased profile bind alias without opening it.
 fn runtime_lease_preflight(uid: u32, profile: Inode) -> Result<()> {
-    if User::read()?.uid != uid { return Err(CHANGED.into()); }
+    if User::read()?.uid != uid {
+        return Err(CHANGED.into());
+    }
     let runtime = format!("/run/user/{uid}");
     for path in ["/", "/run", "/run/user", runtime.as_str()] {
         let mark = Location::path(Path::new(path))?;
@@ -552,15 +657,27 @@ fn runtime_lease_preflight(uid: u32, profile: Inode) -> Result<()> {
     Ok(())
 }
 async fn owner_uid(conn: &Connection, owner: &str, uid: u32) -> Result<()> {
-    let actual: u32 = bus::call(conn, bus::DBUS, bus::BUS_PATH, bus::DBUS, "GetConnectionUnixUser", &owner)
-        .await?.body().deserialize()?;
-    if actual != uid { return Err(CHANGED.into()); }
+    let actual: u32 = bus::call(
+        conn,
+        bus::DBUS,
+        bus::BUS_PATH,
+        bus::DBUS,
+        "GetConnectionUnixUser",
+        &owner,
+    )
+    .await?
+    .body()
+    .deserialize()?;
+    if actual != uid {
+        return Err(CHANGED.into());
+    }
     Ok(())
 }
 impl PickerEpoch {
     async fn transport(&self, conn: &Connection) -> Result<()> {
         self.proof.check_local()?;
-        if self.proof.uid() != self.uid || conn.server_guid().as_str() != self.server_guid
+        if self.proof.uid() != self.uid
+            || conn.server_guid().as_str() != self.server_guid
             || bus_id(conn).await? != self.bus_id
             || bus::owner(conn, DOCUMENTS).await? != self.documents_owner
         {
@@ -601,7 +718,10 @@ impl<'de> Deserialize<'de> for PickerResults {
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("bounded exact file chooser results")
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
                 let mut values = HashMap::new();
                 while let Some(key) = map.next_key::<&str>()? {
                     if key.len() > 255 || values.len() >= 64 || values.contains_key(key) {
@@ -641,23 +761,45 @@ fn selected_uri(message: &Message, owner: &str, request: &str) -> Result<Option<
     Ok(Some(uri))
 }
 
-async fn picker(label: &str, hint: Option<&Path>, profile: Inode) -> Result<(PathBuf, Arc<PickerEpoch>)> {
+async fn picker(
+    label: &str,
+    hint: Option<&Path>,
+    profile: Inode,
+) -> Result<(PathBuf, Arc<PickerEpoch>)> {
     let uid = User::read()?.uid;
     filesystem(move || runtime_lease_preflight(uid, profile)).await?;
     let proof = bus::session_proof().await?;
-    if proof.uid() != uid { return Err(CHANGED.into()); }
+    if proof.uid() != uid {
+        return Err(CHANGED.into());
+    }
     filesystem(move || runtime_lease_preflight(uid, profile)).await?;
     let conn = bus::connect_pinned(&proof).await?;
     let desktop = activate(&conn, DESKTOP).await?;
     owner_uid(&conn, &desktop, uid).await?;
-    needs_version(&conn, &desktop, DESKTOP_PATH, "org.freedesktop.portal.FileChooser", 3).await?;
+    needs_version(
+        &conn,
+        &desktop,
+        DESKTOP_PATH,
+        "org.freedesktop.portal.FileChooser",
+        3,
+    )
+    .await?;
     let documents = activate(&conn, DOCUMENTS).await?;
     owner_uid(&conn, &documents, uid).await?;
     needs_version(&conn, &documents, DOC_PATH, DOCUMENTS, 2).await?;
     let bus_id = bus_id(&conn).await?;
     let server_guid = conn.server_guid().as_str().to_owned();
-    if !hex32(&bus_id) || !hex32(&server_guid) { return Err(CHANGED.into()); }
-    let epoch = Arc::new(PickerEpoch { proof, bus_id, server_guid, documents_owner: documents, uid, profile });
+    if !hex32(&bus_id) || !hex32(&server_guid) {
+        return Err(CHANGED.into());
+    }
+    let epoch = Arc::new(PickerEpoch {
+        proof,
+        bus_id,
+        server_guid,
+        documents_owner: documents,
+        uid,
+        profile,
+    });
     epoch.current(&conn).await?;
     let token = format!("bundle_{}", bus::token()?);
     let caller = conn.unique_name().ok_or(INVALID)?;
@@ -667,12 +809,17 @@ async fn picker(label: &str, hint: Option<&Path>, profile: Inode) -> Result<(Pat
     bus::subscribe(&conn, &format!(
         "type='signal',sender='{desktop}',interface='{REQUEST}',member='Response',path='{request}'"
     )).await?;
-    if bus::owner(&conn, DESKTOP).await? != desktop { return Err(CHANGED.into()); }
+    if bus::owner(&conn, DESKTOP).await? != desktop {
+        return Err(CHANGED.into());
+    }
     owner_uid(&conn, &desktop, uid).await?;
     epoch.transport(&conn).await?;
     let mut options = HashMap::from([
         ("handle_token", Variant::from(token.as_str())),
-        ("accept_label", Variant::from("Разрешить постоянное изменение файла")),
+        (
+            "accept_label",
+            Variant::from("Разрешить постоянное изменение файла"),
+        ),
     ]);
     if let Some(parent) = hint {
         let mut bytes = parent.as_os_str().as_bytes().to_vec();
@@ -682,13 +829,20 @@ async fn picker(label: &str, hint: Option<&Path>, profile: Inode) -> Result<(Pat
         bytes.push(0);
         options.insert("current_folder", Variant::from(bytes));
     }
-    let title = format!("Bundle: подтвердите существующий файл. Эта сборка сможет постоянно читать, изменять, заменять или удалять именно его ({label})");
+    let title = format!(
+        "Bundle: подтвердите существующий файл. Эта сборка сможет постоянно читать, изменять, заменять или удалять именно его ({label})"
+    );
     // Host manager, never recipient registration; SaveFile is the edit
     // warning/consent surface only. New names are rejected by source proof.
     let reply = bus::call(
-        &conn, &desktop, DESKTOP_PATH, "org.freedesktop.portal.FileChooser", "SaveFile",
+        &conn,
+        &desktop,
+        DESKTOP_PATH,
+        "org.freedesktop.portal.FileChooser",
+        "SaveFile",
         &("", title, options),
-    ).await?;
+    )
+    .await?;
     if reply.body().deserialize::<OwnedObjectPath>()?.as_str() != request {
         return Err(CHANGED.into());
     }
@@ -697,7 +851,9 @@ async fn picker(label: &str, hint: Option<&Path>, profile: Inode) -> Result<(Pat
         if let Some(uri) = selected_uri(&message, &desktop, &request)? {
             let path = portal::read::local_uri(&uri)?;
             validate_path(&path)?;
-            if bus::owner(&conn, DESKTOP).await? != desktop { return Err(CHANGED.into()); }
+            if bus::owner(&conn, DESKTOP).await? != desktop {
+                return Err(CHANGED.into());
+            }
             owner_uid(&conn, &desktop, uid).await?;
             epoch.current(&conn).await?;
             return Ok((path, epoch));
@@ -711,25 +867,40 @@ pub(crate) struct Selected {
     epoch: Arc<PickerEpoch>,
 }
 pub(crate) fn select(
-    label: &str, state_root: PathBuf, exact: Option<&Path>, profile: (u64, u64),
+    label: &str,
+    state_root: PathBuf,
+    exact: Option<&Path>,
+    profile: (u64, u64),
 ) -> Result<Selected> {
     let chosen = || -> Result<Selected> {
         let original = if let Some(path) = exact {
             validate_path(path)?;
             let path = path.to_owned();
             let state = state_root.clone();
-            Some(Arc::new(bus::run(PROBE, filesystem(move || WriteSource::open(path, state, profile)))?))
-        } else { None };
+            Some(Arc::new(bus::run(
+                PROBE,
+                filesystem(move || WriteSource::open(path, state, profile)),
+            )?))
+        } else {
+            None
+        };
         let hint = original.as_ref().and_then(|source| source.path.parent());
         let (path, epoch) = bus::run(Duration::from_secs(300), picker(label, hint, profile))?;
         let source = if let Some(original) = original {
             // Exact bytes only; do not even open a substitute picker path.
-            if path.as_os_str() != original.path.as_os_str() { return Err(CHANGED.into()); }
+            if path.as_os_str() != original.path.as_os_str() {
+                return Err(CHANGED.into());
+            }
             original
         } else {
-            Arc::new(bus::run(PROBE, filesystem(move || WriteSource::open(path, state_root, profile)))?)
+            Arc::new(bus::run(
+                PROBE,
+                filesystem(move || WriteSource::open(path, state_root, profile)),
+            )?)
         };
-        if source.user.uid != epoch.uid { return Err(CHANGED.into()); }
+        if source.user.uid != epoch.uid {
+            return Err(CHANGED.into());
+        }
         let check = Arc::clone(&source);
         bus::run(PROBE, filesystem(move || check.check(true)))?;
         Ok(Selected { source, epoch })
@@ -739,21 +910,31 @@ pub(crate) fn select(
 
 // Strict bussed inventory decoding: no silent duplicate-key collapse.
 // Bounds restrict decoding, not the transport's initial wire allocation.
-struct Listed(BTreeMap<String,Vec<u8>>);
-impl Type for Listed{const SIGNATURE:&'static Signature=<HashMap<String,Vec<u8>> as Type>::SIGNATURE;}
-impl<'de> Deserialize<'de> for Listed{
-    fn deserialize<D:Deserializer<'de>>(de:D)->std::result::Result<Self,D::Error>{
+struct Listed(BTreeMap<String, Vec<u8>>);
+impl Type for Listed {
+    const SIGNATURE: &'static Signature = <HashMap<String, Vec<u8>> as Type>::SIGNATURE;
+}
+impl<'de> Deserialize<'de> for Listed {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
         struct V;
-        impl<'de> Visitor<'de> for V{
-            type Value=Listed;
-            fn expecting(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str("bounded exact document inventory")}
-            fn visit_map<A:MapAccess<'de>>(self,mut map:A)->std::result::Result<Listed,A::Error>{
-                let mut values=BTreeMap::new();
-                while let Some(id)=map.next_key::<&str>()?{
-                    if values.len()==MAX_IDS||!printable_id(id)||values.contains_key(id){return Err(A::Error::custom("invalid document inventory"));}
-                    let raw:&[u8]=map.next_value()?;
-                    let bytes=host_bytes(raw).ok_or_else(||A::Error::custom("invalid document inventory path"))?;
-                    values.insert(id.to_owned(),bytes.to_vec());
+        impl<'de> Visitor<'de> for V {
+            type Value = Listed;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("bounded exact document inventory")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Listed, A::Error> {
+                let mut values = BTreeMap::new();
+                while let Some(id) = map.next_key::<&str>()? {
+                    if values.len() == MAX_IDS || !printable_id(id) || values.contains_key(id) {
+                        return Err(A::Error::custom("invalid document inventory"));
+                    }
+                    let raw: &[u8] = map.next_value()?;
+                    let bytes = host_bytes(raw)
+                        .ok_or_else(|| A::Error::custom("invalid document inventory path"))?;
+                    values.insert(id.to_owned(), bytes.to_vec());
                 }
                 Ok(Listed(values))
             }
@@ -761,21 +942,32 @@ impl<'de> Deserialize<'de> for Listed{
         de.deserialize_map(V)
     }
 }
-struct PermissionsMap(BTreeMap<String,Vec<String>>);
-impl Type for PermissionsMap{const SIGNATURE:&'static Signature=<HashMap<String,Vec<String>> as Type>::SIGNATURE;}
-impl<'de> Deserialize<'de> for PermissionsMap{
-    fn deserialize<D:Deserializer<'de>>(de:D)->std::result::Result<Self,D::Error>{
+struct PermissionsMap(BTreeMap<String, Vec<String>>);
+impl Type for PermissionsMap {
+    const SIGNATURE: &'static Signature = <HashMap<String, Vec<String>> as Type>::SIGNATURE;
+}
+impl<'de> Deserialize<'de> for PermissionsMap {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
         struct V;
-        impl<'de> Visitor<'de> for V{
-            type Value=PermissionsMap;
-            fn expecting(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str("bounded document permission map")}
-            fn visit_map<A:MapAccess<'de>>(self,mut map:A)->std::result::Result<PermissionsMap,A::Error>{
-                let mut values=BTreeMap::new();
-                while let Some(app)=map.next_key::<&str>()?{
-                    if values.len()>=1024||app.len()>512||values.contains_key(app){return Err(A::Error::custom("invalid recipient map"));}
-                    let rights:Vec<String>=map.next_value()?;
-                    if rights.len()>16||rights.iter().any(|r|r.len()>64){return Err(A::Error::custom("oversized recipient rights"));}
-                    values.insert(app.to_owned(),rights);
+        impl<'de> Visitor<'de> for V {
+            type Value = PermissionsMap;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("bounded document permission map")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<PermissionsMap, A::Error> {
+                let mut values = BTreeMap::new();
+                while let Some(app) = map.next_key::<&str>()? {
+                    if values.len() >= 1024 || app.len() > 512 || values.contains_key(app) {
+                        return Err(A::Error::custom("invalid recipient map"));
+                    }
+                    let rights: Vec<String> = map.next_value()?;
+                    if rights.len() > 16 || rights.iter().any(|r| r.len() > 64) {
+                        return Err(A::Error::custom("oversized recipient rights"));
+                    }
+                    values.insert(app.to_owned(), rights);
                 }
                 Ok(PermissionsMap(values))
             }
@@ -783,56 +975,146 @@ impl<'de> Deserialize<'de> for PermissionsMap{
         de.deserialize_map(V)
     }
 }
-fn host_bytes(raw:&[u8])->Option<&[u8]>{
-    let bytes=raw.strip_suffix(&[0])?;
-    (bytes.starts_with(b"/")&&bytes.len()<=MAX_PATH&&!bytes.contains(&0)).then_some(bytes)
+fn host_bytes(raw: &[u8]) -> Option<&[u8]> {
+    let bytes = raw.strip_suffix(&[0])?;
+    (bytes.starts_with(b"/") && bytes.len() <= MAX_PATH && !bytes.contains(&0)).then_some(bytes)
 }
-#[derive(Clone,Eq,PartialEq)]
-struct Entry{host:Vec<u8>,rights:Vec<String>}
-type Inventory=BTreeMap<String,Entry>;
-fn valid_rights(rights:&mut Vec<String>)->Result<()> {
-    if rights.is_empty()||rights.iter().any(|r|!matches!(r.as_str(),"read"|"write"|"grant-permissions"|"delete")){return Err(INVALID.into());}
-    rights.sort_unstable();if rights.windows(2).any(|w|w[0]==w[1]){return Err(INVALID.into());}Ok(())
+#[derive(Clone, Eq, PartialEq)]
+struct Entry {
+    host: Vec<u8>,
+    rights: Vec<String>,
 }
-fn rw(entry:&Entry)->bool{entry.rights==["read","write"]}
-fn check_recipient(app:&str)->Result<()> {
-    if !app.strip_prefix("os.medusa.Bundle.w").is_some_and(|digest|digest.len()==64&&digest.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))){return Err(INVALID.into());}Ok(())
+type Inventory = BTreeMap<String, Entry>;
+fn valid_rights(rights: &mut [String]) -> Result<()> {
+    if rights.is_empty()
+        || rights.iter().any(|r| {
+            !matches!(
+                r.as_str(),
+                "read" | "write" | "grant-permissions" | "delete"
+            )
+        })
+    {
+        return Err(INVALID.into());
+    }
+    rights.sort_unstable();
+    if rights.windows(2).any(|w| w[0] == w[1]) {
+        return Err(INVALID.into());
+    }
+    Ok(())
 }
-struct Session {conn:Connection,epoch:Arc<PickerEpoch>}
-impl Session{
-    async fn open(epoch:&Arc<PickerEpoch>)->Result<Self>{let conn=epoch.connection().await?;Ok(Self{conn,epoch:Arc::clone(epoch)})}
+fn rw(entry: &Entry) -> bool {
+    entry.rights == ["read", "write"]
+}
+fn check_recipient(app: &str) -> Result<()> {
+    if !app
+        .strip_prefix("os.medusa.Bundle.w")
+        .is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    {
+        return Err(INVALID.into());
+    }
+    Ok(())
+}
+struct Session {
+    conn: Connection,
+    epoch: Arc<PickerEpoch>,
+}
+impl Session {
+    async fn open(epoch: &Arc<PickerEpoch>) -> Result<Self> {
+        let conn = epoch.connection().await?;
+        Ok(Self {
+            conn,
+            epoch: Arc::clone(epoch),
+        })
+    }
     // Transport-only epoch proof. Inventory, owner/epoch checks and source
     // proofs are outside the publisher guard; only one mutating method call
     // may run under that guard at a time.
-    async fn current(&self)->Result<()> {self.epoch.transport(&self.conn).await}
-    async fn full(&self)->Result<()> {self.epoch.current(&self.conn).await}
-    async fn list(&self,app:&str)->Result<BTreeMap<String,Vec<u8>>>{
-        let reply=bus::call(&self.conn,&self.epoch.documents_owner,DOC_PATH,DOCUMENTS,"List",&app).await?;
-        let body=reply.body();if body.len()>MAX_LIST{return Err(INVALID.into());}body.validate()?;
+    async fn current(&self) -> Result<()> {
+        self.epoch.transport(&self.conn).await
+    }
+    async fn full(&self) -> Result<()> {
+        self.epoch.current(&self.conn).await
+    }
+    async fn list(&self, app: &str) -> Result<BTreeMap<String, Vec<u8>>> {
+        let reply = bus::call(
+            &self.conn,
+            &self.epoch.documents_owner,
+            DOC_PATH,
+            DOCUMENTS,
+            "List",
+            &app,
+        )
+        .await?;
+        let body = reply.body();
+        if body.len() > MAX_LIST {
+            return Err(INVALID.into());
+        }
+        body.validate()?;
         Ok(body.deserialize::<Listed>()?.0)
     }
-    async fn info(&self,app:&str,id:&str,listed:&[u8])->Result<Entry>{
-        let reply=bus::call(&self.conn,&self.epoch.documents_owner,DOC_PATH,DOCUMENTS,"Info",&id).await?;
-        let body=reply.body();if body.len()>MAX_INFO{return Err(INVALID.into());}body.validate()?;
-        let(host,mut perms):(Vec<u8>,PermissionsMap)=body.deserialize()?;
-        if host_bytes(&host)!=Some(listed){return Err(CHANGED.into());}
-        let mut rights=perms.0.remove(app).ok_or(INVALID)?;valid_rights(&mut rights)?;
-        Ok(Entry{host:listed.to_vec(),rights})
+    async fn info(&self, app: &str, id: &str, listed: &[u8]) -> Result<Entry> {
+        let reply = bus::call(
+            &self.conn,
+            &self.epoch.documents_owner,
+            DOC_PATH,
+            DOCUMENTS,
+            "Info",
+            &id,
+        )
+        .await?;
+        let body = reply.body();
+        if body.len() > MAX_INFO {
+            return Err(INVALID.into());
+        }
+        body.validate()?;
+        let (host, mut perms): (Vec<u8>, PermissionsMap) = body.deserialize()?;
+        if host_bytes(&host) != Some(listed) {
+            return Err(CHANGED.into());
+        }
+        let mut rights = perms.0.remove(app).ok_or(INVALID)?;
+        valid_rights(&mut rights)?;
+        Ok(Entry {
+            host: listed.to_vec(),
+            rights,
+        })
     }
-    async fn inventory(&self,app:&str)->Result<Inventory>{
-        self.current().await?;let listed=self.list(app).await?;let mut records=BTreeMap::new();
-        for(id,host) in &listed{records.insert(id.clone(),self.info(app,id,host).await?);}
-        if self.list(app).await?!=listed{return Err(CHANGED.into());}self.current().await?;Ok(records)
+    async fn inventory(&self, app: &str) -> Result<Inventory> {
+        self.current().await?;
+        let listed = self.list(app).await?;
+        let mut records = BTreeMap::new();
+        for (id, host) in &listed {
+            records.insert(id.clone(), self.info(app, id, host).await?);
+        }
+        if self.list(app).await? != listed {
+            return Err(CHANGED.into());
+        }
+        self.current().await?;
+        Ok(records)
     }
     // Only the authenticated method and its bounded reply. The caller must
     // establish and recheck the exact epoch/inventory outside the publisher
     // guard. A deadline does not prove that the withdrawal had no effect.
     async fn revoke_call(&self, app: &str, id: &str, rights: &[String]) -> Result<()> {
-        let reply = tokio::time::timeout(SHORT, bus::call(
-            &self.conn, &self.epoch.documents_owner, DOC_PATH, DOCUMENTS,
-            "RevokePermissions", &(id, app, rights),
-        )).await??;
-        if !reply.body().is_empty() { return Err(CHANGED.into()); }
+        let reply = tokio::time::timeout(
+            SHORT,
+            bus::call(
+                &self.conn,
+                &self.epoch.documents_owner,
+                DOC_PATH,
+                DOCUMENTS,
+                "RevokePermissions",
+                &(id, app, rights),
+            ),
+        )
+        .await??;
+        if !reply.body().is_empty() {
+            return Err(CHANGED.into());
+        }
         reply.body().deserialize::<()>()?;
         Ok(())
     }
@@ -841,12 +1123,23 @@ impl Session{
         self.revoke_call(app, id, rights).await?;
         self.current().await
     }
-    async fn mount(&self)->Result<Vec<u8>>{
+    async fn mount(&self) -> Result<Vec<u8>> {
         self.current().await?;
-        let reply=bus::call(&self.conn,&self.epoch.documents_owner,DOC_PATH,DOCUMENTS,"GetMountPoint",&()).await?;
-        if reply.body().len()>16*1024{return Err(INVALID.into());}
-        let bytes:Vec<u8>=reply.body().deserialize()?;
-        self.current().await?;Ok(bytes)
+        let reply = bus::call(
+            &self.conn,
+            &self.epoch.documents_owner,
+            DOC_PATH,
+            DOCUMENTS,
+            "GetMountPoint",
+            &(),
+        )
+        .await?;
+        if reply.body().len() > 16 * 1024 {
+            return Err(INVALID.into());
+        }
+        let bytes: Vec<u8> = reply.body().deserialize()?;
+        self.current().await?;
+        Ok(bytes)
     }
 }
 
@@ -893,9 +1186,18 @@ impl PortalRoot {
             return Err(INVALID.into());
         }
         let observed = Self {
-            user, proc, path, profile,
-            native: vec![(root, root_stamp), (run, run_stamp), (users, users_stamp), (runtime, runtime_stamp)],
-            root: doc, id,
+            user,
+            proc,
+            path,
+            profile,
+            native: vec![
+                (root, root_stamp),
+                (run, run_stamp),
+                (users, users_stamp),
+                (runtime, runtime_stamp),
+            ],
+            root: doc,
+            id,
         };
         observed.mount_record()?;
         Ok(observed)
@@ -908,7 +1210,12 @@ impl PortalRoot {
         let process = directory(fds.as_raw_fd(), c"..")?;
         require_proc(&process, mount, libc::S_IFDIR)?;
         // The kernel's genuine regular file in the held process directory.
-        let file = down(&process, c"mountinfo", libc::O_RDONLY | libc::O_NONBLOCK, false)?;
+        let file = down(
+            &process,
+            c"mountinfo",
+            libc::O_RDONLY | libc::O_NONBLOCK,
+            false,
+        )?;
         require_proc(&file, mount, libc::S_IFREG)?;
         let mut bytes = Vec::new();
         file.take(MAX_MOUNTINFO + 1).read_to_end(&mut bytes)?;
@@ -932,8 +1239,11 @@ impl PortalRoot {
                 continue;
             }
             let dash = fields.iter().position(|f| *f == b"-").ok_or(INVALID)?;
-            if found || dash < 6 || dash + 3 >= fields.len()
-                || fields[2] != tuple.as_bytes() || fields[3] != b"/"
+            if found
+                || dash < 6
+                || dash + 3 >= fields.len()
+                || fields[2] != tuple.as_bytes()
+                || fields[3] != b"/"
                 || fields[4] != self.path.as_os_str().as_bytes()
                 || fields[dash + 1] != b"fuse.portal"
                 || fields[dash + 2] != b"portal"
@@ -954,8 +1264,10 @@ impl PortalRoot {
             return Err(CHANGED.into());
         }
         let fresh = Self::open(self.user.uid, advertised, self.profile)?;
-        if fresh.path != self.path || fresh.id != self.id
-            || Identity::read(&self.root)? != self.id || fs_kind(&self.root)? != FUSE_MAGIC
+        if fresh.path != self.path
+            || fresh.id != self.id
+            || Identity::read(&self.root)? != self.id
+            || fs_kind(&self.root)? != FUSE_MAGIC
             || fresh.native.len() != self.native.len()
         {
             return Err(CHANGED.into());
@@ -980,8 +1292,11 @@ struct VirtualPins {
 fn virtual_id(root: &PortalRoot, file: &File, kind: u32) -> Result<Identity> {
     let id = Identity::read(file)?;
     let meta = file.metadata()?;
-    if id.kind != kind || id.mount != root.id.mount || fs_kind(file)? != FUSE_MAGIC
-        || meta.nlink() == 0 || meta.uid() != root.user.uid
+    if id.kind != kind
+        || id.mount != root.id.mount
+        || fs_kind(file)? != FUSE_MAGIC
+        || meta.nlink() == 0
+        || meta.uid() != root.user.uid
     {
         return Err(CHANGED.into());
     }
@@ -997,12 +1312,23 @@ impl VirtualPins {
         let by_app_id = virtual_id(root, &by_app, libc::S_IFDIR)?;
         let recipient = down(&by_app, &CString::new(app)?, PIN | libc::O_DIRECTORY, false)?;
         let recipient_id = virtual_id(root, &recipient, libc::S_IFDIR)?;
-        let id_dir = down(&recipient, &CString::new(id)?, PIN | libc::O_DIRECTORY, false)?;
+        let id_dir = down(
+            &recipient,
+            &CString::new(id)?,
+            PIN | libc::O_DIRECTORY,
+            false,
+        )?;
         let dir_id = virtual_id(root, &id_dir, libc::S_IFDIR)?;
         let file = down(&id_dir, &CString::new(name)?, PIN, false)?;
         let file_id = virtual_id(root, &file, libc::S_IFREG)?;
         fd_access(&file, libc::R_OK | libc::W_OK)?;
-        Ok(Self { by_app, recipient, id_dir, file, identities: [by_app_id, recipient_id, dir_id, file_id] })
+        Ok(Self {
+            by_app,
+            recipient,
+            id_dir,
+            file,
+            identities: [by_app_id, recipient_id, dir_id, file_id],
+        })
     }
     fn check(&self, root: &PortalRoot, app: &str, id: &str, name: &str) -> Result<()> {
         let current = Self::open(root, app, id, name)?;
@@ -1014,7 +1340,10 @@ impl VirtualPins {
             (&self.recipient, libc::S_IFDIR),
             (&self.id_dir, libc::S_IFDIR),
             (&self.file, libc::S_IFREG),
-        ].into_iter().zip(self.identities) {
+        ]
+        .into_iter()
+        .zip(self.identities)
+        {
             if virtual_id(root, held, kind)? != mark {
                 return Err(CHANGED.into());
             }
@@ -1031,15 +1360,23 @@ fn selected_entry(source: &WriteSource, entry: Option<&Entry>) -> Result<()> {
 }
 fn delta(source: &WriteSource, before: &Inventory, after: &Inventory, id: &str) -> Result<()> {
     selected_entry(source, after.get(id))?;
-    if before.iter().any(|(key, prior)| after.get(key) != Some(prior))
-        || after.iter().any(|(key, _)| !before.contains_key(key) && key != id)
+    if before
+        .iter()
+        .any(|(key, prior)| after.get(key) != Some(prior))
+        || after
+            .iter()
+            .any(|(key, _)| !before.contains_key(key) && key != id)
     {
         return Err(CHANGED.into());
     }
     Ok(())
 }
 
-async fn check_source_mount(session: &Session, source: &Arc<WriteSource>, root: &Arc<PortalRoot>) -> Result<()> {
+async fn check_source_mount(
+    session: &Session,
+    source: &Arc<WriteSource>,
+    root: &Arc<PortalRoot>,
+) -> Result<()> {
     let advertised = session.mount().await?;
     let source = Arc::clone(source);
     let root = Arc::clone(root);
@@ -1047,7 +1384,8 @@ async fn check_source_mount(session: &Session, source: &Arc<WriteSource>, root: 
         source.check(true)?;
         root.check(&advertised)?;
         source.check(true)
-    }).await?;
+    })
+    .await?;
     session.full().await
 }
 
@@ -1058,12 +1396,15 @@ async fn prepare(selected: &Selected, app: &str) -> Result<(Arc<PortalRoot>, Inv
     let advertised = session.mount().await?;
     let source = Arc::clone(&selected.source);
     let uid = selected.epoch.uid;
-    let root = Arc::new(filesystem(move || {
-        source.check(true)?;
-        let root = PortalRoot::open(uid, &advertised, source.profile)?;
-        source.check(true)?;
-        Ok(root)
-    }).await?);
+    let root = Arc::new(
+        filesystem(move || {
+            source.check(true)?;
+            let root = PortalRoot::open(uid, &advertised, source.profile)?;
+            source.check(true)?;
+            Ok(root)
+        })
+        .await?,
+    );
     session.full().await?;
     let prior = session.inventory(app).await?;
     Ok((root, prior))
@@ -1073,13 +1414,18 @@ async fn prepare(selected: &Selected, app: &str) -> Result<(Arc<PortalRoot>, Inv
 // grants. Only after exact consent, clear this recipient's recorded rights,
 // verify every removal, and stop on an ambiguous result. No Delete or retry.
 async fn clear_stale(
-    selected: &Selected, root: &Arc<PortalRoot>, app: &str, prior: &Inventory,
+    selected: &Selected,
+    root: &Arc<PortalRoot>,
+    app: &str,
+    prior: &Inventory,
     before_commit: &impl Fn() -> Result<()>,
     authorize: &impl Fn() -> Result<File>,
 ) -> Result<()> {
     let session = Session::open(&selected.epoch).await?;
     let mut remaining = session.inventory(app).await?;
-    if remaining != *prior { return Err(CHANGED.into()); }
+    if remaining != *prior {
+        return Err(CHANGED.into());
+    }
     for (id, entry) in prior {
         // The scope/picker guards still serialize Bundle-managed changes.
         // Reprove the exact source, mount, owner and admission before EACH
@@ -1092,7 +1438,9 @@ async fn clear_stale(
             session.revoke_call(app, id, &entry.rights).await?;
         }
         remaining.remove(id);
-        if session.inventory(app).await? != remaining { return Err(CHANGED.into()); }
+        if session.inventory(app).await? != remaining {
+            return Err(CHANGED.into());
+        }
         session.full().await?;
     }
     if !remaining.is_empty() || !session.inventory(app).await?.is_empty() {
@@ -1107,35 +1455,62 @@ struct Acknowledged {
     // Even an ID in the original stale inventory is conservatively excluded.
     new: bool,
 }
+#[allow(clippy::too_many_arguments)] // Keep the source, portal identity, epoch and authorization inputs explicit.
 async fn add_once(
-    selected: &Selected, root: &Arc<PortalRoot>, app: &str,
-    prior: &Inventory, original: &Inventory, ack: &mut Option<Acknowledged>,
+    selected: &Selected,
+    root: &Arc<PortalRoot>,
+    app: &str,
+    prior: &Inventory,
+    original: &Inventory,
+    ack: &mut Option<Acknowledged>,
     before_commit: &impl Fn() -> Result<()>,
     authorize: &impl Fn() -> Result<File>,
 ) -> Result<Inventory> {
     let session = Session::open(&selected.epoch).await?;
-    if session.inventory(app).await? != *prior { return Err(CHANGED.into()); }
+    if session.inventory(app).await? != *prior {
+        return Err(CHANGED.into());
+    }
     check_source_mount(&session, &selected.source, root).await?;
     before_commit()?;
     let id;
     {
         let _publisher = authorize()?;
-        let args = (vec![Fd::from(&selected.source.export)], 3u32, app, Selection::WritableExistingExplicit.rights());
-        let reply = tokio::time::timeout(SHORT, bus::call(
-            &session.conn, &session.epoch.documents_owner, DOC_PATH, DOCUMENTS,
-            "AddFull", &args,
-        )).await??;
+        let args = (
+            vec![Fd::from(&selected.source.export)],
+            3u32,
+            app,
+            Selection::WritableExistingExplicit.rights(),
+        );
+        let reply = tokio::time::timeout(
+            SHORT,
+            bus::call(
+                &session.conn,
+                &session.epoch.documents_owner,
+                DOC_PATH,
+                DOCUMENTS,
+                "AddFull",
+                &args,
+            ),
+        )
+        .await??;
         let body = reply.body();
-        if body.len() > 64 * 1024 { return Err(CHANGED.into()); }
+        if body.len() > 64 * 1024 {
+            return Err(CHANGED.into());
+        }
         body.validate()?;
         let (ids, _): (Vec<String>, Results) = body.deserialize()?;
         let [returned_id]: [String; 1] = ids.try_into().map_err(|_| invalid())?;
         id = returned_id;
-        if !printable_id(&id) { return Err(CHANGED.into()); }
+        if !printable_id(&id) {
+            return Err(CHANGED.into());
+        }
         // Record an authentic unambiguous ID immediately, before additional
         // awaits. Timeout or ambiguous method result with no ID is never
         // retried, inventoried into a guessed ID or treated as no mutation.
-        *ack = Some(Acknowledged { new: !prior.contains_key(&id) && !original.contains_key(&id), id: id.clone() });
+        *ack = Some(Acknowledged {
+            new: !prior.contains_key(&id) && !original.contains_key(&id),
+            id: id.clone(),
+        });
     }
     // Drop the publisher guard immediately after the single reply/ID capture.
     // Any failed confirmation is an uncertain outcome, not permission to
@@ -1161,14 +1536,22 @@ pub(crate) struct Export {
     pins: Arc<VirtualPins>,
 }
 
+#[allow(clippy::too_many_arguments)] // Keep the source, portal identity, epoch and authorization inputs explicit.
 async fn confirm(
-    source: &Arc<WriteSource>, epoch: &Arc<PickerEpoch>, root: &Arc<PortalRoot>,
-    recipient: &str, id: &str, name: &str, expected: Option<&Inventory>,
+    source: &Arc<WriteSource>,
+    epoch: &Arc<PickerEpoch>,
+    root: &Arc<PortalRoot>,
+    recipient: &str,
+    id: &str,
+    name: &str,
+    expected: Option<&Inventory>,
     original: Option<&Arc<VirtualPins>>,
 ) -> Result<Arc<VirtualPins>> {
     let session = Session::open(epoch).await?;
     let inventory = session.inventory(recipient).await?;
-    if expected.is_some_and(|e| e != &inventory) { return Err(CHANGED.into()); }
+    if expected.is_some_and(|e| e != &inventory) {
+        return Err(CHANGED.into());
+    }
     selected_entry(source, inventory.get(id))?;
     let advertised = session.mount().await?;
     let (source, root) = (Arc::clone(source), Arc::clone(root));
@@ -1188,19 +1571,27 @@ async fn confirm(
         source.check(true)?;
         root.check(&advertised)?;
         Ok(pins)
-    }).await?;
+    })
+    .await?;
     session.full().await?;
     let after = session.inventory(recipient).await?;
-    if inventory != after { return Err(CHANGED.into()); }
+    if inventory != after {
+        return Err(CHANGED.into());
+    }
     session.current().await?;
     Ok(pins)
 }
 
 async fn rollback_known(
-    source: &Arc<WriteSource>, epoch: &Arc<PickerEpoch>, root: &Arc<PortalRoot>,
-    app: &str, ack: &Acknowledged,
+    source: &Arc<WriteSource>,
+    epoch: &Arc<PickerEpoch>,
+    root: &Arc<PortalRoot>,
+    app: &str,
+    ack: &Acknowledged,
 ) -> Result<()> {
-    if !ack.new { return Ok(()); }
+    if !ack.new {
+        return Ok(());
+    }
     let session = Session::open(epoch).await?;
     check_source_mount(&session, source, root).await?;
     let mut before = session.inventory(app).await?;
@@ -1212,12 +1603,16 @@ async fn rollback_known(
     selected_entry(source, before.get(&ack.id))?;
     let entry = before.remove(&ack.id).ok_or(CHANGED)?;
     session.revoke(app, &ack.id, &entry.rights).await?;
-    if session.inventory(app).await? != before { return Err(CHANGED.into()); }
+    if session.inventory(app).await? != before {
+        return Err(CHANGED.into());
+    }
     session.full().await
 }
 
 pub(crate) fn commit(
-    app: &str, first: bool, selected: Selected,
+    app: &str,
+    first: bool,
+    selected: Selected,
     before_commit: impl Fn() -> Result<()>,
     authorize: impl Fn() -> Result<File>,
 ) -> Result<Export> {
@@ -1226,7 +1621,11 @@ pub(crate) fn commit(
     let (root, original) = bus::run(PROBE, prepare(&selected, app)).map_err(|_| FAILED)?;
     let mut prior = original.clone();
     if first && !prior.is_empty() {
-        bus::run(PROBE, clear_stale(&selected, &root, app, &prior, &before_commit, &authorize)).map_err(|_| FAILED)?;
+        bus::run(
+            PROBE,
+            clear_stale(&selected, &root, app, &prior, &before_commit, &authorize),
+        )
+        .map_err(|_| FAILED)?;
         prior.clear();
     } else if !prior.values().all(rw) {
         return Err(FAILED.into());
@@ -1236,27 +1635,57 @@ pub(crate) fn commit(
     // publisher guard. That guard is acquired afresh only at mutation time,
     // after the full bounded source/portal checks.
     let mut ack = None;
-    let after = bus::run(PROBE, add_once(&selected, &root, app, &prior, &original, &mut ack, &before_commit, &authorize));
+    let after = bus::run(
+        PROBE,
+        add_once(
+            &selected,
+            &root,
+            app,
+            &prior,
+            &original,
+            &mut ack,
+            &before_commit,
+            &authorize,
+        ),
+    );
     let finished = (|| -> Result<Export> {
         let after = after?;
         let acknowledged = ack.as_ref().ok_or(CHANGED)?;
-        let pins = bus::run(PROBE, confirm(
-            &selected.source, &selected.epoch, &root, app, &acknowledged.id, &name, Some(&after), None,
-        ))?;
+        let pins = bus::run(
+            PROBE,
+            confirm(
+                &selected.source,
+                &selected.epoch,
+                &root,
+                app,
+                &acknowledged.id,
+                &name,
+                Some(&after),
+                None,
+            ),
+        )?;
         Ok(Export {
-            source: Arc::clone(&selected.source), epoch: Arc::clone(&selected.epoch),
-            root: Arc::clone(&root), recipient: app.to_owned(), id: acknowledged.id.clone(),
-            relative: PathBuf::from(&acknowledged.id).join(&name), name,
-            new: acknowledged.new, pins,
+            source: Arc::clone(&selected.source),
+            epoch: Arc::clone(&selected.epoch),
+            root: Arc::clone(&root),
+            recipient: app.to_owned(),
+            id: acknowledged.id.clone(),
+            relative: PathBuf::from(&acknowledged.id).join(&name),
+            name,
+            new: acknowledged.new,
+            pins,
         })
     })();
     if finished.is_err() {
-        if let Some(ack) = &ack {
-            if ack.new {
-                // Only an authenticated returned ID known absent before AddFull
-                // is eligible; exact epoch, path and rights must still match.
-                let _ = bus::run(PROBE, rollback_known(&selected.source, &selected.epoch, &root, app, ack));
-            }
+        if let Some(ack) = &ack
+            && ack.new
+        {
+            // Only an authenticated returned ID known absent before AddFull
+            // is eligible; exact epoch, path and rights must still match.
+            let _ = bus::run(
+                PROBE,
+                rollback_known(&selected.source, &selected.epoch, &root, app, ack),
+            );
         }
         return Err(FAILED.into());
     }
@@ -1264,24 +1693,48 @@ pub(crate) fn commit(
 }
 
 impl Export {
-    pub(crate) fn id(&self) -> &str { &self.id }
-    pub(crate) fn relative_path(&self) -> &Path { &self.relative }
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+    pub(crate) fn relative_path(&self) -> &Path {
+        &self.relative
+    }
     pub(crate) fn revalidate(&self) -> Result<()> {
-        bus::run(PROBE, confirm(
-            &self.source, &self.epoch, &self.root, &self.recipient, &self.id, &self.name, None, Some(&self.pins),
-        )).map(|_| ()).map_err(|_| FAILED.into())
+        bus::run(
+            PROBE,
+            confirm(
+                &self.source,
+                &self.epoch,
+                &self.root,
+                &self.recipient,
+                &self.id,
+                &self.name,
+                None,
+                Some(&self.pins),
+            ),
+        )
+        .map(|_| ())
+        .map_err(|_| FAILED.into())
     }
     pub(crate) fn launch_view(&self) -> Result<(File, File)> {
         self.revalidate()?;
-        let result = (|| -> Result<_> { Ok((self.pins.id_dir.try_clone()?, self.pins.file.try_clone()?)) })();
+        let result =
+            (|| -> Result<_> { Ok((self.pins.id_dir.try_clone()?, self.pins.file.try_clone()?)) })(
+            );
         result.map_err(|_| FAILED.into())
     }
     /// Compensate only a definite pre-publication local marker failure. The
     /// caller must not use this on ambiguous marker publication or after a
     /// committed grant merely because sandbox staging/spawn later failed.
     pub(crate) fn rollback(&self) -> Result<()> {
-        let ack = Acknowledged { id: self.id.clone(), new: self.new };
-        bus::run(PROBE, rollback_known(&self.source, &self.epoch, &self.root, &self.recipient, &ack))
-            .map_err(|_| FAILED.into())
+        let ack = Acknowledged {
+            id: self.id.clone(),
+            new: self.new,
+        };
+        bus::run(
+            PROBE,
+            rollback_known(&self.source, &self.epoch, &self.root, &self.recipient, &ack),
+        )
+        .map_err(|_| FAILED.into())
     }
 }

@@ -25,7 +25,8 @@ use std::{
 
 const INVALID: &str = "invalid, unsafe or unavailable required revision";
 const CHANGED: &str = "required revision or its held authority changed";
-const FAILED: &str = "required decision revision durability not confirmed; inspect current permissions";
+const FAILED: &str =
+    "required decision revision durability not confirmed; inspect current permissions";
 const CHOICES: &CStr = c"permission-choices.lock";
 const LEN: usize = 32;
 
@@ -81,7 +82,12 @@ impl ProfileWitness {
             return Err(INVALID.into());
         }
         let path = PathBuf::from(OsString::from_vec(raw));
-        let witness = Self { proc, user, stamp, path };
+        let witness = Self {
+            proc,
+            user,
+            stamp,
+            path,
+        };
         witness.full(profile)?;
         Ok(witness)
     }
@@ -93,7 +99,8 @@ impl ProfileWitness {
         }
         // The existing helper follows only authenticated numeric procfd
         // metadata with statx and compares the name; no directory open.
-        self.proc.verify_profile_link(profile, self.stamp, &self.path)?;
+        self.proc
+            .verify_profile_link(profile, self.stamp, &self.path)?;
         self.proc.revalidate_proc()?;
         Ok(())
     }
@@ -111,14 +118,19 @@ impl ProfileWitness {
 pub(super) fn pin_leaf(profile: &File, name: &CStr) -> Result<File> {
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
     how.flags = (libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
-    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_XDEV
-        | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS;
+    how.resolve = libc::RESOLVE_BENEATH
+        | libc::RESOLVE_NO_XDEV
+        | libc::RESOLVE_NO_SYMLINKS
+        | libc::RESOLVE_NO_MAGICLINKS;
     // SAFETY: live pinned directory, terminated single name, initialized
     // Linux open_how record. No fallback to a textual path.
     let fd = unsafe {
         libc::syscall(
-            libc::SYS_openat2, profile.as_raw_fd(), name.as_ptr(),
-            &how as *const libc::open_how, std::mem::size_of_val(&how),
+            libc::SYS_openat2,
+            profile.as_raw_fd(),
+            name.as_ptr(),
+            &how as *const libc::open_how,
+            std::mem::size_of_val(&how),
         )
     };
     if fd < 0 {
@@ -157,10 +169,17 @@ fn one(profile: &File, name: &CStr, witness: &ProfileWitness) -> Result<Revision
     }
     verify_named(profile, name, &reader, expected)?;
     witness.current(profile)?;
-    Ok(RevisionObservation::Valid { stamp: expected, nonce })
+    Ok(RevisionObservation::Valid {
+        stamp: expected,
+        nonce,
+    })
 }
 
-fn observe_exact(profile: &File, name: &CStr, witness: &ProfileWitness) -> Result<RevisionObservation> {
+fn observe_exact(
+    profile: &File,
+    name: &CStr,
+    witness: &ProfileWitness,
+) -> Result<RevisionObservation> {
     let first = one(profile, name, witness)?;
     let second = one(profile, name, witness)?;
     if first != second {
@@ -170,7 +189,10 @@ fn observe_exact(profile: &File, name: &CStr, witness: &ProfileWitness) -> Resul
     match second {
         RevisionObservation::Missing if FileStamp::at(profile, name)?.is_none() => Ok(second),
         RevisionObservation::Valid { stamp, .. }
-            if FileStamp::at(profile, name)? == Some(stamp) => Ok(second),
+            if FileStamp::at(profile, name)? == Some(stamp) =>
+        {
+            Ok(second)
+        }
         _ => Err(CHANGED.into()),
     }
 }
@@ -203,7 +225,10 @@ pub(super) struct RevisionReader {
 }
 impl RevisionReader {
     pub(super) fn open(profile: &File, key: &str) -> Result<Self> {
-        Ok(Self { witness: ProfileWitness::read(profile)?, name: name(key)? })
+        Ok(Self {
+            witness: ProfileWitness::read(profile)?,
+            name: name(key)?,
+        })
     }
     pub(super) fn observe(&self, profile: &File) -> Result<RevisionObservation> {
         observe_exact(profile, &self.name, &self.witness)
@@ -226,14 +251,23 @@ impl<'a> Authority<'a> {
             return Err(INVALID.into());
         }
         let choice_stamp = checked_lock_stamp(choices, witness.user.uid, witness.stamp.id.mount)?;
-        let authority = Self { profile, choices, witness, choice_stamp };
+        let authority = Self {
+            profile,
+            choices,
+            witness,
+            choice_stamp,
+        };
         authority.current()?;
         Ok(authority)
     }
 
     fn current(&self) -> Result<()> {
         self.witness.current(self.profile)?;
-        let stamp = checked_lock_stamp(self.choices, self.witness.user.uid, self.witness.stamp.id.mount)?;
+        let stamp = checked_lock_stamp(
+            self.choices,
+            self.witness.user.uid,
+            self.witness.stamp.id.mount,
+        )?;
         if stamp != self.choice_stamp
             || FileStamp::at(self.profile, CHOICES)? != Some(self.choice_stamp)
         {
@@ -244,9 +278,11 @@ impl<'a> Authority<'a> {
         // cannot carry the caller's real flock.
         let flags = unsafe { libc::fcntl(self.choices.as_raw_fd(), libc::F_GETFL) };
         let fd_flags = unsafe { libc::fcntl(self.choices.as_raw_fd(), libc::F_GETFD) };
-        if flags < 0 || flags & libc::O_PATH != 0
+        if flags < 0
+            || flags & libc::O_PATH != 0
             || flags & libc::O_ACCMODE == libc::O_WRONLY
-            || fd_flags < 0 || fd_flags & libc::FD_CLOEXEC == 0
+            || fd_flags < 0
+            || fd_flags & libc::FD_CLOEXEC == 0
         {
             return Err(INVALID.into());
         }
@@ -265,7 +301,11 @@ impl<'a> Authority<'a> {
         Ok(())
     }
 
-    fn sync(&self, caller: &impl Fn() -> Result<()>, sync_parent: &impl Fn() -> Result<()>) -> Result<()> {
+    fn sync(
+        &self,
+        caller: &impl Fn() -> Result<()>,
+        sync_parent: &impl Fn() -> Result<()>,
+    ) -> Result<()> {
         self.check(caller)?;
         self.profile.sync_all()?;
         self.check(caller)?;
@@ -279,14 +319,25 @@ impl<'a> Authority<'a> {
 fn staged_name() -> Result<CString> {
     let mut random = [0u8; 16];
     getrandom::fill(&mut random).map_err(|_| INVALID)?;
-    component(format!(".bundle-required-revision-{:032x}", u128::from_be_bytes(random)).as_bytes())
+    component(
+        format!(
+            ".bundle-required-revision-{:032x}",
+            u128::from_be_bytes(random)
+        )
+        .as_bytes(),
+    )
 }
 
 fn check_staged(
-    authority: &Authority<'_>, staged: &CStr, file: &File, nonce: &[u8; LEN],
+    authority: &Authority<'_>,
+    staged: &CStr,
+    file: &File,
+    nonce: &[u8; LEN],
 ) -> Result<FileStamp> {
     let stamp = check_nonce_stamp(
-        FileStamp::read(file)?, authority.witness.user.uid, authority.witness.stamp.id.mount,
+        FileStamp::read(file)?,
+        authority.witness.user.uid,
+        authority.witness.stamp.id.mount,
     )?;
     verify_named(authority.profile, staged, file, stamp)?;
     let mut observed = [0u8; LEN];
@@ -299,8 +350,11 @@ fn check_staged(
 }
 
 fn publish(
-    authority: &Authority<'_>, name: &CStr, old: RevisionObservation,
-    caller: &impl Fn() -> Result<()>, sync_parent: &impl Fn() -> Result<()>,
+    authority: &Authority<'_>,
+    name: &CStr,
+    old: RevisionObservation,
+    caller: &impl Fn() -> Result<()>,
+    sync_parent: &impl Fn() -> Result<()>,
 ) -> Result<RevisionObservation> {
     let mut nonce = [0u8; LEN];
     getrandom::fill(&mut nonce).map_err(|_| INVALID)?;
@@ -317,7 +371,8 @@ fn publish(
     // adopt an existing name, overwrite a temporary, or install an unlinking
     // destructor (the rename outcome may later be uncertain).
     let file = open_at(
-        authority.profile.as_raw_fd(), &staged,
+        authority.profile.as_raw_fd(),
+        &staged,
         libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_NONBLOCK,
     )?;
     let mut initial = FileStamp::read(&file)?
@@ -384,21 +439,32 @@ fn publish(
     // error, timeout or lost postcondition makes its outcome uncertain.
     if unsafe {
         libc::syscall(
-            libc::SYS_renameat2, authority.profile.as_raw_fd(), staged.as_ptr(),
-            authority.profile.as_raw_fd(), name.as_ptr(), flags,
+            libc::SYS_renameat2,
+            authority.profile.as_raw_fd(),
+            staged.as_ptr(),
+            authority.profile.as_raw_fd(),
+            name.as_ptr(),
+            flags,
         )
-    } != 0 {
+    } != 0
+    {
         return Err(io::Error::last_os_error().into());
     }
 
     let new = observe_exact(authority.profile, name, &authority.witness)?;
-    let RevisionObservation::Valid { stamp, nonce: actual } = new else {
+    let RevisionObservation::Valid {
+        stamp,
+        nonce: actual,
+    } = new
+    else {
         return Err(CHANGED.into());
     };
     // rename may legitimately advance the new inode's ctime; compare its
     // current full stamp and original staged inode identity.
-    if stamp.id != written.id || stamp != FileStamp::read(&file)?
-        || actual != nonce || FileStamp::at(authority.profile, &staged)?.is_some()
+    if stamp.id != written.id
+        || stamp != FileStamp::read(&file)?
+        || actual != nonce
+        || FileStamp::at(authority.profile, &staged)?.is_some()
     {
         return Err(CHANGED.into());
     }
@@ -423,8 +489,11 @@ fn publish(
 // if it can safely be invalidated. Never touch Unknown, Missing, a different
 // nonce, a published replacement or the ambiguous staged name.
 fn invalidate_old(
-    authority: &Authority<'_>, name: &CStr, old: RevisionObservation,
-    caller: &impl Fn() -> Result<()>, sync_parent: &impl Fn() -> Result<()>,
+    authority: &Authority<'_>,
+    name: &CStr,
+    old: RevisionObservation,
+    caller: &impl Fn() -> Result<()>,
+    sync_parent: &impl Fn() -> Result<()>,
 ) -> Result<()> {
     let RevisionObservation::Valid { stamp, .. } = old else {
         return Ok(());
@@ -450,8 +519,13 @@ fn invalidate_old(
 }
 
 fn bump_inner(
-    profile: &File, choices: &File, key: &str, expected: Option<RevisionObservation>,
-    invalidate_on_failure: bool, check: impl Fn() -> Result<()>, sync_parent: impl Fn() -> Result<()>,
+    profile: &File,
+    choices: &File,
+    key: &str,
+    expected: Option<RevisionObservation>,
+    invalidate_on_failure: bool,
+    check: impl Fn() -> Result<()>,
+    sync_parent: impl Fn() -> Result<()>,
 ) -> Result<RevisionObservation> {
     let operation = || -> Result<RevisionObservation> {
         let name = name(key)?;
@@ -487,8 +561,11 @@ fn bump_inner(
 
 /// Explicit ordinary writer advances the revision from its fresh observation.
 pub(crate) fn bump(
-    profile: &File, choices: &File, key: &str,
-    check: impl Fn() -> Result<()>, sync_parent: impl Fn() -> Result<()>,
+    profile: &File,
+    choices: &File,
+    key: &str,
+    check: impl Fn() -> Result<()>,
+    sync_parent: impl Fn() -> Result<()>,
 ) -> Result<()> {
     bump_inner(profile, choices, key, None, true, check, sync_parent).map(|_| ())
 }
@@ -497,31 +574,66 @@ pub(crate) fn bump(
 /// and receives the exact newly published durable observation. No independent
 /// post-publication re-read may adopt another caller's revision as its own.
 pub(crate) fn bump_expected(
-    profile: &File, choices: &File, key: &str, expected: RevisionObservation,
-    check: impl Fn() -> Result<()>, sync_parent: impl Fn() -> Result<()>,
+    profile: &File,
+    choices: &File,
+    key: &str,
+    expected: RevisionObservation,
+    check: impl Fn() -> Result<()>,
+    sync_parent: impl Fn() -> Result<()>,
 ) -> Result<RevisionObservation> {
-    bump_inner(profile, choices, key, Some(expected), true, check, sync_parent)
+    bump_inner(
+        profile,
+        choices,
+        key,
+        Some(expected),
+        true,
+        check,
+        sync_parent,
+    )
 }
 
 /// Positive, conditional retry requires the exact existing valid predecessor.
 /// A failed publication never invalidates or removes the old revision; the
 /// caller must withhold the retry marker and report uncertainty instead.
 pub(super) fn bump_expected_retry(
-    profile: &File, choices: &File, key: &str, expected: RevisionObservation,
-    check: impl Fn() -> Result<()>, sync_parent: impl Fn() -> Result<()>,
+    profile: &File,
+    choices: &File,
+    key: &str,
+    expected: RevisionObservation,
+    check: impl Fn() -> Result<()>,
+    sync_parent: impl Fn() -> Result<()>,
 ) -> Result<RevisionObservation> {
     if !matches!(expected, RevisionObservation::Valid { .. }) {
         return Err(INVALID.into());
     }
-    bump_inner(profile, choices, key, Some(expected), false, check, sync_parent)
+    bump_inner(
+        profile,
+        choices,
+        key,
+        Some(expected),
+        false,
+        check,
+        sync_parent,
+    )
 }
 
 /// Reaffirm only a genuinely absent non-authority revision. The existing
 /// denial is proved by the caller throughout; a Valid or Unknown revision
 /// is never replaced, repaired or invalidated by this route.
 pub(super) fn initialize_expected_missing(
-    profile: &File, choices: &File, key: &str,
-    check: impl Fn() -> Result<()>, sync_parent: impl Fn() -> Result<()>,
+    profile: &File,
+    choices: &File,
+    key: &str,
+    check: impl Fn() -> Result<()>,
+    sync_parent: impl Fn() -> Result<()>,
 ) -> Result<RevisionObservation> {
-    bump_inner(profile, choices, key, Some(RevisionObservation::Missing), false, check, sync_parent)
+    bump_inner(
+        profile,
+        choices,
+        key,
+        Some(RevisionObservation::Missing),
+        false,
+        check,
+        sync_parent,
+    )
 }

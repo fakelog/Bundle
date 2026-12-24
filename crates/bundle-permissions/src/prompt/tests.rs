@@ -41,7 +41,7 @@ fn manifest() -> Manifest {
 fn grouped_access_then_one_decision_per_exact_selector() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let m = manifest();
-    let p = Policy::from_profile(dir.path().into(), &[1; 32], &m);
+    let p = crate::test_profile(dir.path(), &[1; 32], &m)?;
     let group = p.next_request(&m, &ReviewedStates::new())?.unwrap();
     assert_eq!(
         group.keys,
@@ -64,7 +64,7 @@ fn grouped_access_then_one_decision_per_exact_selector() -> Result<()> {
         p.commit_request(&m, &device, &mut ReviewedStates::new(), Outcome::Allow)?;
         assert!(p.allows_device(key)?);
     }
-    let reopened = Policy::from_profile(dir.path().into(), &[1; 32], &m);
+    let reopened = crate::test_profile(dir.path(), &[1; 32], &m)?;
     assert!(reopened.next_request(&m, &ReviewedStates::new())?.is_none());
     assert!(!reopened.allows(Permission::Documents)?);
     reopened.check_required()
@@ -74,7 +74,7 @@ fn grouped_access_then_one_decision_per_exact_selector() -> Result<()> {
 fn denial_is_final_without_revoking_existing_grants() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let m = manifest();
-    let p = Policy::from_profile(dir.path().into(), &[1; 32], &m);
+    let p = crate::test_profile(dir.path(), &[1; 32], &m)?;
     p.change("network", true)?;
     let group = p.next_request(&m, &ReviewedStates::new())?.unwrap();
     assert!(!group.keys.contains(&"network"));
@@ -91,7 +91,7 @@ fn denial_is_final_without_revoking_existing_grants() -> Result<()> {
 fn revoke_while_prompt_is_open_rejects_the_entire_stale_answer() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let m = manifest();
-    let p = Policy::from_profile(dir.path().into(), &[1; 32], &m);
+    let p = crate::test_profile(dir.path(), &[1; 32], &m)?;
     let group = p.next_request(&m, &ReviewedStates::new())?.unwrap();
     p.change("audio", false)?;
     assert!(
@@ -108,7 +108,7 @@ fn revoke_while_prompt_is_open_rejects_the_entire_stale_answer() -> Result<()> {
 fn existing_grants_bypass_prompt_and_launch_serializes_with_revocation() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let m = manifest();
-    let p = Policy::from_profile(dir.path().into(), &[1; 32], &m);
+    let p = crate::test_profile(dir.path(), &[1; 32], &m)?;
     p.grant_required_defaults()?;
     let prompt = p.private_lock_file("permission-prompt.lock")?;
     prompt.try_lock()?;

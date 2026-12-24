@@ -204,28 +204,60 @@ pub fn observe(
         }
         if selector.is_serial() {
             let observation = if !signed_package {
-                Observation::new(Unavailable, "serial_signed_publisher_required", "Typed serial access requires a signed, locally trusted publisher.")
+                Observation::new(
+                    Unavailable,
+                    "serial_signed_publisher_required",
+                    "Typed serial access requires a signed, locally trusted publisher.",
+                )
             } else if publisher_trusted == Some(false) {
-                Observation::new(Unavailable, "serial_publisher_not_trusted", "Typed serial has no confirmed current local publisher trust.")
+                Observation::new(
+                    Unavailable,
+                    "serial_publisher_not_trusted",
+                    "Typed serial has no confirmed current local publisher trust.",
+                )
             } else if publisher_trusted.is_none() {
-                Observation::new(Dynamic, "serial_publisher_unchecked", "Publisher trust is unverified; serial resources were not inspected.")
+                Observation::new(
+                    Dynamic,
+                    "serial_publisher_unchecked",
+                    "Publisher trust is unverified; serial resources were not inspected.",
+                )
             } else if granted.contains(Network.name()) {
-                Observation::new(Unavailable, "serial_network_conflict", "Effective host networking conflicts with typed serial.")
+                Observation::new(
+                    Unavailable,
+                    "serial_network_conflict",
+                    "Effective host networking conflicts with typed serial.",
+                )
             } else if granted.contains(X11.name()) {
-                Observation::new(Unavailable, "serial_x11_conflict", "Effective X11 access conflicts with typed serial.")
+                Observation::new(
+                    Unavailable,
+                    "serial_x11_conflict",
+                    "Effective X11 access conflicts with typed serial.",
+                )
             } else {
                 match device_modes.get(&key) {
                     Some(DeviceGrantMode::SelectedPaths(paths)) => {
                         match super::serial::Selection::open(paths) {
                             Ok(_) => {
-                                let mut value = Observation::new(Candidate, "serial_candidates", "The complete selected typed serial set matched by pinned kernel metadata only; no device was opened for data.");
+                                let mut value = Observation::new(
+                                    Candidate,
+                                    "serial_candidates",
+                                    "The complete selected typed serial set matched by pinned kernel metadata only; no device was opened for data.",
+                                );
                                 value.count = Some(paths.len());
                                 value
                             }
-                            Err(_) => Observation::new(Unavailable, "serial_selected_paths_unavailable", "The complete selected typed serial set is not currently eligible; no substitute nodes selected."),
+                            Err(_) => Observation::new(
+                                Unavailable,
+                                "serial_selected_paths_unavailable",
+                                "The complete selected typed serial set is not currently eligible; no substitute nodes selected.",
+                            ),
                         }
                     }
-                    _ => Observation::new(Unavailable, "serial_selection_invalid", "No valid exact typed serial decision was observed."),
+                    _ => Observation::new(
+                        Unavailable,
+                        "serial_selection_invalid",
+                        "No valid exact typed serial decision was observed.",
+                    ),
                 }
             };
             // Never pass a typed declaration through a generic resolver or

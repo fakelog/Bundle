@@ -3,9 +3,9 @@
 //! Admission is constructed here. Neither a directory entry nor the
 //! selected metadata witness verifies package bytes or grants permissions.
 use super::{
-    CHANGED, IDENTITY_MASK, NAME_MAX, SLOT_PREFIX, UNSAFE, DirectoryStamp, Identity,
-    InputKind, InputPin, InspectionInput, Kind, RootLeaf, RetryWitness, Stamp, User,
-    checked_id, directory, full_identity_map, open_at, proc_anchors, same_anchors,
+    CHANGED, DirectoryStamp, IDENTITY_MASK, Identity, InputKind, InputPin, InspectionInput, Kind,
+    NAME_MAX, RetryWitness, RootLeaf, SLOT_PREFIX, Stamp, UNSAFE, User, checked_id, directory,
+    full_identity_map, open_at, proc_anchors, same_anchors,
 };
 use bundle_core::Result;
 use serde::Serialize;
@@ -116,8 +116,11 @@ impl ProcessWitness {
 }
 
 fn same_directory_stamp(full: Stamp, dir: DirectoryStamp) -> bool {
-    full.identity == dir.id && full.uid == dir.uid && full.gid == dir.gid
-        && full.mode == dir.mode && full.links != 0
+    full.identity == dir.id
+        && full.uid == dir.uid
+        && full.gid == dir.gid
+        && full.mode == dir.mode
+        && full.links != 0
 }
 
 /// A negative named observation is allowed only for genuine ENOENT from
@@ -129,11 +132,14 @@ fn absent_at(parent: &File, name: &CStr) -> Result<bool> {
     // appropriately sized result. Never follow a leaf symlink.
     if unsafe {
         libc::statx(
-            parent.as_raw_fd(), name.as_ptr(),
+            parent.as_raw_fd(),
+            name.as_ptr(),
             libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT,
-            IDENTITY_MASK, info.as_mut_ptr(),
+            IDENTITY_MASK,
+            info.as_mut_ptr(),
         )
-    } == 0 {
+    } == 0
+    {
         return Ok(false);
     }
     let e = io::Error::last_os_error();
@@ -176,7 +182,11 @@ impl SlotRoot {
                     if !absent_at(parent, name)? || Stamp::read(parent)? != before {
                         return Err(CHANGED.into());
                     }
-                    let missing = Self { dirs, stamp: before, missing: Some(index) };
+                    let missing = Self {
+                        dirs,
+                        stamp: before,
+                        missing: Some(index),
+                    };
                     missing.current()?;
                     return Ok(missing);
                 }
@@ -188,13 +198,21 @@ impl SlotRoot {
         if !same_directory_stamp(stamp, *dir_stamp) {
             return Err(CHANGED.into());
         }
-        let present = Self { dirs, stamp, missing: None };
+        let present = Self {
+            dirs,
+            stamp,
+            missing: None,
+        };
         present.current()?;
         Ok(present)
     }
 
     fn last(&self) -> &File {
-        &self.dirs.last().expect("pinned root or protected existing parent").0
+        &self
+            .dirs
+            .last()
+            .expect("pinned root or protected existing parent")
+            .0
     }
 
     fn present(&self) -> bool {
@@ -202,7 +220,9 @@ impl SlotRoot {
     }
 
     fn current(&self) -> Result<()> {
-        let expected = self.missing.map_or(Kind::Slot.dirs().len() + 1, |index| index + 1);
+        let expected = self
+            .missing
+            .map_or(Kind::Slot.dirs().len() + 1, |index| index + 1);
         if self.dirs.len() != expected {
             return Err(CHANGED.into());
         }
@@ -226,7 +246,8 @@ impl SlotRoot {
     fn check(&self) -> Result<()> {
         self.current()?;
         let fresh = Self::read()?;
-        if self.stamp != fresh.stamp || self.missing != fresh.missing
+        if self.stamp != fresh.stamp
+            || self.missing != fresh.missing
             || self.dirs.len() != fresh.dirs.len()
         {
             return Err(CHANGED.into());
@@ -241,13 +262,15 @@ impl SlotRoot {
     }
 
     fn compare_leaf(&self, leaf: &RootLeaf) -> Result<()> {
-        if !self.present() || !matches!(leaf.kind, Kind::Slot)
+        if !self.present()
+            || !matches!(leaf.kind, Kind::Slot)
             || self.dirs.len() != leaf.directories.len()
         {
             return Err(CHANGED.into());
         }
         for ((file, original), (other, observed)) in self.dirs.iter().zip(&leaf.directories) {
-            if original != observed || DirectoryStamp::read(file)? != *original
+            if original != observed
+                || DirectoryStamp::read(file)? != *original
                 || DirectoryStamp::read(other)? != *original
             {
                 return Err(CHANGED.into());
@@ -265,10 +288,14 @@ fn access(file: &File, mode: libc::c_int) -> Result<()> {
     // No pathname traversal, content read, or mutation.
     if unsafe {
         libc::syscall(
-            libc::SYS_faccessat2, file.as_raw_fd(), c"".as_ptr(), mode,
+            libc::SYS_faccessat2,
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            mode,
             libc::AT_EMPTY_PATH | libc::AT_EACCESS,
         )
-    } != 0 {
+    } != 0
+    {
         return Err(io::Error::last_os_error().into());
     }
     Ok(())
@@ -295,7 +322,11 @@ fn pin_named(root: &SlotRoot, id: &str) -> Result<Option<(File, Stamp)>> {
     }
     root.current()?;
     let name = slot_name(id)?;
-    match open_at(root.last().as_raw_fd(), &name, libc::O_PATH | libc::O_NOFOLLOW) {
+    match open_at(
+        root.last().as_raw_fd(),
+        &name,
+        libc::O_PATH | libc::O_NOFOLLOW,
+    ) {
         Ok(pin) => {
             let stamp = Stamp::read(&pin)?;
             root.current()?;
@@ -326,9 +357,7 @@ fn exact_absence(root: &SlotRoot, process: &ProcessWitness, id: &str) -> Result<
     Ok(absent)
 }
 
-fn exact_leaf(
-    root: &SlotRoot, process: &ProcessWitness, leaf: &RootLeaf, id: &str,
-) -> Result<()> {
+fn exact_leaf(root: &SlotRoot, process: &ProcessWitness, leaf: &RootLeaf, id: &str) -> Result<()> {
     root.compare_leaf(leaf)?;
     leaf.stamp.trusted_leaf()?;
     leaf.revalidate_metadata(id)?;
@@ -360,7 +389,9 @@ fn raw_names(root: &SlotRoot) -> Result<BTreeSet<Vec<u8>>> {
     root.check()?;
     access(root.last(), libc::R_OK | libc::X_OK)?;
     let reader = open_at(
-        root.last().as_raw_fd(), c".", libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        root.last().as_raw_fd(),
+        c".",
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
     )?;
     if Stamp::read(&reader)? != root.stamp {
         return Err(CHANGED.into());
@@ -375,7 +406,10 @@ fn raw_names(root: &SlotRoot) -> Result<BTreeSet<Vec<u8>>> {
         // a bounded initialized buffer. No other directory is traversed.
         let count = unsafe {
             libc::syscall(
-                libc::SYS_getdents64, reader.as_raw_fd(), buf.as_mut_ptr(), buf.len(),
+                libc::SYS_getdents64,
+                reader.as_raw_fd(),
+                buf.as_mut_ptr(),
+                buf.len(),
             )
         };
         if count < 0 {
@@ -397,11 +431,14 @@ fn raw_names(root: &SlotRoot) -> Result<BTreeSet<Vec<u8>>> {
                 return Err(UNSAFE.into());
             }
             let length = u16::from_ne_bytes([remaining[16], remaining[17]]) as usize;
-            if length < 20 || length % 8 != 0 || length > remaining.len() {
+            if length < 20 || !length.is_multiple_of(8) || length > remaining.len() {
                 return Err(UNSAFE.into());
             }
             let name_field = &remaining[19..length];
-            let end = name_field.iter().position(|byte| *byte == 0).ok_or(UNSAFE)?;
+            let end = name_field
+                .iter()
+                .position(|byte| *byte == 0)
+                .ok_or(UNSAFE)?;
             let name = &name_field[..end];
             if name.is_empty() || name.len() > NAME_MAX || name.contains(&b'/') {
                 return Err(UNSAFE.into());
@@ -434,7 +471,10 @@ fn observe_list(root: &SlotRoot, process: &ProcessWitness) -> Result<SlotList> {
     let mut other = 0u32;
     for raw in &before {
         if let Some(stem) = raw.strip_suffix(Kind::Slot.suffix().as_bytes()) {
-            match std::str::from_utf8(stem).ok().filter(|id| checked_id(id).is_ok()) {
+            match std::str::from_utf8(stem)
+                .ok()
+                .filter(|id| checked_id(id).is_ok())
+            {
                 Some(id) => {
                     if ids.len() >= MAX_SLOTS {
                         return Err(UNSAFE.into());
@@ -456,10 +496,15 @@ fn observe_list(root: &SlotRoot, process: &ProcessWitness) -> Result<SlotList> {
             let leaf = RootLeaf::open(&id, Kind::Slot)?;
             exact_leaf(root, process, &leaf, &id)?;
             Ok(leaf.stamp.bytes)
-        })().ok();
+        })()
+        .ok();
         slots.push(SlotRow {
             id,
-            slot_status: if bytes.is_some() { "metadata_observed" } else { "unsafe_or_unavailable" },
+            slot_status: if bytes.is_some() {
+                "metadata_observed"
+            } else {
+                "unsafe_or_unavailable"
+            },
             bytes,
         });
     }
@@ -491,7 +536,12 @@ pub(in crate::system_apps) fn list_slots() -> SlotList {
     if !root.present() {
         // Only an independently repeated, exact ENOENT beneath the same
         // trusted existing prefix is an absent root. Never guess from errors.
-        return if root.check().and_then(|_| process.check()).and_then(|_| root.check()).is_ok() {
+        return if root
+            .check()
+            .and_then(|_| process.check())
+            .and_then(|_| root.check())
+            .is_ok()
+        {
             SlotList::absent()
         } else {
             SlotList::unknown(ROOT_UNVERIFIED)
@@ -510,16 +560,28 @@ pub(in crate::system_apps) struct SlotFailure {
 }
 impl SlotFailure {
     fn missing() -> Self {
-        Self { status: "missing", reason_code: SLOT_MISSING }
+        Self {
+            status: "missing",
+            reason_code: SLOT_MISSING,
+        }
     }
     fn unsafe_slot() -> Self {
-        Self { status: "unsafe_or_unavailable", reason_code: SLOT_UNSAFE }
+        Self {
+            status: "unsafe_or_unavailable",
+            reason_code: SLOT_UNSAFE,
+        }
     }
     fn changed() -> Self {
-        Self { status: "changed", reason_code: SLOT_CHANGED }
+        Self {
+            status: "changed",
+            reason_code: SLOT_CHANGED,
+        }
     }
     fn unknown(reason: &'static str) -> Self {
-        Self { status: "unknown", reason_code: reason }
+        Self {
+            status: "unknown",
+            reason_code: reason,
+        }
     }
 }
 
@@ -572,8 +634,10 @@ impl ObservedSlot {
         self.leaf.stamp.trusted_leaf()?;
         self.leaf.revalidate_metadata(&self.id)?;
         access(&self.leaf.file, libc::R_OK | libc::X_OK)?;
-        if self.input.kind != InputKind::Reserved || self.input.id.as_deref() != Some(self.id.as_str())
-            || self.input.issue.is_some() || !self.input.slot_matched()
+        if self.input.kind != InputKind::Reserved
+            || self.input.id.as_deref() != Some(self.id.as_str())
+            || self.input.issue.is_some()
+            || !self.input.slot_matched()
         {
             return Err(CHANGED.into());
         }
@@ -606,8 +670,10 @@ impl ObservedSlot {
         self.process.check()?;
         self.root.check()?;
         exact_leaf(&self.root, &self.process, &self.leaf, &self.id)?;
-        if self.input.kind != InputKind::Reserved || self.input.id.as_deref() != Some(self.id.as_str())
-            || self.input.issue.is_some() || !self.input.slot_matched()
+        if self.input.kind != InputKind::Reserved
+            || self.input.id.as_deref() != Some(self.id.as_str())
+            || self.input.issue.is_some()
+            || !self.input.slot_matched()
         {
             return Err(CHANGED.into());
         }
@@ -637,7 +703,12 @@ pub(in crate::system_apps) fn open_observed_slot(
     let process = ProcessWitness::read().map_err(|_| SlotFailure::unknown(USER_UNVERIFIED))?;
     let root = SlotRoot::read().map_err(|_| SlotFailure::unknown(ROOT_UNVERIFIED))?;
     if !root.present() {
-        return if root.check().and_then(|_| process.check()).and_then(|_| root.check()).is_ok() {
+        return if root
+            .check()
+            .and_then(|_| process.check())
+            .and_then(|_| root.check())
+            .is_ok()
+        {
             Err(SlotFailure::missing())
         } else {
             Err(SlotFailure::unknown(ROOT_UNVERIFIED))
@@ -669,10 +740,12 @@ pub(in crate::system_apps) fn open_observed_slot(
         root.check()?;
         Ok(same)
     };
-    let unavailable = || if unchanged().is_ok_and(|same| same) {
-        SlotFailure::unsafe_slot()
-    } else {
-        SlotFailure::changed()
+    let unavailable = || {
+        if unchanged().is_ok_and(|same| same) {
+            SlotFailure::unsafe_slot()
+        } else {
+            SlotFailure::changed()
+        }
     };
     if original.trusted_leaf().is_err() {
         return Err(unavailable());
@@ -696,7 +769,13 @@ pub(in crate::system_apps) fn open_observed_slot(
     }
     exact_leaf(&root, &process, &leaf, id).map_err(|_| SlotFailure::changed())?;
     let input = InspectionInput::prepare(&leaf.file);
-    let result = ObservedSlot { id: id.to_owned(), process, root, leaf, input };
+    let result = ObservedSlot {
+        id: id.to_owned(),
+        process,
+        root,
+        leaf,
+        input,
+    };
     result.revalidate().map_err(|_| SlotFailure::changed())?;
     Ok(result)
 }
@@ -720,8 +799,10 @@ pub(crate) fn reopen_anonymous_inspection_snapshot(file: &File) -> Result<File> 
     let fresh = InputPin::open(&reopened)?;
     same_anchors(&input.anchors[..5], &fresh.anchors[..5])?;
     fresh.full_maps()?;
-    if fresh.path != input.path || Stamp::read(&fresh.actual)? != stamp
-        || Stamp::read(&reopened)? != stamp || Stamp::read(file)? != stamp
+    if fresh.path != input.path
+        || Stamp::read(&fresh.actual)? != stamp
+        || Stamp::read(&reopened)? != stamp
+        || Stamp::read(file)? != stamp
     {
         return Err(CHANGED.into());
     }
@@ -730,9 +811,13 @@ pub(crate) fn reopen_anonymous_inspection_snapshot(file: &File) -> Result<File> 
     let status_flags = unsafe { libc::fcntl(reopened.as_raw_fd(), libc::F_GETFL) };
     let fd_flags = unsafe { libc::fcntl(reopened.as_raw_fd(), libc::F_GETFD) };
     let offset = unsafe { libc::lseek(reopened.as_raw_fd(), 0, libc::SEEK_CUR) };
-    if status_flags < 0 || status_flags & libc::O_ACCMODE != libc::O_RDONLY
-        || status_flags & libc::O_NONBLOCK == 0 || status_flags & libc::O_PATH != 0
-        || fd_flags < 0 || fd_flags & libc::FD_CLOEXEC == 0 || offset != 0
+    if status_flags < 0
+        || status_flags & libc::O_ACCMODE != libc::O_RDONLY
+        || status_flags & libc::O_NONBLOCK == 0
+        || status_flags & libc::O_PATH != 0
+        || fd_flags < 0
+        || fd_flags & libc::FD_CLOEXEC == 0
+        || offset != 0
     {
         return Err(UNSAFE.into());
     }

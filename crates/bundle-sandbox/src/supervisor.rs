@@ -71,24 +71,25 @@ impl Signals {
             }
 
             if let Some(fd) = child_pidfd.as_ref() {
-                if deadline.is_none() && cooperative_deadline.is_none() {
-                    if let Some(lease) = control.as_ref() {
-                        match lease.stop_requested() {
-                            Ok(true) => match signal_owned_child(fd, libc::SIGTERM) {
-                                Ok(()) => {
-                                    cooperative_deadline =
-                                        Some(Instant::now() + Duration::from_secs(5));
-                                }
-                                Err(error) => {
-                                    eprintln!("instance control unavailable: {error}");
-                                    control = None;
-                                }
-                            },
-                            Ok(false) => {}
+                if deadline.is_none()
+                    && cooperative_deadline.is_none()
+                    && let Some(lease) = control.as_ref()
+                {
+                    match lease.stop_requested() {
+                        Ok(true) => match signal_owned_child(fd, libc::SIGTERM) {
+                            Ok(()) => {
+                                cooperative_deadline =
+                                    Some(Instant::now() + Duration::from_secs(5));
+                            }
                             Err(error) => {
                                 eprintln!("instance control unavailable: {error}");
                                 control = None;
                             }
+                        },
+                        Ok(false) => {}
+                        Err(error) => {
+                            eprintln!("instance control unavailable: {error}");
+                            control = None;
                         }
                     }
                 }

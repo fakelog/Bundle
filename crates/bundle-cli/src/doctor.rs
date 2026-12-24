@@ -165,7 +165,12 @@ fn abi_layout() -> Check {
         "Fixed merged-/usr paths and known aliases only; no ELF interpreter, application ABI, namespace, FUSE or launch readiness checked. Check the system package layout if unsupported.",
     )
 }
-fn fuse_driver(id: &'static str, kind: bundle_runtime::FuseKind, required: bool, next: &'static str) -> Check {
+fn fuse_driver(
+    id: &'static str,
+    kind: bundle_runtime::FuseKind,
+    required: bool,
+    next: &'static str,
+) -> Check {
     match bundle_runtime::passive_driver_path(kind) {
         Ok(path) => {
             // Preserve the historical erofsfuse: PATH line and the same

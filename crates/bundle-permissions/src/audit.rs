@@ -216,7 +216,8 @@ fn capture(
                 device_grants::observe_serial(base, key)
             } else {
                 device_grants::observe(base, key)
-            }.map_err(|_| AuditError::InvalidState)?;
+            }
+            .map_err(|_| AuditError::InvalidState)?;
             let state = if kind == "required" {
                 required_state(batch::device_state(&seen))
             } else {

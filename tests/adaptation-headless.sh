@@ -22,7 +22,7 @@ file="$d/test.bundle"
 "$cli" app install "$file"
 denied() {
     if "$@" >"$d/out" 2>&1; then echo 'Unexpected launch' >&2; exit 1; fi
-    grep -F 'required permission not granted: network' "$d/out" >/dev/null
+    grep -F 'required permission not granted: network' "$d/out" >/dev/null || { cat "$d/out" >&2; return 1; }
 }
 denied "$file"
 denied "$cli" --internal-open-v1 "$file"
@@ -33,9 +33,9 @@ denied "$file" -- --bundle-grant-required
 entry=$("$cli" app launcher-path org.example.Adaptation)
 denied "$entry" --bundle-grant-required
 denied "$file" --bundle-grant-required extra
-"$cli" permissions "$file" | grep -Fx 'network: false (required)'
+"$cli" permissions "$file" | grep -Fx 'network: false (required) [pending]'
 "$file" --bundle-grant-required
-"$cli" permissions "$file" | grep -Fx 'network: true (required)'
+"$cli" permissions "$file" | grep -Fx 'network: true (required) [granted]'
 "$cli" permissions "$file" | grep -Fx 'audio: false'
 "$cli" revoke "$file" network
 denied "$file" --bundle-grant-required

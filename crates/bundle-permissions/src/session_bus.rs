@@ -11,7 +11,9 @@ use bundle_core::Result as InternalResult;
 use std::{
     env,
     ffi::{CStr, CString, OsString},
-    fmt, fs::File, io,
+    fmt,
+    fs::File,
+    io,
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::ffi::OsStrExt,
@@ -75,7 +77,12 @@ fn down(parent: &File, name: &CStr, flags: libc::c_int, cross_mount: bool) -> io
     // SAFETY: open_how is the Linux UAPI record, zero initializes unused fields.
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
     how.flags = (flags | PIN | libc::O_NOFOLLOW) as u64;
-    how.resolve = SAFE | if cross_mount { 0 } else { libc::RESOLVE_NO_XDEV };
+    how.resolve = SAFE
+        | if cross_mount {
+            0
+        } else {
+            libc::RESOLVE_NO_XDEV
+        };
     // SAFETY: live dirfd and C string, correctly sized and initialized record.
     let fd = unsafe {
         libc::syscall(
@@ -103,31 +110,46 @@ struct SessionEnv {
 impl SessionEnv {
     fn read(runtime: &str, literal_address: &str) -> Result<Self> {
         let runtime_env = env::var_os("XDG_RUNTIME_DIR");
-        if runtime_env.as_deref().is_some_and(|value| value.as_bytes() != runtime.as_bytes()) {
+        if runtime_env
+            .as_deref()
+            .is_some_and(|value| value.as_bytes() != runtime.as_bytes())
+        {
             return Err(SessionBusError::Environment);
         }
         let address = env::var_os("DBUS_SESSION_BUS_ADDRESS");
         let expected_guid = match address.as_deref() {
             None => None,
             Some(raw) => {
-                let suffix = raw.as_bytes()
+                let suffix = raw
+                    .as_bytes()
                     .strip_prefix(literal_address.as_bytes())
                     .ok_or(SessionBusError::Environment)?;
                 if suffix.is_empty() {
                     None
                 } else {
-                    let guid = suffix.strip_prefix(b",guid=").ok_or(SessionBusError::Environment)?;
+                    let guid = suffix
+                        .strip_prefix(b",guid=")
+                        .ok_or(SessionBusError::Environment)?;
                     if guid.len() != 32
-                        || !guid.iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+                        || !guid
+                            .iter()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
                     {
                         return Err(SessionBusError::Environment);
                     }
-                    Some(std::str::from_utf8(guid)
-                        .map_err(|_| SessionBusError::Environment)?.to_owned())
+                    Some(
+                        std::str::from_utf8(guid)
+                            .map_err(|_| SessionBusError::Environment)?
+                            .to_owned(),
+                    )
                 }
             }
         };
-        Ok(Self { address, runtime: runtime_env, expected_guid })
+        Ok(Self {
+            address,
+            runtime: runtime_env,
+            expected_guid,
+        })
     }
 }
 
@@ -152,7 +174,9 @@ impl SocketChain {
             let dir = down(parent, name, libc::O_DIRECTORY, cross)?;
             // DirStamp rejects a FUSE superblock for every held component.
             let stamp = DirStamp::read(&dir)?.require(
-                owner, private, (!cross).then_some(before.id.mount),
+                owner,
+                private,
+                (!cross).then_some(before.id.mount),
             )?;
             dirs.push((dir, stamp));
         }
@@ -168,7 +192,11 @@ impl SocketChain {
         }
         // Socket mode may permit peers to connect; only the UID-owned
         // private directory permits replacing the fixed filesystem entry.
-        Ok(Self { dirs, socket, stamp })
+        Ok(Self {
+            dirs,
+            socket,
+            stamp,
+        })
     }
 
     fn revalidate(&self, uid: u32) -> InternalResult<()> {
@@ -226,7 +254,12 @@ impl SocketLink {
             return Err(invalid().into());
         }
         proc.revalidate_proc()?;
-        Ok(Self { dir, dir_id, link, link_id })
+        Ok(Self {
+            dir,
+            dir_id,
+            link,
+            link_id,
+        })
     }
 
     fn revalidate(&self, proc: &Proc, chain: &SocketChain, path: &str) -> InternalResult<()> {
@@ -269,9 +302,18 @@ impl SessionBusProof {
         let proc = Proc::open().map_err(|_| SessionBusError::Identity)?;
         proc.full_maps().map_err(|_| SessionBusError::Identity)?;
         let chain = SocketChain::open(user.uid).map_err(|_| SessionBusError::Socket)?;
-        let link = SocketLink::open(&proc, &chain, &socket_path)
-            .map_err(|_| SessionBusError::Socket)?;
-        let proof = Self { user, environment, runtime, socket_path, address, chain, proc, link };
+        let link =
+            SocketLink::open(&proc, &chain, &socket_path).map_err(|_| SessionBusError::Socket)?;
+        let proof = Self {
+            user,
+            environment,
+            runtime,
+            socket_path,
+            address,
+            chain,
+            proc,
+            link,
+        };
         proof.recheck()?;
         Ok(proof)
     }
@@ -305,7 +347,8 @@ impl SessionBusProof {
     pub(crate) fn check_local(&self) -> Result<()> {
         if User::read().map_err(|_| SessionBusError::Changed)? != self.user
             || SessionEnv::read(&self.runtime, &self.address)
-                .map_err(|_| SessionBusError::Changed)? != self.environment
+                .map_err(|_| SessionBusError::Changed)?
+                != self.environment
         {
             return Err(SessionBusError::Changed);
         }
@@ -316,15 +359,20 @@ impl SessionBusProof {
     /// maps. No service connection, autolaunch, account file or NSS lookup.
     pub fn recheck(&self) -> Result<()> {
         self.recheck_metadata()?;
-        self.proc.full_maps().map_err(|_| SessionBusError::Changed)?;
+        self.proc
+            .full_maps()
+            .map_err(|_| SessionBusError::Changed)?;
         self.recheck_metadata()
     }
 
     /// Short metadata-only checkpoint for already established full proof.
     pub fn recheck_metadata(&self) -> Result<()> {
         self.check_local()?;
-        self.chain.revalidate(self.user.uid).map_err(|_| SessionBusError::Changed)?;
-        self.link.revalidate(&self.proc, &self.chain, &self.socket_path)
+        self.chain
+            .revalidate(self.user.uid)
+            .map_err(|_| SessionBusError::Changed)?;
+        self.link
+            .revalidate(&self.proc, &self.chain, &self.socket_path)
             .map_err(|_| SessionBusError::Changed)?;
         self.check_local()
     }
@@ -335,7 +383,10 @@ impl SessionBusProof {
     /// if the kernel refuses this route there is no raw pathname fallback.
     pub(crate) fn native_connect_path(&self) -> Result<PathBuf> {
         self.recheck()?;
-        Ok(PathBuf::from(format!("/proc/self/fd/{}", self.chain.socket.as_raw_fd())))
+        Ok(PathBuf::from(format!(
+            "/proc/self/fd/{}",
+            self.chain.socket.as_raw_fd()
+        )))
     }
 }
 

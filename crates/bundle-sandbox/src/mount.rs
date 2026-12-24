@@ -3,7 +3,9 @@ use crate::{
     FuseKind,
     abi_layout::StagedAbiLayout,
     bwrap::{BwrapIdentity, HelperBwrap},
-    filter, fuse_driver::StagedFuseDriver, limits,
+    filter,
+    fuse_driver::StagedFuseDriver,
+    limits,
 };
 use bundle_core::Result;
 use std::{
@@ -117,7 +119,9 @@ pub fn enter_if_helper() -> Result<()> {
 
 fn check_serial_stage(plan: &str, network: bool) -> Result<()> {
     if network || !absent("/run/bundle-devices")? || !absent("/bundle-x11-socket")? {
-        return Err("typed serial stage conflicts with another hardware or host-session resource".into());
+        return Err(
+            "typed serial stage conflicts with another hardware or host-session resource".into(),
+        );
     }
     super::serial::verify_staged(plan, std::path::Path::new("/run/bundle-serial"))?;
     Ok(())
@@ -140,7 +144,13 @@ fn control_text(value: &OsStr) -> Result<&str> {
 struct Mount;
 
 impl Mount {
-    fn start(qualified: &StagedFuseDriver, kind: FuseKind, offset: u64, size: u64, check: bool) -> Result<Self> {
+    fn start(
+        qualified: &StagedFuseDriver,
+        kind: FuseKind,
+        offset: u64,
+        size: u64,
+        check: bool,
+    ) -> Result<Self> {
         let options = if check {
             "ro,nosuid,nodev,noexec"
         } else {
@@ -268,9 +278,7 @@ fn run_inner(
 ) -> Result<i32> {
     let filter = filter::application(network, access)?;
     let mut command = bwrap.command()?;
-    command
-        .arg("--seccomp")
-        .arg(filter.as_raw_fd().to_string());
+    command.arg("--seccomp").arg(filter.as_raw_fd().to_string());
     // Add only exact fixed ABI directory setup dups and known aliases.
     // The command never inherits the retained proof descriptors or a
     // writable host directory; all real targets precede synthetic links.

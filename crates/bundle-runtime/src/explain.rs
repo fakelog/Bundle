@@ -320,7 +320,13 @@ pub fn explain_permissions_with_scratch(
             "revoked" | "untrusted" | "signature_required" | "unsigned_allowed" => Some(false),
             _ => None,
         };
-        explain::observe(manifest, &granted, &device_modes, package.publisher.is_some(), publisher_trusted)
+        explain::observe(
+            manifest,
+            &granted,
+            &device_modes,
+            package.publisher.is_some(),
+            publisher_trusted,
+        )
     } else {
         // Possible system input deserves a static policy/decision diagnosis,
         // not live device enumeration or inspection of granted host resources.
@@ -410,9 +416,8 @@ pub fn explain_permissions_with_scratch(
             .is_ok_and(|m| m.file_type().is_char_device()),
         graphical_session_cue: super::desktop_session(),
         consent_address_resolved: None,
-        proxy_version_and_startup: if !outside {
-            "unchecked"
-        } else if granted.contains(Permission::Notifications.name())
+        proxy_version_and_startup: if !outside
+            || granted.contains(Permission::Notifications.name())
             || granted.contains(Permission::DesktopSettings.name())
         {
             "unchecked"

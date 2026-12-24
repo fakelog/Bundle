@@ -6,7 +6,10 @@ use std::{
     ffi::{CString, OsStr, OsString},
     fs::{self, File, Metadata},
     io,
-    os::{fd::AsRawFd, unix::{ffi::OsStrExt, fs::MetadataExt}},
+    os::{
+        fd::AsRawFd,
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
 };
 
 const MAX_DEPTH: usize = 64;
@@ -32,9 +35,15 @@ struct Stamp {
 impl Stamp {
     fn of(m: &Metadata) -> Self {
         Self {
-            dev: m.dev(), ino: m.ino(), mode: m.mode(), uid: m.uid(), gid: m.gid(),
-            links: m.nlink(), size: m.size(),
-            mtime: (m.mtime(), m.mtime_nsec()), ctime: (m.ctime(), m.ctime_nsec()),
+            dev: m.dev(),
+            ino: m.ino(),
+            mode: m.mode(),
+            uid: m.uid(),
+            gid: m.gid(),
+            links: m.nlink(),
+            size: m.size(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
         }
     }
 
@@ -47,8 +56,11 @@ impl Stamp {
         // Child removals change the parent directory's timestamps, length,
         // and link count, but not its inode, type, owner or permissions.
         let matches = if after_children && self.dir() {
-            self.dev == now.dev && self.ino == now.ino && self.mode == now.mode
-                && self.uid == now.uid && self.gid == now.gid
+            self.dev == now.dev
+                && self.ino == now.ino
+                && self.mode == now.mode
+                && self.uid == now.uid
+                && self.gid == now.gid
         } else {
             self == &now
         };
@@ -65,12 +77,19 @@ fn access(pin: &File, mode: libc::c_int) -> Result<()> {
     // SAFETY: AT_EMPTY_PATH names the inode already pinned by the live fd.
     let rc = unsafe {
         libc::syscall(
-            libc::SYS_faccessat2, pin.as_raw_fd(), c"".as_ptr(), mode,
+            libc::SYS_faccessat2,
+            pin.as_raw_fd(),
+            c"".as_ptr(),
+            mode,
             libc::AT_EMPTY_PATH | libc::AT_EACCESS,
         )
     };
     if rc == -1 {
-        return Err(format!("cache entry access check failed: {}", io::Error::last_os_error()).into());
+        return Err(format!(
+            "cache entry access check failed: {}",
+            io::Error::last_os_error()
+        )
+        .into());
     }
     Ok(())
 }
@@ -96,7 +115,10 @@ impl Budget {
     }
 
     fn add_bytes(&mut self, extra: usize) -> Result<()> {
-        self.bytes = self.bytes.checked_add(extra).ok_or("cache plan size overflow")?;
+        self.bytes = self
+            .bytes
+            .checked_add(extra)
+            .ok_or("cache plan size overflow")?;
         if self.bytes > MAX_PLAN_BYTES {
             return Err("cache tree exceeds metadata plan limit".into());
         }
@@ -154,7 +176,11 @@ impl Node {
         if !self.stamp.dir() {
             return access(pin, libc::R_OK);
         }
-        let write = if for_erase && !self.children.is_empty() { libc::W_OK } else { 0 };
+        let write = if for_erase && !self.children.is_empty() {
+            libc::W_OK
+        } else {
+            0
+        };
         access(pin, libc::R_OK | libc::X_OK | write)?;
         // Bounded enumeration plus a check of every expected label detects a
         // newly added name as well as replacement under an existing name.
@@ -162,7 +188,10 @@ impl Node {
         for entry in fs::read_dir(fd_path(pin))? {
             let name = entry?.file_name();
             if count == self.children.len()
-                || self.children.binary_search_by(|(key, _)| key.cmp(&name)).is_err()
+                || self
+                    .children
+                    .binary_search_by(|(key, _)| key.cmp(&name))
+                    .is_err()
             {
                 return Err(CHANGED.into());
             }
@@ -216,7 +245,8 @@ impl Node {
                     return Err(match work {
                         Err(err) => format!("{err}; partial cache persistence unknown: {e}"),
                         Ok(()) => format!("partial cache persistence unknown: {e}"),
-                    }.into());
+                    }
+                    .into());
                 }
             }
             work?;
@@ -227,7 +257,11 @@ impl Node {
         let current = pin_child(parent, name)?;
         expected.check(&current, false)?;
         let name = CString::new(name.as_bytes())?;
-        let flags = if self.stamp.dir() { libc::AT_REMOVEDIR } else { 0 };
+        let flags = if self.stamp.dir() {
+            libc::AT_REMOVEDIR
+        } else {
+            0
+        };
         // SAFETY: name is exactly one NUL-terminated component of this directory.
         if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) } != 0 {
             return Err(io::Error::last_os_error().into());
@@ -262,7 +296,10 @@ impl Plan {
     }
 
     pub(super) fn erase(
-        &self, parent: &File, name: &OsStr, removed: &mut u64,
+        &self,
+        parent: &File,
+        name: &OsStr,
+        removed: &mut u64,
         anchor: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         if !name.to_str().is_some_and(super::valid_id) {

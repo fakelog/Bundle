@@ -3,13 +3,11 @@
 //! recipient, SaveFile, Documents activation or stale-rights flow.
 pub(crate) mod media;
 use super::{
-    CHANGED, INVALID, PickerResults, WriteSource, fd_access, filesystem, fs_kind, hex32,
-    owner_uid, runtime_lease_preflight, safe_basename, selected_uri, validate_path,
+    CHANGED, INVALID, PickerResults, WriteSource, fd_access, filesystem, fs_kind, hex32, owner_uid,
+    runtime_lease_preflight, safe_basename, selected_uri, validate_path,
 };
 use crate::{
-    documents::{
-        DESKTOP, DESKTOP_PATH, REQUEST, activate, bus, bus_id, needs_version, read,
-    },
+    documents::{DESKTOP, DESKTOP_PATH, REQUEST, activate, bus, bus_id, needs_version, read},
     session_bus::SessionBusProof,
     system_profile::{FileStamp, User, reopen_regular},
 };
@@ -22,13 +20,18 @@ use std::{
     io,
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::{ffi::OsStrExt, fs::{FileExt, MetadataExt, PermissionsExt}},
+        unix::{
+            ffi::OsStrExt,
+            fs::{FileExt, MetadataExt, PermissionsExt},
+        },
     },
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
 };
-use zbus::{Connection, Message, MessageStream, OwnedObjectPath, Variant, message::Type as MessageType};
+use zbus::{
+    Connection, Message, MessageStream, OwnedObjectPath, Variant, message::Type as MessageType,
+};
 
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FILES: usize = 16;
@@ -76,7 +79,8 @@ impl DesktopEpoch {
         // Preflight the held digest's mount-independent identity first.
         filesystem(move || runtime_lease_preflight(uid, profile)).await?;
         bus::recheck_pinned(&self.proof).await?;
-        if self.proof.uid() != self.uid || conn.server_guid().as_str() != self.server_guid
+        if self.proof.uid() != self.uid
+            || conn.server_guid().as_str() != self.server_guid
             || bus_id(conn).await? != self.bus_id
             || bus::owner(conn, DESKTOP).await? != self.desktop
         {
@@ -92,10 +96,17 @@ impl DesktopEpoch {
 }
 
 fn unique_owner(name: &str) -> bool {
-    let Some(tail) = name.strip_prefix(':') else { return false; };
-    name.len() <= 255 && tail.contains('.') && tail.split('.').all(|part| {
-        !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    })
+    let Some(tail) = name.strip_prefix(':') else {
+        return false;
+    };
+    name.len() <= 255
+        && tail.contains('.')
+        && tail.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
 }
 
 fn valid_count(n: usize) -> bool {
@@ -118,7 +129,9 @@ fn validate_paths(paths: &[PathBuf]) -> Result<()> {
         }
         // The lexical validator above already rejects redundant separators,
         // dot/dotdot and aliases; this counts actual non-root components.
-        components = components.checked_add(path.components().skip(1).count()).ok_or(INVALID)?;
+        components = components
+            .checked_add(path.components().skip(1).count())
+            .ok_or(INVALID)?;
         if components > MAX_COMPONENTS {
             return Err(INVALID.into());
         }
@@ -164,7 +177,10 @@ pub(crate) async fn pick_many(label: &str, profile: Inode) -> Result<(Vec<PathBu
 }
 
 async fn pick_one(
-    label: &str, profile: Inode, hint: Option<&Path>, expected_user: Option<User>,
+    label: &str,
+    profile: Inode,
+    hint: Option<&Path>,
+    expected_user: Option<User>,
 ) -> Result<(PathBuf, User)> {
     let (paths, user) = pick(label, profile, hint, expected_user, false, false).await?;
     let [path]: [PathBuf; 1] = paths.try_into().map_err(|_| INVALID)?;
@@ -176,7 +192,10 @@ pub(crate) async fn pick_media_once(label: &str, profile: Inode) -> Result<(Path
 }
 
 async fn pick_media_one(
-    label: &str, profile: Inode, hint: Option<&Path>, expected_user: Option<User>,
+    label: &str,
+    profile: Inode,
+    hint: Option<&Path>,
+    expected_user: Option<User>,
 ) -> Result<(PathBuf, User)> {
     let (paths, user) = pick(label, profile, hint, expected_user, false, true).await?;
     let [path]: [PathBuf; 1] = paths.try_into().map_err(|_| INVALID)?;
@@ -184,7 +203,12 @@ async fn pick_media_one(
 }
 
 async fn pick(
-    label: &str, profile: Inode, hint: Option<&Path>, expected_user: Option<User>, multiple: bool, media: bool,
+    label: &str,
+    profile: Inode,
+    hint: Option<&Path>,
+    expected_user: Option<User>,
+    multiple: bool,
+    media: bool,
 ) -> Result<(Vec<PathBuf>, User)> {
     if multiple && (hint.is_some() || expected_user.is_some() || media) {
         return Err(INVALID.into());
@@ -211,9 +235,23 @@ async fn pick(
     if !hex32(&bus_id) || !hex32(&server_guid) {
         return Err(CHANGED.into());
     }
-    let epoch = DesktopEpoch { proof, desktop, bus_id, server_guid, uid, profile };
+    let epoch = DesktopEpoch {
+        proof,
+        desktop,
+        bus_id,
+        server_guid,
+        uid,
+        profile,
+    };
     epoch.check(&conn).await?;
-    needs_version(&conn, &epoch.desktop, DESKTOP_PATH, "org.freedesktop.portal.FileChooser", 3).await?;
+    needs_version(
+        &conn,
+        &epoch.desktop,
+        DESKTOP_PATH,
+        "org.freedesktop.portal.FileChooser",
+        3,
+    )
+    .await?;
     epoch.check(&conn).await?;
 
     let token = format!("bundle_{}", bus::token()?);
@@ -221,18 +259,26 @@ async fn pick(
     let sender = caller.as_str().trim_start_matches(':').replace('.', "_");
     let request = format!("{DESKTOP_PATH}/request/{sender}/{token}");
     let mut messages = MessageStream::from(&conn);
-    bus::subscribe(&conn, &format!(
-        "type='signal',sender='{}',interface='{REQUEST}',member='Response',path='{request}'",
-        epoch.desktop,
-    )).await?;
+    bus::subscribe(
+        &conn,
+        &format!(
+            "type='signal',sender='{}',interface='{REQUEST}',member='Response',path='{request}'",
+            epoch.desktop,
+        ),
+    )
+    .await?;
     epoch.check(&conn).await?;
 
     // Explicit warning: no continuing host right or live file reference,
     // but the recipient is allowed to retain this particular copy.
     let title = if media && hint.is_some() {
-        format!("Bundle: подтвердите именно ранее указанный файл с уже смонтированного FAT/exFAT в /run/media; другой выбор отменит передачу. Приложение сможет сохранить одну копию до 64 МиБ ({label})")
+        format!(
+            "Bundle: подтвердите именно ранее указанный файл с уже смонтированного FAT/exFAT в /run/media; другой выбор отменит передачу. Приложение сможет сохранить одну копию до 64 МиБ ({label})"
+        )
     } else if media {
-        format!("Bundle: передать один файл с уже смонтированного FAT/exFAT в /run/media. Приложение сможет сохранить одну копию до 64 МиБ ({label})")
+        format!(
+            "Bundle: передать один файл с уже смонтированного FAT/exFAT в /run/media. Приложение сможет сохранить одну копию до 64 МиБ ({label})"
+        )
     } else if multiple {
         format!(
             "Bundle: выбрать от 1 до 16 файлов общей длиной до 64 МиБ для одной передачи. Приложение сможет сохранить все эти копии ({label})"
@@ -246,7 +292,11 @@ async fn pick(
             "Bundle: передать одну копию файла до 64 МиБ. Приложение сможет сохранить эту копию ({label})"
         )
     };
-    let accept = if multiple { "Передать копии один раз" } else { "Передать копию один раз" };
+    let accept = if multiple {
+        "Передать копии один раз"
+    } else {
+        "Передать копию один раз"
+    };
     let mut options = HashMap::from([
         ("handle_token", Variant::from(token.as_str())),
         ("accept_label", Variant::from(accept)),
@@ -265,9 +315,14 @@ async fn pick(
         options.insert("current_folder", Variant::from(bytes));
     }
     let reply = bus::call(
-        &conn, &epoch.desktop, DESKTOP_PATH, "org.freedesktop.portal.FileChooser", "OpenFile",
+        &conn,
+        &epoch.desktop,
+        DESKTOP_PATH,
+        "org.freedesktop.portal.FileChooser",
+        "OpenFile",
         &("", title, options),
-    ).await?;
+    )
+    .await?;
     let body = reply.body();
     if body.len() > 64 * 1024 {
         return Err(INVALID.into());
@@ -289,7 +344,9 @@ async fn pick(
                 Some(uri) => {
                     let path = read::local_uri(&uri)?;
                     validate_path(&path)?;
-                    if media { media::validate_media_path(&path)?; }
+                    if media {
+                        media::validate_media_path(&path)?;
+                    }
                     Some(vec![path])
                 }
                 None => None,
@@ -317,7 +374,10 @@ pub(crate) struct CopySource {
 }
 impl CopySource {
     pub(crate) fn prepare(
-        path: PathBuf, state_root: PathBuf, profile: Inode, chosen_user: User,
+        path: PathBuf,
+        state_root: PathBuf,
+        profile: Inode,
+        chosen_user: User,
     ) -> Result<Self> {
         if User::read()? != chosen_user {
             return Err(CHANGED.into());
@@ -335,7 +395,13 @@ impl CopySource {
             return Err(UNSUPPORTED.into());
         }
         let basename = safe_basename(&source.path)?.to_owned();
-        let prepared = Self { source, stamp, length, fs, basename };
+        let prepared = Self {
+            source,
+            stamp,
+            length,
+            fs,
+            basename,
+        };
         prepared.check()?;
         Ok(prepared)
     }
@@ -346,8 +412,12 @@ impl CopySource {
     pub(crate) async fn confirm(self, label: &str) -> Result<Self> {
         let parent = self.source.path.parent().ok_or(INVALID)?;
         let (path, user) = pick_one(
-            label, self.source.profile, Some(parent), Some(self.source.user),
-        ).await?;
+            label,
+            self.source.profile,
+            Some(parent),
+            Some(self.source.user),
+        )
+        .await?;
         if path.as_os_str().as_bytes() != self.source.path.as_os_str().as_bytes()
             || user != self.source.user
         {
@@ -369,8 +439,13 @@ impl CopySource {
         // faccessat2 branch. We have no write consent and require none.
         self.source.check(false)?;
         let home = &self.source.home.end().0;
-        if allowed_fs(home)? != self.fs || allowed_fs(&self.source.export)? != self.fs
-            || self.source.parents.iter().any(|(_, p)| allowed_fs(p).ok() != Some(self.fs))
+        if allowed_fs(home)? != self.fs
+            || allowed_fs(&self.source.export)? != self.fs
+            || self
+                .source
+                .parents
+                .iter()
+                .any(|(_, p)| allowed_fs(p).ok() != Some(self.fs))
         {
             return Err(CHANGED.into());
         }
@@ -452,17 +527,28 @@ impl CopySource {
         let length = self.length;
         let basename = self.basename.clone();
         drop(input);
-        Ok(CopySnapshot { file: memfd, basename, stamp, seal_mask, user, length })
+        Ok(CopySnapshot {
+            file: memfd,
+            basename,
+            stamp,
+            seal_mask,
+            user,
+            length,
+        })
     }
 
     fn check_input(&self, input: &File) -> Result<()> {
         // SAFETY: read-only descriptor status queries.
         let flags = unsafe { libc::fcntl(input.as_raw_fd(), libc::F_GETFL) };
         let fd_flags = unsafe { libc::fcntl(input.as_raw_fd(), libc::F_GETFD) };
-        if flags < 0 || flags & libc::O_ACCMODE != libc::O_RDONLY
-            || flags & libc::O_NONBLOCK == 0 || flags & libc::O_PATH != 0
-            || fd_flags < 0 || fd_flags & libc::FD_CLOEXEC == 0
-            || FileStamp::read(input)? != self.stamp || allowed_fs(input)? != self.fs
+        if flags < 0
+            || flags & libc::O_ACCMODE != libc::O_RDONLY
+            || flags & libc::O_NONBLOCK == 0
+            || flags & libc::O_PATH != 0
+            || fd_flags < 0
+            || fd_flags & libc::FD_CLOEXEC == 0
+            || FileStamp::read(input)? != self.stamp
+            || allowed_fs(input)? != self.fs
         {
             return Err(CHANGED.into());
         }
@@ -498,8 +584,7 @@ fn check_sources(sources: &[CopySource], deadline: Instant, readable: bool) -> R
     let mut total = 0u64;
     for source in sources {
         within(deadline)?;
-        if source.source.user != first.source.user
-            || source.source.profile != first.source.profile
+        if source.source.user != first.source.user || source.source.profile != first.source.profile
         {
             return Err(CHANGED.into());
         }
@@ -509,7 +594,9 @@ fn check_sources(sources: &[CopySource], deadline: Instant, readable: bool) -> R
         {
             return Err(INVALID.into());
         }
-        components = components.checked_add(source.source.path.components().skip(1).count()).ok_or(INVALID)?;
+        components = components
+            .checked_add(source.source.path.components().skip(1).count())
+            .ok_or(INVALID)?;
         if components > MAX_COMPONENTS {
             return Err(INVALID.into());
         }
@@ -527,7 +614,11 @@ fn check_sources(sources: &[CopySource], deadline: Instant, readable: bool) -> R
 }
 
 pub(crate) fn prepare_many(
-    paths: Vec<PathBuf>, state_root: PathBuf, profile: Inode, user: User, deadline: Instant,
+    paths: Vec<PathBuf>,
+    state_root: PathBuf,
+    profile: Inode,
+    user: User,
+    deadline: Instant,
 ) -> Result<Vec<CopySource>> {
     // This is also checked in the picker, before even entering the worker.
     // Recheck private input defensively before the first metadata pin.
@@ -572,7 +663,8 @@ pub(crate) fn seal_many(sources: Vec<CopySource>, deadline: Instant) -> Result<V
     validate_snapshots(&snapshots)?;
     if sources.len() != snapshots.len()
         || sources.iter().zip(&snapshots).any(|(source, snapshot)| {
-            source.source.user != snapshot.user || source.length != snapshot.length
+            source.source.user != snapshot.user
+                || source.length != snapshot.length
                 || source.basename != snapshot.basename
         })
     {
@@ -595,7 +687,10 @@ fn within(deadline: Instant) -> Result<()> {
 fn anonymous() -> Result<File> {
     // SAFETY: constant, nonsensitive name, supported flags, no disk fallback.
     let fd = unsafe {
-        libc::memfd_create(c"bundle-document-copy".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
+        libc::memfd_create(
+            c"bundle-document-copy".as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+        )
     };
     if fd < 0 {
         return Err(io::Error::last_os_error().into());
@@ -651,10 +746,16 @@ impl CopySnapshot {
     /// or consult the original source, account name service, or portal.
     pub(crate) fn revalidate(&self) -> Result<()> {
         let m = self.file.metadata()?;
-        if User::read()? != self.user || !m.is_file() || m.uid() != self.user.uid
-            || m.gid() != self.user.gid || m.nlink() != 0 || m.mode() & 0o7777 != 0o400
-            || m.len() != self.length || self.length > MAX_BYTES
-            || fs_kind(&self.file)? != TMPFS || FileStamp::read(&self.file)? != self.stamp
+        if User::read()? != self.user
+            || !m.is_file()
+            || m.uid() != self.user.uid
+            || m.gid() != self.user.gid
+            || m.nlink() != 0
+            || m.mode() & 0o7777 != 0o400
+            || m.len() != self.length
+            || self.length > MAX_BYTES
+            || fs_kind(&self.file)? != TMPFS
+            || FileStamp::read(&self.file)? != self.stamp
         {
             return Err(CHANGED.into());
         }
@@ -665,9 +766,12 @@ impl CopySnapshot {
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         let offset = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) };
         if observed_seals(&self.file)? != self.seal_mask
-            || fd_flags < 0 || fd_flags & libc::FD_CLOEXEC == 0
-            || flags < 0 || flags & libc::O_ACCMODE != libc::O_RDWR
-            || flags & libc::O_PATH != 0 || offset != 0
+            || fd_flags < 0
+            || fd_flags & libc::FD_CLOEXEC == 0
+            || flags < 0
+            || flags & libc::O_ACCMODE != libc::O_RDWR
+            || flags & libc::O_PATH != 0
+            || offset != 0
         {
             return Err(CHANGED.into());
         }
@@ -689,7 +793,8 @@ pub(crate) fn validate_snapshots(snapshots: &[CopySnapshot]) -> Result<()> {
     for snapshot in snapshots {
         snapshot.revalidate()?;
         let meta = snapshot.file.metadata()?;
-        if snapshot.user != user || snapshot.basename.contains('/')
+        if snapshot.user != user
+            || snapshot.basename.contains('/')
             || safe_basename(Path::new(&snapshot.basename))? != snapshot.basename.as_str()
             || !inodes.insert((meta.dev(), meta.ino()))
             || !fds.insert(snapshot.file.as_raw_fd())

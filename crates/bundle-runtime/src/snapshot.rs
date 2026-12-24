@@ -62,7 +62,9 @@ fn pinned_disk_file(dir: &File) -> io::Result<File> {
     let file = unsafe { File::from_raw_fd(fd) };
     let meta = file.metadata()?;
     if !meta.is_file() || meta.nlink() != 0 || meta.dev() != dir_meta.dev() {
-        return Err(io::Error::other("snapshot scratch did not yield an anonymous file"));
+        return Err(io::Error::other(
+            "snapshot scratch did not yield an anonymous file",
+        ));
     }
     require_disk(&file)?;
     Ok(file)
@@ -116,7 +118,9 @@ pub(super) const SYSTEM_INSPECT_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// On the large path, also authenticate the anonymous inode's RO procfd view
 /// before dropping the sole write handle. No name or HOME fallback.
 pub(super) fn snapshot_pinned_scratch_for_slot(
-    source: &mut File, scratch: Option<&File>, expected_len: u64,
+    source: &mut File,
+    scratch: Option<&File>,
+    expected_len: u64,
 ) -> Result<File> {
     if !(64..=SYSTEM_INSPECT_MAX_BYTES).contains(&expected_len) {
         return Err("system slot outside diagnostic snapshot size bound".into());

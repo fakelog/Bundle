@@ -6,7 +6,10 @@ use serde::Serialize;
 use std::{
     collections::HashSet,
     fs::{self, File, Metadata, OpenOptions},
-    os::{fd::AsRawFd, unix::fs::{MetadataExt, OpenOptionsExt}},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
     time::{Duration, Instant},
 };
 
@@ -40,7 +43,10 @@ impl InstanceTarget {
         for (i, byte) in digest.iter_mut().enumerate() {
             *byte = u8::from_str_radix(&key[i * 2..i * 2 + 2], 16)?;
         }
-        Ok(Self { digest, identity: None })
+        Ok(Self {
+            digest,
+            identity: None,
+        })
     }
 
     fn key(&self) -> String {
@@ -48,9 +54,11 @@ impl InstanceTarget {
     }
 
     fn matches(&self, p: &Package) -> bool {
-        p.digest == self.digest && self.identity.as_ref().is_none_or(|(id, key)| {
-            &p.manifest.id == id && &p.publisher == key
-        })
+        p.digest == self.digest
+            && self
+                .identity
+                .as_ref()
+                .is_none_or(|(id, key)| &p.manifest.id == id && &p.publisher == key)
     }
 }
 
@@ -132,7 +140,8 @@ impl Candidate {
             return Err("supervisor lease changed".into());
         }
         let snapshot = peer.snapshot(lock.offset)?;
-        let mut image = shared::validated_snapshot(&snapshot, None)?.ok_or("invalid immutable snapshot")?;
+        let mut image =
+            shared::validated_snapshot(&snapshot, None)?.ok_or("invalid immutable snapshot")?;
         if !target.matches(&verify(&mut image)?) {
             return Err("supervisor snapshot digest differs".into());
         }
@@ -152,7 +161,11 @@ impl Candidate {
             }
         }
         let candidate = Self {
-            file, lock, peer, lease, snapshot,
+            file,
+            lock,
+            peer,
+            lease,
+            snapshot,
             exe: Identity::from(metadata),
         };
         candidate.recheck()?;
@@ -161,12 +174,14 @@ impl Candidate {
 
     fn recheck(&self) -> Result<()> {
         if Identity::from(leases::check_file(&self.file)?) != self.lease
-            || leases::supervisor(&self.file)? != Some(self.lock) {
+            || leases::supervisor(&self.file)? != Some(self.lock)
+        {
             return Err("supervisor lease changed".into());
         }
         self.peer.validate()?;
         if Identity::from(self.peer.snapshot(self.lock.offset)?.metadata()?) != self.snapshot
-            || Identity::from(self.peer.executable()?.metadata()?) != self.exe {
+            || Identity::from(self.peer.executable()?.metadata()?) != self.exe
+        {
             return Err("supervisor identity changed".into());
         }
         self.peer.validate()?;
@@ -242,7 +257,10 @@ fn scan(target: &InstanceTarget, writable: bool) -> Result<(InstanceReport, Vec<
                 let pin = leases::open_at(&dir, &name, libc::O_PATH | libc::O_NOFOLLOW)?;
                 let m = leases::check_file(&pin)?;
                 let mut options = OpenOptions::new();
-                options.read(true).write(writable).custom_flags(libc::O_NONBLOCK);
+                options
+                    .read(true)
+                    .write(writable)
+                    .custom_flags(libc::O_NONBLOCK);
                 let file = options.open(format!("/proc/self/fd/{}", pin.as_raw_fd()))?;
                 if Identity::from(leases::check_file(&file)?) != Identity::from(m) {
                     return Err("instance file changed".into());
@@ -252,7 +270,9 @@ fn scan(target: &InstanceTarget, writable: bool) -> Result<(InstanceReport, Vec<
                 if !inodes.insert((meta.dev(), meta.ino())) {
                     return Err("duplicate instance inode".into());
                 }
-                let Some(lock) = leases::supervisor(&file)? else { return Ok(None) };
+                let Some(lock) = leases::supervisor(&file)? else {
+                    return Ok(None);
+                };
                 if !pids.insert(lock.pid) {
                     duplicate_pids.insert(lock.pid);
                     return Err("duplicate supervisor record".into());
@@ -330,7 +350,14 @@ pub fn stop_instances(target: &InstanceTarget) -> Result<StopReport> {
                 }
                 waiting.push(candidate);
             }
-            Err(error) if matches!(error.raw_os_error(), Some(libc::EACCES) | Some(libc::EAGAIN)) => pending += 1,
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EACCES) | Some(libc::EAGAIN)
+                ) =>
+            {
+                pending += 1
+            }
             Err(_) => unknown += 1,
         }
     }
@@ -356,9 +383,21 @@ pub fn stop_instances(target: &InstanceTarget) -> Result<StopReport> {
     let complete = before.unknown == 0
         && before.snapshot_lease != "unknown"
         && before.verified == observed_exit
-        && pending == 0 && timeout == 0 && unknown == 0
-        && after.verified == 0 && after.unknown == 0 && after.snapshot_lease == "absent";
+        && pending == 0
+        && timeout == 0
+        && unknown == 0
+        && after.verified == 0
+        && after.unknown == 0
+        && after.snapshot_lease == "absent";
     Ok(StopReport {
-        schema: 1, before, after, requested, observed_exit, pending, timeout, unknown, complete,
+        schema: 1,
+        before,
+        after,
+        requested,
+        observed_exit,
+        pending,
+        timeout,
+        unknown,
+        complete,
     })
 }

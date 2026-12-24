@@ -4,8 +4,8 @@ pub use bundle_permissions::{
     check_candidate_publisher, valid_device_path,
 };
 pub use device_access::{
-    DeviceCandidate, DeviceInventory, change_named_device, device_inventory, device_inventory_pinned,
-    grant_device_paths, grant_device_paths_conditional,
+    DeviceCandidate, DeviceInventory, change_named_device, device_inventory,
+    device_inventory_pinned, grant_device_paths, grant_device_paths_conditional,
 };
 mod explain;
 mod system_apps;
@@ -23,22 +23,26 @@ pub use bundle_sandbox::{
     BWRAP, CheckedBwrap, FuseDriverError, FuseKind, PROXY_PATH, enter_if_helper,
     host_abi_layout_status, passive_driver_path, proxy_version,
 };
-pub use explain::{LaunchExplanation, explain_permissions, explain_permissions_with_scratch, open_explain_input};
+pub use explain::{
+    LaunchExplanation, explain_permissions, explain_permissions_with_scratch, open_explain_input,
+};
 pub use system_apps::diagnosis::{RequiredObservation, SystemAppExplanation, SystemRule};
 pub use system_apps::{
-    MAX_SYSTEM_POLICY_BYTES, SystemPolicy, SystemPolicyBuild, check_system_policy,
-    parse_system_policy, DeclaredBuiltin, InspectedArtifact, SlotList, SlotRow,
-    SystemSlotInspection, inspect_system_slot_with_scratch, list_system_slots, validate_system_slot_id,
-    SystemRequiredReductionRequest, SystemRequiredPermissionReview, SystemRequiredPermissionRevoke,
-    review_system_required_permission, revoke_system_required_permission, validate_system_reduction_scope,
-    SystemRequiredRetryRequest, SystemRequiredRetryReview, SystemRequiredRetryReceipt,
-    review_system_required_retry, retry_system_required_permission,
-    SystemRequiredGrantRequest, SystemRequiredGrantReview, SystemRequiredGrantReceipt,
-    review_system_required_grant, grant_system_required_permission,
-    SystemRequiredReaffirmRequest, SystemRequiredReaffirmReview, SystemRequiredReaffirmReceipt,
-    review_system_required_reaffirm, reaffirm_system_required_denied_revision,
-    SystemOptionalReductionRequest, SystemOptionalPermissionReview, SystemOptionalPermissionRevoke,
-    review_system_optional_permission, revoke_system_optional_permission, validate_system_optional_reduction_scope,
+    DeclaredBuiltin, InspectedArtifact, MAX_SYSTEM_POLICY_BYTES, SlotList, SlotRow,
+    SystemOptionalPermissionReview, SystemOptionalPermissionRevoke, SystemOptionalReductionRequest,
+    SystemPolicy, SystemPolicyBuild, SystemRequiredGrantReceipt, SystemRequiredGrantRequest,
+    SystemRequiredGrantReview, SystemRequiredPermissionReview, SystemRequiredPermissionRevoke,
+    SystemRequiredReaffirmReceipt, SystemRequiredReaffirmRequest, SystemRequiredReaffirmReview,
+    SystemRequiredReductionRequest, SystemRequiredRetryReceipt, SystemRequiredRetryRequest,
+    SystemRequiredRetryReview, SystemSlotInspection, check_system_policy,
+    grant_system_required_permission, inspect_system_slot_with_scratch, list_system_slots,
+    parse_system_policy, reaffirm_system_required_denied_revision,
+    retry_system_required_permission, review_system_optional_permission,
+    review_system_required_grant, review_system_required_permission,
+    review_system_required_reaffirm, review_system_required_retry,
+    revoke_system_optional_permission, revoke_system_required_permission,
+    validate_system_optional_reduction_scope, validate_system_reduction_scope,
+    validate_system_slot_id,
 };
 
 /// Explicit system-policy draft inputs do not accept path aliases or special
@@ -220,7 +224,9 @@ pub fn grant_pcsc_pinned(file: &mut std::fs::File, expected: Option<&str>) -> Re
     if !package.manifest.builtins().any(|p| p == Permission::Pcsc) {
         return Err("pcsc was not requested".into());
     }
-    let publisher = package.publisher.as_ref()
+    let publisher = package
+        .publisher
+        .as_ref()
         .ok_or("pcsc requires a signed, locally trusted publisher")?;
     require_trust(&package)?;
     let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
@@ -312,7 +318,12 @@ pub fn run_desktop(file: &mut std::fs::File) -> Result<i32> {
 /// Open the reviewed exact artifact through the trusted installed runtime.
 /// A changed file must not silently replace the verified build.
 pub fn run_desktop_expected(file: &mut std::fs::File, digest: &str) -> Result<i32> {
-    launch(file, Action::Launch(Launch::Desktop(&[])), Some(digest), None)
+    launch(
+        file,
+        Action::Launch(Launch::Desktop(&[])),
+        Some(digest),
+        None,
+    )
 }
 
 fn desktop_session() -> bool {
@@ -323,33 +334,38 @@ fn desktop_session() -> bool {
 
 fn copy_files_switch(arg: &std::ffi::OsStr) -> bool {
     arg == "--bundle-open-files-copy"
-        || arg.as_encoded_bytes().starts_with(b"--bundle-open-files-copy=")
+        || arg
+            .as_encoded_bytes()
+            .starts_with(b"--bundle-open-files-copy=")
 }
 
 fn copy_file_switch(arg: &std::ffi::OsStr) -> bool {
     arg == "--bundle-open-file-copy"
-        || arg.as_encoded_bytes().starts_with(b"--bundle-open-file-copy=")
+        || arg
+            .as_encoded_bytes()
+            .starts_with(b"--bundle-open-file-copy=")
 }
 
 fn copy_media_file_switch(arg: &std::ffi::OsStr) -> bool {
     arg == "--bundle-open-media-file-copy"
-        || arg.as_encoded_bytes().starts_with(b"--bundle-open-media-file-copy=")
+        || arg
+            .as_encoded_bytes()
+            .starts_with(b"--bundle-open-media-file-copy=")
 }
 
 fn edit_file_switch(arg: &std::ffi::OsStr) -> bool {
-    arg == "--bundle-edit-file"
-        || arg.as_encoded_bytes().starts_with(b"--bundle-edit-file=")
+    arg == "--bundle-edit-file" || arg.as_encoded_bytes().starts_with(b"--bundle-edit-file=")
 }
 
 fn reopen_document_switch(arg: &std::ffi::OsStr) -> bool {
     arg == "--bundle-open-document"
-        || arg.as_encoded_bytes().starts_with(b"--bundle-open-document=")
+        || arg
+            .as_encoded_bytes()
+            .starts_with(b"--bundle-open-document=")
 }
 
 fn existing_document_argument(value: &str) -> Result<(&str, &str)> {
-    let (digest, id) = value
-        .split_once(':')
-        .ok_or("expected SHA-256:DOC_ID")?;
+    let (digest, id) = value.split_once(':').ok_or("expected SHA-256:DOC_ID")?;
     if digest.len() != 64
         || !digest
             .bytes()
@@ -366,10 +382,14 @@ fn existing_document_argument(value: &str) -> Result<(&str, &str)> {
 fn embedded_action(args: &[std::ffi::OsString]) -> Action<'_> {
     match args {
         [delimiter, rest @ ..] if delimiter == "--" => Action::Launch(Launch::Desktop(rest)),
-        [arg] if arg == "--bundle-open-media-file-copy" => Action::Launch(Launch::OpenMediaFileCopy),
+        [arg] if arg == "--bundle-open-media-file-copy" => {
+            Action::Launch(Launch::OpenMediaFileCopy)
+        }
         [arg] if copy_media_file_switch(arg) => {
             use std::os::unix::ffi::OsStrExt;
-            let path = arg.as_bytes().strip_prefix(b"--bundle-open-media-file-copy=")
+            let path = arg
+                .as_bytes()
+                .strip_prefix(b"--bundle-open-media-file-copy=")
                 .map(std::ffi::OsStr::from_bytes);
             Action::Launch(Launch::OpenMediaFileCopyPath(path))
         }
@@ -383,7 +403,9 @@ fn embedded_action(args: &[std::ffi::OsString]) -> Action<'_> {
         [arg] if arg == "--bundle-open-file-copy" => Action::Launch(Launch::OpenFileCopy),
         [arg] if copy_file_switch(arg) => {
             use std::os::unix::ffi::OsStrExt;
-            let path = arg.as_bytes().strip_prefix(b"--bundle-open-file-copy=")
+            let path = arg
+                .as_bytes()
+                .strip_prefix(b"--bundle-open-file-copy=")
                 .map(std::ffi::OsStr::from_bytes);
             Action::Launch(Launch::OpenFileCopyPath(path))
         }
@@ -393,7 +415,9 @@ fn embedded_action(args: &[std::ffi::OsString]) -> Action<'_> {
         [arg] if arg == "--bundle-edit-file" => Action::Launch(Launch::EditFile),
         [arg] if edit_file_switch(arg) => {
             use std::os::unix::ffi::OsStrExt;
-            let path = arg.as_bytes().strip_prefix(b"--bundle-edit-file=")
+            let path = arg
+                .as_bytes()
+                .strip_prefix(b"--bundle-edit-file=")
                 .map(std::ffi::OsStr::from_bytes);
             Action::Launch(Launch::EditFilePath(path))
         }
@@ -402,12 +426,10 @@ fn embedded_action(args: &[std::ffi::OsString]) -> Action<'_> {
         args if args.iter().any(|arg| edit_file_switch(arg)) => {
             Action::Launch(Launch::EditFilePath(None))
         }
-        [arg] if reopen_document_switch(arg) => {
-            Action::Launch(Launch::ReopenDocument(
-                arg.to_str()
-                    .and_then(|s| s.strip_prefix("--bundle-open-document=")),
-            ))
-        }
+        [arg] if reopen_document_switch(arg) => Action::Launch(Launch::ReopenDocument(
+            arg.to_str()
+                .and_then(|s| s.strip_prefix("--bundle-open-document=")),
+        )),
         // A reserved reopen control argument cannot be mixed with ordinary
         // argv or another action. The leading -- escape remains literal.
         args if args.iter().any(|arg| reopen_document_switch(arg)) => {
@@ -471,8 +493,8 @@ fn launch(
 ) -> Result<i32> {
     // Capture genuine existing output before opening any snapshot/profile or
     // resource descriptors. Only a later actual typed serial stage uses it.
-    let mut serial_stdio = matches!(&action, Action::Launch(_))
-        .then(bundle_sandbox::SerialStdio::capture);
+    let mut serial_stdio =
+        matches!(&action, Action::Launch(_)).then(bundle_sandbox::SerialStdio::capture);
     // An argv pathname is a proposed selection, never proof of user consent.
     // Reject malformed explicit modes before acquiring a profile or prompting.
     if let Action::Launch(Launch::OpenFilePath(path)) = &action {
@@ -487,7 +509,9 @@ fn launch(
     let copy = match &action {
         Action::Launch(Launch::OpenFileCopy) => Some(None),
         Action::Launch(Launch::OpenFileCopyPath(path)) => {
-            let path = std::path::Path::new(path.ok_or("use exactly --bundle-open-file-copy or --bundle-open-file-copy=/absolute/path")?);
+            let path = std::path::Path::new(path.ok_or(
+                "use exactly --bundle-open-file-copy or --bundle-open-file-copy=/absolute/path",
+            )?);
             // A proposed pathname is not consent or source access. Reject
             // malformed/mixed controls before any profile or consent work.
             bundle_permissions::validate_exact_copy_path(path)?;
@@ -511,7 +535,9 @@ fn launch(
     let copies = match &action {
         Action::Launch(Launch::OpenFilesCopy(valid)) => {
             if !*valid {
-                return Err("use exactly --bundle-open-files-copy without paths or extra arguments".into());
+                return Err(
+                    "use exactly --bundle-open-files-copy without paths or extra arguments".into(),
+                );
             }
             true
         }
@@ -526,7 +552,11 @@ fn launch(
         // SAFETY: credential queries receive distinct live output pointers.
         if unsafe { libc::getresuid(&mut uid, &mut euid, &mut suid) } != 0
             || unsafe { libc::getresgid(&mut gid, &mut egid, &mut sgid) } != 0
-            || uid == 0 || uid != euid || uid != suid || gid != egid || gid != sgid
+            || uid == 0
+            || uid != euid
+            || uid != suid
+            || gid != egid
+            || gid != sgid
         {
             return Err("explicit media copy requires unchanged non-root user credentials".into());
         }
@@ -542,7 +572,9 @@ fn launch(
     let edit = match &action {
         Action::Launch(Launch::EditFile) => Some(None),
         Action::Launch(Launch::EditFilePath(path)) => {
-            let path = std::path::Path::new(path.ok_or("use exactly --bundle-edit-file or --bundle-edit-file=/absolute/path")?);
+            let path = std::path::Path::new(
+                path.ok_or("use exactly --bundle-edit-file or --bundle-edit-file=/absolute/path")?,
+            );
             bundle_permissions::validate_exact_write_path(path)?;
             Some(Some(path))
         }
@@ -590,79 +622,127 @@ fn launch(
     // nonempty system rule rather than falling into an alternate profile.
     let use_preapproval = admission.is_some()
         && matches!(&action, Action::Launch(mode) if !matches!(mode, Launch::Run(_) | Launch::ChooseFile));
-    let shared = shared::acquire(file, |source, package| {
-        // All origins: reject missing/unsigned write declaration before
-        // acquiring a digest profile or allowing any consent. A system
-        // canonical trust proof is still acquired by shared::acquire for
-        // an eligible root preapproval rule, not replaced by an alternate
-        // HOME/XDG publisher lookup.
-        if edit.is_some() {
-            if package.publisher.is_none() {
-                return Err("explicit document editing requires a signed, locally trusted publisher".into());
-            }
-            if !package.manifest.permission.as_ref().is_some_and(|requests| {
-                requests.optional.builtins().any(|p| p == Permission::DocumentsWrite)
-                    && !package.manifest.required(Permission::DocumentsWrite)
-            }) {
-                return Err("explicit document editing requires optional documents-write".into());
-            }
-            if admission.is_none() {
-                require_trust(package)?;
-            }
-        }
-        if copy.is_some() || media_copy.is_some() || copies {
-            // All actual origins reject an unsigned package or anything
-            // other than a grouped optional documents declaration before
-            // acquiring the digest profile or asking for any consent.
-            if package.publisher.is_none() {
-                return Err("explicit file copy requires a signed, locally trusted publisher".into());
-            }
-            if !package.manifest.permission.as_ref().is_some_and(|requests| {
-                requests.optional.builtins().any(|p| p == Permission::Documents)
-                    && !package.manifest.required(Permission::Documents)
-            }) {
-                return Err("explicit file copy requires optional documents".into());
-            }
-            if admission.is_none() {
-                require_trust(package)?;
-            }
-        }
-        if let Some(admission) = admission {
-            let scopes = admission.admit(source, package)?;
-            if !scopes.is_empty() && matches!(&action, Action::Launch(Launch::ChooseFile)) {
-                return Err("legacy --bundle-choose-file is unavailable with system preapproval; use --bundle-open-file or an empty administrator preapproval rule".into());
-            }
-            if !use_preapproval || scopes.is_empty() {
-                require_trust(package)?;
-            } else {
-                // Reject explicit invalid launch arguments/declarations before
-                // creating even the canonical digest directory.
-                if reopen.is_some_and(|(digest, _)| digest != package.key()) {
-                    return Err("document receipt SHA-256 does not match the verified build".into());
+    let shared = shared::acquire(
+        file,
+        |source, package| {
+            // All origins: reject missing/unsigned write declaration before
+            // acquiring a digest profile or allowing any consent. A system
+            // canonical trust proof is still acquired by shared::acquire for
+            // an eligible root preapproval rule, not replaced by an alternate
+            // HOME/XDG publisher lookup.
+            if edit.is_some() {
+                if package.publisher.is_none() {
+                    return Err(
+                        "explicit document editing requires a signed, locally trusted publisher"
+                            .into(),
+                    );
                 }
-                if let Some(key) = optional_key {
-                    bundle_permissions::validate_optional_scope(&package.manifest, key)?;
-                }
-                let needed = match &action {
-                    Action::Launch(Launch::OpenFile | Launch::OpenFiles | Launch::OpenFilePath(_) | Launch::OpenFileCopy | Launch::OpenFileCopyPath(_) | Launch::OpenMediaFileCopy | Launch::OpenMediaFileCopyPath(_) | Launch::OpenFilesCopy(_) | Launch::ReopenDocument(_)) => Some(Permission::Documents),
-                    Action::Launch(Launch::OpenFolder) => Some(Permission::DocumentFolders),
-                    Action::Launch(Launch::EditFile | Launch::EditFilePath(_)) => Some(Permission::DocumentsWrite),
-                    _ => None,
-                };
-                if let Some(scope) = needed
-                    && (!package.manifest.builtins().any(|p| p == scope)
-                        || package.manifest.required(scope))
+                if !package
+                    .manifest
+                    .permission
+                    .as_ref()
+                    .is_some_and(|requests| {
+                        requests
+                            .optional
+                            .builtins()
+                            .any(|p| p == Permission::DocumentsWrite)
+                            && !package.manifest.required(Permission::DocumentsWrite)
+                    })
                 {
-                    return Err("required document scope for explicit open was not declared optional".into());
+                    return Err(
+                        "explicit document editing requires optional documents-write".into(),
+                    );
+                }
+                if admission.is_none() {
+                    require_trust(package)?;
                 }
             }
-            Ok(scopes)
-        } else {
-            Ok(Vec::new())
-        }
-    }, use_preapproval)?;
+            if copy.is_some() || media_copy.is_some() || copies {
+                // All actual origins reject an unsigned package or anything
+                // other than a grouped optional documents declaration before
+                // acquiring the digest profile or asking for any consent.
+                if package.publisher.is_none() {
+                    return Err(
+                        "explicit file copy requires a signed, locally trusted publisher".into(),
+                    );
+                }
+                if !package
+                    .manifest
+                    .permission
+                    .as_ref()
+                    .is_some_and(|requests| {
+                        requests
+                            .optional
+                            .builtins()
+                            .any(|p| p == Permission::Documents)
+                            && !package.manifest.required(Permission::Documents)
+                    })
+                {
+                    return Err("explicit file copy requires optional documents".into());
+                }
+                if admission.is_none() {
+                    require_trust(package)?;
+                }
+            }
+            if let Some(admission) = admission {
+                let scopes = admission.admit(source, package)?;
+                if !scopes.is_empty() && matches!(&action, Action::Launch(Launch::ChooseFile)) {
+                    return Err("legacy --bundle-choose-file is unavailable with system preapproval; use --bundle-open-file or an empty administrator preapproval rule".into());
+                }
+                if !use_preapproval || scopes.is_empty() {
+                    require_trust(package)?;
+                } else {
+                    // Reject explicit invalid launch arguments/declarations before
+                    // creating even the canonical digest directory.
+                    if reopen.is_some_and(|(digest, _)| digest != package.key()) {
+                        return Err(
+                            "document receipt SHA-256 does not match the verified build".into()
+                        );
+                    }
+                    if let Some(key) = optional_key {
+                        bundle_permissions::validate_optional_scope(&package.manifest, key)?;
+                    }
+                    let needed = match &action {
+                        Action::Launch(
+                            Launch::OpenFile
+                            | Launch::OpenFiles
+                            | Launch::OpenFilePath(_)
+                            | Launch::OpenFileCopy
+                            | Launch::OpenFileCopyPath(_)
+                            | Launch::OpenMediaFileCopy
+                            | Launch::OpenMediaFileCopyPath(_)
+                            | Launch::OpenFilesCopy(_)
+                            | Launch::ReopenDocument(_),
+                        ) => Some(Permission::Documents),
+                        Action::Launch(Launch::OpenFolder) => Some(Permission::DocumentFolders),
+                        Action::Launch(Launch::EditFile | Launch::EditFilePath(_)) => {
+                            Some(Permission::DocumentsWrite)
+                        }
+                        _ => None,
+                    };
+                    if let Some(scope) = needed
+                        && (!package.manifest.builtins().any(|p| p == scope)
+                            || package.manifest.required(scope))
+                    {
+                        return Err(
+                            "required document scope for explicit open was not declared optional"
+                                .into(),
+                        );
+                    }
+                }
+                Ok(scopes)
+            } else {
+                Ok(Vec::new())
+            }
+        },
+        use_preapproval,
+    )?;
     let package = &shared.package;
-    if !package.manifest.devices().any(|(_, selector, _)| selector.is_serial()) {
+    if !package
+        .manifest
+        .devices()
+        .any(|(_, selector, _)| selector.is_serial())
+    {
         drop(serial_stdio.take());
     }
     if let Some(proof) = &shared.system {
@@ -747,7 +827,10 @@ fn launch(
         bundle_permissions::Policy::open_system(
             &package.digest,
             &package.manifest,
-            package.publisher.as_ref().ok_or("system application must be signed")?,
+            package
+                .publisher
+                .as_ref()
+                .ok_or("system application must be signed")?,
             std::sync::Arc::clone(proof),
         )?
     } else {
@@ -755,7 +838,12 @@ fn launch(
             &package.digest,
             &package.manifest,
             std::sync::Arc::clone(&shared.profile),
-            std::sync::Arc::clone(shared.profile_parent.as_ref().ok_or("missing ordinary profile parent")?),
+            std::sync::Arc::clone(
+                shared
+                    .profile_parent
+                    .as_ref()
+                    .ok_or("missing ordinary profile parent")?,
+            ),
         )?
     };
     let action = match action {
@@ -774,19 +862,34 @@ fn launch(
             return Ok(0);
         }
     };
+    // Non-interactive ordinary launches cannot obtain new required grants.
+    // A read-only diagnostic can reject missing grants before qualifying the
+    // host sandbox; every actual launch still goes through qualification and
+    // the later authenticated launch-access check under the choices lock.
+    if shared.system.is_none()
+        && (matches!(&action, Launch::Run(_))
+            || (matches!(&action, Launch::Desktop(_)) && !desktop_session()))
+    {
+        policy.check_required()?;
+    }
     // Keep this exact executable pinned across desktop interaction; never
     // request permissions or open a picker for an unsupported sandbox.
     let bwrap = CheckedBwrap::qualify()?;
     let launch_consent = |interactive: bool| -> Result<_> {
         check_system()?;
         let once = if shared.system.is_some() {
-            Some(policy.request_system_required(
-                &package.manifest,
-                &package.digest,
-                package.publisher.as_ref().ok_or("system application must be signed")?,
-                &shared.preapproved,
-                interactive && desktop_session(),
-            )?)
+            Some(
+                policy.request_system_required(
+                    &package.manifest,
+                    &package.digest,
+                    package
+                        .publisher
+                        .as_ref()
+                        .ok_or("system application must be signed")?,
+                    &shared.preapproved,
+                    interactive && desktop_session(),
+                )?,
+            )
         } else if interactive && desktop_session() {
             let once = policy.request_required(
                 &package.manifest,
@@ -854,13 +957,23 @@ fn launch(
                 policy.check_required()?;
             }
             check_system()?;
-            let publisher = package.publisher.as_ref().ok_or("missing verified publisher")?;
+            let publisher = package
+                .publisher
+                .as_ref()
+                .ok_or("missing verified publisher")?;
             copy_selected = Some(match copy.ok_or("missing explicit file copy request")? {
                 Some(path) => policy.choose_copy_document_path(
-                    &package.manifest, &package.digest, publisher, path, &check_system,
+                    &package.manifest,
+                    &package.digest,
+                    publisher,
+                    path,
+                    check_system,
                 )?,
                 None => policy.choose_copy_document(
-                    &package.manifest, &package.digest, publisher, &check_system,
+                    &package.manifest,
+                    &package.digest,
+                    publisher,
+                    check_system,
                 )?,
             });
             (&[][..], once)
@@ -875,15 +988,27 @@ fn launch(
                 policy.check_required()?;
             }
             check_system()?;
-            let publisher = package.publisher.as_ref().ok_or("missing verified publisher")?;
-            copy_selected = Some(match media_copy.ok_or("missing explicit media file copy request")? {
-                Some(path) => policy.choose_media_copy_document_path(
-                    &package.manifest, &package.digest, publisher, path, &check_system,
-                )?,
-                None => policy.choose_media_copy_document(
-                    &package.manifest, &package.digest, publisher, &check_system,
-                )?,
-            });
+            let publisher = package
+                .publisher
+                .as_ref()
+                .ok_or("missing verified publisher")?;
+            copy_selected = Some(
+                match media_copy.ok_or("missing explicit media file copy request")? {
+                    Some(path) => policy.choose_media_copy_document_path(
+                        &package.manifest,
+                        &package.digest,
+                        publisher,
+                        path,
+                        check_system,
+                    )?,
+                    None => policy.choose_media_copy_document(
+                        &package.manifest,
+                        &package.digest,
+                        publisher,
+                        check_system,
+                    )?,
+                },
+            );
             // Existing SelectedCopy suppresses the ordinary saved Documents
             // view for this launch and stages just the virtual basename.
             (&[][..], once)
@@ -897,9 +1022,15 @@ fn launch(
                 policy.check_required()?;
             }
             check_system()?;
-            let publisher = package.publisher.as_ref().ok_or("missing verified publisher")?;
+            let publisher = package
+                .publisher
+                .as_ref()
+                .ok_or("missing verified publisher")?;
             copies_selected = Some(policy.choose_copy_documents(
-                &package.manifest, &package.digest, publisher, &check_system,
+                &package.manifest,
+                &package.digest,
+                publisher,
+                check_system,
             )?);
             (&[][..], once)
         }
@@ -912,10 +1043,16 @@ fn launch(
                 policy.check_required()?;
             }
             check_system()?;
-            let publisher = package.publisher.as_ref().ok_or("missing verified publisher")?;
+            let publisher = package
+                .publisher
+                .as_ref()
+                .ok_or("missing verified publisher")?;
             writable_selected = Some(policy.choose_writable_selected(
-                &package.manifest, &package.digest, publisher,
-                edit.ok_or("missing explicit document edit request")?, &check_system,
+                &package.manifest,
+                &package.digest,
+                publisher,
+                edit.ok_or("missing explicit document edit request")?,
+                check_system,
             )?);
             (&[][..], once)
         }
@@ -972,21 +1109,36 @@ fn launch(
         existing
     } else if let Some(copies) = copies_selected {
         policy.launch_access_with_selected_copies(
-            &package.manifest, &package.digest,
-            package.publisher.as_ref().ok_or("missing verified publisher")?,
-            once, copies,
+            &package.manifest,
+            &package.digest,
+            package
+                .publisher
+                .as_ref()
+                .ok_or("missing verified publisher")?,
+            once,
+            copies,
         )?
     } else if let Some(copy) = copy_selected {
         policy.launch_access_with_selected_copy(
-            &package.manifest, &package.digest,
-            package.publisher.as_ref().ok_or("missing verified publisher")?,
-            once, copy,
+            &package.manifest,
+            &package.digest,
+            package
+                .publisher
+                .as_ref()
+                .ok_or("missing verified publisher")?,
+            once,
+            copy,
         )?
     } else if let Some(writable) = writable_selected {
         policy.launch_access_with_selected_writable(
-            &package.manifest, &package.digest,
-            package.publisher.as_ref().ok_or("missing verified publisher")?,
-            once, writable,
+            &package.manifest,
+            &package.digest,
+            package
+                .publisher
+                .as_ref()
+                .ok_or("missing verified publisher")?,
+            once,
+            writable,
         )?
     } else {
         match folder {

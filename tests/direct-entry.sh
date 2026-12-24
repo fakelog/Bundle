@@ -28,7 +28,7 @@ file="$tmp/Example's file.bundle"
 hex=$("$cli" permissions --json "$file" | python3 -c 'import json,sys;print(json.load(sys.stdin)["sha256"])')
 denied() {
     if "$@" >"$tmp/log" 2>&1; then echo 'unexpected success' >&2; exit 1; fi
-    grep -F 'required permission not granted: network' "$tmp/log" >/dev/null
+    grep -F 'required permission not granted: network' "$tmp/log" >/dev/null || { cat "$tmp/log" >&2; return 1; }
 }
 denied "$file" -- --bundle-grant-required
 "$cli" install "$file"
@@ -46,7 +46,7 @@ done
 if XDG_DATA_HOME="$tmp/different-profile" "$managed" >"$tmp/log" 2>&1; then exit 1; fi
 grep -F 'different XDG data directory' "$tmp/log" >/dev/null
 [[ ! -e "$tmp/different-profile" ]]
-"$cli" permissions "$file" | grep -Fx 'network: false (required)'
+"$cli" permissions "$file" | grep -Fx 'network: false (required) [pending]'
 "$cli" app unshortcut "$id"
 "$cli" uninstall "$file"
 [[ ! -e "$managed" && ! -e "$pinned" ]]

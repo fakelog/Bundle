@@ -3,35 +3,41 @@
 //! Ordinary portable copies and CLI-pinned launches do not acquire this
 //! authority. Keep the origin/policy witnesses alive through actual spawn.
 pub(super) mod diagnosis;
-mod origin;
 mod inventory;
+mod optional_reduction;
+mod origin;
 mod reduction;
-mod required_retry;
 mod required_grant;
 mod required_reaffirm;
-mod optional_reduction;
-pub use optional_reduction::{
-    SystemOptionalReductionRequest, SystemOptionalPermissionReview, SystemOptionalPermissionRevoke,
-    review_system_optional_permission, revoke_system_optional_permission, validate_system_optional_reduction_scope,
+mod required_retry;
+pub use inventory::{
+    DeclaredBuiltin, InspectedArtifact, SystemSlotInspection, inspect_system_slot_with_scratch,
+    list_system_slots, validate_system_slot_id,
 };
-pub use required_reaffirm::{
-    SystemRequiredReaffirmRequest, SystemRequiredReaffirmReview, SystemRequiredReaffirmReceipt,
-    review_system_required_reaffirm, reaffirm_system_required_denied_revision,
+pub use optional_reduction::{
+    SystemOptionalPermissionReview, SystemOptionalPermissionRevoke, SystemOptionalReductionRequest,
+    review_system_optional_permission, revoke_system_optional_permission,
+    validate_system_optional_reduction_scope,
+};
+pub use origin::{SlotList, SlotRow};
+pub(crate) use origin::{open_inspection_input, reopen_anonymous_inspection_snapshot};
+pub use reduction::{
+    SystemRequiredPermissionReview, SystemRequiredPermissionRevoke, SystemRequiredReductionRequest,
+    review_system_required_permission, revoke_system_required_permission,
+    validate_system_reduction_scope,
 };
 pub use required_grant::{
-    SystemRequiredGrantRequest, SystemRequiredGrantReview, SystemRequiredGrantReceipt,
-    review_system_required_grant, grant_system_required_permission,
+    SystemRequiredGrantReceipt, SystemRequiredGrantRequest, SystemRequiredGrantReview,
+    grant_system_required_permission, review_system_required_grant,
+};
+pub use required_reaffirm::{
+    SystemRequiredReaffirmReceipt, SystemRequiredReaffirmRequest, SystemRequiredReaffirmReview,
+    reaffirm_system_required_denied_revision, review_system_required_reaffirm,
 };
 pub use required_retry::{
-    SystemRequiredRetryRequest, SystemRequiredRetryReview, SystemRequiredRetryReceipt,
-    review_system_required_retry, retry_system_required_permission,
+    SystemRequiredRetryReceipt, SystemRequiredRetryRequest, SystemRequiredRetryReview,
+    retry_system_required_permission, review_system_required_retry,
 };
-pub use reduction::{SystemRequiredReductionRequest, SystemRequiredPermissionReview,
-    SystemRequiredPermissionRevoke, review_system_required_permission,
-    revoke_system_required_permission, validate_system_reduction_scope};
-pub(crate) use origin::{open_inspection_input, reopen_anonymous_inspection_snapshot};
-pub use origin::{SlotList, SlotRow};
-pub use inventory::{DeclaredBuiltin, InspectedArtifact, SystemSlotInspection, inspect_system_slot_with_scratch, list_system_slots, validate_system_slot_id};
 pub(super) fn open_candidate_input(path: &std::path::Path) -> bundle_core::Result<std::fs::File> {
     origin::open_candidate_input(path)
 }

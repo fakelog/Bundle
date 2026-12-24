@@ -22,7 +22,9 @@ pub enum HomeLayout {
 
 // An absent field preserves the legacy layout. An explicitly supplied value
 // must be the literal string, not null or an externally tagged enum object.
-fn deserialize_home_layout<'de, D>(deserializer: D) -> std::result::Result<Option<HomeLayout>, D::Error>
+fn deserialize_home_layout<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<HomeLayout>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -107,13 +109,19 @@ impl Manifest {
         }
         validate_id(&self.id)?;
         if self.permissions.contains(&Permission::X11) {
-            return Err("x11 must be declared in permission.required or permission.optional".into());
+            return Err(
+                "x11 must be declared in permission.required or permission.optional".into(),
+            );
         }
         if self.permissions.contains(&Permission::Cups) {
-            return Err("cups must be declared in permission.required or permission.optional".into());
+            return Err(
+                "cups must be declared in permission.required or permission.optional".into(),
+            );
         }
         if self.permissions.contains(&Permission::Pcsc) {
-            return Err("pcsc must be declared in permission.required or permission.optional".into());
+            return Err(
+                "pcsc must be declared in permission.required or permission.optional".into(),
+            );
         }
         if self.permissions.contains(&Permission::UserFonts) {
             return Err("user-fonts must be declared in permission.optional".into());

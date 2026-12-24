@@ -2,12 +2,15 @@
 //! No device enumeration, mounting, live export, or source content before
 //! independent host chooser acceptance. The actual current worker's procfs
 //! task/mount namespace is authenticated afresh in every metadata/read phase.
-use super::{
-    CHANGED, CHUNK, CopySnapshot, INVALID, Inode, MAX_BYTES, SEALS, anonymous, fd_access,
-    fs_kind, observed_seals, pick_media_one, safe_basename, validate_path, within,
-};
 use super::super::{Location, down};
-use crate::{managed_data_home, system_profile::{FileStamp, User, open_at, read_link}};
+use super::{
+    CHANGED, CHUNK, CopySnapshot, INVALID, Inode, MAX_BYTES, SEALS, anonymous, fd_access, fs_kind,
+    observed_seals, pick_media_one, safe_basename, validate_path, within,
+};
+use crate::{
+    managed_data_home,
+    system_profile::{FileStamp, User, open_at, read_link},
+};
 use bundle_core::Result;
 use std::{
     collections::BTreeSet,
@@ -15,7 +18,13 @@ use std::{
     fs::{File, Permissions},
     io::{self, Read},
     mem::MaybeUninit,
-    os::{fd::{AsRawFd, RawFd}, unix::{ffi::{OsStrExt, OsStringExt}, fs::{FileExt, MetadataExt, PermissionsExt}}},
+    os::{
+        fd::{AsRawFd, RawFd},
+        unix::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::{FileExt, MetadataExt, PermissionsExt},
+        },
+    },
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -33,19 +42,33 @@ const PATH_MAX: usize = 4096;
 const PIN: i32 = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 const UNSAFE: &str = "unsafe or unavailable mounted FAT/exFAT copy source";
 
-fn invalid_io() -> io::Error { io::Error::other(UNSAFE) }
+fn invalid_io() -> io::Error {
+    io::Error::other(UNSAFE)
+}
 fn account_name(raw: &[u8]) -> bool {
-    !raw.is_empty() && raw.len() <= 64 && raw[0] != b'-'
-        && raw.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    !raw.is_empty()
+        && raw.len() <= 64
+        && raw[0] != b'-'
+        && raw
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 /// Lexical only. No username lookup, automount, file observation or I/O.
 pub(crate) fn validate_media_path(path: &Path) -> Result<()> {
     validate_path(path)?;
     let raw = path.as_os_str().as_bytes();
-    let parts: Vec<_> = raw.strip_prefix(b"/").ok_or(INVALID)?.split(|b| *b == b'/').collect();
-    if !(5..=64).contains(&parts.len()) || parts[0] != b"run" || parts[1] != b"media"
+    let parts: Vec<_> = raw
+        .strip_prefix(b"/")
+        .ok_or(INVALID)?
+        .split(|b| *b == b'/')
+        .collect();
+    if !(5..=64).contains(&parts.len())
+        || parts[0] != b"run"
+        || parts[1] != b"media"
         || !account_name(parts[2])
-    { return Err(UNSAFE.into()); }
+    {
+        return Err(UNSAFE.into());
+    }
     Ok(())
 }
 
@@ -53,13 +76,23 @@ pub(crate) fn validate_media_path(path: &Path) -> Result<()> {
 // even for the first observed directory. All subsequent opens compare this
 // exact kernel mount/inode/owner/mode before and after, including lease alias.
 #[derive(Clone, Copy, Eq, PartialEq)]
-struct Mark { loc: Location, uid: u32, gid: u32, mode: u32 }
+struct Mark {
+    loc: Location,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+}
 impl Mark {
     fn at(parent: RawFd, name: &CStr, flags: i32, follow: bool) -> io::Result<Self> {
         let mut raw = MaybeUninit::<libc::statx>::zeroed();
-        let mask = libc::STATX_TYPE | libc::STATX_MODE | libc::STATX_UID | libc::STATX_GID
-            | libc::STATX_INO | libc::STATX_MNT_ID;
-        let flags = flags | libc::AT_NO_AUTOMOUNT | if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
+        let mask = libc::STATX_TYPE
+            | libc::STATX_MODE
+            | libc::STATX_UID
+            | libc::STATX_GID
+            | libc::STATX_INO
+            | libc::STATX_MNT_ID;
+        let flags =
+            flags | libc::AT_NO_AUTOMOUNT | if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
         // SAFETY: live parent and initialized stat record; no data open.
         if unsafe { libc::statx(parent, name.as_ptr(), flags, mask, raw.as_mut_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
@@ -69,16 +102,26 @@ impl Mark {
             return Err(invalid_io());
         }
         Ok(Self {
-            loc: Location { inode: (libc::makedev(raw.stx_dev_major, raw.stx_dev_minor), raw.stx_ino),
-                mount: raw.stx_mnt_id, kind: u32::from(raw.stx_mode) & libc::S_IFMT },
-            uid: raw.stx_uid, gid: raw.stx_gid, mode: u32::from(raw.stx_mode),
+            loc: Location {
+                inode: (
+                    libc::makedev(raw.stx_dev_major, raw.stx_dev_minor),
+                    raw.stx_ino,
+                ),
+                mount: raw.stx_mnt_id,
+                kind: u32::from(raw.stx_mode) & libc::S_IFMT,
+            },
+            uid: raw.stx_uid,
+            gid: raw.stx_gid,
+            mode: u32::from(raw.stx_mode),
         })
     }
     fn path(path: &Path) -> io::Result<Self> {
         let name = CString::new(path.as_os_str().as_bytes()).map_err(|_| invalid_io())?;
         Self::at(libc::AT_FDCWD, &name, 0, false)
     }
-    fn fd(file: &File) -> io::Result<Self> { Self::at(file.as_raw_fd(), c"", libc::AT_EMPTY_PATH, false) }
+    fn fd(file: &File) -> io::Result<Self> {
+        Self::at(file.as_raw_fd(), c"", libc::AT_EMPTY_PATH, false)
+    }
     fn dir_owner(self, uid: u32) -> Result<()> {
         if self.loc.kind != libc::S_IFDIR || self.uid != uid || self.mode & (0o6000 | 0o022) != 0 {
             return Err(UNSAFE.into());
@@ -96,17 +139,33 @@ fn checked_open(file: File, expected: Mark, profile: Inode) -> Result<File> {
             return Err(CHANGED.into());
         }
     };
-    if mark != expected { return Err(CHANGED.into()); }
+    if mark != expected {
+        return Err(CHANGED.into());
+    }
     Ok(file)
 }
-struct Pin { file: File, mark: Mark, fs: libc::c_long }
+struct Pin {
+    file: File,
+    mark: Mark,
+    fs: libc::c_long,
+}
 impl Pin {
     fn root(profile: Inode) -> Result<Self> {
         let mark = Mark::path(Path::new("/"))?;
         mark.dir_owner(0)?;
-        if mark.loc.inode == profile { return Err(UNSAFE.into()); }
-        let file = checked_open(open_at(libc::AT_FDCWD, c"/", PIN | libc::O_DIRECTORY)?, mark, profile)?;
-        let result = Self { fs: fs_kind(&file)?, file, mark };
+        if mark.loc.inode == profile {
+            return Err(UNSAFE.into());
+        }
+        let file = checked_open(
+            open_at(libc::AT_FDCWD, c"/", PIN | libc::O_DIRECTORY)?,
+            mark,
+            profile,
+        )?;
+        let result = Self {
+            fs: fs_kind(&file)?,
+            file,
+            mark,
+        };
         result.check_root()?;
         Ok(result)
     }
@@ -114,53 +173,93 @@ impl Pin {
         let mark = Mark::at(parent.file.as_raw_fd(), name, 0, false)?;
         Self::child_expected(parent, name, kind, cross, profile, mark)
     }
-    fn child_expected(parent: &Pin, name: &CStr, kind: u32, cross: bool, profile: Inode, expected: Mark) -> Result<Self> {
+    fn child_expected(
+        parent: &Pin,
+        name: &CStr,
+        kind: u32,
+        cross: bool,
+        profile: Inode,
+        expected: Mark,
+    ) -> Result<Self> {
         // In particular at an approved mount crossing, do not adopt a new
         // pre-open mark after its topology/ownership proof was evaluated.
         let mark = Mark::at(parent.file.as_raw_fd(), name, 0, false)?;
-        if mark != expected || mark.loc.kind != kind || mark.loc.inode == profile
+        if mark != expected
+            || mark.loc.kind != kind
+            || mark.loc.inode == profile
             || (!cross && mark.loc.mount != parent.mark.loc.mount)
-        { return Err(UNSAFE.into()); }
-        let flags = PIN | if kind == libc::S_IFDIR { libc::O_DIRECTORY } else { 0 };
+        {
+            return Err(UNSAFE.into());
+        }
+        let flags = PIN
+            | if kind == libc::S_IFDIR {
+                libc::O_DIRECTORY
+            } else {
+                0
+            };
         let file = checked_open(down(&parent.file, name, flags, cross)?, mark, profile)?;
-        let result = Self { fs: fs_kind(&file)?, file, mark };
+        let result = Self {
+            fs: fs_kind(&file)?,
+            file,
+            mark,
+        };
         result.check(parent, name)?;
         Ok(result)
     }
     fn check_fd(&self) -> Result<()> {
-        if Mark::fd(&self.file)? != self.mark || fs_kind(&self.file)? != self.fs { return Err(CHANGED.into()); }
+        if Mark::fd(&self.file)? != self.mark || fs_kind(&self.file)? != self.fs {
+            return Err(CHANGED.into());
+        }
         Ok(())
     }
     fn check_root(&self) -> Result<()> {
         self.check_fd()?;
-        if Mark::path(Path::new("/"))? != self.mark { return Err(CHANGED.into()); }
+        if Mark::path(Path::new("/"))? != self.mark {
+            return Err(CHANGED.into());
+        }
         Ok(())
     }
     fn check(&self, parent: &Pin, name: &CStr) -> Result<()> {
         self.check_fd()?;
-        if Mark::at(parent.file.as_raw_fd(), name, 0, false)? != self.mark { return Err(CHANGED.into()); }
+        if Mark::at(parent.file.as_raw_fd(), name, 0, false)? != self.mark {
+            return Err(CHANGED.into());
+        }
         Ok(())
     }
     fn proc(&self, mount: u64) -> Result<()> {
         self.check_fd()?;
-        if self.fs != PROC || self.mark.loc.mount != mount { return Err(UNSAFE.into()); }
+        if self.fs != PROC || self.mark.loc.mount != mount {
+            return Err(UNSAFE.into());
+        }
         Ok(())
     }
 }
 fn canonical_decimal(raw: &[u8]) -> Result<u64> {
-    if raw.is_empty() || raw.len() > 20 || (raw.len() > 1 && raw[0] == b'0')
-        || !raw.iter().all(u8::is_ascii_digit) { return Err(UNSAFE.into()); }
+    if raw.is_empty()
+        || raw.len() > 20
+        || (raw.len() > 1 && raw[0] == b'0')
+        || !raw.iter().all(u8::is_ascii_digit)
+    {
+        return Err(UNSAFE.into());
+    }
     Ok(std::str::from_utf8(raw)?.parse()?)
 }
 fn pid(raw: &[u8]) -> Result<CString> {
     let value = canonical_decimal(raw)?;
-    if value == 0 || value > i32::MAX as u64 { return Err(INVALID.into()); }
+    if value == 0 || value > i32::MAX as u64 {
+        return Err(INVALID.into());
+    }
     Ok(CString::new(raw)?)
 }
 fn namespace_number(raw: &[u8]) -> Result<u64> {
-    let inner = raw.strip_prefix(b"mnt:[").and_then(|r| r.strip_suffix(b"]")).ok_or(INVALID)?;
+    let inner = raw
+        .strip_prefix(b"mnt:[")
+        .and_then(|r| r.strip_suffix(b"]"))
+        .ok_or(INVALID)?;
     let n = canonical_decimal(inner)?;
-    if n == 0 { return Err(INVALID.into()); }
+    if n == 0 {
+        return Err(INVALID.into());
+    }
     Ok(n)
 }
 
@@ -168,14 +267,28 @@ fn namespace_number(raw: &[u8]) -> Result<u64> {
 // The kernel's genuine self and thread-self links are compared with numeric
 // directory pins, including when procfs exposes an outer PID namespace.
 struct Worker {
-    profile: Inode, user: User,
-    root: Pin, proc: Pin, self_link: Pin, thread_link: Pin,
-    pid: CString, tid: CString, process: Pin, tasks: Pin, thread: Pin,
-    fds: Pin, ns: Pin, ns_link: Pin, ns_raw: Vec<u8>, namespace: Pin,
+    profile: Inode,
+    user: User,
+    root: Pin,
+    proc: Pin,
+    self_link: Pin,
+    thread_link: Pin,
+    pid: CString,
+    tid: CString,
+    process: Pin,
+    tasks: Pin,
+    thread: Pin,
+    fds: Pin,
+    ns: Pin,
+    ns_link: Pin,
+    ns_raw: Vec<u8>,
+    namespace: Pin,
 }
 impl Worker {
     fn open(user: User, profile: Inode) -> Result<Self> {
-        if User::read()? != user { return Err(CHANGED.into()); }
+        if User::read()? != user {
+            return Err(CHANGED.into());
+        }
         let root = Pin::root(profile)?;
         native_kind(root.fs)?;
         let proc = Pin::child(&root, c"proc", libc::S_IFDIR, true, profile)?;
@@ -194,7 +307,9 @@ impl Worker {
         let thread = Pin::child(&tasks, &tid, libc::S_IFDIR, false, profile)?;
         let fds = Pin::child(&thread, c"fd", libc::S_IFDIR, false, profile)?;
         let ns = Pin::child(&thread, c"ns", libc::S_IFDIR, false, profile)?;
-        for p in [&process, &tasks, &thread, &fds, &ns] { p.proc(mount)?; }
+        for p in [&process, &tasks, &thread, &fds, &ns] {
+            p.proc(mount)?;
+        }
         let ns_link = Pin::child(&ns, c"mnt", libc::S_IFLNK, false, profile)?;
         ns_link.proc(mount)?;
         let ns_raw = read_link(&ns_link.file)?;
@@ -202,28 +317,61 @@ impl Worker {
         // Follow only the authenticated kernel namespace link, not a caller
         // pathname. The followed namespace object is real NSFS, held alive.
         let mark = Mark::at(ns.file.as_raw_fd(), c"mnt", 0, true)?;
-        if mark.loc.kind != libc::S_IFREG || mark.loc.inode.1 != number || mark.loc.inode == profile {
+        if mark.loc.kind != libc::S_IFREG || mark.loc.inode.1 != number || mark.loc.inode == profile
+        {
             return Err(UNSAFE.into());
         }
-        let file = checked_open(open_at(ns.file.as_raw_fd(), c"mnt", libc::O_RDONLY)?, mark, profile)?;
-        let namespace = Pin { fs: fs_kind(&file)?, file, mark };
-        if namespace.fs != NSFS { return Err(UNSAFE.into()); }
-        let worker = Self { profile, user, root, proc, self_link, thread_link, pid, tid,
-            process, tasks, thread, fds, ns, ns_link, ns_raw, namespace };
+        let file = checked_open(
+            open_at(ns.file.as_raw_fd(), c"mnt", libc::O_RDONLY)?,
+            mark,
+            profile,
+        )?;
+        let namespace = Pin {
+            fs: fs_kind(&file)?,
+            file,
+            mark,
+        };
+        if namespace.fs != NSFS {
+            return Err(UNSAFE.into());
+        }
+        let worker = Self {
+            profile,
+            user,
+            root,
+            proc,
+            self_link,
+            thread_link,
+            pid,
+            tid,
+            process,
+            tasks,
+            thread,
+            fds,
+            ns,
+            ns_link,
+            ns_raw,
+            namespace,
+        };
         worker.check()?;
         worker.full_maps()?;
         Ok(worker)
     }
     fn check(&self) -> Result<()> {
-        if User::read()? != self.user { return Err(CHANGED.into()); }
+        if User::read()? != self.user {
+            return Err(CHANGED.into());
+        }
         self.root.check_root()?;
         self.proc.check(&self.root, c"proc")?;
         let mount = self.proc.mark.loc.mount;
         for (pin, parent, name) in [
-            (&self.self_link, &self.proc, c"self"), (&self.thread_link, &self.proc, c"thread-self"),
-            (&self.process, &self.proc, self.pid.as_c_str()), (&self.tasks, &self.process, c"task"),
-            (&self.thread, &self.tasks, self.tid.as_c_str()), (&self.fds, &self.thread, c"fd"),
-            (&self.ns, &self.thread, c"ns"), (&self.ns_link, &self.ns, c"mnt"),
+            (&self.self_link, &self.proc, c"self"),
+            (&self.thread_link, &self.proc, c"thread-self"),
+            (&self.process, &self.proc, self.pid.as_c_str()),
+            (&self.tasks, &self.process, c"task"),
+            (&self.thread, &self.tasks, self.tid.as_c_str()),
+            (&self.fds, &self.thread, c"fd"),
+            (&self.ns, &self.thread, c"ns"),
+            (&self.ns_link, &self.ns, c"mnt"),
         ] {
             pin.check(parent, name)?;
             pin.proc(mount)?;
@@ -235,17 +383,30 @@ impl Worker {
             || Mark::at(self.proc.file.as_raw_fd(), c"thread-self", 0, true)? != self.thread.mark
             || read_link(&self.ns_link.file)? != self.ns_raw
             || Mark::at(self.ns.file.as_raw_fd(), c"mnt", 0, true)? != self.namespace.mark
-        { return Err(CHANGED.into()); }
+        {
+            return Err(CHANGED.into());
+        }
         self.namespace.check_fd()?;
-        if self.namespace.fs != NSFS || namespace_number(&self.ns_raw)? != self.namespace.mark.loc.inode.1 {
+        if self.namespace.fs != NSFS
+            || namespace_number(&self.ns_raw)? != self.namespace.mark.loc.inode.1
+        {
             return Err(CHANGED.into());
         }
         Ok(())
     }
-    fn reopen(&self, pin: &File, stamp: FileStamp, flags: i32, expected_path: Option<&Path>) -> Result<File> {
+    fn reopen(
+        &self,
+        pin: &File,
+        stamp: FileStamp,
+        flags: i32,
+        expected_path: Option<&Path>,
+    ) -> Result<File> {
         self.check()?;
         let mark = Mark::fd(pin)?;
-        if mark.loc.kind != libc::S_IFREG || mark.loc.inode == self.profile || FileStamp::read(pin)? != stamp {
+        if mark.loc.kind != libc::S_IFREG
+            || mark.loc.inode == self.profile
+            || FileStamp::read(pin)? != stamp
+        {
             return Err(CHANGED.into());
         }
         let name = CString::new(pin.as_raw_fd().to_string())?;
@@ -254,14 +415,23 @@ impl Worker {
         let raw = read_link(&link.file)?;
         if expected_path.is_some_and(|path| raw != path.as_os_str().as_bytes())
             || Mark::at(self.fds.file.as_raw_fd(), &name, 0, true)? != mark
-        { return Err(CHANGED.into()); }
+        {
+            return Err(CHANGED.into());
+        }
         // Actual current worker numeric procfd link to the already pinned
         // exact classified regular inode. Never reopen a mutable source name.
-        let file = checked_open(open_at(self.fds.file.as_raw_fd(), &name, flags | libc::O_NONBLOCK)?, mark, self.profile)?;
-        if FileStamp::read(&file)? != stamp || FileStamp::read(pin)? != stamp
+        let file = checked_open(
+            open_at(self.fds.file.as_raw_fd(), &name, flags | libc::O_NONBLOCK)?,
+            mark,
+            self.profile,
+        )?;
+        if FileStamp::read(&file)? != stamp
+            || FileStamp::read(pin)? != stamp
             || Mark::at(self.fds.file.as_raw_fd(), &name, 0, true)? != mark
             || read_link(&link.file)? != raw
-        { return Err(CHANGED.into()); }
+        {
+            return Err(CHANGED.into());
+        }
         link.check(&self.fds, &name)?;
         self.check()?;
         Ok(file)
@@ -273,7 +443,10 @@ impl Worker {
         let file = self.reopen(&pin.file, stamp, libc::O_RDONLY, None)?;
         let mut bytes = Vec::new();
         (&file).take((max + 1) as u64).read_to_end(&mut bytes)?;
-        if bytes.len() > max || FileStamp::read(&file)? != stamp || FileStamp::read(&pin.file)? != stamp {
+        if bytes.len() > max
+            || FileStamp::read(&file)? != stamp
+            || FileStamp::read(&pin.file)? != stamp
+        {
             return Err(CHANGED.into());
         }
         pin.check(&self.thread, name)?;
@@ -283,7 +456,11 @@ impl Worker {
     fn full_maps(&self) -> Result<()> {
         for name in [c"uid_map", c"gid_map"] {
             let data = self.read_proc(name, 256)?;
-            if std::str::from_utf8(&data)?.split_ascii_whitespace().collect::<Vec<_>>() != ["0", "0", "4294967295"] {
+            if std::str::from_utf8(&data)?
+                .split_ascii_whitespace()
+                .collect::<Vec<_>>()
+                != ["0", "0", "4294967295"]
+            {
                 return Err(UNSAFE.into());
             }
         }
@@ -304,11 +481,19 @@ fn decode_mount(raw: &[u8]) -> Result<Vec<u8>> {
     let mut i = 0;
     while i < raw.len() {
         if raw[i] == b'\\' {
-            let escape = raw.get(i..i+4).ok_or(INVALID)?;
-            out.push(match escape { b"\\040" => b' ', b"\\011" => b'\t', b"\\012" => b'\n', b"\\134" => b'\\', _ => return Err(INVALID.into()) });
+            let escape = raw.get(i..i + 4).ok_or(INVALID)?;
+            out.push(match escape {
+                b"\\040" => b' ',
+                b"\\011" => b'\t',
+                b"\\012" => b'\n',
+                b"\\134" => b'\\',
+                _ => return Err(INVALID.into()),
+            });
             i += 4;
         } else {
-            if raw[i] < b' ' || raw[i] == 0x7f { return Err(INVALID.into()); }
+            if raw[i] < b' ' || raw[i] == 0x7f {
+                return Err(INVALID.into());
+            }
             out.push(raw[i]);
             i += 1;
         }
@@ -316,10 +501,18 @@ fn decode_mount(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 fn absolute_parts(raw: &[u8], max_parts: usize) -> Result<Vec<&[u8]>> {
-    if raw.len() > PATH_MAX || !raw.starts_with(b"/") || raw.contains(&0) { return Err(INVALID.into()); }
-    if raw == b"/" { return Ok(Vec::new()); }
+    if raw.len() > PATH_MAX || !raw.starts_with(b"/") || raw.contains(&0) {
+        return Err(INVALID.into());
+    }
+    if raw == b"/" {
+        return Ok(Vec::new());
+    }
     let parts: Vec<_> = raw[1..].split(|b| *b == b'/').collect();
-    if parts.len() > max_parts || parts.iter().any(|p| p.is_empty() || p.len() > 255 || *p == b"." || *p == b"..") {
+    if parts.len() > max_parts
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || p.len() > 255 || *p == b"." || *p == b"..")
+    {
         return Err(INVALID.into());
     }
     Ok(parts)
@@ -333,53 +526,101 @@ fn device(raw: &[u8]) -> Result<u64> {
     let mut parts = raw.split(|b| *b == b':');
     let major: u32 = canonical_decimal(parts.next().ok_or(INVALID)?)?.try_into()?;
     let minor: u32 = canonical_decimal(parts.next().ok_or(INVALID)?)?.try_into()?;
-    if parts.next().is_some() { return Err(INVALID.into()); }
+    if parts.next().is_some() {
+        return Err(INVALID.into());
+    }
     let dev = libc::makedev(major, minor);
-    if libc::major(dev) != major || libc::minor(dev) != minor { return Err(INVALID.into()); }
+    if libc::major(dev) != major || libc::minor(dev) != minor {
+        return Err(INVALID.into());
+    }
     Ok(dev)
 }
 fn options(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
     let mut list = Vec::new();
     for part in raw.split(|b| *b == b',') {
-        if part.is_empty() || list.len() >= 512 { return Err(INVALID.into()); }
+        if part.is_empty() || list.len() >= 512 {
+            return Err(INVALID.into());
+        }
         list.push(decode_mount(part)?);
     }
     Ok(list)
 }
 fn exactly_ro_rw(opts: &[Vec<u8>]) -> bool {
-    opts.iter().filter(|p| p.as_slice() == b"ro" || p.as_slice() == b"rw").count() == 1
+    opts.iter()
+        .filter(|p| p.as_slice() == b"ro" || p.as_slice() == b"rw")
+        .count()
+        == 1
 }
-struct MountRow { id: u64, parent: u64, dev: u64, root: PathBuf, target: PathBuf, kind: String,
-    opts: Vec<Vec<u8>>, super_opts: Vec<Vec<u8>> }
-struct Topology { raw: Vec<u8>, rows: Vec<MountRow> }
+struct MountRow {
+    id: u64,
+    parent: u64,
+    dev: u64,
+    root: PathBuf,
+    target: PathBuf,
+    kind: String,
+    opts: Vec<Vec<u8>>,
+    super_opts: Vec<Vec<u8>>,
+}
+struct Topology {
+    raw: Vec<u8>,
+    rows: Vec<MountRow>,
+}
 impl Topology {
     fn parse(raw: Vec<u8>) -> Result<Self> {
-        if raw.is_empty() || raw.len() > MAX_MOUNTINFO || !raw.ends_with(b"\n") { return Err(INVALID.into()); }
+        if raw.is_empty() || raw.len() > MAX_MOUNTINFO || !raw.ends_with(b"\n") {
+            return Err(INVALID.into());
+        }
         let mut ids = BTreeSet::new();
         let mut rows = Vec::new();
-        for line in raw[..raw.len()-1].split(|b| *b == b'\n') {
-            if line.is_empty() || line.len() > 64 * 1024 || rows.len() >= MAX_MOUNTS { return Err(INVALID.into()); }
+        for line in raw[..raw.len() - 1].split(|b| *b == b'\n') {
+            if line.is_empty() || line.len() > 64 * 1024 || rows.len() >= MAX_MOUNTS {
+                return Err(INVALID.into());
+            }
             let f: Vec<_> = line.split(|b| *b == b' ').collect();
-            if f.len() < 10 || f.len() > 512 || f.iter().any(|p| p.is_empty()) { return Err(INVALID.into()); }
+            if f.len() < 10 || f.len() > 512 || f.iter().any(|p| p.is_empty()) {
+                return Err(INVALID.into());
+            }
             let dash = f.iter().position(|p| *p == b"-").ok_or(INVALID)?;
-            if dash < 6 || dash + 4 != f.len() || f.iter().filter(|p| **p == b"-").count() != 1 { return Err(INVALID.into()); }
+            if dash < 6 || dash + 4 != f.len() || f.iter().filter(|p| **p == b"-").count() != 1 {
+                return Err(INVALID.into());
+            }
             let id = canonical_decimal(f[0])?;
             let parent = canonical_decimal(f[1])?;
-            if id == 0 || parent == 0 || !ids.insert(id) { return Err(INVALID.into()); }
-            let kind = std::str::from_utf8(f[dash+1])?;
-            if kind.len() > 64 || !kind.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'.'|b'-'|b'_')) {
+            if id == 0 || parent == 0 || !ids.insert(id) {
+                return Err(INVALID.into());
+            }
+            let kind = std::str::from_utf8(f[dash + 1])?;
+            if kind.len() > 64
+                || !kind
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            {
                 return Err(INVALID.into());
             }
             // Validate bounded source escaping without treating source name as
             // a physical device identity or opening it.
-            decode_mount(f[dash+2])?;
-            rows.push(MountRow { id, parent, dev: device(f[2])?, root: mount_path(f[3])?, target: mount_path(f[4])?,
-                kind: kind.to_owned(), opts: options(f[5])?, super_opts: options(f[dash+3])? });
+            decode_mount(f[dash + 2])?;
+            rows.push(MountRow {
+                id,
+                parent,
+                dev: device(f[2])?,
+                root: mount_path(f[3])?,
+                target: mount_path(f[4])?,
+                kind: kind.to_owned(),
+                opts: options(f[5])?,
+                super_opts: options(f[dash + 3])?,
+            });
         }
         Ok(Self { raw, rows })
     }
     fn no_autofs(&self, path: &Path) -> Result<()> {
-        if self.rows.iter().any(|row| row.kind == "autofs" && path.starts_with(&row.target)) { return Err(UNSAFE.into()); }
+        if self
+            .rows
+            .iter()
+            .any(|row| row.kind == "autofs" && path.starts_with(&row.target))
+        {
+            return Err(UNSAFE.into());
+        }
         Ok(())
     }
     // Before a path step, find the single visible deepest covering mount
@@ -389,112 +630,203 @@ impl Topology {
         self.no_autofs(path)?;
         let mut found: Option<&MountRow> = None;
         for row in self.rows.iter().filter(|row| path.starts_with(&row.target)) {
-            if found.is_none_or(|old| row.target.components().count() > old.target.components().count()) {
+            if found
+                .is_none_or(|old| row.target.components().count() > old.target.components().count())
+            {
                 found = Some(row);
             }
         }
         let row = found.ok_or(UNSAFE)?;
         if self.rows.iter().filter(|r| r.target == row.target).count() != 1
             || !(native_name(&row.kind) || (media && matches!(row.kind.as_str(), "vfat" | "exfat")))
-        { return Err(UNSAFE.into()); }
+        {
+            return Err(UNSAFE.into());
+        }
         Ok(row)
     }
-    fn route_mark(&self, mark: Mark, parent: Mark, path: &Path, media: bool, allow_cross: bool) -> Result<&MountRow> {
+    fn route_mark(
+        &self,
+        mark: Mark,
+        parent: Mark,
+        path: &Path,
+        media: bool,
+        allow_cross: bool,
+    ) -> Result<&MountRow> {
         let covered = self.covering(path, media)?;
         let row = self.row(mark, path)?;
-        if covered.id != row.id { return Err(CHANGED.into()); }
+        if covered.id != row.id {
+            return Err(CHANGED.into());
+        }
         if mark.loc.mount != parent.loc.mount {
-            if !allow_cross || row.parent != parent.loc.mount || row.target != path { return Err(UNSAFE.into()); }
+            if !allow_cross || row.parent != parent.loc.mount || row.target != path {
+                return Err(UNSAFE.into());
+            }
             self.shadow_free(path, Some(row.id))?;
-        } else { self.shadow_free(path, None)?; }
+        } else {
+            self.shadow_free(path, None)?;
+        }
         Ok(row)
     }
     fn row(&self, mark: Mark, path: &Path) -> Result<&MountRow> {
         self.no_autofs(path)?;
-        let row = self.rows.iter().find(|row| row.id == mark.loc.mount).ok_or(UNSAFE)?;
-        if row.dev != mark.loc.inode.0 || !path.starts_with(&row.target) { return Err(CHANGED.into()); }
+        let row = self
+            .rows
+            .iter()
+            .find(|row| row.id == mark.loc.mount)
+            .ok_or(UNSAFE)?;
+        if row.dev != mark.loc.inode.0 || !path.starts_with(&row.target) {
+            return Err(CHANGED.into());
+        }
         Ok(row)
     }
     fn native_dir(&self, pin: &Pin, path: &Path, uid: u32) -> Result<()> {
         pin.mark.dir_owner(uid)?;
         native_kind(pin.fs)?;
         let row = self.row(pin.mark, path)?;
-        if !native_type(&row.kind, pin.fs) { return Err(UNSAFE.into()); }
+        if !native_type(&row.kind, pin.fs) {
+            return Err(UNSAFE.into());
+        }
         pin.check_fd()
     }
     fn shadow_free(&self, path: &Path, allowed: Option<u64>) -> Result<()> {
         let mut count = 0usize;
         for row in self.rows.iter().filter(|row| row.target == path) {
             count += 1;
-            if Some(row.id) != allowed || count > 1 { return Err(UNSAFE.into()); }
+            if Some(row.id) != allowed || count > 1 {
+                return Err(UNSAFE.into());
+            }
         }
-        if count != (if allowed.is_some() { 1 } else { 0 }) { return Err(UNSAFE.into()); }
+        if count != (if allowed.is_some() { 1 } else { 0 }) {
+            return Err(UNSAFE.into());
+        }
         Ok(())
     }
     fn volume_record(&self, mark: Mark, account: &Pin, path: &Path) -> Result<&MountRow> {
         let row = self.row(mark, path)?;
         let unique = |opts: &[Vec<u8>]| {
             let mut keys = BTreeSet::new();
-            opts.iter().all(|option| keys.insert(option.split(|b| *b == b'=').next().unwrap_or_default().to_vec()))
+            opts.iter().all(|option| {
+                keys.insert(
+                    option
+                        .split(|b| *b == b'=')
+                        .next()
+                        .unwrap_or_default()
+                        .to_vec(),
+                )
+            })
         };
-        if row.id == account.mark.loc.mount || row.parent != account.mark.loc.mount
-            || row.target != path || row.root != Path::new("/")
+        if row.id == account.mark.loc.mount
+            || row.parent != account.mark.loc.mount
+            || row.target != path
+            || row.root != Path::new("/")
             || !matches!(row.kind.as_str(), "vfat" | "exfat")
             || row.opts.iter().filter(|p| p.as_slice() == b"nodev").count() != 1
-            || row.opts.iter().filter(|p| p.as_slice() == b"nosuid").count() != 1
-            || row.opts.iter().any(|p| matches!(p.as_slice(), b"dev" | b"suid"))
-            || !exactly_ro_rw(&row.opts) || !exactly_ro_rw(&row.super_opts)
-            || !unique(&row.opts) || !unique(&row.super_opts)
-            || self.rows.iter().any(|other| other.id != row.id
-                && (other.dev == row.dev || other.target.starts_with(path)))
-        { return Err(UNSAFE.into()); }
+            || row
+                .opts
+                .iter()
+                .filter(|p| p.as_slice() == b"nosuid")
+                .count()
+                != 1
+            || row
+                .opts
+                .iter()
+                .any(|p| matches!(p.as_slice(), b"dev" | b"suid"))
+            || !exactly_ro_rw(&row.opts)
+            || !exactly_ro_rw(&row.super_opts)
+            || !unique(&row.opts)
+            || !unique(&row.super_opts)
+            || self.rows.iter().any(|other| {
+                other.id != row.id && (other.dev == row.dev || other.target.starts_with(path))
+            })
+        {
+            return Err(UNSAFE.into());
+        }
         self.shadow_free(path, Some(row.id))?;
         Ok(row)
     }
     fn volume(&self, pin: &Pin, account: &Pin, path: &Path) -> Result<()> {
         let row = self.volume_record(pin.mark, account, path)?;
-        if !matches!((row.kind.as_str(), pin.fs), ("vfat", FAT) | ("exfat", EXFAT)) { return Err(UNSAFE.into()); }
+        if !matches!(
+            (row.kind.as_str(), pin.fs),
+            ("vfat", FAT) | ("exfat", EXFAT)
+        ) {
+            return Err(UNSAFE.into());
+        }
         pin.check_fd()
     }
 }
 fn native_name(kind: &str) -> bool {
-    matches!(kind, "ext2" | "ext3" | "ext4" | "btrfs" | "xfs" | "f2fs" | "tmpfs")
+    matches!(
+        kind,
+        "ext2" | "ext3" | "ext4" | "btrfs" | "xfs" | "f2fs" | "tmpfs"
+    )
 }
 fn native_kind(kind: libc::c_long) -> Result<()> {
-    if !matches!(kind, super::EXT | super::BTRFS | super::XFS | super::F2FS | super::TMPFS) {
+    if !matches!(
+        kind,
+        super::EXT | super::BTRFS | super::XFS | super::F2FS | super::TMPFS
+    ) {
         return Err(UNSAFE.into());
     }
     Ok(())
 }
 fn native_type(kind: &str, magic: libc::c_long) -> bool {
-    matches!((kind, magic), ("ext2"|"ext3"|"ext4", super::EXT)
-        | ("btrfs", super::BTRFS) | ("xfs", super::XFS) | ("f2fs", super::F2FS) | ("tmpfs", super::TMPFS))
+    matches!(
+        (kind, magic),
+        ("ext2" | "ext3" | "ext4", super::EXT)
+            | ("btrfs", super::BTRFS)
+            | ("xfs", super::XFS)
+            | ("f2fs", super::F2FS)
+            | ("tmpfs", super::TMPFS)
+    )
 }
 
 // Literal protected local passwd, not NSS, USER, LOGNAME or HOME. Retain
 // the exact root /etc and regular passwd pins and bytes, and re-read only
 // that bounded same account record proof in each current worker.
 struct Account {
-    etc: Pin, passwd: Pin, stamp: FileStamp, bytes: Vec<u8>, name: String, home: PathBuf,
+    etc: Pin,
+    passwd: Pin,
+    stamp: FileStamp,
+    bytes: Vec<u8>,
+    name: String,
+    home: PathBuf,
 }
 fn local_account(bytes: &[u8], user: User) -> Result<(String, PathBuf)> {
-    if bytes.contains(&0) || bytes.contains(&b'\r') { return Err(UNSAFE.into()); }
+    if bytes.contains(&0) || bytes.contains(&b'\r') {
+        return Err(UNSAFE.into());
+    }
     let mut names = BTreeSet::new();
     let mut selected = None;
     for line in bytes.split(|b| *b == b'\n') {
-        if line.is_empty() || line.starts_with(b"#") { continue; }
+        if line.is_empty() || line.starts_with(b"#") {
+            continue;
+        }
         let fields: Vec<_> = line.split(|b| *b == b':').collect();
-        if fields.len() != 7 || fields[0].is_empty() || fields[0].len() > 255
-            || matches!(fields[0][0], b'+' | b'-') || fields[0].iter().any(|b| *b < 0x21 || *b == 0x7f)
-            || !names.insert(fields[0]) || names.len() > 16384
-        { return Err(UNSAFE.into()); }
+        if fields.len() != 7
+            || fields[0].is_empty()
+            || fields[0].len() > 255
+            || matches!(fields[0][0], b'+' | b'-')
+            || fields[0].iter().any(|b| *b < 0x21 || *b == 0x7f)
+            || !names.insert(fields[0])
+            || names.len() > 16384
+        {
+            return Err(UNSAFE.into());
+        }
         let uid: u32 = canonical_decimal(fields[2])?.try_into()?;
         let gid: u32 = canonical_decimal(fields[3])?.try_into()?;
         if uid == user.uid {
-            if selected.is_some() || gid != user.gid || !account_name(fields[0]) { return Err(UNSAFE.into()); }
+            if selected.is_some() || gid != user.gid || !account_name(fields[0]) {
+                return Err(UNSAFE.into());
+            }
             let parts = absolute_parts(fields[5], 64)?;
-            if parts.is_empty() { return Err(UNSAFE.into()); }
-            selected = Some((std::str::from_utf8(fields[0])?.to_owned(), PathBuf::from(OsString::from_vec(fields[5].to_vec()))));
+            if parts.is_empty() {
+                return Err(UNSAFE.into());
+            }
+            selected = Some((
+                std::str::from_utf8(fields[0])?.to_owned(),
+                PathBuf::from(OsString::from_vec(fields[5].to_vec())),
+            ));
         }
     }
     selected.ok_or(UNSAFE.into())
@@ -507,7 +839,14 @@ impl Account {
         let before = Mark::at(worker.root.file.as_raw_fd(), c"etc", 0, false)?;
         before.dir_owner(0)?;
         topology.route_mark(before, worker.root.mark, path, false, true)?;
-        let etc = Pin::child_expected(&worker.root, c"etc", libc::S_IFDIR, true, worker.profile, before)?;
+        let etc = Pin::child_expected(
+            &worker.root,
+            c"etc",
+            libc::S_IFDIR,
+            true,
+            worker.profile,
+            before,
+        )?;
         topology.native_dir(&etc, path, 0)?;
         topology.route_mark(etc.mark, worker.root.mark, path, false, true)?;
         topology.covering(Path::new("/etc/passwd"), false)?;
@@ -515,22 +854,39 @@ impl Account {
         let stamp = FileStamp::read(&passwd.file)?;
         let bytes = Self::read_bytes(worker, &etc, &passwd, stamp)?;
         let (name, home) = local_account(&bytes, worker.user)?;
-        Ok(Self { etc, passwd, stamp, bytes, name, home })
+        Ok(Self {
+            etc,
+            passwd,
+            stamp,
+            bytes,
+            name,
+            home,
+        })
     }
     fn read_bytes(worker: &Worker, etc: &Pin, passwd: &Pin, stamp: FileStamp) -> Result<Vec<u8>> {
         passwd.check(etc, c"passwd")?;
         let meta = passwd.file.metadata()?;
-        if passwd.mark.uid != 0 || passwd.mark.mode & (0o022 | 0o6000) != 0
-            || passwd.mark.loc.mount != etc.mark.loc.mount || passwd.fs != etc.fs
-            || !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_PASSWD as u64
-            || FileStamp::read(&passwd.file)? != stamp || FileStamp::at(&etc.file, c"passwd")? != Some(stamp)
-        { return Err(UNSAFE.into()); }
+        if passwd.mark.uid != 0
+            || passwd.mark.mode & (0o022 | 0o6000) != 0
+            || passwd.mark.loc.mount != etc.mark.loc.mount
+            || passwd.fs != etc.fs
+            || !meta.is_file()
+            || meta.nlink() != 1
+            || meta.len() > MAX_PASSWD as u64
+            || FileStamp::read(&passwd.file)? != stamp
+            || FileStamp::at(&etc.file, c"passwd")? != Some(stamp)
+        {
+            return Err(UNSAFE.into());
+        }
         let file = worker.reopen(&passwd.file, stamp, libc::O_RDONLY, None)?;
         let mut bytes = vec![0u8; meta.len() as usize];
         file.read_exact_at(&mut bytes, 0)?;
-        if FileStamp::read(&file)? != stamp || FileStamp::read(&passwd.file)? != stamp
+        if FileStamp::read(&file)? != stamp
+            || FileStamp::read(&passwd.file)? != stamp
             || FileStamp::at(&etc.file, c"passwd")? != Some(stamp)
-        { return Err(CHANGED.into()); }
+        {
+            return Err(CHANGED.into());
+        }
         passwd.check(etc, c"passwd")?;
         Ok(bytes)
     }
@@ -538,9 +894,17 @@ impl Account {
         topology.covering(Path::new("/etc/passwd"), false)?;
         self.etc.check(&worker.root, c"etc")?;
         topology.native_dir(&self.etc, Path::new("/etc"), 0)?;
-        topology.route_mark(self.etc.mark, worker.root.mark, Path::new("/etc"), false, true)?;
+        topology.route_mark(
+            self.etc.mark,
+            worker.root.mark,
+            Path::new("/etc"),
+            false,
+            true,
+        )?;
         let bytes = Self::read_bytes(worker, &self.etc, &self.passwd, self.stamp)?;
-        if bytes != self.bytes || local_account(&bytes, worker.user)? != (self.name.clone(), self.home.clone()) {
+        if bytes != self.bytes
+            || local_account(&bytes, worker.user)? != (self.name.clone(), self.home.clone())
+        {
             return Err(CHANGED.into());
         }
         self.etc.check(&worker.root, c"etc")
@@ -552,7 +916,10 @@ impl Account {
 // or arbitrary XDG routes; such aliases are ambiguous and fail closed.
 // There is no open/close of a digest alias even if it is an excluded root.
 #[derive(Eq, PartialEq)]
-struct Protected { path: PathBuf, existing: Vec<Mark> }
+struct Protected {
+    path: PathBuf,
+    existing: Vec<Mark>,
+}
 impl Protected {
     fn read(path: &Path, topology: &Topology, profile: Inode, deadline: Instant) -> Result<Self> {
         let parts = absolute_parts(path.as_os_str().as_bytes(), 128)?;
@@ -574,7 +941,9 @@ impl Protected {
             let covering = topology.covering(&prefix, true)?;
             match Mark::at(parent.file.as_raw_fd(), &name, 0, false) {
                 Ok(mark) => {
-                    if mark.loc.kind != libc::S_IFDIR { return Err(UNSAFE.into()); }
+                    if mark.loc.kind != libc::S_IFDIR {
+                        return Err(UNSAFE.into());
+                    }
                     let row = topology.route_mark(mark, parent.mark, &prefix, true, true)?;
                     existing.push(mark);
                     if index + 1 == parts.len() {
@@ -583,15 +952,25 @@ impl Protected {
                     }
                     // Metadata may identify the leased digest as a final
                     // protected root, but never traverse/open that inode.
-                    if mark.loc.inode == profile { return Err(UNSAFE.into()); }
+                    if mark.loc.inode == profile {
+                        return Err(UNSAFE.into());
+                    }
                     let cross = mark.loc.mount != parent.mark.loc.mount;
-                    let pin = Pin::child_expected(parent, &name, libc::S_IFDIR, cross, profile, mark)?;
+                    let pin =
+                        Pin::child_expected(parent, &name, libc::S_IFDIR, cross, profile, mark)?;
                     if !native_type(&row.kind, pin.fs)
-                        && !matches!((row.kind.as_str(), pin.fs), ("vfat", FAT) | ("exfat", EXFAT))
-                    { return Err(UNSAFE.into()); }
+                        && !matches!(
+                            (row.kind.as_str(), pin.fs),
+                            ("vfat", FAT) | ("exfat", EXFAT)
+                        )
+                    {
+                        return Err(UNSAFE.into());
+                    }
                     pins.push((name, prefix, pin));
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound && covering.target != prefix => {
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound && covering.target != prefix =>
+                {
                     terminal = Some((name, prefix, None));
                     break;
                 }
@@ -618,34 +997,61 @@ impl Protected {
                     Ok(mark) if Some(mark) == *expected => {
                         topology.route_mark(mark, parent.mark, path, true, true)?;
                     }
-                    Err(error) if expected.is_none() && error.kind() == io::ErrorKind::NotFound
-                        && covering.target != *path => {}
+                    Err(error)
+                        if expected.is_none()
+                            && error.kind() == io::ErrorKind::NotFound
+                            && covering.target != *path => {}
                     _ => return Err(CHANGED.into()),
                 }
             }
         }
-        Ok(Self { path: path.to_owned(), existing })
+        Ok(Self {
+            path: path.to_owned(),
+            existing,
+        })
     }
     fn excludes(&self, selected: &Path, volume_dev: u64) -> Result<()> {
-        if selected.starts_with(&self.path) || self.path.starts_with(selected)
-            || self.existing.iter().any(|mark| mark.loc.inode.0 == volume_dev)
+        if selected.starts_with(&self.path)
+            || self.path.starts_with(selected)
+            || self
+                .existing
+                .iter()
+                .any(|mark| mark.loc.inode.0 == volume_dev)
         {
             return Err(UNSAFE.into());
         }
         Ok(())
     }
 }
-fn protected_paths(home: &Path, state_root: &Path, store_home: &Path, topology: &Topology,
-    profile: Inode, deadline: Instant) -> Result<Vec<Protected>> {
+fn protected_paths(
+    home: &Path,
+    state_root: &Path,
+    store_home: &Path,
+    topology: &Topology,
+    profile: Inode,
+    deadline: Instant,
+) -> Result<Vec<Protected>> {
     let paths = BTreeSet::from([
-        home.to_owned(), state_root.to_owned(), store_home.to_owned(), store_home.join("bundle-store"),
-        home.join(".local/state"), home.join(".local/state/bundle"),
-        home.join(".local/share"), home.join(".local/share/bundle-store"),
+        home.to_owned(),
+        state_root.to_owned(),
+        store_home.to_owned(),
+        store_home.join("bundle-store"),
+        home.join(".local/state"),
+        home.join(".local/state/bundle"),
+        home.join(".local/share"),
+        home.join(".local/share/bundle-store"),
     ]);
-    paths.into_iter().map(|path| Protected::read(&path, topology, profile, deadline)).collect()
+    paths
+        .into_iter()
+        .map(|path| Protected::read(&path, topology, profile, deadline))
+        .collect()
 }
 
-struct NamedDir { name: CString, path: PathBuf, pin: Pin }
+struct NamedDir {
+    name: CString,
+    path: PathBuf,
+    pin: Pin,
+}
 const VOLUME_INDEX: usize = 4; // /, run, media, actual account, volume.
 fn check_dir(topology: &Topology, dirs: &[NamedDir], i: usize, user: User) -> Result<()> {
     let current = &dirs[i];
@@ -654,23 +1060,29 @@ fn check_dir(topology: &Topology, dirs: &[NamedDir], i: usize, user: User) -> Re
         current.pin.check_root()?;
         topology.native_dir(&current.pin, &current.path, 0)?;
         let row = topology.row(current.pin.mark, &current.path)?;
-        if row.target != current.path { return Err(UNSAFE.into()); }
+        if row.target != current.path {
+            return Err(UNSAFE.into());
+        }
         topology.shadow_free(&current.path, Some(row.id))?;
         return Ok(());
     }
-    let parent = &dirs[i-1].pin;
+    let parent = &dirs[i - 1].pin;
     current.pin.check(parent, &current.name)?;
     if i == 1 {
         topology.native_dir(&current.pin, &current.path, 0)?;
         let crossed = current.pin.mark.loc.mount != parent.mark.loc.mount;
         if crossed {
             let row = topology.row(current.pin.mark, &current.path)?;
-            if row.target != current.path || row.parent != parent.mark.loc.mount { return Err(UNSAFE.into()); }
+            if row.target != current.path || row.parent != parent.mark.loc.mount {
+                return Err(UNSAFE.into());
+            }
         }
         topology.shadow_free(&current.path, crossed.then_some(current.pin.mark.loc.mount))?;
     } else if i < VOLUME_INDEX {
         topology.native_dir(&current.pin, &current.path, 0)?;
-        if current.pin.mark.loc.mount != parent.mark.loc.mount { return Err(UNSAFE.into()); }
+        if current.pin.mark.loc.mount != parent.mark.loc.mount {
+            return Err(UNSAFE.into());
+        }
         topology.shadow_free(&current.path, None)?;
     } else if i == VOLUME_INDEX {
         current.pin.mark.dir_owner(user.uid)?;
@@ -678,20 +1090,34 @@ fn check_dir(topology: &Topology, dirs: &[NamedDir], i: usize, user: User) -> Re
     } else {
         let volume = &dirs[VOLUME_INDEX].pin;
         current.pin.mark.dir_owner(user.uid)?;
-        if current.pin.mark.loc.mount != volume.mark.loc.mount || current.pin.fs != volume.fs { return Err(UNSAFE.into()); }
+        if current.pin.mark.loc.mount != volume.mark.loc.mount || current.pin.fs != volume.fs {
+            return Err(UNSAFE.into());
+        }
         topology.shadow_free(&current.path, None)?;
     }
     Ok(())
 }
-fn source_dirs(path: &Path, worker: &Worker, topology: &Topology, account: &Account,
-    protected: &[Protected], deadline: Instant) -> Result<(Vec<NamedDir>, CString)> {
+fn source_dirs(
+    path: &Path,
+    worker: &Worker,
+    topology: &Topology,
+    account: &Account,
+    protected: &[Protected],
+    deadline: Instant,
+) -> Result<(Vec<NamedDir>, CString)> {
     let raw = path.as_os_str().as_bytes();
     let parts = absolute_parts(raw, 64)?;
-    if parts.len() < 5 || parts[2] != account.name.as_bytes() { return Err(UNSAFE.into()); }
+    if parts.len() < 5 || parts[2] != account.name.as_bytes() {
+        return Err(UNSAFE.into());
+    }
     let leaf = CString::new(*parts.last().ok_or(INVALID)?)?;
-    let mut dirs = vec![NamedDir { name: CString::new("/")?, path: PathBuf::from("/"), pin: Pin::root(worker.profile)? }];
+    let mut dirs = vec![NamedDir {
+        name: CString::new("/")?,
+        path: PathBuf::from("/"),
+        pin: Pin::root(worker.profile)?,
+    }];
     check_dir(topology, &dirs, 0, worker.user)?;
-    for part in &parts[..parts.len()-1] {
+    for part in &parts[..parts.len() - 1] {
         within(deadline)?;
         let i = dirs.len();
         let previous = dirs.last().ok_or(INVALID)?;
@@ -705,15 +1131,38 @@ fn source_dirs(path: &Path, worker: &Worker, topology: &Topology, account: &Acco
         if i == VOLUME_INDEX {
             before.dir_owner(worker.user.uid)?;
             topology.volume_record(before, &previous.pin, &current)?;
-            if before.loc.inode.0 == worker.profile.0 { return Err(UNSAFE.into()); }
-            for excluded in protected { excluded.excludes(path, before.loc.inode.0)?; }
+            if before.loc.inode.0 == worker.profile.0 {
+                return Err(UNSAFE.into());
+            }
+            for excluded in protected {
+                excluded.excludes(path, before.loc.inode.0)?;
+            }
         } else {
             before.dir_owner(if i < VOLUME_INDEX { 0 } else { worker.user.uid })?;
-            topology.route_mark(before, previous.pin.mark, &current, i >= VOLUME_INDEX, cross)?;
+            topology.route_mark(
+                before,
+                previous.pin.mark,
+                &current,
+                i >= VOLUME_INDEX,
+                cross,
+            )?;
         }
-        let pin = Pin::child_expected(&previous.pin, &name, libc::S_IFDIR, cross, worker.profile, before)?;
-        if pin.mark != before { return Err(CHANGED.into()); }
-        dirs.push(NamedDir { name, path: current, pin });
+        let pin = Pin::child_expected(
+            &previous.pin,
+            &name,
+            libc::S_IFDIR,
+            cross,
+            worker.profile,
+            before,
+        )?;
+        if pin.mark != before {
+            return Err(CHANGED.into());
+        }
+        dirs.push(NamedDir {
+            name,
+            path: current,
+            pin,
+        });
         check_dir(topology, &dirs, i, worker.user)?;
     }
     Ok((dirs, leaf))
@@ -721,10 +1170,17 @@ fn source_dirs(path: &Path, worker: &Worker, topology: &Topology, account: &Acco
 fn checked_source(source: &Pin, volume: &Pin, user: User) -> Result<(FileStamp, u64)> {
     let stamp = FileStamp::read(&source.file)?;
     let meta = source.file.metadata()?;
-    if !meta.is_file() || source.mark.uid != user.uid || source.mark.mode & (0o6000 | 0o022) != 0
-        || meta.nlink() != 1 || meta.len() > MAX_BYTES || source.mark.loc.mount != volume.mark.loc.mount
-        || source.fs != volume.fs || FileStamp::read(&source.file)? != stamp
-    { return Err(UNSAFE.into()); }
+    if !meta.is_file()
+        || source.mark.uid != user.uid
+        || source.mark.mode & (0o6000 | 0o022) != 0
+        || meta.nlink() != 1
+        || meta.len() > MAX_BYTES
+        || source.mark.loc.mount != volume.mark.loc.mount
+        || source.fs != volume.fs
+        || FileStamp::read(&source.file)? != stamp
+    {
+        return Err(UNSAFE.into());
+    }
     // FAT/exFAT project mode bits for ordinary files. Synthetic execute is
     // allowed here only, never by the existing local-HOME copy lane.
     source.check_fd()?;
@@ -735,32 +1191,74 @@ fn checked_source(source: &Pin, volume: &Pin, user: User) -> Result<(FileStamp, 
 /// topology bytes and paths never leave it. Only a seal can produce the
 /// existing anonymous CopySnapshot capability after explicit consent.
 pub(crate) struct MediaCopySource {
-    path: PathBuf, basename: String, user: User, profile: Inode,
-    namespace: File, namespace_mark: Mark, topology: Vec<u8>,
-    account: Account, state_root: PathBuf, store_home: PathBuf, protected: Vec<Protected>,
-    dirs: Vec<NamedDir>, leaf: CString, source: Pin, stamp: FileStamp, length: u64,
+    path: PathBuf,
+    basename: String,
+    user: User,
+    profile: Inode,
+    namespace: File,
+    namespace_mark: Mark,
+    topology: Vec<u8>,
+    account: Account,
+    state_root: PathBuf,
+    store_home: PathBuf,
+    protected: Vec<Protected>,
+    dirs: Vec<NamedDir>,
+    leaf: CString,
+    source: Pin,
+    stamp: FileStamp,
+    length: u64,
 }
 impl MediaCopySource {
-    pub(crate) fn prepare(path: PathBuf, state_root: PathBuf, profile: Inode, user: User) -> Result<Self> {
+    pub(crate) fn prepare(
+        path: PathBuf,
+        state_root: PathBuf,
+        profile: Inode,
+        user: User,
+    ) -> Result<Self> {
         let deadline = Instant::now() + LIMIT;
         validate_media_path(&path)?;
         let worker = Worker::open(user, profile)?;
         let topology = worker.topology()?;
         let account = Account::open(&worker, &topology)?;
         let store_home = managed_data_home()?;
-        let protected = protected_paths(&account.home, &state_root, &store_home, &topology, profile, deadline)?;
+        let protected = protected_paths(
+            &account.home,
+            &state_root,
+            &store_home,
+            &topology,
+            profile,
+            deadline,
+        )?;
         let (dirs, leaf) = source_dirs(&path, &worker, &topology, &account, &protected, deadline)?;
         let parent = &dirs.last().ok_or(INVALID)?.pin;
         topology.no_autofs(&path)?;
         topology.shadow_free(&path, None)?;
         let source = Pin::child(parent, &leaf, libc::S_IFREG, false, profile)?;
         let (stamp, length) = checked_source(&source, &dirs[VOLUME_INDEX].pin, user)?;
-        if FileStamp::at(&parent.file, &leaf)? != Some(stamp) { return Err(CHANGED.into()); }
+        if FileStamp::at(&parent.file, &leaf)? != Some(stamp) {
+            return Err(CHANGED.into());
+        }
         let basename = safe_basename(&path)?.to_owned();
         let namespace_mark = worker.namespace.mark;
         let namespace = checked_open(worker.namespace.file.try_clone()?, namespace_mark, profile)?;
-        let proof = Self { path, basename, user, profile, namespace, namespace_mark, topology: topology.raw,
-            account, state_root, store_home, protected, dirs, leaf, source, stamp, length };
+        let proof = Self {
+            path,
+            basename,
+            user,
+            profile,
+            namespace,
+            namespace_mark,
+            topology: topology.raw,
+            account,
+            state_root,
+            store_home,
+            protected,
+            dirs,
+            leaf,
+            source,
+            stamp,
+            length,
+        };
         proof.check_with_worker(&worker, deadline)?;
         Ok(proof)
     }
@@ -771,7 +1269,8 @@ impl MediaCopySource {
     /// actual current namespace against the originally retained namespace.
     pub(crate) async fn confirm(self, label: &str) -> Result<Self> {
         let parent = self.path.parent().ok_or(INVALID)?;
-        let (path, user) = pick_media_one(label, self.profile, Some(parent), Some(self.user)).await?;
+        let (path, user) =
+            pick_media_one(label, self.profile, Some(parent), Some(self.user)).await?;
         if path.as_os_str().as_bytes() != self.path.as_os_str().as_bytes() || user != self.user {
             return Err(CHANGED.into());
         }
@@ -798,28 +1297,51 @@ impl MediaCopySource {
         if read_link(&link.file)? != self.path.as_os_str().as_bytes()
             || Mark::at(worker.fds.file.as_raw_fd(), &name, 0, true)? != self.source.mark
             || FileStamp::read(&self.source.file)? != self.stamp
-        { return Err(CHANGED.into()); }
+        {
+            return Err(CHANGED.into());
+        }
         link.check(&worker.fds, &name)?;
-        if read_link(&link.file)? != self.path.as_os_str().as_bytes() { return Err(CHANGED.into()); }
+        if read_link(&link.file)? != self.path.as_os_str().as_bytes() {
+            return Err(CHANGED.into());
+        }
         worker.check()
     }
     fn check_with_worker(&self, worker: &Worker, deadline: Instant) -> Result<()> {
         within(deadline)?;
         worker.check()?;
-        if worker.user != self.user || worker.profile != self.profile
-            || worker.namespace.mark != self.namespace_mark || worker.namespace.fs != NSFS
-            || Mark::fd(&self.namespace)? != self.namespace_mark || fs_kind(&self.namespace)? != NSFS
+        if worker.user != self.user
+            || worker.profile != self.profile
+            || worker.namespace.mark != self.namespace_mark
+            || worker.namespace.fs != NSFS
+            || Mark::fd(&self.namespace)? != self.namespace_mark
+            || fs_kind(&self.namespace)? != NSFS
             || managed_data_home()? != self.store_home
-        { return Err(CHANGED.into()); }
+        {
+            return Err(CHANGED.into());
+        }
         let topology = worker.topology()?;
-        if topology.raw != self.topology { return Err(CHANGED.into()); }
+        if topology.raw != self.topology {
+            return Err(CHANGED.into());
+        }
         self.account.check(worker, &topology)?;
-        if protected_paths(&self.account.home, &self.state_root, &self.store_home, &topology, self.profile, deadline)? != self.protected {
+        if protected_paths(
+            &self.account.home,
+            &self.state_root,
+            &self.store_home,
+            &topology,
+            self.profile,
+            deadline,
+        )? != self.protected
+        {
             return Err(CHANGED.into());
         }
         let volume = &self.dirs[VOLUME_INDEX].pin;
-        if volume.mark.loc.inode.0 == self.profile.0 { return Err(UNSAFE.into()); }
-        for excluded in &self.protected { excluded.excludes(&self.path, volume.mark.loc.inode.0)?; }
+        if volume.mark.loc.inode.0 == self.profile.0 {
+            return Err(UNSAFE.into());
+        }
+        for excluded in &self.protected {
+            excluded.excludes(&self.path, volume.mark.loc.inode.0)?;
+        }
         for i in 0..self.dirs.len() {
             within(deadline)?;
             check_dir(&topology, &self.dirs, i, self.user)?;
@@ -830,33 +1352,56 @@ impl MediaCopySource {
         self.source.check(parent, &self.leaf)?;
         if checked_source(&self.source, volume, self.user)? != (self.stamp, self.length)
             || FileStamp::at(&parent.file, &self.leaf)? != Some(self.stamp)
-        { return Err(CHANGED.into()); }
+        {
+            return Err(CHANGED.into());
+        }
         fd_access(&self.source.file, libc::R_OK)?;
-        if FileStamp::read(&self.source.file)? != self.stamp { return Err(CHANGED.into()); }
+        if FileStamp::read(&self.source.file)? != self.stamp {
+            return Err(CHANGED.into());
+        }
         self.source_link(worker)?;
         // Repeat exact account/protected route checks after the source
         // observations. These metadata/identity reads never open source data.
         self.account.check(worker, &topology)?;
         if managed_data_home()? != self.store_home
-            || protected_paths(&self.account.home, &self.state_root, &self.store_home, &topology,
-                self.profile, deadline)? != self.protected
-        { return Err(CHANGED.into()); }
+            || protected_paths(
+                &self.account.home,
+                &self.state_root,
+                &self.store_home,
+                &topology,
+                self.profile,
+                deadline,
+            )? != self.protected
+        {
+            return Err(CHANGED.into());
+        }
         worker.full_maps()?;
         within(deadline)?;
-        if worker.topology()?.raw != self.topology { return Err(CHANGED.into()); }
+        if worker.topology()?.raw != self.topology {
+            return Err(CHANGED.into());
+        }
         self.source.check(parent, &self.leaf)?;
-        if FileStamp::at(&parent.file, &self.leaf)? != Some(self.stamp) { return Err(CHANGED.into()); }
+        if FileStamp::at(&parent.file, &self.leaf)? != Some(self.stamp) {
+            return Err(CHANGED.into());
+        }
         within(deadline)
     }
     fn check_input(&self, input: &File) -> Result<()> {
         let flags = unsafe { libc::fcntl(input.as_raw_fd(), libc::F_GETFL) };
         let fd_flags = unsafe { libc::fcntl(input.as_raw_fd(), libc::F_GETFD) };
-        if flags < 0 || flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_NOATIME == 0
-            || flags & libc::O_NONBLOCK == 0 || flags & libc::O_PATH != 0
-            || fd_flags < 0 || fd_flags & libc::FD_CLOEXEC == 0
-            || Mark::fd(input)? != self.source.mark || FileStamp::read(input)? != self.stamp
+        if flags < 0
+            || flags & libc::O_ACCMODE != libc::O_RDONLY
+            || flags & libc::O_NOATIME == 0
+            || flags & libc::O_NONBLOCK == 0
+            || flags & libc::O_PATH != 0
+            || fd_flags < 0
+            || fd_flags & libc::FD_CLOEXEC == 0
+            || Mark::fd(input)? != self.source.mark
+            || FileStamp::read(input)? != self.stamp
             || fs_kind(input)? != self.source.fs
-        { return Err(CHANGED.into()); }
+        {
+            return Err(CHANGED.into());
+        }
         Ok(())
     }
 
@@ -868,7 +1413,12 @@ impl MediaCopySource {
         let worker = self.check(deadline)?;
         fd_access(&self.source.file, libc::R_OK)?;
         self.check_with_worker(&worker, deadline)?;
-        let input = worker.reopen(&self.source.file, self.stamp, libc::O_RDONLY | libc::O_NOATIME, Some(&self.path))?;
+        let input = worker.reopen(
+            &self.source.file,
+            self.stamp,
+            libc::O_RDONLY | libc::O_NOATIME,
+            Some(&self.path),
+        )?;
         self.check_input(&input)?;
         self.check_with_worker(&worker, deadline)?;
         within(deadline)?;
@@ -880,7 +1430,9 @@ impl MediaCopySource {
             within(deadline)?;
             self.check_input(&input)?;
             let len = (self.length - offset).min(CHUNK as u64) as usize;
-            if input.read_at(&mut buffer[..len], offset)? != len { return Err(CHANGED.into()); }
+            if input.read_at(&mut buffer[..len], offset)? != len {
+                return Err(CHANGED.into());
+            }
             within(deadline)?;
             memfd.write_all_at(&buffer[..len], offset)?;
             offset += len as u64;
@@ -892,9 +1444,12 @@ impl MediaCopySource {
             within(deadline)?;
             self.check_input(&input)?;
             let len = (self.length - offset).min(CHUNK as u64) as usize;
-            if input.read_at(&mut buffer[..len], offset)? != len || memfd.read_at(&mut compare[..len], offset)? != len
+            if input.read_at(&mut buffer[..len], offset)? != len
+                || memfd.read_at(&mut compare[..len], offset)? != len
                 || buffer[..len] != compare[..len]
-            { return Err(CHANGED.into()); }
+            {
+                return Err(CHANGED.into());
+            }
             within(deadline)?;
             offset += len as u64;
         }
@@ -909,8 +1464,14 @@ impl MediaCopySource {
         }
         let seal_mask = observed_seals(&memfd)?;
         let stamp = FileStamp::read(&memfd)?;
-        let snapshot = CopySnapshot { file: memfd, basename: self.basename.clone(), stamp,
-            seal_mask, user: self.user, length: self.length };
+        let snapshot = CopySnapshot {
+            file: memfd,
+            basename: self.basename.clone(),
+            stamp,
+            seal_mask,
+            user: self.user,
+            length: self.length,
+        };
         // No original descriptors, raw source names, namespace or mount
         // topology survive into the application receipt.
         drop(input);

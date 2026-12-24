@@ -24,7 +24,9 @@ const CACHE: &str = "cache";
 
 fn valid_id(id: &str) -> bool {
     id.strip_prefix("hold-").is_some_and(|s| {
-        s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        s.len() == 32
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
 }
 
@@ -97,8 +99,14 @@ fn rename(from: &File, old: &str, to: &File, new: &str, flags: u32) -> io::Resul
     let (old, new) = (CString::new(old)?, CString::new(new)?);
     // SAFETY: both directory descriptors and component C strings stay live.
     let rc = unsafe {
-        libc::syscall(libc::SYS_renameat2, from.as_raw_fd(), old.as_ptr(), to.as_raw_fd(),
-                      new.as_ptr(), flags)
+        libc::syscall(
+            libc::SYS_renameat2,
+            from.as_raw_fd(),
+            old.as_ptr(),
+            to.as_raw_fd(),
+            new.as_ptr(),
+            flags,
+        )
     };
     if rc != 0 {
         return Err(io::Error::last_os_error());
@@ -117,15 +125,21 @@ fn sync_names(profile: &Profile, holds: &File) -> Result<()> {
 }
 
 fn published_error(id: &str, error: impl std::fmt::Display) -> String {
-    format!("cache name switch already occurred for {id}; final state or persistence not confirmed: {error}; inspect data usage before any further action")
+    format!(
+        "cache name switch already occurred for {id}; final state or persistence not confirmed: {error}; inspect data usage before any further action"
+    )
 }
 
 /// Atomically replace an existing nonempty cache with an empty one, retaining
 /// its former inode tree under a generated hold ID. No exporter or trust change.
 pub fn reset_cache(p: &Package) -> Result<Option<String>> {
     nonroot()?;
-    let Some(profile) = Profile::lock(p)? else { return Ok(None) };
-    let Some(active) = directory(&profile.file, CACHE)? else { return Ok(None) };
+    let Some(profile) = Profile::lock(p)? else {
+        return Ok(None);
+    };
+    let Some(active) = directory(&profile.file, CACHE)? else {
+        return Ok(None);
+    };
     let plan = Plan::inspect(&active)?;
     if plan.empty() {
         return Ok(None);
@@ -149,7 +163,8 @@ pub fn reset_cache(p: &Package) -> Result<Option<String>> {
         rename(&profile.file, CACHE, &holds, &id, libc::RENAME_EXCHANGE)?;
         Ok(())
     };
-    prepare().map_err(|e| format!("cache switch did not complete for {id}: {e}; inspect data usage"))?;
+    prepare()
+        .map_err(|e| format!("cache switch did not complete for {id}: {e}; inspect data usage"))?;
     let post = || -> Result<()> {
         linked(&profile.file, HOLD_ROOT, &holds)?;
         linked(&profile.file, CACHE, &slot)?;
@@ -171,10 +186,10 @@ pub fn restore_cache(p: &Package, id: &str) -> Result<()> {
     let held = directory(&holds, id)?.ok_or("cache hold does not exist")?;
     let plan = Plan::inspect(&held)?;
     let active = directory(&profile.file, CACHE)?;
-    if let Some(active) = &active {
-        if !Plan::inspect(active)?.empty() {
-            return Err("active cache is populated; reset it separately before restoring".into());
-        }
+    if let Some(active) = &active
+        && !Plan::inspect(active)?.empty()
+    {
+        return Err("active cache is populated; reset it separately before restoring".into());
     }
     // Only the final name switch needs publisher policy serialization. All
     // traversal stays under the profile lock. Never wait for a publisher lock
@@ -209,7 +224,8 @@ pub fn restore_cache(p: &Package, id: &str) -> Result<()> {
             let name = CString::new(id)?;
             // SAFETY: name is a generated hold ID; AT_REMOVEDIR never
             // removes populated directories, follows symlinks or unlinks files.
-            if unsafe { libc::unlinkat(holds.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+            if unsafe { libc::unlinkat(holds.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } != 0
+            {
                 return Err(io::Error::last_os_error().into());
             }
         }
@@ -230,9 +246,8 @@ pub fn purge_cache(p: &Package, expected: &str, id: &str) -> Result<u64> {
     let profile = Profile::lock(p)?.ok_or("profile does not exist")?;
     let holds = directory(&profile.file, HOLD_ROOT)?.ok_or("no cache holds")?;
     let held = directory(&holds, id)?.ok_or("cache hold does not exist")?;
-    let plan = Plan::inspect(&held).map_err(|e| {
-        format!("purge preflight refused {id}; removed=0, remaining=unknown: {e}")
-    })?;
+    let plan = Plan::inspect(&held)
+        .map_err(|e| format!("purge preflight refused {id}; removed=0, remaining=unknown: {e}"))?;
     let anchor = || -> Result<()> {
         profile.ready()?;
         linked(&profile.file, HOLD_ROOT, &holds)

@@ -1,8 +1,8 @@
 //! Read-only attestation of an existing exact-recipient document grant.
 //! No source selection, host path open, AddFull, or rollback authority.
 use super::{
-    Session, SHORT, bus, check_recipient, filesystem, pin_entry, pin_recipient_view,
-    printable_id, verified_mount,
+    SHORT, Session, bus, check_recipient, filesystem, pin_entry, pin_recipient_view, printable_id,
+    verified_mount,
 };
 use bundle_core::Result;
 use std::{
@@ -49,7 +49,10 @@ async fn capture(session: &Session, app: &str, id: &str) -> Result<Observation> 
         .await?;
     if host.as_os_str() != host_now.as_os_str()
         || relative.as_os_str() != relative_now.as_os_str()
-        || verified_mount(&session.conn, &session.owner).await?.as_os_str() != mount.as_os_str()
+        || verified_mount(&session.conn, &session.owner)
+            .await?
+            .as_os_str()
+            != mount.as_os_str()
     {
         return Err("existing document changed during observation".into());
     }

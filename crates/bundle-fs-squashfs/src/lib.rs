@@ -114,7 +114,9 @@ impl FilesystemBackend for Squashfs {
 
 /// Passive diagnostic only; execution uses the pinned sandbox driver.
 pub fn driver_path() -> Result<PathBuf> {
-    Ok(bundle_sandbox::passive_driver_path(bundle_sandbox::FuseKind::Squashfs)?)
+    Ok(bundle_sandbox::passive_driver_path(
+        bundle_sandbox::FuseKind::Squashfs,
+    )?)
 }
 
 #[cfg(test)]

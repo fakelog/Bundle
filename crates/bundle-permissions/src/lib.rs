@@ -2,12 +2,16 @@
 use bundle_core::{Manifest, Permission, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
+    env,
     ffi::CString,
+    fs,
     io::ErrorKind,
     os::{
         fd::AsRawFd,
-        unix::{ffi::OsStrExt, fs::{DirBuilderExt, MetadataExt, OpenOptionsExt}},
+        unix::{
+            ffi::OsStrExt,
+            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        },
     },
     path::{Path, PathBuf},
     sync::Arc,
@@ -16,9 +20,8 @@ use std::{
 mod withdraw;
 mod withdraw_local;
 pub use withdraw::{
-    DocumentInspectReport, DocumentInventoryReport, DocumentRevokeReport,
-    WithdrawalReport, document_inspect, document_inventory, document_revoke_if,
-    revoke_all_permissions,
+    DocumentInspectReport, DocumentInventoryReport, DocumentRevokeReport, WithdrawalReport,
+    document_inspect, document_inventory, document_revoke_if, revoke_all_permissions,
 };
 
 mod audit;
@@ -42,21 +45,19 @@ pub mod session_bus;
 pub use bus::consent_address_available;
 /// Canonical home directory of an OS account, independent of the process environment.
 mod account;
-mod system_profile;
 mod private_home;
+mod system_profile;
 pub use private_home::PrivateHome;
 pub use system_profile::{
-    CanonicalInspection, CanonicalReductionBinding, CanonicalReductionReceipt,
-    CanonicalReductionReview, SystemProfile, inspect_system_profile,
-    review_required_reduction, revoke_required_reduction,
-    CanonicalRetryBinding, CanonicalRetryReceipt, CanonicalRetryReview,
-    review_required_retry, retry_required_conditionally,
-    CanonicalGrantBinding, CanonicalGrantReceipt, CanonicalGrantReview,
-    review_required_grant, grant_required_conditionally,
-    CanonicalReaffirmBinding, CanonicalReaffirmReceipt, CanonicalReaffirmReview,
-    review_required_reaffirm, reaffirm_denied_revision,
-    CanonicalOptionalReductionBinding, CanonicalOptionalReductionReceipt, CanonicalOptionalReductionReview,
-    review_optional_reduction, revoke_optional_reduction,
+    CanonicalGrantBinding, CanonicalGrantReceipt, CanonicalGrantReview, CanonicalInspection,
+    CanonicalOptionalReductionBinding, CanonicalOptionalReductionReceipt,
+    CanonicalOptionalReductionReview, CanonicalReaffirmBinding, CanonicalReaffirmReceipt,
+    CanonicalReaffirmReview, CanonicalReductionBinding, CanonicalReductionReceipt,
+    CanonicalReductionReview, CanonicalRetryBinding, CanonicalRetryReceipt, CanonicalRetryReview,
+    SystemProfile, grant_required_conditionally, inspect_system_profile, reaffirm_denied_revision,
+    retry_required_conditionally, review_optional_reduction, review_required_grant,
+    review_required_reaffirm, review_required_reduction, review_required_retry,
+    revoke_optional_reduction, revoke_required_reduction,
 };
 mod documents;
 pub use documents::read::{validate_exact_read_path, validate_existing_document_id};
@@ -71,7 +72,8 @@ pub use portal::{confirm_publisher, serve_portal};
 mod prompt;
 pub use prompt::{
     BatchFailure, LaunchAccess, OnceConsent, ReadDocumentBatch, ReadDocumentPath, ReadFolderPath,
-    SelectedCopies, SelectedCopy, SelectedDocument, SelectedFolder, SelectedWritable, validate_optional_scope,
+    SelectedCopies, SelectedCopy, SelectedDocument, SelectedFolder, SelectedWritable,
+    validate_optional_scope,
 };
 
 /// Lexical validation only for one explicitly proposed file-copy path. No
@@ -96,7 +98,11 @@ pub fn validate_exact_write_path(path: &Path) -> Result<()> {
 struct MarkerDurabilityUnknown(String);
 impl std::fmt::Display for MarkerDurabilityUnknown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "required permission decision durability not confirmed: {}; inspect saved rights", self.0)
+        write!(
+            f,
+            "required permission decision durability not confirmed: {}; inspect saved rights",
+            self.0
+        )
     }
 }
 impl std::error::Error for MarkerDurabilityUnknown {}
@@ -284,19 +290,21 @@ impl Policy {
     /// Open the ordinary profile and its distinct parent *before* any POSIX
     /// lease. Keep both descriptors; required decisions can sync the parent
     /// entry without opening a directory anew during a live launch.
-    pub fn ordinary_profile_files(
-        digest: &[u8; 32],
-    ) -> Result<(Arc<fs::File>, Arc<fs::File>)> {
+    pub fn ordinary_profile_files(digest: &[u8; 32]) -> Result<(Arc<fs::File>, Arc<fs::File>)> {
         let base = Self::profile_dir(digest)?;
         let parent = base.parent().ok_or("missing profile parent")?;
-        let root = Arc::new(fs::File::options()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(parent)?);
-        let profile = Arc::new(fs::File::options()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(&base)?);
+        let root = Arc::new(
+            fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(parent)?,
+        );
+        let profile = Arc::new(
+            fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(&base)?,
+        );
         Self::check_ordinary_profile(&base, &profile, &root)?;
         Ok((profile, root))
     }
@@ -316,7 +324,10 @@ impl Policy {
     ) -> Result<Self> {
         // The typed variant must never be interpreted as an ordinary named
         // selector by a direct library caller with an unvalidated manifest.
-        if manifest.devices().any(|(_, selector, _)| selector.is_serial()) {
+        if manifest
+            .devices()
+            .any(|(_, selector, _)| selector.is_serial())
+        {
             manifest.validate()?;
         }
         let base = Self::root()?.join(digest_key(digest));
@@ -419,7 +430,9 @@ impl Policy {
         if let Some(proof) = &self.system {
             let observed = proof.required_state(scope)?;
             if ordinary != observed {
-                return Err("anchored system permission state disagrees with local decisions".into());
+                return Err(
+                    "anchored system permission state disagrees with local decisions".into(),
+                );
             }
         }
         Ok(ordinary)
@@ -492,7 +505,7 @@ impl Policy {
                     "previously denied or revoked; grant explicitly or use bundle permissions retry"
                 }
                 RequiredDecision::Pending => {
-                    "awaiting consent; open the package file from a graphical session with desktop notifications, or grant access explicitly"
+                    "awaiting consent; open the package file from a graphical session with bundle-portal, or grant access explicitly"
                 }
             };
             return Err(format!("required permission not granted: {key} ({detail})").into());
@@ -507,7 +520,9 @@ impl Policy {
     // Legacy management-facing helper; every actual LaunchAccess uses the
     // stricter held-profile ChoicesGuard, even for optional-only launches.
     pub fn lock_required_for_launch(&self) -> Result<Option<fs::File>> {
-        if !self.needs_launch_choices() { return Ok(None); }
+        if !self.needs_launch_choices() {
+            return Ok(None);
+        }
         let lock = self.choices_lock()?;
         self.check_required()?;
         Ok(Some(lock))
@@ -518,16 +533,41 @@ impl Policy {
     pub fn grant_required_defaults(&self) -> Result<()> {
         // X11, CUPS and PC/SC are intentionally not eligible for the bulk/default operation.
         // Refuse the whole operation before writing even another scope.
-        if self.required.iter().any(|key| key == Permission::X11.name()) {
-            return Err("required X11 must be granted individually or through its own consent prompt".into());
+        if self
+            .required
+            .iter()
+            .any(|key| key == Permission::X11.name())
+        {
+            return Err(
+                "required X11 must be granted individually or through its own consent prompt"
+                    .into(),
+            );
         }
-        if self.required.iter().any(|key| key == Permission::Cups.name()) {
-            return Err("required CUPS must be granted individually or through its own consent prompt".into());
+        if self
+            .required
+            .iter()
+            .any(|key| key == Permission::Cups.name())
+        {
+            return Err(
+                "required CUPS must be granted individually or through its own consent prompt"
+                    .into(),
+            );
         }
-        if self.required.iter().any(|key| key == Permission::Pcsc.name()) {
-            return Err("required PC/SC must be granted individually or through its own consent prompt".into());
+        if self
+            .required
+            .iter()
+            .any(|key| key == Permission::Pcsc.name())
+        {
+            return Err(
+                "required PC/SC must be granted individually or through its own consent prompt"
+                    .into(),
+            );
         }
-        if self.required.iter().any(|key| self.serial_devices.contains(key)) {
+        if self
+            .required
+            .iter()
+            .any(|key| self.serial_devices.contains(key))
+        {
             return Err("typed serial may only be optional and selected explicitly".into());
         }
         if self.required.is_empty() {
@@ -683,7 +723,10 @@ impl Policy {
             self.write_marker(ACTIVE, true)?;
         }
         let result = (|| {
-            let literal = self.system.as_ref().map_or(self.base.as_path(), |proof| proof.base());
+            let literal = self
+                .system
+                .as_ref()
+                .map_or(self.base.as_path(), |proof| proof.base());
             let state_root = literal.parent().ok_or("missing profile root")?.to_owned();
             let selected = documents::select_writable(&self.app_id, state_root, reserve)?;
             with_publisher_policy(&self.app_id, publisher, || {
@@ -813,12 +856,15 @@ impl Policy {
         })?;
         lock.try_lock()
             .map_err(|e| format!("cannot lock document permissions: {e}"))?;
-        self.validate_lock(match p {
-            Permission::Documents => "documents.lock",
-            Permission::DocumentFolders => "document-folders.lock",
-            Permission::DocumentsWrite => "documents-write.lock",
-            _ => return Err("expected file or folder permission".into()),
-        }, &lock)?;
+        self.validate_lock(
+            match p {
+                Permission::Documents => "documents.lock",
+                Permission::DocumentFolders => "document-folders.lock",
+                Permission::DocumentsWrite => "documents-write.lock",
+                _ => return Err("expected file or folder permission".into()),
+            },
+            &lock,
+        )?;
         Ok(lock)
     }
 
@@ -913,7 +959,10 @@ impl Policy {
         // digest inode. Authenticate the *held* actual root/profile, not the
         // spelling of HOME/XDG, and never acquire another profile descriptor.
         use system_profile::DirStamp;
-        let root = self.profile_parent.as_deref().ok_or("missing held profile parent")?;
+        let root = self
+            .profile_parent
+            .as_deref()
+            .ok_or("missing held profile parent")?;
         // SAFETY: geteuid takes no arguments.
         let uid = unsafe { libc::geteuid() };
         let root_stamp = DirStamp::read(root)?.require(uid, true, None)?;
@@ -941,7 +990,10 @@ impl Policy {
         // positive write. Do not infer a separate ordinary profile from
         // HOME/XDG spelling or a failed canonical check.
         let profile = self.profile.as_deref().ok_or(RequiredRevisionUnknown)?;
-        required_revision::bump(profile, choices, key,
+        required_revision::bump(
+            profile,
+            choices,
+            key,
             || {
                 self.check_revision_profile(profile)?;
                 self.validate_lock("permission-choices.lock", choices)
@@ -951,7 +1003,8 @@ impl Policy {
                 // SystemProfile has its own pinned parent helper).
                 self.sync_required_parent(profile)
             },
-        ).map_err(|_| RequiredRevisionUnknown.into())
+        )
+        .map_err(|_| RequiredRevisionUnknown.into())
     }
 
     // Format remains readable by earlier runtimes: grant exists => granted;
@@ -997,7 +1050,10 @@ impl Policy {
             let revision = self.bump_required_revision(key, choices);
             let withdrawal = (|| -> Result<()> {
                 let tombstone = self.write_marker(&decided, true);
-                if tombstone.as_ref().is_err_and(|e| !e.is::<MarkerDurabilityUnknown>()) {
+                if tombstone
+                    .as_ref()
+                    .is_err_and(|e| !e.is::<MarkerDurabilityUnknown>())
+                {
                     return tombstone;
                 }
                 // If the tombstone is visible but its fsync was uncertain,
@@ -1013,7 +1069,8 @@ impl Policy {
                 (Err(error), Ok(())) => Err(error),
                 (Err(error), Err(_)) => Err(format!(
                     "required denial unconfirmed ({error}); decision revision also unconfirmed"
-                ).into()),
+                )
+                .into()),
             }
         }
     }
@@ -1022,7 +1079,10 @@ impl Policy {
         if let Some(proof) = &self.system {
             return proof.revalidate_metadata();
         }
-        let root = self.profile_parent.as_ref().ok_or("missing held profile parent")?;
+        let root = self
+            .profile_parent
+            .as_ref()
+            .ok_or("missing held profile parent")?;
         Self::check_ordinary_profile(&self.base, profile, root)
     }
 
@@ -1035,7 +1095,10 @@ impl Policy {
         if let Some(proof) = &self.system {
             proof.sync_profile_parent()?;
         } else {
-            self.profile_parent.as_ref().ok_or("missing held profile parent")?.sync_all()?;
+            self.profile_parent
+                .as_ref()
+                .ok_or("missing held profile parent")?
+                .sync_all()?;
         }
         self.validate_held_profile(profile)
     }
@@ -1046,20 +1109,24 @@ impl Policy {
         // In a live runtime sync the *held* lease descriptor; never open and
         // close the digest directory for this purpose. Portal marker publication
         // keeps its prior semantics (no new fallible step after publication).
-        let durable = self.profile.as_ref().filter(|_| self.required.iter().any(|key| {
-            name == key || name == format!("decided-{key}") || name == format!("retry-{key}")
-        }));
+        let durable = self.profile.as_ref().filter(|_| {
+            self.required.iter().any(|key| {
+                name == key || name == format!("decided-{key}") || name == format!("retry-{key}")
+            })
+        });
         if let Some(dir) = durable {
             self.validate_held_profile(dir)?;
         }
         let uncertain = |e: std::io::Error| MarkerDurabilityUnknown(e.to_string());
         if grant {
             let file = if !self.marker(name)? {
-                Some(fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&marker)?)
+                Some(
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&marker)?,
+                )
             } else if durable.is_some() {
                 let pin = fs::OpenOptions::new()
                     .read(true)
@@ -1095,7 +1162,8 @@ impl Policy {
                 if let Some(file) = file {
                     file.sync_all().map_err(uncertain)?;
                 }
-                self.sync_required_directory(dir).map_err(|e| MarkerDurabilityUnknown(e.to_string()))?;
+                self.sync_required_directory(dir)
+                    .map_err(|e| MarkerDurabilityUnknown(e.to_string()))?;
             }
         } else {
             if let Err(e) = fs::remove_file(marker)
@@ -1104,7 +1172,8 @@ impl Policy {
                 return Err(e.into());
             }
             if let Some(dir) = durable {
-                self.sync_required_directory(dir).map_err(|e| MarkerDurabilityUnknown(e.to_string()))?;
+                self.sync_required_directory(dir)
+                    .map_err(|e| MarkerDurabilityUnknown(e.to_string()))?;
             }
         }
         Ok(())
@@ -1460,8 +1529,10 @@ pub fn enroll_publisher_if_absent(id: &str, publisher: &[u8; 32]) -> Result<()> 
 fn enroll_publisher_in(dir: &Path, id: &str, publisher: &[u8; 32]) -> Result<()> {
     use std::io::Write;
     bundle_core::validate_id(id)?;
-    let lock = fs::File::options().read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(dir)?;
+    let lock = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?;
     check_private(dir, lock.metadata()?)?;
     lock.lock()?;
     let path = dir.join(id);
@@ -1504,24 +1575,36 @@ pub fn set_publisher(id: &str, publisher: Option<&[u8; 32]>) -> Result<()> {
 }
 
 #[cfg(test)]
+fn test_profile(parent: &Path, digest: &[u8; 32], manifest: &Manifest) -> Result<Policy> {
+    let parent = parent.canonicalize()?.join("bundle");
+    private_dir(&parent)?;
+    let base = parent.join(digest_key(digest));
+    private_dir(&base)?;
+    let profile = Arc::new(fs::File::open(&base)?);
+    let root = Arc::new(fs::File::open(&parent)?);
+    Policy::check_ordinary_profile(&base, &profile, &root)?;
+    let mut policy = Policy::from_profile(base, digest, manifest);
+    policy.profile = Some(profile);
+    policy.profile_parent = Some(root);
+    Ok(policy)
+}
+
+#[cfg(test)]
 mod decision_tests {
     use super::*;
     use std::{io, os::fd::AsRawFd, process::Command};
 
-    fn policy(base: &Path) -> Policy {
-        Policy {
-            digest: [0; 32],
-            app_id: "org.example.Test".into(),
-            base: base.to_path_buf(),
-            requested: vec![Permission::Network, Permission::Audio],
-            devices: vec!["device=reader".into()],
-            serial_devices: BTreeSet::new(),
-            required: vec!["network".into(), "device=reader".into()],
-            portal_id: String::new(),
-            system: None,
-            profile: None,
-            profile_parent: None,
-        }
+    fn policy(parent: &Path) -> Policy {
+        let mut requests = bundle_core::Requests::default();
+        requests.required.network = true;
+        requests.optional.audio = true;
+        // This intentionally tests the historical, non-typed marker path.
+        let mut manifest = Manifest::new("org.example.Test".into(), "app".into(), vec![]);
+        manifest.permission = Some(requests);
+        let mut p = test_profile(parent, &[0; 32], &manifest).unwrap();
+        p.devices.push("device=reader".into());
+        p.required.push("device=reader".into());
+        p
     }
 
     #[test]
@@ -1530,7 +1613,7 @@ mod decision_tests {
         let p = policy(temp.path());
         // Grant-only is both an older explicit choice and the intermediate
         // point reached by an interrupted new first grant.
-        fs::File::create(temp.path().join("network")).unwrap();
+        fs::File::create(p.base.join("network")).unwrap();
         p.grant_required_defaults().unwrap();
         p.grant_required_defaults().unwrap();
         p.check_required().unwrap();
@@ -1540,7 +1623,7 @@ mod decision_tests {
 
         // Both a new explicit revoke and an older client's unlink must stick.
         p.change("device=reader", false).unwrap();
-        fs::remove_file(temp.path().join("network")).unwrap();
+        fs::remove_file(p.base.join("network")).unwrap();
         p.grant_required_defaults().unwrap();
         assert!(!p.allows_device("device=reader").unwrap());
         assert!(!p.allows(Permission::Network).unwrap());
@@ -1553,7 +1636,7 @@ mod decision_tests {
     fn failed_first_write_does_not_manufacture_a_revocation() {
         let temp = tempfile::tempdir().unwrap();
         let p = policy(temp.path());
-        let key = temp.path().join("network");
+        let key = p.base.join("network");
         fs::create_dir(&key).unwrap();
         assert!(p.grant_required_defaults().is_err());
         assert!(!p.marker("decided-network").unwrap());
@@ -1561,7 +1644,7 @@ mod decision_tests {
 
         // Fail the second write, not the first. An explicit call failure
         // does not grant a new right or delete an existing one.
-        let decided = temp.path().join("decided-network");
+        let decided = p.base.join("decided-network");
         fs::create_dir(&decided).unwrap();
         assert!(p.change("network", true).is_err());
         assert!(!p.marker("network").unwrap());
@@ -1600,12 +1683,12 @@ mod decision_tests {
         }
 
         let temp = tempfile::tempdir().unwrap();
-        let fd = fs::File::open(temp.path()).unwrap();
+        let p = policy(temp.path());
+        let fd = p.profile.as_ref().unwrap();
         let mut lease = flock(libc::F_RDLCK);
         // SAFETY: fd and flock outlive this fcntl call.
         let status = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETLK, &mut lease) };
         assert_eq!(status, 0, "{}", io::Error::last_os_error());
-        let p = policy(temp.path());
         p.grant_required_defaults().unwrap();
         p.change("network", false).unwrap();
         let child = Command::new(env::current_exe().unwrap())
@@ -1613,7 +1696,7 @@ mod decision_tests {
                 "--exact",
                 "decision_tests::choices_do_not_release_directory_lease",
             ])
-            .env(PROBE, temp.path())
+            .env(PROBE, &p.base)
             .output()
             .unwrap();
         assert!(

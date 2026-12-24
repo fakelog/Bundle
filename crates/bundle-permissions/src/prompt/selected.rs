@@ -2,9 +2,7 @@
 //! The printable receipt is not a capability. Launch takes only the private,
 //! non-cloneable selection carrying the verified source and publisher pins.
 use super::PublisherStamp;
-use crate::{
-    PermissionView, Policy, digest_key, documents::read,
-};
+use crate::{PermissionView, Policy, digest_key, documents::read};
 use bundle_core::{Manifest, Permission, Result};
 use std::{fmt, fs::File, path::Path};
 
@@ -216,11 +214,14 @@ impl Policy {
         let p = guard.permission;
         self.with_launch_publisher(publisher, true, || {
             guard.stamp.validate(self, publisher)?;
-            self.validate_lock(match p {
-                Permission::Documents => "documents.lock",
-                Permission::DocumentFolders => "document-folders.lock",
-                _ => return Err("invalid selected document scope".into()),
-            }, &guard._documents)?;
+            self.validate_lock(
+                match p {
+                    Permission::Documents => "documents.lock",
+                    Permission::DocumentFolders => "document-folders.lock",
+                    _ => return Err("invalid selected document scope".into()),
+                },
+                &guard._documents,
+            )?;
             // Never recreate or remove a pre-existing marker to repair the selection.
             if self.checked_local_marker(p.name())? == guard.first {
                 return Err("document permissions changed during selection".into());

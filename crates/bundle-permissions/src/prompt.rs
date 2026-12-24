@@ -1,17 +1,16 @@
 use super::{
-    Policy, ReviewedState, ReviewedStates, SystemProfile, digest_key,
+    Policy, ReviewedState, ReviewedStates, SystemProfile, digest_key, open_pin,
     portal::{Outcome, request_consent},
-    open_pin,
 };
 use bundle_core::{Device, Manifest, Permission, Result};
 use std::{fs::File, os::unix::fs::MetadataExt, sync::Arc};
 
 mod access;
+mod copy_selected;
+mod folder;
 mod launch_authority;
 mod launch_decisions;
 mod launch_portals;
-mod copy_selected;
-mod folder;
 mod optional;
 mod selected;
 mod writable_selected;
@@ -98,7 +97,9 @@ impl Policy {
                 Permission::Wayland => "окна Wayland",
                 Permission::DeviceDri => "графика DRI (все узлы рендеринга)",
                 Permission::Audio => "звук, микрофон и запись системного звука",
-                Permission::Notifications => "показ и закрытие уведомлений через фильтрованную шину D-Bus, возможны исходящие широковещательные сигналы без адресата",
+                Permission::Notifications => {
+                    "показ и закрытие уведомлений через фильтрованную шину D-Bus, возможны исходящие широковещательные сигналы без адресата"
+                }
                 Permission::UserFonts => {
                     return Err("user-fonts must be optional".into());
                 }
@@ -165,7 +166,9 @@ impl Policy {
             } => format!("{} {vendor}:{product}", subsystem.to_ascii_uppercase()),
             Device::Paths { paths } => paths.join(", "),
             Device::Dri(_) => return Err("unexpected named DRI selector".into()),
-            Device::Serial { .. } => return Err("typed serial must be optional and selected explicitly".into()),
+            Device::Serial { .. } => {
+                return Err("typed serial must be optional and selected explicitly".into());
+            }
         };
         observed.retain(|k, _| k == key);
         Ok(Some(Request {
@@ -192,7 +195,10 @@ impl Policy {
     // existing inode and prior private-lock requirements, not a new
     // publication prerequisite. System mode uses its anchored lock proof.
     fn validate_denial_lock(&self, name: &str, lock: &File) -> Result<()> {
-        let profile = self.profile.as_deref().ok_or("missing held permission profile")?;
+        let profile = self
+            .profile
+            .as_deref()
+            .ok_or("missing held permission profile")?;
         self.validate_held_profile(profile)?;
         if self.system.is_some() {
             self.validate_lock(name, lock)?;
@@ -201,10 +207,14 @@ impl Policy {
             let current = self.base.join(name).symlink_metadata()?;
             // SAFETY: geteuid takes no arguments.
             let uid = unsafe { libc::geteuid() };
-            if !held.is_file() || !current.is_file()
-                || held.uid() != uid || current.uid() != uid
-                || held.mode() & 0o077 != 0 || current.mode() & 0o077 != 0
-                || held.nlink() != 1 || current.nlink() != 1
+            if !held.is_file()
+                || !current.is_file()
+                || held.uid() != uid
+                || current.uid() != uid
+                || held.mode() & 0o077 != 0
+                || current.mode() & 0o077 != 0
+                || held.nlink() != 1
+                || current.nlink() != 1
                 || (held.dev(), held.ino()) != (current.dev(), current.ino())
             {
                 return Err("permission choice/prompt lock changed".into());
@@ -232,9 +242,12 @@ impl Policy {
         // An explicit denial is reduction-only: one malformed or changed
         // selected row must not suppress another independently safe row.
         if !matches!(&outcome, Outcome::Deny)
-            && self.next_request_with_system(manifest, once, system)?.as_ref() != Some(request)
+            && self
+                .next_request_with_system(manifest, once, system)?
+                .as_ref()
+                != Some(request)
         {
-            return Err("permission choices changed during notification".into());
+            return Err("permission choices changed during consent".into());
         }
         match outcome {
             Outcome::AllowOnce => once.extend(request.pending.clone()),
@@ -273,8 +286,13 @@ impl Policy {
                         // denial: it would reject every remaining row.
                         // Confirm this exact originally displayed pending
                         // decision independently instead.
-                        let expected = request.pending.get(*key).ok_or("missing reviewed required scope")?;
-                        if self.reviewed_launch_state(key)? != *expected || !pending_state(*expected) {
+                        let expected = request
+                            .pending
+                            .get(*key)
+                            .ok_or("missing reviewed required scope")?;
+                        if self.reviewed_launch_state(key)? != *expected
+                            || !pending_state(*expected)
+                        {
                             return Err("selected pending decision changed".into());
                         }
                         self.store_required(key, false, &choices)?;
@@ -291,7 +309,9 @@ impl Policy {
                     }
                 }
                 if let Err(error) = shared() {
-                    failures.push(format!("final shared permission authority not confirmed ({error})"));
+                    failures.push(format!(
+                        "final shared permission authority not confirmed ({error})"
+                    ));
                 }
                 if !failures.is_empty() {
                     return Err(format!(
@@ -325,8 +345,14 @@ impl Policy {
         approved: &[Permission],
         allow_prompt: bool,
     ) -> Result<OnceConsent<'p>> {
-        self.request_required_inner(manifest, digest, Some(publisher), Some(approved), allow_prompt)?
-            .ok_or_else(|| "missing canonical system approval proof".into())
+        self.request_required_inner(
+            manifest,
+            digest,
+            Some(publisher),
+            Some(approved),
+            allow_prompt,
+        )?
+        .ok_or_else(|| "missing canonical system approval proof".into())
     }
 
     fn request_required_inner<'p>(
@@ -369,9 +395,8 @@ impl Policy {
             "Без подписи"
         };
         let hex_digest = digest_key(digest);
-        let stamp = self.with_launch_publisher(publisher, false, || {
-            PublisherStamp::read(self, publisher)
-        })?;
+        let stamp =
+            self.with_launch_publisher(publisher, false, || PublisherStamp::read(self, publisher))?;
         let mut once = ReviewedStates::new();
         loop {
             self.revalidate_system_profile()?;
@@ -420,7 +445,11 @@ impl Policy {
                 stamp.validate(self, publisher)?;
                 self.validate_lock("permission-prompt.lock", &prompt)?;
                 self.commit_request_with_system(
-                    manifest, &request, &mut once, system.as_ref(), outcome,
+                    manifest,
+                    &request,
+                    &mut once,
+                    system.as_ref(),
+                    outcome,
                     || {
                         stamp.validate(self, publisher)?;
                         self.validate_denial_lock("permission-prompt.lock", &prompt)
@@ -455,7 +484,10 @@ struct SystemApproval {
 
 impl SystemApproval {
     fn capture(policy: &Policy, manifest: &Manifest, scopes: &[Permission]) -> Result<Self> {
-        let proof = policy.system.as_ref().ok_or("missing canonical system profile")?;
+        let proof = policy
+            .system
+            .as_ref()
+            .ok_or("missing canonical system profile")?;
         proof.revalidate_metadata()?;
         if scopes.is_empty() || manifest.devices().next().is_some() {
             return Err("invalid system preapproval scopes".into());
@@ -489,7 +521,11 @@ impl SystemApproval {
     }
 
     fn check(&self, policy: &Policy) -> Result<()> {
-        if !policy.system.as_ref().is_some_and(|p| Arc::ptr_eq(p, &self.proof)) {
+        if !policy
+            .system
+            .as_ref()
+            .is_some_and(|p| Arc::ptr_eq(p, &self.proof))
+        {
             return Err("system approval does not match the canonical profile".into());
         }
         self.proof.revalidate_metadata()
@@ -511,10 +547,14 @@ impl PublisherStamp {
             proof.revalidate_metadata()?;
             return Ok(Self::System(Arc::clone(proof)));
         }
-        let path = Policy::state_home()?.join("bundle/publishers").join(&policy.app_id);
+        let path = Policy::state_home()?
+            .join("bundle/publishers")
+            .join(&policy.app_id);
         match (open_pin(&path)?, publisher) {
             (None, None) => Ok(Self::Ordinary(None)),
-            (Some((fd, bytes)), Some(key)) if bytes.as_slice() == key => Ok(Self::Ordinary(Some(fd))),
+            (Some((fd, bytes)), Some(key)) if bytes.as_slice() == key => {
+                Ok(Self::Ordinary(Some(fd)))
+            }
             _ => Err("publisher policy changed; reopen the package".into()),
         }
     }

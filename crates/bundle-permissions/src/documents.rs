@@ -481,10 +481,10 @@ async fn choose_paths_hint(
             if bus::owner(&conn, DESKTOP).await? != owner {
                 return Err("desktop portal changed".into());
             }
-            if let Some(epoch) = epoch.as_ref() {
-                if bus::owner(&conn, DOCUMENTS).await? != epoch.owner {
-                    return Err("documents portal changed during selection".into());
-                }
+            if let Some(epoch) = epoch.as_ref()
+                && bus::owner(&conn, DOCUMENTS).await? != epoch.owner
+            {
+                return Err("documents portal changed during selection".into());
             }
             return response?.ok_or_else(|| "missing picker result".into());
         }
@@ -672,8 +672,10 @@ async fn documents(
     if selection.explicit_read() {
         return Err("explicit read documents require a verified host selection".into());
     }
-    if matches!(selection, Selection::WritableName | Selection::WritableExistingExplicit)
-        || (selection == Selection::WritableFile && operation != "revoke")
+    if matches!(
+        selection,
+        Selection::WritableName | Selection::WritableExistingExplicit
+    ) || (selection == Selection::WritableFile && operation != "revoke")
     {
         return Err("writable documents require the dedicated file chooser".into());
     }

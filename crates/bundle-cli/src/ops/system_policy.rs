@@ -111,7 +111,10 @@ fn load_pinned_policy(path: &Path, approved_sha: &str, role: &str) -> Result<Pin
         return Err(format!("{role} policy changed while being read").into());
     }
     if hash(&bytes) != approved_sha {
-        return Err(format!("{role} policy SHA-256 does not match the independently reviewed bytes").into());
+        return Err(format!(
+            "{role} policy SHA-256 does not match the independently reviewed bytes"
+        )
+        .into());
     }
     let policy = parse_system_policy(&bytes)?;
     Ok(PinnedPolicy { bytes, policy })
@@ -169,9 +172,16 @@ fn reduction(args: &[OsString]) -> Result<Reduction<'_>> {
                 let value = flags.next().and_then(|s| s.to_str()).ok_or(REDUCE_USAGE)?;
                 let (digest, scope) = value.split_once(':').ok_or("expected DIGEST:SCOPE")?;
                 if !is_digest(digest) || !batch_scope_allowed(scope) {
-                    return Err("expected exact digest and canonical required builtin preapproval scope".into());
+                    return Err(
+                        "expected exact digest and canonical required builtin preapproval scope"
+                            .into(),
+                    );
                 }
-                if !unapprove.entry(digest.to_owned()).or_default().insert(scope.to_owned()) {
+                if !unapprove
+                    .entry(digest.to_owned())
+                    .or_default()
+                    .insert(scope.to_owned())
+                {
                     return Err("duplicate explicit preapproval removal".into());
                 }
                 count += 1;
@@ -193,15 +203,22 @@ fn reduction(args: &[OsString]) -> Result<Reduction<'_>> {
         return Err("too many distinct explicit reduction digests".into());
     }
     let base = base.zip(expected).ok_or(REDUCE_USAGE)?;
-    Ok(Reduction { base, retire, unapprove })
+    Ok(Reduction {
+        base,
+        retire,
+        unapprove,
+    })
 }
 
 fn validate_removals(base: &SystemPolicy, choice: &Reduction<'_>) -> Result<()> {
     // Validate every requested action against the full strict base before
     // editing a clone. Nothing unknown, already absent or overlapping is
     // treated as a successful no-op.
-    let originals: BTreeMap<_, _> = base.builds.iter()
-        .map(|build| (build.digest.as_str(), build)).collect();
+    let originals: BTreeMap<_, _> = base
+        .builds
+        .iter()
+        .map(|build| (build.digest.as_str(), build))
+        .collect();
     for digest in &choice.retire {
         if !originals.contains_key(digest.as_str()) {
             return Err("retirement digest is not in the reviewed base policy".into());
@@ -214,11 +231,15 @@ fn validate_removals(base: &SystemPolicy, choice: &Reduction<'_>) -> Result<()> 
         if choice.retire.contains(digest) {
             return Err("cannot retire and unapprove the same build".into());
         }
-        let original = originals.get(digest.as_str())
+        let original = originals
+            .get(digest.as_str())
             .ok_or("preapproval removal digest is not in the reviewed base policy")?;
         for scope in scopes {
             if !original.preapproved_required.contains(scope) {
-                return Err("preapproval removal must name an existing approval on the retained build".into());
+                return Err(
+                    "preapproval removal must name an existing approval on the retained build"
+                        .into(),
+                );
             }
         }
     }
@@ -228,20 +249,34 @@ fn validate_removals(base: &SystemPolicy, choice: &Reduction<'_>) -> Result<()> 
 // Independent semantic postcondition against the ORIGINAL base and exact
 // requested removals, after reparsing the actual bytes with the launch
 // policy parser. No trust/artifact lookup is involved in this proof.
-fn prove_reduction(base: &SystemPolicy, output: &SystemPolicy, choice: &Reduction<'_>) -> Result<()> {
+fn prove_reduction(
+    base: &SystemPolicy,
+    output: &SystemPolicy,
+    choice: &Reduction<'_>,
+) -> Result<()> {
     const NOT_REDUCED: &str = "candidate is not the exact monotonic system policy reduction";
     if output.schema != base.schema || output.id != base.id {
         return Err(NOT_REDUCED.into());
     }
-    let expected: BTreeSet<_> = base.builds.iter()
+    let expected: BTreeSet<_> = base
+        .builds
+        .iter()
         .filter(|build| !choice.retire.contains(&build.digest))
-        .map(|build| build.digest.as_str()).collect();
-    let actual: BTreeSet<_> = output.builds.iter().map(|build| build.digest.as_str()).collect();
+        .map(|build| build.digest.as_str())
+        .collect();
+    let actual: BTreeSet<_> = output
+        .builds
+        .iter()
+        .map(|build| build.digest.as_str())
+        .collect();
     if expected != actual || output.builds.len() != expected.len() {
         return Err(NOT_REDUCED.into());
     }
     for retained in &output.builds {
-        let original = base.builds.iter().find(|old| old.digest == retained.digest)
+        let original = base
+            .builds
+            .iter()
+            .find(|old| old.digest == retained.digest)
             .ok_or(NOT_REDUCED)?;
         let old_allowed: BTreeSet<_> = original.allowed_requested_scopes.iter().collect();
         let new_allowed: BTreeSet<_> = retained.allowed_requested_scopes.iter().collect();
@@ -249,7 +284,9 @@ fn prove_reduction(base: &SystemPolicy, output: &SystemPolicy, choice: &Reductio
             return Err(NOT_REDUCED.into());
         }
         let explicitly_removed = choice.unapprove.get(&original.digest);
-        let expected_approval: BTreeSet<_> = original.preapproved_required.iter()
+        let expected_approval: BTreeSet<_> = original
+            .preapproved_required
+            .iter()
             .filter(|scope| !explicitly_removed.is_some_and(|scopes| scopes.contains(*scope)))
             .collect();
         let actual_approval: BTreeSet<_> = retained.preapproved_required.iter().collect();
@@ -271,17 +308,23 @@ fn reduce(args: &[OsString]) -> Result<()> {
     let base = load_base(choice.base.0, choice.base.1)?;
     validate_removals(&base, &choice)?;
     let mut candidate = base.clone();
-    candidate.builds.retain(|build| !choice.retire.contains(&build.digest));
+    candidate
+        .builds
+        .retain(|build| !choice.retire.contains(&build.digest));
     for build in &mut candidate.builds {
         if let Some(remove) = choice.unapprove.get(&build.digest) {
-            build.preapproved_required.retain(|scope| !remove.contains(scope));
+            build
+                .preapproved_required
+                .retain(|scope| !remove.contains(scope));
         }
         // Canonical ordering only: retained ceilings, identities and all
         // unselected preapprovals keep exactly their existing semantics.
         build.allowed_requested_scopes.sort_unstable();
         build.preapproved_required.sort_unstable();
     }
-    candidate.builds.sort_unstable_by(|a, b| a.digest.cmp(&b.digest));
+    candidate
+        .builds
+        .sort_unstable_by(|a, b| a.digest.cmp(&b.digest));
     let mut bytes = serde_json::to_vec(&candidate)?;
     bytes.push(b'\n');
     if bytes.len() > MAX_SYSTEM_POLICY_BYTES {
@@ -293,7 +336,10 @@ fn reduce(args: &[OsString]) -> Result<()> {
     // Only the complete validated JSON is written to stdout. This is an
     // unapproved review artifact, not a policy installed or applied by us.
     let mut stderr = io::stderr().lock();
-    writeln!(stderr, "Unapproved system policy reduction candidate; no artifact, current trust or installed-state verification; no actual permissions or policy changed.")?;
+    writeln!(
+        stderr,
+        "Unapproved system policy reduction candidate; no artifact, current trust or installed-state verification; no actual permissions or policy changed."
+    )?;
     writeln!(stderr, "base_sha256={}", choice.base.1)?;
     writeln!(stderr, "candidate_sha256={}", hash(&bytes))?;
     writeln!(stderr, "retained_builds={}", parsed.builds.len())?;
@@ -306,9 +352,15 @@ fn reduce(args: &[OsString]) -> Result<()> {
         }
     }
     if !choice.retire.is_empty() {
-        writeln!(stderr, "Retiring an active or rollback build blocks its future supported system-slot launches only after an administrator deploys the reviewed policy.")?;
+        writeln!(
+            stderr,
+            "Retiring an active or rollback build blocks its future supported system-slot launches only after an administrator deploys the reviewed policy."
+        )?;
     }
-    writeln!(stderr, "Independently review and approve these exact bytes before administrator placement. No saved grant, portal right or running process was changed.")?;
+    writeln!(
+        stderr,
+        "Independently review and approve these exact bytes before administrator placement. No saved grant, portal right or running process was changed."
+    )?;
     stderr.flush()?;
     let mut stdout = io::stdout().lock();
     stdout.write_all(&bytes)?;

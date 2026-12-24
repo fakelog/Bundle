@@ -2,9 +2,9 @@
 mod abi_layout;
 mod audio;
 mod bus;
+mod bwrap;
 mod cups;
 mod pcsc;
-mod bwrap;
 pub use bwrap::{BwrapError, CheckedBwrap, passive_bwrap_metadata};
 mod proxy_binary;
 mod regional;
@@ -96,7 +96,9 @@ pub fn host_abi_layout_status() -> (&'static str, String) {
 /// Only a bounded executable header, metadata and capabilities are observed;
 /// this does not execute the driver or certify its loader, ABI or mounting.
 /// The returned path is diagnostic, never launch authority.
-pub fn passive_driver_path(kind: FuseKind) -> std::result::Result<std::path::PathBuf, FuseDriverError> {
+pub fn passive_driver_path(
+    kind: FuseKind,
+) -> std::result::Result<std::path::PathBuf, FuseDriverError> {
     fuse_driver::passive_driver_path(kind)
 }
 
@@ -106,47 +108,49 @@ fn mount_command(
     abi: &abi_layout::HostAbiLayout,
 ) -> Result<Command> {
     let mut command = bwrap.command()?;
-    command
-        .env_clear()
-        .args([
-            "--unshare-all",
-            "--unshare-user",
-            "--uid",
-            "0",
-            "--gid",
-            "0",
-            "--die-with-parent",
-            "--new-session",
-            "--clearenv",
-            "--setenv",
-            "PATH",
-            "/usr/bin",
-        ]);
+    command.env_clear().args([
+        "--unshare-all",
+        "--unshare-user",
+        "--uid",
+        "0",
+        "--gid",
+        "0",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--setenv",
+        "PATH",
+        "/usr/bin",
+    ]);
     // Preserve the same outer /usr footprint, now pinned by descriptor.
     // Only reproduce recognized host aliases in the fresh outer root.
     abi.outer(&mut command)?;
-    command
-        .args([
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--dev-bind",
-            "/dev/fuse",
-            "/dev/fuse",
-            "--symlink",
-            "/proc/mounts",
-            "/etc/mtab",
-            "--tmpfs",
-            "/tmp",
-            "--dir",
-            "/app",
-        ]);
+    command.args([
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--dev-bind",
+        "/dev/fuse",
+        "/dev/fuse",
+        "--symlink",
+        "/proc/mounts",
+        "/etc/mtab",
+        "--tmpfs",
+        "/tmp",
+        "--dir",
+        "/app",
+    ]);
     // Exactly the qualified driver inode, never a path resolved again by
     // Bubblewrap. Only a setup duplicate is inherited and consumed.
     let driver_fd = driver.mount_source()?;
-    command
-        .args(["--ro-bind-fd", &driver_fd.as_raw_fd().to_string(), "/driver", "--cap-add", "CAP_SYS_ADMIN"]);
+    command.args([
+        "--ro-bind-fd",
+        &driver_fd.as_raw_fd().to_string(),
+        "/driver",
+        "--cap-add",
+        "CAP_SYS_ADMIN",
+    ]);
     mount::inherit(&mut command, driver_fd);
     Ok(command)
 }
@@ -165,13 +169,7 @@ fn helper(command: &mut Command, mode: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn check_fuse(
-    kind: FuseKind,
-    image: File,
-    offset: u64,
-    size: u64,
-    entry: &str,
-) -> Result<()> {
+pub fn check_fuse(kind: FuseKind, image: File, offset: u64, size: u64, entry: &str) -> Result<()> {
     let bwrap = CheckedBwrap::qualify()?;
     let abi = abi_layout::HostAbiLayout::open()?;
     // This diagnostic route has no live per-digest profile lease.

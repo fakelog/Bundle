@@ -3,13 +3,11 @@
 //! RetryPending; never a grant, admission, publisher authorization or launch.
 //! Reuse the root observation used by reduction, but bind the retry token
 //! additionally to the exact protected leaf and directory witnesses.
-use super::reduction::{
-    Failure, RequestedIdentity, RootProof, SystemRequiredReductionRequest,
-};
+use super::reduction::{Failure, RequestedIdentity, RootProof, SystemRequiredReductionRequest};
 use bundle_core::{Permission, Result};
 use bundle_permissions::{
     CanonicalRetryBinding, CanonicalRetryReceipt, CanonicalRetryReview,
-    review_required_retry, retry_required_conditionally,
+    retry_required_conditionally, review_required_retry,
 };
 use serde::Serialize;
 use std::fs::File;
@@ -41,7 +39,11 @@ impl<'a> SystemRequiredRetryRequest<'a> {
             scope: self.scope,
         }
     }
-    fn binding<'b>(&'b self, root_witness: &'b [u8; 32], preapproved: bool) -> CanonicalRetryBinding<'b> {
+    fn binding<'b>(
+        &'b self,
+        root_witness: &'b [u8; 32],
+        preapproved: bool,
+    ) -> CanonicalRetryBinding<'b> {
         CanonicalRetryBinding {
             id: self.id,
             digest: self.digest,
@@ -55,8 +57,12 @@ impl<'a> SystemRequiredRetryRequest<'a> {
 }
 
 fn valid_token(value: Option<&str>) -> bool {
-    value.is_some_and(|value| value.len() == 64
-        && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    value.is_some_and(|value| {
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 #[derive(Serialize)]
@@ -95,7 +101,9 @@ impl SystemRequiredRetryReview {
         }
     }
     fn from_local(
-        request: &SystemRequiredReductionRequest<'_>, preapproved: bool, review: CanonicalRetryReview,
+        request: &SystemRequiredReductionRequest<'_>,
+        preapproved: bool,
+        review: CanonicalRetryReview,
     ) -> Self {
         let mut report = Self {
             schema: 1,
@@ -173,7 +181,11 @@ impl SystemRequiredRetryReceipt {
             schema: 1,
             operation: "required_permission_retry",
             identity: RequestedIdentity::new(request),
-            status: if failure.status == "unknown" { "error" } else { failure.status },
+            status: if failure.status == "unknown" {
+                "error"
+            } else {
+                failure.status
+            },
             preapproved_by_rule: None,
             before: None,
             after: None,
@@ -186,7 +198,9 @@ impl SystemRequiredRetryReceipt {
         }
     }
     fn from_local(
-        request: &SystemRequiredReductionRequest<'_>, preapproved: bool, receipt: CanonicalRetryReceipt,
+        request: &SystemRequiredReductionRequest<'_>,
+        preapproved: bool,
+        receipt: CanonicalRetryReceipt,
     ) -> Self {
         let mut report = Self {
             schema: 1,
@@ -231,7 +245,11 @@ impl SystemRequiredRetryReceipt {
         // A previous attempt may have changed local state even though the
         // final root or scratch proof is lost. Preserve the precise attempt
         // flags and historical before, never present stale success or retry.
-        self.status = if self.attempted() { "unconfirmed" } else { "error" };
+        self.status = if self.attempted() {
+            "unconfirmed"
+        } else {
+            "error"
+        };
         self.preapproved_by_rule = None;
         self.after = None;
         if self.local_trust != "not_checked" {
@@ -257,7 +275,12 @@ pub fn review_system_required_retry(
     };
     let witness = match proof.retry_witness(request.id, &check_scratch) {
         Ok(witness) => witness,
-        Err(_) => return Ok(SystemRequiredRetryReview::failure(&root_request, Failure::stale(ROOT_CHANGED))),
+        Err(_) => {
+            return Ok(SystemRequiredRetryReview::failure(
+                &root_request,
+                Failure::stale(ROOT_CHANGED),
+            ));
+        }
     };
     let binding = request.binding(&witness, proof.preapproved);
     let local = review_required_retry(
@@ -273,7 +296,8 @@ pub fn review_system_required_retry(
 }
 
 pub fn retry_system_required_permission(
-    request: &SystemRequiredRetryRequest<'_>, token: &[u8; 32],
+    request: &SystemRequiredRetryRequest<'_>,
+    token: &[u8; 32],
     scratch: impl FnOnce() -> Option<File>,
     check_scratch: impl Fn() -> Result<()>,
 ) -> Result<SystemRequiredRetryReceipt> {
@@ -285,15 +309,22 @@ pub fn retry_system_required_permission(
     };
     let witness = match proof.retry_witness(request.id, &check_scratch) {
         Ok(witness) => witness,
-        Err(_) => return Ok(SystemRequiredRetryReceipt::failure(&root_request, Failure::stale(ROOT_CHANGED))),
+        Err(_) => {
+            return Ok(SystemRequiredRetryReceipt::failure(
+                &root_request,
+                Failure::stale(ROOT_CHANGED),
+            ));
+        }
     };
     let binding = request.binding(&witness, proof.preapproved);
     let local = retry_required_conditionally(
-        &binding, token,
+        &binding,
+        token,
         || proof.full(request.id, &check_scratch),
         || proof.retry_metadata(request.id),
     );
-    let mut report = SystemRequiredRetryReceipt::from_local(&root_request, proof.preapproved, local);
+    let mut report =
+        SystemRequiredRetryReceipt::from_local(&root_request, proof.preapproved, local);
     if proof.full(request.id, &check_scratch).is_err() {
         report.invalidate(ROOT_CHANGED);
     }

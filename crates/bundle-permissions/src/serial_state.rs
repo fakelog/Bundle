@@ -103,7 +103,12 @@ fn fd_stat(file: &File, mask: u32) -> io::Result<libc::statx> {
 fn at_stat(parent: RawFd, name: &CStr, mask: u32) -> io::Result<Option<libc::statx>> {
     // Observe the name without activating an automount at its terminal
     // leaf. Compare that unopened entry to the already held authority.
-    match stat(parent, name, libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT, mask) {
+    match stat(
+        parent,
+        name,
+        libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT,
+        mask,
+    ) {
         Ok(s) => Ok(Some(s)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -513,10 +518,10 @@ fn confirm(parent: &File, name: &CStr, saved: Option<&Record>) -> Result<()> {
     if FileMark::at(parent, name)? != saved.map(|r| r.mark) {
         return Err(CHANGED.into());
     }
-    if let Some(r) = saved {
-        if FileMark::read(&r.pin)? != r.mark {
-            return Err(CHANGED.into());
-        }
+    if let Some(r) = saved
+        && FileMark::read(&r.pin)? != r.mark
+    {
+        return Err(CHANGED.into());
     }
     Ok(())
 }
@@ -586,7 +591,11 @@ fn optional_profile(roots: &Roots, digest: &CStr) -> Result<Option<Profile>> {
     named.secure(roots.user.uid, true, Some(mark.mount), true)?;
     // Never alias any held authority ancestor. A reduction-only context
     // intentionally has no publishers directory, so do not assume one.
-    if roots.dirs.iter().any(|(_, ancestor)| named.same_inode(*ancestor)) {
+    if roots
+        .dirs
+        .iter()
+        .any(|(_, ancestor)| named.same_inode(*ancestor))
+    {
         return Err(INVALID.into());
     }
     let file = down(root, digest, PIN | libc::O_DIRECTORY, false)?;
@@ -603,10 +612,10 @@ fn confirm_profile(roots: &Roots, digest: &CStr, profile: Option<(&File, DirMark
     if DirMark::at(roots.bundle().0.as_raw_fd(), digest)? != profile.map(|(_, mark)| mark) {
         return Err(CHANGED.into());
     }
-    if let Some((file, mark)) = profile {
-        if DirMark::read(file)? != mark {
-            return Err(CHANGED.into());
-        }
+    if let Some((file, mark)) = profile
+        && DirMark::read(file)? != mark
+    {
+        return Err(CHANGED.into());
     }
     Ok(())
 }
@@ -891,6 +900,7 @@ impl Hash {
         format!("{:x}", self.0.finalize())
     }
 }
+#[allow(clippy::too_many_arguments)] // Bind every identity and state witness explicitly into the CAS token.
 fn token(
     roots: &Roots,
     id: &str,
@@ -1134,10 +1144,10 @@ pub(super) fn lock_choices(policy: &Policy) -> Result<File> {
         };
         file.try_lock()
             .map_err(|_| "serial permission choices busy")?;
-        if let Some(ref previous) = existing {
-            if FileMark::read(&file)? != previous.mark {
-                return Err(CHANGED.into());
-            }
+        if let Some(ref previous) = existing
+            && FileMark::read(&file)? != previous.mark
+        {
+            return Err(CHANGED.into());
         }
         context.choices(&file)?;
         context.current()?;
@@ -1400,7 +1410,11 @@ fn canonical_state(configured: &Path, avoid: Option<DirMark>) -> Result<(PathBuf
     // not writable by group or others.
     let user = User::read()?;
     let real = configured.canonicalize()?;
-    let raw = real.as_os_str().as_bytes().strip_prefix(b"/").ok_or(INVALID)?;
+    let raw = real
+        .as_os_str()
+        .as_bytes()
+        .strip_prefix(b"/")
+        .ok_or(INVALID)?;
     let parts = crate::protected_paths::components(raw, false)?;
     let root_named = DirMark::at(libc::AT_FDCWD, c"/")?.ok_or_else(invalid)?;
     if avoid.is_some_and(|p| p.same_inode(root_named)) {
@@ -1425,9 +1439,9 @@ fn canonical_state(configured: &Path, avoid: Option<DirMark>) -> Result<(PathBuf
         let dir = down(parent, &name, PIN | libc::O_DIRECTORY, true)?;
         let mark = DirMark::read(&dir)?;
         let final_state = i + 1 == parts.len();
-        let sticky_root_ancestor = !final_state && mark.uid == 0
-            && mark.mode & libc::S_ISVTX != 0;
-        if mark != named || mark.kind() != libc::S_IFDIR
+        let sticky_root_ancestor = !final_state && mark.uid == 0 && mark.mode & libc::S_ISVTX != 0;
+        if mark != named
+            || mark.kind() != libc::S_IFDIR
             || (final_state && mark.uid != user.uid)
             || (!final_state && mark.uid != user.uid && mark.uid != 0)
             || (mark.mode & 0o022 != 0 && !sticky_root_ancestor)
@@ -1553,21 +1567,20 @@ pub(super) fn open_reduction_policy(
                 // symlink, group/other access or a different profile mount.
                 let (root, root_mark) = roots.bundle();
                 let name = CString::new(digest_key(digest))?;
-                if let Some(mark) = DirMark::at(root.as_raw_fd(), &name)? {
-                    if mark.mode & 0o7777 != 0o700
-                        && legacy_private(mark, user.uid, Some(root_mark.mount)).is_ok()
-                        && !mark.same_inode(*root_mark)
+                if let Some(mark) = DirMark::at(root.as_raw_fd(), &name)?
+                    && mark.mode & 0o7777 != 0o700
+                    && legacy_private(mark, user.uid, Some(root_mark.mount)).is_ok()
+                    && !mark.same_inode(*root_mark)
+                {
+                    let policy = legacy_reduction_policy(digest, manifest, user)?;
+                    if DirMark::read(policy.profile.as_deref().ok_or(INVALID)?)? != mark
+                        || DirMark::read(policy.profile_parent.as_deref().ok_or(INVALID)?)?
+                            != *root_mark
                     {
-                        let policy = legacy_reduction_policy(digest, manifest, user)?;
-                        if DirMark::read(policy.profile.as_deref().ok_or(INVALID)?)? != mark
-                            || DirMark::read(policy.profile_parent.as_deref().ok_or(INVALID)?)?
-                                != *root_mark
-                        {
-                            return Err(CHANGED.into());
-                        }
-                        roots.current()?;
-                        return Ok((policy, true));
+                        return Err(CHANGED.into());
                     }
+                    roots.current()?;
+                    return Ok((policy, true));
                 }
                 Ok((strict_reduction_policy(digest, manifest, &roots)?, false))
             }
@@ -1698,20 +1711,28 @@ pub(super) fn lock_reduction_choices(policy: &Policy) -> Result<File> {
     };
     lock().map_err(|_| CHANGED.into())
 }
-pub(super) fn validate_reduction_locked(policy: &Policy, choices: &File, legacy: bool) -> Result<()> {
+pub(super) fn validate_reduction_locked(
+    policy: &Policy,
+    choices: &File,
+    legacy: bool,
+) -> Result<()> {
     let check = || -> Result<()> {
         if legacy {
             let ctx = LegacyReduction::open(policy)?;
             let mark = ctx.choices(choices)?;
             ctx.current()?;
-            if ctx.choices(choices)? != mark { return Err(CHANGED.into()); }
+            if ctx.choices(choices)? != mark {
+                return Err(CHANGED.into());
+            }
         } else {
             // A strict root must stay strict. Never downgrade the final
             // checkpoint to the permissive legacy alias/ancestor route.
             let ctx = PolicyContext::open(policy, false)?;
             let mark = ctx.choices(choices)?;
             ctx.current()?;
-            if ctx.choices(choices)? != mark { return Err(CHANGED.into()); }
+            if ctx.choices(choices)? != mark {
+                return Err(CHANGED.into());
+            }
         }
         Ok(())
     };
@@ -1727,10 +1748,14 @@ pub(super) fn authenticate_reduction_choice(dir: &File, choices: &File) -> Resul
         let user = User::read()?;
         let profile = legacy_private(DirMark::read(dir)?, user.uid, None)?;
         let mark = FileMark::read(choices)?.regular(user.uid, profile.mount, 0)?;
-        if FileMark::at(dir, CHOICES)? != Some(mark) { return Err(CHANGED.into()); }
+        if FileMark::at(dir, CHOICES)? != Some(mark) {
+            return Err(CHANGED.into());
+        }
         authenticate_reduction_fd(dir)?;
-        if User::read()? != user || DirMark::read(dir)? != profile
-            || FileMark::read(choices)? != mark || FileMark::at(dir, CHOICES)? != Some(mark)
+        if User::read()? != user
+            || DirMark::read(dir)? != profile
+            || FileMark::read(choices)? != mark
+            || FileMark::at(dir, CHOICES)? != Some(mark)
         {
             return Err(CHANGED.into());
         }

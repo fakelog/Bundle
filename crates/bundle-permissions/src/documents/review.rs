@@ -89,7 +89,12 @@ impl<'a> Target<'a> {
     fn new(app_id: &'a str, digest: &'a [u8; 32], scope: Permission) -> Result<Self> {
         validate_id(app_id)?;
         let (recipient, _) = portal_scope(&document_portal_id(digest), scope)?;
-        Ok(Self { app_id, digest, scope, recipient })
+        Ok(Self {
+            app_id,
+            digest,
+            scope,
+            recipient,
+        })
     }
 }
 
@@ -103,7 +108,9 @@ fn lower_hex(bytes: &[u8]) -> String {
 }
 fn hex_token(value: &str, bytes: usize) -> bool {
     value.len() == bytes * 2
-        && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// A display name is optional metadata, not authority. Never resolve a
@@ -130,16 +137,19 @@ fn display_name(raw: &[u8]) -> Option<String> {
     // Unicode debug-printability, on *this component only*. Explicitly reject
     // common format/bidi ranges as well; no text is rendered directly.
     let safe = super::writable::safe_basename(Path::new(name)).ok()?;
-    if safe != name || name.chars().any(|c| {
-        c.is_control() || matches!(c,
-            '\u{00ad}' | '\u{0600}'..='\u{0605}' | '\u{061c}' | '\u{06dd}'
-            | '\u{070f}' | '\u{0890}'..='\u{0891}' | '\u{08e2}' | '\u{180e}'
-            | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
-            | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
-            | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}'
-            | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
-        )
-    }) {
+    if safe != name
+        || name.chars().any(|c| {
+            c.is_control()
+                || matches!(c,
+                    '\u{00ad}' | '\u{0600}'..='\u{0605}' | '\u{061c}' | '\u{06dd}'
+                    | '\u{070f}' | '\u{0890}'..='\u{0891}' | '\u{08e2}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                    | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
+                    | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}'
+                    | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+                )
+        })
+    {
         return None;
     }
     Some(lower_hex(name.as_bytes()))
@@ -160,7 +170,10 @@ impl<'de> Deserialize<'de> for Listed {
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("bounded exact document entries")
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Listed, A::Error> {
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Listed, A::Error> {
                 let mut rows = BTreeMap::new();
                 while let Some(id) = map.next_key::<&str>()? {
                     if rows.len() >= MAX_IDS || !printable_id(id) || rows.contains_key(id) {
@@ -191,10 +204,15 @@ impl<'de> Deserialize<'de> for Rights {
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("bounded unique document rights")
             }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Rights, A::Error> {
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Rights, A::Error> {
                 let mut rights = Vec::<String>::new();
                 while let Some(right) = seq.next_element::<&str>()? {
-                    if rights.len() >= 16 || right.is_empty() || right.len() > 64
+                    if rights.len() >= 16
+                        || right.is_empty()
+                        || right.len() > 64
                         || rights.iter().any(|r| r.as_str() == right)
                     {
                         return Err(A::Error::custom(INVALID));
@@ -220,10 +238,14 @@ impl<'de> Deserialize<'de> for Recipients {
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("bounded unique document recipients")
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Recipients, A::Error> {
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Recipients, A::Error> {
                 let mut recipients = BTreeMap::new();
                 while let Some(recipient) = map.next_key::<&str>()? {
-                    if recipients.len() >= MAX_IDS || recipient.len() > 512
+                    if recipients.len() >= MAX_IDS
+                        || recipient.len() > 512
                         || recipients.contains_key(recipient)
                     {
                         return Err(A::Error::custom(INVALID));
@@ -287,9 +309,14 @@ impl Entry {
 }
 fn chosen_rights(rights: Option<Vec<String>>) -> Result<Vec<String>> {
     let rights = rights.ok_or(INVALID)?;
-    if rights.is_empty() || rights.iter().any(|r| {
-        !matches!(r.as_str(), "read" | "write" | "grant-permissions" | "delete")
-    }) {
+    if rights.is_empty()
+        || rights.iter().any(|r| {
+            !matches!(
+                r.as_str(),
+                "read" | "write" | "grant-permissions" | "delete"
+            )
+        })
+    {
         return Err(INVALID.into());
     }
     // Rights' visitor has already rejected duplicates and sorted the tokens.
@@ -308,10 +335,15 @@ fn unique_owner(name: &str) -> bool {
     if name.len() > 255 {
         return false;
     }
-    let Some(tail) = name.strip_prefix(':') else { return false; };
-    tail.contains('.') && tail.split('.').all(|p| {
-        !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    })
+    let Some(tail) = name.strip_prefix(':') else {
+        return false;
+    };
+    tail.contains('.')
+        && tail.split('.').all(|p| {
+            !p.is_empty()
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
 }
 impl Session {
     async fn open() -> Result<Self> {
@@ -324,12 +356,21 @@ impl Session {
         let server_guid = conn.server_guid().as_str().to_owned();
         let bus_id = bus_id(&conn).await?;
         let owner = activate(&conn, DOCUMENTS).await?;
-        if uid == 0 || !hex_token(&server_guid, 16) || !hex_token(&bus_id, 16)
+        if uid == 0
+            || !hex_token(&server_guid, 16)
+            || !hex_token(&bus_id, 16)
             || !unique_owner(&owner)
         {
             return Err(INVALID.into());
         }
-        let opened = Self { proof, conn, uid, server_guid, bus_id, owner };
+        let opened = Self {
+            proof,
+            conn,
+            uid,
+            server_guid,
+            bus_id,
+            owner,
+        };
         opened.current().await?;
         Ok(opened)
     }
@@ -348,9 +389,16 @@ impl Session {
             return Err(CHANGED.into());
         }
         let actual: u32 = bus::call(
-            &self.conn, bus::DBUS, bus::BUS_PATH, bus::DBUS,
-            "GetConnectionUnixUser", &self.owner,
-        ).await?.body().deserialize()?;
+            &self.conn,
+            bus::DBUS,
+            bus::BUS_PATH,
+            bus::DBUS,
+            "GetConnectionUnixUser",
+            &self.owner,
+        )
+        .await?
+        .body()
+        .deserialize()?;
         if actual != self.uid || bus::owner(&self.conn, DOCUMENTS).await? != self.owner {
             return Err(CHANGED.into());
         }
@@ -361,8 +409,14 @@ impl Session {
     async fn list(&self, target: &Target<'_>) -> Result<BTreeMap<String, Vec<u8>>> {
         self.current().await?;
         let reply = bus::call(
-            &self.conn, &self.owner, DOC_PATH, DOCUMENTS, "List", &target.recipient,
-        ).await?;
+            &self.conn,
+            &self.owner,
+            DOC_PATH,
+            DOCUMENTS,
+            "List",
+            &target.recipient,
+        )
+        .await?;
         let body = reply.body();
         if body.len() > MAX_LIST {
             return Err(INVALID.into());
@@ -375,9 +429,7 @@ impl Session {
 
     async fn info(&self, target: &Target<'_>, id: &str) -> Result<Info> {
         self.current().await?;
-        let reply = bus::call(
-            &self.conn, &self.owner, DOC_PATH, DOCUMENTS, "Info", &id,
-        ).await?;
+        let reply = bus::call(&self.conn, &self.owner, DOC_PATH, DOCUMENTS, "Info", &id).await?;
         let body = reply.body();
         if body.len() > MAX_INFO {
             return Err(INVALID.into());
@@ -407,11 +459,19 @@ impl Session {
             return Err(CHANGED.into());
         }
         let rights = chosen_rights(info.rights)?;
-        Ok(Some(Entry { listed, info: info.raw, rights }))
+        Ok(Some(Entry {
+            listed,
+            info: info.raw,
+            rights,
+        }))
     }
 }
 
-pub(crate) fn inventory(app_id: &str, digest: &[u8; 32], scope: Permission) -> Result<Vec<NamedId>> {
+pub(crate) fn inventory(
+    app_id: &str,
+    digest: &[u8; 32],
+    scope: Permission,
+) -> Result<Vec<NamedId>> {
     let target = Target::new(app_id, digest, scope)?;
     bus::run(TOTAL, async {
         let session = Session::open().await?;
@@ -419,14 +479,22 @@ pub(crate) fn inventory(app_id: &str, digest: &[u8; 32], scope: Permission) -> R
         if session.list(&target).await? != rows {
             return Err(CHANGED.into());
         }
-        Ok(rows.into_iter().map(|(document_id, raw)| NamedId {
-            document_id, name_utf8_hex: display_name(&raw),
-        }).collect())
-    }).map_err(|_| UNAVAILABLE.into())
+        Ok(rows
+            .into_iter()
+            .map(|(document_id, raw)| NamedId {
+                document_id,
+                name_utf8_hex: display_name(&raw),
+            })
+            .collect())
+    })
+    .map_err(|_| UNAVAILABLE.into())
 }
 
 pub(crate) fn inspect(
-    app_id: &str, digest: &[u8; 32], scope: Permission, id: &str,
+    app_id: &str,
+    digest: &[u8; 32],
+    scope: Permission,
+    id: &str,
 ) -> Result<Option<Observed>> {
     let target = Target::new(app_id, digest, scope)?;
     if !printable_id(id) {
@@ -434,8 +502,12 @@ pub(crate) fn inspect(
     }
     bus::run(TOTAL, async {
         let session = Session::open().await?;
-        Ok(session.observe(&target, id).await?.map(|entry| entry.exposed(&session, &target, id)))
-    }).map_err(|_| UNAVAILABLE.into())
+        Ok(session
+            .observe(&target, id)
+            .await?
+            .map(|entry| entry.exposed(&session, &target, id)))
+    })
+    .map_err(|_| UNAVAILABLE.into())
 }
 
 enum Conditional {
@@ -449,8 +521,13 @@ enum Conditional {
 /// guards without opening any new grant path. Neither this token nor an
 /// authentic ACK alone proves a durable absence.
 pub(crate) fn revoke_if(
-    app_id: &str, digest: &[u8; 32], scope: Permission, id: &str, expected: &str,
-    before_send: impl Fn() -> Result<()>, after_send_guard: impl Fn() -> Result<()>,
+    app_id: &str,
+    digest: &[u8; 32],
+    scope: Permission,
+    id: &str,
+    expected: &str,
+    before_send: impl Fn() -> Result<()>,
+    after_send_guard: impl Fn() -> Result<()>,
 ) -> RevokeOutcome {
     let Ok(target) = Target::new(app_id, digest, scope) else {
         return RevokeOutcome::before("blocked");
@@ -479,15 +556,26 @@ pub(crate) fn revoke_if(
         // A synchronous caller guard might have consumed the overall
         // budget. Never begin a late mutation merely because the async
         // timeout could not interrupt that metadata check.
-        let budget = TOTAL.checked_sub(started.elapsed()).filter(|t| !t.is_zero())
-            .ok_or(CHANGED)?.min(MUTATION);
+        let budget = TOTAL
+            .checked_sub(started.elapsed())
+            .filter(|t| !t.is_zero())
+            .ok_or(CHANGED)?
+            .min(MUTATION);
         // This is a single cooperative precondition check, not portal CAS.
         // Any error after dispatch starts is ambiguous and never replayed.
         attempted = true;
-        let reply = tokio::time::timeout(budget, bus::call(
-            &session.conn, &session.owner, DOC_PATH, DOCUMENTS, "RevokePermissions",
-            &(id, target.recipient.as_str(), &observation.rights),
-        )).await??;
+        let reply = tokio::time::timeout(
+            budget,
+            bus::call(
+                &session.conn,
+                &session.owner,
+                DOC_PATH,
+                DOCUMENTS,
+                "RevokePermissions",
+                &(id, target.recipient.as_str(), &observation.rights),
+            ),
+        )
+        .await??;
         let body = reply.body();
         if !body.is_empty() || body.deserialize::<()>().is_err() {
             return Err(CHANGED.into());

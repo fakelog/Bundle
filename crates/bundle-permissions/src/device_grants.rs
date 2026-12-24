@@ -43,8 +43,11 @@ pub(super) fn named(key: &str) -> bool {
 }
 
 pub(super) fn serial_keys(manifest: &Manifest) -> BTreeSet<String> {
-    manifest.devices().filter(|(_, selector, _)| selector.is_serial())
-        .map(|(name, _, _)| format!("device={name}")).collect()
+    manifest
+        .devices()
+        .filter(|(_, selector, _)| selector.is_serial())
+        .map(|(name, _, _)| format!("device={name}"))
+        .collect()
 }
 
 pub(super) fn valid_serial_paths(paths: &BTreeSet<String>) -> bool {
@@ -294,33 +297,59 @@ impl Policy {
     ) -> Result<()> {
         // SAFETY: credential queries take no arguments.
         let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
-        if uid == 0 || uid != euid || self.system.is_some() || !self.serial_devices.contains(key)
+        if uid == 0
+            || uid != euid
+            || self.system.is_some()
+            || !self.serial_devices.contains(key)
             || self.required.iter().any(|name| name == key)
             || !valid_serial_paths(paths)
         {
-            return Err("expected a non-root, optional typed serial selection of 1..16 exact nodes".into());
+            return Err(
+                "expected a non-root, optional typed serial selection of 1..16 exact nodes".into(),
+            );
         }
-        if expected_state.is_some_and(|token| token.len() != 64
-            || !token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-        {
+        if expected_state.is_some_and(|token| {
+            token.len() != 64
+                || !token
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }) {
             return Err("invalid typed serial state token".into());
         }
         let bytes = encode(paths)?;
         // Use the one held ordinary profile; do not open and close another
         // digest-directory descriptor to take a choice lock or sync it.
-        let dir = self.profile.as_deref().ok_or("missing held serial profile")?;
+        let dir = self
+            .profile
+            .as_deref()
+            .ok_or("missing held serial profile")?;
         let choices = serial_state::lock_choices(self)?;
         recheck()?;
         // Choices -> try-only publisher, matching existing launch ordering.
         let publisher_guard = serial_state::lock_trusted_publisher(self, key, publisher, &choices)?;
         let compare = || -> Result<()> {
             if let Some(token) = expected_state {
-                serial_state::compare_locked(self, key, publisher, token, &publisher_guard, &choices)
-                    .map_err(|_| "typed serial state changed or unavailable; reload current inventory")?;
+                serial_state::compare_locked(
+                    self,
+                    key,
+                    publisher,
+                    token,
+                    &publisher_guard,
+                    &choices,
+                )
+                .map_err(
+                    |_| "typed serial state changed or unavailable; reload current inventory",
+                )?;
             } else {
                 // Direct explicit CLI replacement may repair a legacy broad
                 // record, never from a conditional/GUI stale observation.
-                serial_state::validate_locked_publisher(self, key, publisher, &publisher_guard, &choices)?;
+                serial_state::validate_locked_publisher(
+                    self,
+                    key,
+                    publisher,
+                    &publisher_guard,
+                    &choices,
+                )?;
             }
             Ok(())
         };
@@ -337,7 +366,8 @@ impl Policy {
             serial_state::validate_repair_state(dir, key, expected_state.is_none())?;
             let retry = format!("retry-{key}");
             let mut tmp = tempfile::NamedTempFile::new_in(&base)?;
-            tmp.as_file().set_permissions(fs::Permissions::from_mode(0o600))?;
+            tmp.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))?;
             tmp.write_all(&bytes)?;
             tmp.as_file().sync_all()?;
             recheck_metadata()?;
@@ -345,21 +375,36 @@ impl Policy {
             serial_state::validate_repair_state(dir, key, expected_state.is_none())?;
             // Make a newly provisioned profile durable before publishing
             // the independent revision. A failed revision cannot grant.
-            self.profile_parent.as_ref().ok_or("missing held serial profile parent")?.sync_all()?;
+            self.profile_parent
+                .as_ref()
+                .ok_or("missing held serial profile parent")?
+                .sync_all()?;
             serial_state::bump_revision(dir, key)?;
             // Revision publication is a separate durable operation. Check
             // that this is still the same linked authority before granting.
-            serial_state::validate_locked_publisher(self, key, publisher, &publisher_guard, &choices)?;
+            serial_state::validate_locked_publisher(
+                self,
+                key,
+                publisher,
+                &publisher_guard,
+                &choices,
+            )?;
             serial_state::persist_serial_tombstone(dir, key)?;
             match fs::remove_file(base.join(retry)) {
-                Ok(()) => {},
-                Err(error) if error.kind() == ErrorKind::NotFound => {},
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
             dir.sync_all()?;
             tmp.persist(base.join(key))?;
             dir.sync_all()?;
-            serial_state::validate_locked_publisher(self, key, publisher, &publisher_guard, &choices)?;
+            serial_state::validate_locked_publisher(
+                self,
+                key,
+                publisher,
+                &publisher_guard,
+                &choices,
+            )?;
             serial_state::confirm_selected(dir, key, paths)?;
             Ok(())
         })();
@@ -373,7 +418,9 @@ impl Policy {
     pub(super) fn change_device(&self, key: &str, grant: bool) -> Result<()> {
         let serial = self.serial_devices.contains(key);
         if grant && serial {
-            return Err("typed serial does not permit all-matching grants; select 1..16 exact paths".into());
+            return Err(
+                "typed serial does not permit all-matching grants; select 1..16 exact paths".into(),
+            );
         }
         if serial {
             return self.revoke_serial_device(key, false);
@@ -411,13 +458,20 @@ impl Policy {
         } else {
             serial_state::lock_choices(self)?
         };
-        let dir = self.profile.as_deref().ok_or("missing held serial profile")?;
+        let dir = self
+            .profile
+            .as_deref()
+            .ok_or("missing held serial profile")?;
         if legacy {
             serial_state::authenticate_reduction_fd(dir)?;
         } else {
             serial_state::authenticate_profile_fd(dir)?;
         }
-        let parent = self.profile_parent.as_deref().ok_or("missing held serial profile parent")?.sync_all();
+        let parent = self
+            .profile_parent
+            .as_deref()
+            .ok_or("missing held serial profile parent")?
+            .sync_all();
         let revision = if legacy {
             // This older canonical profile route is only for reducing rights.
             // Never issue a token or claim auxiliary CAS invalidation here.

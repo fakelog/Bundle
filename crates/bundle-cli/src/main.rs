@@ -41,8 +41,15 @@ fn permissions(requests: &[OsString]) -> Result<Vec<Permission>> {
         .iter()
         .map(|value| {
             let permission = Permission::parse(text(value)?)?;
-            if matches!(permission, Permission::X11 | Permission::Cups | Permission::Pcsc) {
-                return Err(format!("{} requires an explicit grouped JSON or TOML manifest (--manifest)", permission.name()).into());
+            if matches!(
+                permission,
+                Permission::X11 | Permission::Cups | Permission::Pcsc
+            ) {
+                return Err(format!(
+                    "{} requires an explicit grouped JSON or TOML manifest (--manifest)",
+                    permission.name()
+                )
+                .into());
             }
             Ok(permission)
         })
@@ -119,11 +126,17 @@ fn open_regular_bundle(path: &Path) -> Result<File> {
 
 fn change_permissions(path: &Path, expected: Option<&str>, name: &str, grant: bool) -> Result<()> {
     let digest = expected.map(expected_digest).transpose()?;
-    if let Some(name) = name.strip_prefix("--").unwrap_or(name).strip_prefix("device=")
+    if let Some(name) = name
+        .strip_prefix("--")
+        .unwrap_or(name)
+        .strip_prefix("device=")
         && name != "dri"
     {
         return bundle_runtime::change_named_device(
-            &mut bundle_runtime::open_explain_input(path)?, digest.as_deref(), name, grant,
+            &mut bundle_runtime::open_explain_input(path)?,
+            digest.as_deref(),
+            name,
+            grant,
         );
     }
     if name == "pcsc" {
@@ -199,7 +212,9 @@ fn serial_access_observation(
         Ok(bundle_runtime::DeviceGrantMode::None) => (Some(false), "none", Vec::new()),
         Ok(bundle_runtime::DeviceGrantMode::SelectedPaths(paths))
             if (1..=16).contains(&paths.len())
-                && paths.iter().all(|path| bundle_core::serial_node(path).is_some()) =>
+                && paths
+                    .iter()
+                    .all(|path| bundle_core::serial_node(path).is_some()) =>
         {
             (Some(true), "selected_paths", paths.into_iter().collect())
         }
@@ -491,9 +506,9 @@ fn main() -> Result<()> {
         }
         // Internal desktop ABI. These are generated entrypoints, not user launch
         // commands. Opaque application arguments are never parsed as policy options.
-        [cmd, path] if cmd == "--internal-open-v1" => {
-            std::process::exit(bundle_runtime::run_desktop(&mut open_regular_bundle(path.as_ref())?)?)
-        }
+        [cmd, path] if cmd == "--internal-open-v1" => std::process::exit(
+            bundle_runtime::run_desktop(&mut open_regular_bundle(path.as_ref())?)?,
+        ),
         [cmd, key, path, rest @ ..] if cmd == "--internal-pinned-v1" => {
             let digest = expected_digest(text(key)?)?;
             std::process::exit(bundle_runtime::run_pinned(
@@ -522,7 +537,9 @@ fn main() -> Result<()> {
         [cmd, args @ ..] if cmd == "devices" => devices::command(args)?,
         [cmd, args @ ..] if cmd == "data" => data::command(args)?,
         [cmd, args @ ..] if cmd == "documents" => documents::command(args)?,
-        [cmd, args @ ..] if cmd == "instances" || cmd == "stop" => instances::command(cmd == "stop", args)?,
+        [cmd, args @ ..] if cmd == "instances" || cmd == "stop" => {
+            instances::command(cmd == "stop", args)?
+        }
         [cmd, verb, args @ ..] if cmd == "permissions" && verb == "revoke-all" => {
             let code = permission_withdraw::command(args)?;
             if code != 0 {
@@ -564,7 +581,10 @@ fn main() -> Result<()> {
                         Some(false) => "false",
                         None => "unknown",
                     };
-                    println!("{key}: {observed} (optional, {mode}) {}", serde_json::to_string(selector)?);
+                    println!(
+                        "{key}: {observed} (optional, {mode}) {}",
+                        serde_json::to_string(selector)?
+                    );
                     continue;
                 }
                 let (granted, decision) = policy.scope_status(&key)?;
