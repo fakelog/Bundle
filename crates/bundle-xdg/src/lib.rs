@@ -32,10 +32,24 @@ const LEGACY_MIME: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 </mime-info>
 "#;
 
-const MIME: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+// Exact template from the short-lived transition; never registered by this version.
+const TRANSITIONAL_MIME: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
   <mime-type type="application/vnd.bundle.package">
     <alias type="application/x-os-medusa-bundle"/>
+    <comment>Bundle application package</comment>
+    <glob pattern="*.bundle"/>
+    <magic priority="85">
+      <match type="string" value="OS-MEDUSA-BNDL01" offset="0:4095"/>
+    </magic>
+    <generic-icon name="application-x-executable"/>
+  </mime-type>
+</mime-info>
+"#;
+
+const MIME: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/vnd.bundle.package">
     <comment>Bundle application package</comment>
     <glob pattern="*.bundle"/>
     <magic priority="85">
@@ -273,15 +287,12 @@ fn replace_owned(path: &Path, original: &str, text: &str) -> Result<()> {
 }
 
 fn remove_owned(path: &Path, original: &str) -> Result<()> {
-    remove_owned_any(path, original, None)
+    remove_owned_any(path, &[original])
 }
 
-fn remove_owned_any(path: &Path, original: &str, alternate: Option<&str>) -> Result<()> {
+fn remove_owned_any(path: &Path, originals: &[&str]) -> Result<()> {
     match read_text(path)? {
-        Some(data)
-            if data == original.as_bytes()
-                || alternate.is_some_and(|alt| data == alt.as_bytes()) =>
-        {
+        Some(data) if originals.iter().any(|original| data == original.as_bytes()) => {
             fs::remove_file(path)?;
             File::open(path.parent().ok_or("invalid desktop path")?)?.sync_all()?;
             Ok(())
@@ -582,7 +593,10 @@ impl Desktop {
             let may_migrate = rec.is_some() || self.any_legacy_entry()?;
             for (p, text) in files {
                 let known_previous = |data: &[u8]| {
-                    (*p == mime_path && data == LEGACY_MIME.as_bytes())
+                    (*p == mime_path
+                        && [LEGACY_MIME, TRANSITIONAL_MIME]
+                            .iter()
+                            .any(|xml| data == xml.as_bytes()))
                         || (*p == handler_path && same_generated_handler(data, text))
                 };
                 let existing = read_text(p)?;
@@ -709,8 +723,8 @@ impl Desktop {
                         remove_owned(&backup, std::str::from_utf8(&bytes)?)?;
                     }
                 } else if path == self.mime_path() {
-                    remove_owned_any(&path, text, Some(LEGACY_MIME))?;
-                    remove_owned(&migration_backup(&path)?, LEGACY_MIME)?;
+                    remove_owned_any(&path, &[text, LEGACY_MIME, TRANSITIONAL_MIME])?;
+                    remove_owned_any(&migration_backup(&path)?, &[LEGACY_MIME, TRANSITIONAL_MIME])?;
                 } else {
                     remove_owned(&path, text)?;
                 }

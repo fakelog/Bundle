@@ -356,7 +356,8 @@ fn old_mime_and_handler_migrate_with_same_shortcut_identity() {
     restore_legacy_mime(&f);
     f.install().unwrap();
     assert_eq!(fs::read_to_string(f.db.mime_path()).unwrap(), MIME);
-    assert!(MIME.contains("<alias type=\"application/x-os-medusa-bundle\"/>"));
+    assert!(!MIME.contains("application/x-os-medusa-bundle"));
+    assert!(!MIME.contains("<alias "));
     assert!(MIME.contains("<comment>Bundle application package</comment>"));
     assert_eq!(fs::read(f.entry()).unwrap(), entry);
     let rec = f.db.get(&f.ident().name().unwrap(), true).unwrap().unwrap();
@@ -476,4 +477,32 @@ fn handler_accepts_only_exact_known_templates() {
     assert!(handler_cli(&handler_entry(cli, "run")).is_none());
     assert!(handler_cli(&current.replace("%f", "%F")).is_none());
     assert!(handler_cli(&current.replace("NoDisplay=true", "NoDisplay=false")).is_none());
+}
+
+#[test]
+fn transitional_alias_is_removed_on_upgrade_or_uninstall() {
+    for upgrade in [false, true] {
+        let f = Fixture::new();
+        f.install().unwrap();
+        fs::write(f.db.mime_path(), TRANSITIONAL_MIME).unwrap();
+        if upgrade {
+            f.install().unwrap();
+            assert_eq!(fs::read_to_string(f.db.mime_path()).unwrap(), MIME);
+        }
+        f.db.uninstall(f.ident(), None).unwrap();
+        assert!(!f.db.mime_path().exists());
+    }
+}
+
+#[test]
+fn transitional_alias_backup_is_recovered_on_upgrade() {
+    let f = Fixture::new();
+    f.install().unwrap();
+    let path = f.db.mime_path();
+    let backup = migration_backup(&path).unwrap();
+    fs::write(&path, TRANSITIONAL_MIME).unwrap();
+    fs::rename(&path, &backup).unwrap();
+    f.install().unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), MIME);
+    assert!(!backup.exists());
 }

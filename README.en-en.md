@@ -80,7 +80,7 @@ Create desktop integration with `bundle install Calculator.bundle` (a shortcut t
 
 A real example under development is the [Medusa/Cutefish Calculator](https://github.com/repo-medusa/calculator/releases/tag/experimental-9-3), an experimental Arch Linux x86_64 build made with the current development runtime. It is unsigned, not a demonstration of publisher trust or compatibility with the older CLI.
 
-In the development version, desktop integration registers `application/vnd.bundle.package` (Bundle application package). The previous MIME name `application/x-os-medusa-bundle` remains an alias. Existing `.bundle` files do not need repacking. Re-run `bundle install FILE` with the updated trusted CLI to refresh owned desktop metadata. The new MIME name has not yet been registered with IANA.
+In the development version, desktop integration registers `application/vnd.bundle.package` (Bundle application package). The previous MIME name is no longer registered. Existing `.bundle` files do not need repacking. Re-run `bundle install FILE` with the updated trusted CLI to refresh owned desktop metadata; if needed, choose a default application for the new type again. The new MIME name has not yet been registered with IANA.
 
 ## Permissions and signing
 

@@ -32,7 +32,10 @@ entries=("$XDG_DATA_HOME"/applications/os-medusa-bundle-*.desktop)
 desktop-file-validate "${entries[0]}"
 desktop-file-validate "$XDG_DATA_HOME/applications/os-medusa-bundle.desktop"
 grep -Fx 'MimeType=application/vnd.bundle.package;' "$XDG_DATA_HOME/applications/os-medusa-bundle.desktop"
-grep -Fx 'application/x-os-medusa-bundle application/vnd.bundle.package' "$XDG_DATA_HOME/mime/aliases"
+if grep -Fq 'application/x-os-medusa-bundle' "$XDG_DATA_HOME/mime/aliases" "$XDG_DATA_HOME/mime/types"; then
+    echo "Legacy MIME must no longer be registered" >&2
+    exit 1
+fi
 grep -Fx 'application/vnd.bundle.package' "$XDG_DATA_HOME/mime/types"
 if command -v gio >/dev/null; then
     gio info -a standard::content-type "$file" | grep -Fx '  standard::content-type: application/vnd.bundle.package'
