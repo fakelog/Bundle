@@ -1,7 +1,10 @@
-//! Offline candidate generation only. Additions verify explicitly selected
-//! artifacts from immutable snapshots and current local trust. Reductions
-//! touch only an independently SHA-pinned existing policy, without artifacts.
+//! Offline system-policy candidates and transition review. Additions verify
+//! explicitly selected artifacts and current local trust; reductions touch
+//! only a SHA-pinned policy. Review observes exact pinned policy bytes and
+//! optional explicit artifacts, without any trust or admission side effects.
 //! No administrator path is opened for writing; stdout is a review document.
+mod review;
+mod review_evidence;
 use super::{DiagnosticScratch, deploy::hash, kit::FileStamp};
 use crate::app::store::is_digest;
 use bundle_core::{Permission, Result};
@@ -85,25 +88,37 @@ fn selection(args: &[OsString]) -> Result<Selection<'_>> {
     })
 }
 
-fn load_base(path: &Path, approved_sha: &str) -> Result<SystemPolicy> {
+/// Exact independently SHA-pinned bytes, not a file-path or administrator
+/// authority. Keep the original bytes for the common launch policy evaluator.
+struct PinnedPolicy {
+    bytes: Vec<u8>,
+    policy: SystemPolicy,
+}
+
+fn load_pinned_policy(path: &Path, approved_sha: &str, role: &str) -> Result<PinnedPolicy> {
     let mut file = open_system_policy_candidate_input(path)
-        .map_err(|_| "cannot safely open explicit base policy")?;
+        .map_err(|_| format!("cannot safely open explicit {role} policy"))?;
     let before = FileStamp::read(&file)?;
     if before.len() > MAX_SYSTEM_POLICY_BYTES as u64 {
-        return Err("base policy exceeds 128 KiB".into());
+        return Err(format!("{role} policy exceeds 128 KiB").into());
     }
     let mut bytes = Vec::new();
     (&mut file)
         .take(MAX_SYSTEM_POLICY_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| "cannot read explicit base policy")?;
+        .map_err(|_| format!("cannot read explicit {role} policy"))?;
     if bytes.len() as u64 != before.len() || FileStamp::read(&file)? != before {
-        return Err("base policy changed while being read".into());
+        return Err(format!("{role} policy changed while being read").into());
     }
     if hash(&bytes) != approved_sha {
-        return Err("base policy SHA-256 does not match the independently reviewed bytes".into());
+        return Err(format!("{role} policy SHA-256 does not match the independently reviewed bytes").into());
     }
-    parse_system_policy(&bytes)
+    let policy = parse_system_policy(&bytes)?;
+    Ok(PinnedPolicy { bytes, policy })
+}
+
+fn load_base(path: &Path, approved_sha: &str) -> Result<SystemPolicy> {
+    Ok(load_pinned_policy(path, approved_sha, "base")?.policy)
 }
 
 // Reduction is deliberately a separate parser/operation: no artifact
@@ -366,12 +381,15 @@ fn select_rule(
 
 pub(super) fn command(args: &[OsString]) -> Result<()> {
     if args.is_empty() || matches!(args, [flag] if flag == "--help" || flag == "-h") {
-        println!("{USAGE}\n{REDUCE_USAGE}");
+        println!("{USAGE}\n{REDUCE_USAGE}\n{}", review::USAGE);
         return Ok(());
     }
     let [verb, args @ ..] = args else {
         return Err(USAGE.into());
     };
+    if verb == "review" {
+        return review::command(args);
+    }
     if verb == "reduce" {
         if matches!(args, [flag] if flag == "--help" || flag == "-h") {
             println!("{REDUCE_USAGE}");
