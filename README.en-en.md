@@ -84,7 +84,7 @@ In the development version, desktop integration registers `application/vnd.bundl
 
 ## Permissions and signing
 
-In the development version, [Bundle Portal](docs/bundle-portal.md) provides native permission dialogs and the trusted host opener `bundle-portal open FILE.bundle`; it does not execute the ELF embedded in the opened package. Desktop association belongs to the distribution. Publisher enrollment requires explicit fingerprint confirmation.
+In the development version, [Bundle Portal](docs/bundle-portal.md) provides native permission dialogs and the trusted host opener `bundle-portal open FILE.bundle`; it does not execute the ELF embedded in the opened package. The standard portal install also stages a system-wide desktop entry and the independent Bundle MIME definition, so Bundle can be offered in “Open With”; the distributor refreshes the caches and the user chooses the handler. Registration does not set defaults or guarantee double-click routing. Publisher enrollment requires explicit fingerprint confirmation.
 
 The installed application’s own launcher (`bundle app shortcut ID`) uses the trusted CLI, not the embedded ELF. An eligible desktop launch can request pending **required** permissions through Bundle Portal for the active revision selected when it opened. It never enrolls a publisher, silently grants access, or changes revisions during the dialog. Headless launches and file/pipe stdin use saved decisions only, as does a portable shortcut pinned to one digest.
 

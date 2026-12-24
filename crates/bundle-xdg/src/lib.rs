@@ -47,18 +47,8 @@ const TRANSITIONAL_MIME: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 </mime-info>
 "#;
 
-const MIME: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
-  <mime-type type="application/vnd.bundle.package">
-    <comment>Bundle application package</comment>
-    <glob pattern="*.bundle"/>
-    <magic priority="85">
-      <match type="string" value="OS-MEDUSA-BNDL01" offset="0:4095"/>
-    </magic>
-    <generic-icon name="application-x-executable"/>
-  </mime-type>
-</mime-info>
-"#;
+// Shared by the packaged system handler and exact user-registration receipts.
+const MIME: &str = include_str!("bundle-package.xml");
 
 fn data_home() -> Result<PathBuf> {
     let dir = env::var_os("XDG_DATA_HOME")

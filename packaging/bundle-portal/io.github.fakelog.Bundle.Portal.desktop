@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Bundle
+NoDisplay=true
+Terminal=false
+DBusActivatable=false
+TryExec=/usr/bin/bundle-portal
+Exec=/usr/bin/bundle-portal open %f
+Icon=application-x-executable
+MimeType=application/vnd.bundle.package;
