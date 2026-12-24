@@ -31,6 +31,15 @@ entries=("$XDG_DATA_HOME"/applications/os-medusa-bundle-*.desktop)
 [[ ${#entries[@]} == 1 && -f ${entries[0]} ]]
 desktop-file-validate "${entries[0]}"
 desktop-file-validate "$XDG_DATA_HOME/applications/os-medusa-bundle.desktop"
+grep -Fx 'MimeType=application/vnd.bundle.package;' "$XDG_DATA_HOME/applications/os-medusa-bundle.desktop"
+grep -Fx 'application/x-os-medusa-bundle application/vnd.bundle.package' "$XDG_DATA_HOME/mime/aliases"
+grep -Fx 'application/vnd.bundle.package' "$XDG_DATA_HOME/mime/types"
+if command -v gio >/dev/null; then
+    gio info -a standard::content-type "$file" | grep -Fx '  standard::content-type: application/vnd.bundle.package'
+    # The ELF magic remains recognizable without the filename suffix.
+    cp "$file" "$d/renamed-package"
+    gio info -a standard::content-type "$d/renamed-package" | grep -Fx '  standard::content-type: application/vnd.bundle.package'
+fi
 "$bin/bundle" uninstall "$file"
 [[ ! -e ${entries[0]} && -s $file ]]
 QT_QPA_PLATFORM=offscreen "$bin/bundle-manager" --help >/dev/null

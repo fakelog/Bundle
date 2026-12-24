@@ -4,6 +4,8 @@
 
 **Bundle — формат переносимых приложений для Linux с изолированным runtime, явными разрешениями и подписью издателя.**
 
+В версии разработки при интеграции с рабочим столом Bundle регистрирует MIME `application/vnd.bundle.package` (Bundle application package). Прежнее имя `application/x-os-medusa-bundle` сохраняется как псевдоним. Перепаковывать существующие `.bundle` не нужно. Повторите `bundle install FILE` обновлённым доверенным CLI для обновления метаданных. Новый MIME пока не зарегистрирован в IANA.
+
 Один исполняемый файл `.bundle` содержит приложение, его ресурсы, манифест и загрузчик. Его можно распространять отдельным файлом, запускать без установки и без root, а также подключать к меню рабочего стола. Runtime и инструменты упаковки написаны на Rust.
 
 [Скачать Bundle 0.3.0](https://github.com/fakelog/Bundle/releases/tag/v0.3.0) · [Руководство для 0.3.0](https://github.com/fakelog/Bundle/blob/v0.3.0/README.md) · [Формат и модель угроз](docs/format.md) · [Сообщить о проблеме](https://github.com/fakelog/Bundle/issues)

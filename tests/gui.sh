@@ -55,9 +55,9 @@ grep -q '^Icon=os-medusa-bundle$' "$desktop"
 grep -F '/pinned/' "$desktop" | grep -F '/org.demo"'
 desktop-file-validate "$XDG_DATA_HOME/applications/os-medusa-bundle.desktop"
 printf '# v2 git bundle\n' > "$HOME/git.bundle"
-kmimetypefinder "$file" | grep -x application/x-os-medusa-bundle
+kmimetypefinder "$file" | grep -x application/vnd.bundle.package
 kmimetypefinder "$HOME/git.bundle" | grep -x application/x-git-bundle
-gio info -a standard::content-type "$file" | grep application/x-os-medusa-bundle
+gio info -a standard::content-type "$file" | grep application/vnd.bundle.package
 gio info -a standard::content-type "$HOME/git.bundle" | grep application/x-git-bundle
 kbuildsycoca6 --noincremental
 c++ -fPIC -std=c++17 tests/gui/menu.cpp -o "$HOME/menu" -I/usr/include/KF6/KService -I/usr/include/KF6/KCoreAddons -lKF6Service -lKF6CoreAddons $(pkg-config --cflags --libs Qt6Core)

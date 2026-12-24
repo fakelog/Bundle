@@ -181,7 +181,7 @@ fn legacy_handler_uses_private_mime_protocol_for_exactly_one_package() {
     let handler = fs::read_to_string(f.db.entry("os-medusa-bundle")).unwrap();
     assert_eq!(
         handler,
-        "[Desktop Entry]\nType=Application\nName=Bundle\nExec=\"/opt/Bundle Tool/bundle\" --internal-open-v1 %f\nIcon=os-medusa-bundle\nNoDisplay=true\nMimeType=application/x-os-medusa-bundle;\n"
+        "[Desktop Entry]\nType=Application\nName=Bundle\nExec=\"/opt/Bundle Tool/bundle\" --internal-open-v1 %f\nIcon=os-medusa-bundle\nNoDisplay=true\nMimeType=application/vnd.bundle.package;\n"
     );
 }
 
@@ -192,7 +192,7 @@ fn old_generated_handler_is_replaced_without_clobbering_user_edits() {
     let handler_path = f.db.entry("os-medusa-bundle");
     let name = f.ident().name().unwrap();
     let old = "[Desktop Entry]\nType=Application\nName=Bundle\nExec=\"/opt/Bundle Tool/bundle\" run %f\nIcon=os-medusa-bundle\nNoDisplay=true\nMimeType=application/x-os-medusa-bundle;\n";
-    let new = "[Desktop Entry]\nType=Application\nName=Bundle\nExec=\"/opt/Bundle Tool/bundle\" --internal-open-v1 %f\nIcon=os-medusa-bundle\nNoDisplay=true\nMimeType=application/x-os-medusa-bundle;\n";
+    let new = "[Desktop Entry]\nType=Application\nName=Bundle\nExec=\"/opt/Bundle Tool/bundle\" --internal-open-v1 %f\nIcon=os-medusa-bundle\nNoDisplay=true\nMimeType=application/vnd.bundle.package;\n";
     let downgrade = || {
         let mut rec = f.db.get(&name, true).unwrap().unwrap();
         rec.handler = Some(old.to_owned());
@@ -249,7 +249,8 @@ fn pinned_reinstall_migrates_only_receipted_old_entries_and_handler() {
     for old_command in ["run", "desktop-open"] {
         let f = Fixture::new();
         let name = f.ident().name().unwrap();
-        let old_handler = handler_entry(&quote(&f.db.exe).unwrap(), old_command);
+        let old_handler = handler_entry(&quote(&f.db.exe).unwrap(), old_command)
+            .replace(HANDLER_SUFFIX, LEGACY_HANDLER_SUFFIX);
         let entry = format!(
             "[Desktop Entry]\nType=Application\nName={} (Bundle)\nExec={} run-pinned {} {}\nIcon=os-medusa-bundle\nTerminal=false\nCategories=Utility;\n",
             f.m.id,
@@ -330,4 +331,149 @@ fn pinned_application_entry_forwards_exact_opaque_args() {
     );
     f.db.uninstall(f.ident(), None).unwrap();
     assert!(!app.path.exists());
+}
+
+// Simulate the assets and receipt written by the version before the MIME rename.
+fn restore_legacy_mime(f: &Fixture) {
+    let name = f.ident().name().unwrap();
+    let mut rec = f.db.get(&name, true).unwrap().unwrap();
+    let old = rec
+        .handler
+        .as_deref()
+        .unwrap()
+        .replace(HANDLER_SUFFIX, LEGACY_HANDLER_SUFFIX);
+    fs::write(f.db.mime_path(), LEGACY_MIME).unwrap();
+    fs::write(f.db.entry("os-medusa-bundle"), &old).unwrap();
+    rec.handler = Some(old);
+    f.db.save(&name, &rec).unwrap();
+}
+
+#[test]
+fn old_mime_and_handler_migrate_with_same_shortcut_identity() {
+    let f = Fixture::new();
+    f.install().unwrap();
+    let entry = fs::read(f.entry()).unwrap();
+    restore_legacy_mime(&f);
+    f.install().unwrap();
+    assert_eq!(fs::read_to_string(f.db.mime_path()).unwrap(), MIME);
+    assert!(MIME.contains("<alias type=\"application/x-os-medusa-bundle\"/>"));
+    assert!(MIME.contains("<comment>Bundle application package</comment>"));
+    assert_eq!(fs::read(f.entry()).unwrap(), entry);
+    let rec = f.db.get(&f.ident().name().unwrap(), true).unwrap().unwrap();
+    assert!(rec.handler.unwrap().ends_with(HANDLER_SUFFIX));
+    f.install().unwrap();
+    f.db.uninstall(f.ident(), None).unwrap();
+    assert!(!f.db.mime_path().exists());
+}
+
+#[test]
+fn new_registration_upgrades_shared_mime_and_old_receipt_uninstalls_last() {
+    let f = Fixture::new();
+    f.install().unwrap();
+    restore_legacy_mime(&f);
+    let other = "b".repeat(64);
+    f.db.install(
+        Identity::Legacy(&other),
+        f.db.legacy(&f.source, &f.m, &other).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fs::read_to_string(f.db.mime_path()).unwrap(), MIME);
+    f.db.uninstall(Identity::Legacy(&other), None).unwrap();
+    assert!(f.db.mime_path().exists());
+    f.db.uninstall(f.ident(), None).unwrap();
+    assert!(!f.db.mime_path().exists());
+    assert!(!f.db.entry("os-medusa-bundle").exists());
+}
+
+#[test]
+fn legacy_mime_uninstalls_without_prior_upgrade() {
+    let f = Fixture::new();
+    f.install().unwrap();
+    restore_legacy_mime(&f);
+    f.db.uninstall(f.ident(), None).unwrap();
+    assert!(!f.db.mime_path().exists());
+    assert!(!f.db.entry("os-medusa-bundle").exists());
+}
+
+#[test]
+fn modified_legacy_mime_is_never_replaced_or_removed() {
+    let f = Fixture::new();
+    f.install().unwrap();
+    restore_legacy_mime(&f);
+    let edited = format!("{LEGACY_MIME}<!-- user edit -->");
+    fs::write(f.db.mime_path(), &edited).unwrap();
+    let handler = fs::read(f.db.entry("os-medusa-bundle")).unwrap();
+    assert!(f.install().is_err());
+    assert_eq!(fs::read_to_string(f.db.mime_path()).unwrap(), edited);
+    assert_eq!(fs::read(f.db.entry("os-medusa-bundle")).unwrap(), handler);
+    assert!(f.db.uninstall(f.ident(), None).is_err());
+    assert_eq!(fs::read_to_string(f.db.mime_path()).unwrap(), edited);
+}
+
+#[test]
+fn interrupted_mime_migration_is_retryable_without_losing_user_edits() {
+    for new_exists in [false, true] {
+        let f = Fixture::new();
+        f.install().unwrap();
+        restore_legacy_mime(&f);
+        let path = f.db.mime_path();
+        let backup = migration_backup(&path).unwrap();
+        fs::rename(&path, &backup).unwrap();
+        if new_exists {
+            fs::write(&path, MIME).unwrap();
+        }
+        f.install().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), MIME);
+        assert!(!backup.exists());
+        f.db.uninstall(f.ident(), None).unwrap();
+    }
+    let f = Fixture::new();
+    f.install().unwrap();
+    restore_legacy_mime(&f);
+    let path = f.db.mime_path();
+    let backup = migration_backup(&path).unwrap();
+    fs::rename(&path, &backup).unwrap();
+    fs::write(&path, "user content").unwrap();
+    assert!(f.install().is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "user content");
+    assert_eq!(fs::read_to_string(&backup).unwrap(), LEGACY_MIME);
+}
+
+#[test]
+fn last_uninstall_cleans_only_owned_interrupted_xml_migration() {
+    let f = Fixture::new();
+    f.install().unwrap();
+    restore_legacy_mime(&f);
+    let path = f.db.mime_path();
+    let backup = migration_backup(&path).unwrap();
+    fs::rename(&path, &backup).unwrap();
+    f.db.uninstall(f.ident(), None).unwrap();
+    assert!(!path.exists() && !backup.exists());
+
+    let f = Fixture::new();
+    f.install().unwrap();
+    let backup = migration_backup(&f.db.mime_path()).unwrap();
+    fs::write(&backup, "user content").unwrap();
+    assert!(f.db.uninstall(f.ident(), None).is_err());
+    assert_eq!(fs::read_to_string(&backup).unwrap(), "user content");
+}
+
+#[test]
+fn handler_accepts_only_exact_known_templates() {
+    let cli = "\"/opt/Bundle Tool/bundle\"";
+    for command in ["run", "desktop-open", "--internal-open-v1"] {
+        let old = handler_entry(cli, command).replace(HANDLER_SUFFIX, LEGACY_HANDLER_SUFFIX);
+        assert_eq!(
+            handler_cli(&old),
+            Some(Path::new("/opt/Bundle Tool/bundle"))
+        );
+    }
+    let current = handler_entry(cli, "--internal-open-v1");
+    assert_eq!(
+        handler_cli(&current),
+        Some(Path::new("/opt/Bundle Tool/bundle"))
+    );
+    assert!(handler_cli(&handler_entry(cli, "run")).is_none());
+    assert!(handler_cli(&current.replace("%f", "%F")).is_none());
+    assert!(handler_cli(&current.replace("NoDisplay=true", "NoDisplay=false")).is_none());
 }

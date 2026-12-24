@@ -18,10 +18,25 @@ use std::{
     process::Command,
 };
 
-const MIME: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+// Keep the exact previous XML for safe migration and cleanup of owned files.
+const LEGACY_MIME: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
   <mime-type type="application/x-os-medusa-bundle">
     <comment>Bundle application</comment>
+    <glob pattern="*.bundle"/>
+    <magic priority="85">
+      <match type="string" value="OS-MEDUSA-BNDL01" offset="0:4095"/>
+    </magic>
+    <generic-icon name="application-x-executable"/>
+  </mime-type>
+</mime-info>
+"#;
+
+const MIME: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/vnd.bundle.package">
+    <alias type="application/x-os-medusa-bundle"/>
+    <comment>Bundle application package</comment>
     <glob pattern="*.bundle"/>
     <magic priority="85">
       <match type="string" value="OS-MEDUSA-BNDL01" offset="0:4095"/>
@@ -277,21 +292,27 @@ fn remove_owned_any(path: &Path, original: &str, alternate: Option<&str>) -> Res
 }
 
 const HANDLER_PREFIX: &str = "[Desktop Entry]\nType=Application\nName=Bundle\nExec=";
-const HANDLER_SUFFIX: &str =
+const LEGACY_HANDLER_SUFFIX: &str =
     "\nIcon=os-medusa-bundle\nNoDisplay=true\nMimeType=application/x-os-medusa-bundle;\n";
+const HANDLER_SUFFIX: &str =
+    "\nIcon=os-medusa-bundle\nNoDisplay=true\nMimeType=application/vnd.bundle.package;\n";
 
 fn handler_entry(cli: &str, command: &str) -> String {
     format!("{HANDLER_PREFIX}{cli} {command} %f{HANDLER_SUFFIX}")
 }
 
-// Accept only the three exact generated versions tied to the same trusted CLI.
+// Accept only exact generated versions tied to the same trusted CLI, including
+// receipts written before the independent MIME name was introduced.
 fn handler_cli(handler: &str) -> Option<&Path> {
-    let exec = handler
-        .strip_prefix(HANDLER_PREFIX)?
-        .strip_suffix(HANDLER_SUFFIX)?;
-    let cli = [" --internal-open-v1 %f", " desktop-open %f", " run %f"]
-        .into_iter()
-        .find_map(|suffix| exec.strip_suffix(suffix))?;
+    let entry = handler.strip_prefix(HANDLER_PREFIX)?;
+    let cli = if let Some(exec) = entry.strip_suffix(HANDLER_SUFFIX) {
+        exec.strip_suffix(" --internal-open-v1 %f")?
+    } else {
+        let exec = entry.strip_suffix(LEGACY_HANDLER_SUFFIX)?;
+        [" --internal-open-v1 %f", " desktop-open %f", " run %f"]
+            .into_iter()
+            .find_map(|suffix| exec.strip_suffix(suffix))?
+    };
     let path = Path::new(cli.strip_prefix('"')?.strip_suffix('"')?);
     (path.is_absolute() && quote(path).ok().as_deref() == Some(cli)).then_some(path)
 }
@@ -405,9 +426,14 @@ impl Desktop {
             entry: retarget::managed_entry(id, &self.exe, &self.root)?,
         })
     }
+    // Keep the installed desktop ID and asset paths stable so existing receipt
+    // paths and user-selected MIME associations are not invalidated by renaming.
+    fn mime_path(&self) -> PathBuf {
+        self.root.join("mime/packages/os-medusa-bundle.xml")
+    }
     fn shared<'a>(&self, handler: &'a str) -> [(PathBuf, &'a str); 3] {
         [
-            (self.root.join("mime/packages/os-medusa-bundle.xml"), MIME),
+            (self.mime_path(), MIME),
             (
                 self.root
                     .join("icons/hicolor/scalable/apps/os-medusa-bundle.svg"),
@@ -548,25 +574,44 @@ impl Desktop {
         }
         let shared = wanted.handler.as_ref().map(|h| self.shared(h));
         let handler_path = self.entry("os-medusa-bundle");
-        let mut previous_handler = None;
+        let mime_path = self.mime_path();
+        let mut previous_shared = Vec::new();
         if let Some(files) = &shared {
+            // A second portable registration can migrate the shared assets
+            // installed by a first one; the old receipts still remain valid.
+            let may_migrate = rec.is_some() || self.any_legacy_entry()?;
             for (p, text) in files {
+                let known_previous = |data: &[u8]| {
+                    (*p == mime_path && data == LEGACY_MIME.as_bytes())
+                        || (*p == handler_path && same_generated_handler(data, text))
+                };
                 let existing = read_text(p)?;
-                if *p == handler_path
-                    && let Some(backup) = read_text(&migration_backup(p)?)?
-                {
-                    if rec.is_none() || !same_generated_handler(&backup, text) {
-                        return Err(
-                            "untracked or modified handler migration backup; left in place".into(),
-                        );
+                let backup = if *p == handler_path || *p == mime_path {
+                    read_text(&migration_backup(p)?)?
+                } else {
+                    None
+                };
+                if let Some(backup) = backup {
+                    // A crashed migration may already have created the new file.
+                    // Never replace either copy when the backup is unexpected.
+                    if !may_migrate
+                        || !known_previous(&backup)
+                        || existing
+                            .as_deref()
+                            .is_some_and(|data| data != text.as_bytes())
+                    {
+                        return Err(format!(
+                            "untracked or modified migration backup; left in place: {}",
+                            p.display()
+                        )
+                        .into());
                     }
-                    previous_handler = Some(std::str::from_utf8(&backup)?.to_owned());
-                }
-                if let Some(data) = existing
+                    previous_shared.push((p.clone(), String::from_utf8(backup)?));
+                } else if let Some(data) = existing
                     && data != text.as_bytes()
                 {
-                    if *p == handler_path && rec.is_some() && same_generated_handler(&data, text) {
-                        previous_handler = Some(String::from_utf8(data)?);
+                    if may_migrate && known_previous(&data) {
+                        previous_shared.push((p.clone(), String::from_utf8(data)?));
                     } else {
                         return Err(format!("modified file left in place: {}", p.display()).into());
                     }
@@ -587,9 +632,7 @@ impl Desktop {
         app.ensure()?;
         if let Some(files) = shared {
             for (p, text) in files {
-                if p == handler_path
-                    && let Some(old) = previous_handler.as_deref()
-                {
+                if let Some((_, old)) = previous_shared.iter().find(|(path, _)| *path == p) {
                     replace_owned(&p, old, text)?;
                 } else {
                     ensure(&p, text)?;
@@ -654,6 +697,20 @@ impl Desktop {
                         }
                         remove_owned(&path, std::str::from_utf8(&bytes)?)?;
                     }
+                    let backup = migration_backup(&path)?;
+                    if let Some(bytes) = read_text(&backup)? {
+                        if !same_generated_handler(&bytes, text) {
+                            return Err(format!(
+                                "modified migration backup left in place: {}",
+                                backup.display()
+                            )
+                            .into());
+                        }
+                        remove_owned(&backup, std::str::from_utf8(&bytes)?)?;
+                    }
+                } else if path == self.mime_path() {
+                    remove_owned_any(&path, text, Some(LEGACY_MIME))?;
+                    remove_owned(&migration_backup(&path)?, LEGACY_MIME)?;
                 } else {
                     remove_owned(&path, text)?;
                 }
