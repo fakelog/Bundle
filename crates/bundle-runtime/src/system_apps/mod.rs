@@ -9,6 +9,11 @@ mod reduction;
 mod required_retry;
 mod required_grant;
 mod required_reaffirm;
+mod optional_reduction;
+pub use optional_reduction::{
+    SystemOptionalReductionRequest, SystemOptionalPermissionReview, SystemOptionalPermissionRevoke,
+    review_system_optional_permission, revoke_system_optional_permission, validate_system_optional_reduction_scope,
+};
 pub use required_reaffirm::{
     SystemRequiredReaffirmRequest, SystemRequiredReaffirmReview, SystemRequiredReaffirmReceipt,
     review_system_required_reaffirm, reaffirm_system_required_denied_revision,

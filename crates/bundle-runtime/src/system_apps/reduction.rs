@@ -1,7 +1,8 @@
-//! Explicit, exact-build canonical required-right reduction only. This is
-//! not Admission, Origin, SystemProfile::acquire or a local publisher trust
-//! operation. The root tuple and verified package select a profile to
-//! observe/reduce; they cannot confer a grant or authorize a launch.
+//! Explicit, exact-build canonical required-right reduction and the shared
+//! immutable root-slot proof for exact management lanes. This is not
+//! Admission, Origin, SystemProfile::acquire or a local publisher trust
+//! operation. Root tuple and verified declaration select a profile to
+//! observe/manage; they do not themselves confer a grant or authorize a launch.
 use super::{inventory::validate_system_slot_id, origin::{self, ObservedSlot, PolicyPin}, policy};
 use crate::snapshot::{self, MEMFD_THRESHOLD, SYSTEM_INSPECT_MAX_BYTES};
 use bundle_core::{Permission, Result};
@@ -190,9 +191,32 @@ pub(super) struct RootProof {
     policy_bytes: Vec<u8>,
     pub(super) preapproved: bool,
 }
+// The exact root observation is common; declaration eligibility is
+// deliberately distinct for required and selected optional reductions.
+// All existing required callers keep their original declaration check.
+#[derive(Clone, Copy)]
+enum DeclarationMode { Required, Optional }
+
 impl RootProof {
     pub(super) fn prepare(
         request: &SystemRequiredReductionRequest<'_>,
+        scratch: impl FnOnce() -> Option<File>,
+        check_scratch: &impl Fn() -> Result<()>,
+    ) -> std::result::Result<Self, Failure> {
+        Self::prepare_with_declaration(request, DeclarationMode::Required, scratch, check_scratch)
+    }
+
+    pub(super) fn prepare_optional(
+        request: &SystemRequiredReductionRequest<'_>,
+        scratch: impl FnOnce() -> Option<File>,
+        check_scratch: &impl Fn() -> Result<()>,
+    ) -> std::result::Result<Self, Failure> {
+        Self::prepare_with_declaration(request, DeclarationMode::Optional, scratch, check_scratch)
+    }
+
+    fn prepare_with_declaration(
+        request: &SystemRequiredReductionRequest<'_>,
+        declaration: DeclarationMode,
         scratch: impl FnOnce() -> Option<File>,
         check_scratch: &impl Fn() -> Result<()>,
     ) -> std::result::Result<Self, Failure> {
@@ -230,8 +254,19 @@ impl RootProof {
         if package.manifest.id != request.id || &package.digest != request.digest || signer != request.publisher {
             return Err(Failure::stale("system_reduction_artifact_tuple_changed"));
         }
-        if package.manifest.permission.is_none() || !package.manifest.required(request.scope) {
-            return Err(Failure::blocked("system_reduction_scope_not_grouped_required"));
+        match declaration {
+            DeclarationMode::Required => {
+                if package.manifest.permission.is_none() || !package.manifest.required(request.scope) {
+                    return Err(Failure::blocked("system_reduction_scope_not_grouped_required"));
+                }
+            }
+            DeclarationMode::Optional => {
+                if bundle_permissions::validate_optional_scope(&package.manifest, request.scope.name())
+                    .ok() != Some(request.scope)
+                {
+                    return Err(Failure::blocked("system_optional_scope_not_grouped_optional"));
+                }
+            }
         }
         let policy = origin::open_policy(request.id)
             .map_err(|_| Failure::blocked("system_policy_unavailable_or_unsafe"))?;
@@ -254,6 +289,12 @@ impl RootProof {
             return Err(Failure::blocked("system_reduction_canonical_rule_required"));
         }
         let preapproved = rule.preapproved.contains(&request.scope);
+        // An optional reduction never borrows a root-required approval.
+        // The common evaluator already enforces required-only preapproval;
+        // keep an independent explicit check at this new entry boundary.
+        if matches!(declaration, DeclarationMode::Optional) && preapproved {
+            return Err(Failure::blocked("system_optional_scope_in_preapproval"));
+        }
         let proof = Self { slot, policy, policy_bytes, preapproved };
         proof.full(request.id, check_scratch)
             .map_err(|_| Failure::stale("system_reduction_root_or_scratch_changed"))?;

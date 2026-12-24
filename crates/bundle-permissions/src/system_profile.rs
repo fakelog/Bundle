@@ -8,6 +8,11 @@ pub(crate) mod required_revision;
 mod reduction;
 mod required_retry;
 mod required_reaffirm;
+mod optional_reduction;
+pub use optional_reduction::{
+    CanonicalOptionalReductionBinding, CanonicalOptionalReductionReceipt, CanonicalOptionalReductionReview,
+    review_optional_reduction, revoke_optional_reduction,
+};
 pub use required_reaffirm::{
     CanonicalReaffirmBinding, CanonicalReaffirmReceipt, CanonicalReaffirmReview,
     review_required_reaffirm, reaffirm_denied_revision,

@@ -8,16 +8,18 @@
 //! formerly denied right with its own token and literal acknowledgement.
 //! Reaffirming a legacy denial may initialize only its missing revision,
 //! independently of publisher trust, without changing permission markers.
+//! Separate optional review/revoke observes exactly the selected saved
+//! grant and temporary request rendezvous, without required decision writes.
 use bundle_core::{Permission, Result};
 use bundle_runtime::{
-    SystemRequiredGrantRequest, SystemRequiredReaffirmRequest, SystemRequiredReductionRequest,
+    SystemOptionalReductionRequest, SystemRequiredGrantRequest, SystemRequiredReaffirmRequest, SystemRequiredReductionRequest,
     SystemRequiredRetryRequest,
 };
 use serde::Serialize;
 use std::{cell::RefCell, ffi::OsString, io::{self, Write}};
 
 const HELP: &str = "bundle system-apps list --json\nbundle system-apps inspect ID --json\nbundle system-apps permissions --help";
-const PERMISSIONS_HELP: &str = "bundle system-apps permissions review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions revoke --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-state TOKEN ID SCOPE --json\nbundle system-apps permissions retry-review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions retry --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-retry-state TOKEN ID SCOPE --json\nbundle system-apps permissions grant-review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions grant --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-grant-state TOKEN --confirm-persistent-grant ID SCOPE --json\nbundle system-apps permissions reaffirm-denied-review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions reaffirm-denied-revision --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-reaffirm-state TOKEN ID SCOPE --json";
+const PERMISSIONS_HELP: &str = "bundle system-apps permissions review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions revoke --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-state TOKEN ID SCOPE --json\nbundle system-apps permissions retry-review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions retry --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-retry-state TOKEN ID SCOPE --json\nbundle system-apps permissions grant-review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions grant --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-grant-state TOKEN --confirm-persistent-grant ID SCOPE --json\nbundle system-apps permissions reaffirm-denied-review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions reaffirm-denied-revision --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-reaffirm-state TOKEN ID SCOPE --json\nbundle system-apps permissions optional-review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions optional-revoke --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-optional-state TOKEN ID SCOPE --json";
 const LIST_LIMIT: usize = 512 * 1024;
 const INSPECT_LIMIT: usize = 256 * 1024;
 
@@ -320,6 +322,83 @@ fn reaffirm_permissions(args: &[OsString]) -> Result<()> {
     }
 }
 
+struct OptionalArgs<'a> {
+    id: &'a str,
+    digest: [u8; 32],
+    publisher: [u8; 32],
+    policy: [u8; 32],
+    scope: Permission,
+    optional_token: Option<[u8; 32]>,
+}
+
+fn optional_args(args: &[OsString]) -> Result<OptionalArgs<'_>> {
+    // A distinct grammar and comparison domain for nonportal optional
+    // reduction; no route to a required, portal or positive writer.
+    let (digest, publisher, policy, id, scope, optional_token) = match args {
+        [verb, a, digest, b, publisher, c, policy, id, scope, json]
+            if verb == "optional-review" && a == "--sha256" && b == "--publisher-sha256"
+                && c == "--policy-sha256" && json == "--json" =>
+        {
+            (digest, publisher, policy, id, scope, None)
+        }
+        [verb, a, digest, b, publisher, c, policy, d, token, id, scope, json]
+            if verb == "optional-revoke" && a == "--sha256" && b == "--publisher-sha256"
+                && c == "--policy-sha256" && d == "--if-optional-state" && json == "--json" =>
+        {
+            (digest, publisher, policy, id, scope, Some(exact_sha(token)?))
+        }
+        _ => return Err(PERMISSIONS_HELP.into()),
+    };
+    let id = id.to_str().ok_or("expected canonical system application ID")?;
+    bundle_runtime::validate_system_slot_id(id)?;
+    let scope = bundle_runtime::validate_system_optional_reduction_scope(
+        scope.to_str().ok_or("expected canonical grouped optional scope")?)?;
+    Ok(OptionalArgs {
+        id, digest: exact_sha(digest)?, publisher: exact_sha(publisher)?,
+        policy: exact_sha(policy)?, scope, optional_token,
+    })
+}
+
+fn optional_permissions(args: &[OsString]) -> Result<()> {
+    // Verify the grammar and every hash before observing a root slot,
+    // package or selected local profile. Retain the original bounded
+    // immutable verification's scratch proof through the final receipt.
+    let args = optional_args(args)?;
+    let request = SystemOptionalReductionRequest {
+        id: args.id, digest: &args.digest, publisher: &args.publisher,
+        policy_sha256: &args.policy, scope: args.scope,
+    };
+    let scratch = RefCell::new(None::<crate::ops::DiagnosticScratch>);
+    let provide = || {
+        let guard = crate::ops::DiagnosticScratch::prepare().ok()?;
+        guard.check().ok()?;
+        let file = guard.file().try_clone().ok()?;
+        *scratch.borrow_mut() = Some(guard);
+        Some(file)
+    };
+    let check = || -> Result<()> {
+        if let Some(guard) = scratch.borrow().as_ref() {
+            guard.check()?;
+        }
+        Ok(())
+    };
+    if let Some(token) = &args.optional_token {
+        let mut report = bundle_runtime::revoke_system_optional_permission(&request, token, provide, &check)?;
+        if check().is_err() {
+            report.invalidate_scratch();
+        }
+        let ok = report.status == "confirmed";
+        output(&report, INSPECT_LIMIT, ok)
+    } else {
+        let mut report = bundle_runtime::review_system_optional_permission(&request, provide, &check)?;
+        if check().is_err() {
+            report.invalidate_scratch();
+        }
+        let ok = report.status == "observed";
+        output(&report, INSPECT_LIMIT, ok)
+    }
+}
+
 fn required_permissions(args: &[OsString]) -> Result<()> {
     if args.is_empty() || matches!(args, [help] if help == "--help" || help == "-h") {
         println!("{PERMISSIONS_HELP}");
@@ -333,6 +412,9 @@ fn required_permissions(args: &[OsString]) -> Result<()> {
     }
     if args.first().is_some_and(|verb| verb == "reaffirm-denied-review" || verb == "reaffirm-denied-revision") {
         return reaffirm_permissions(args);
+    }
+    if args.first().is_some_and(|verb| verb == "optional-review" || verb == "optional-revoke") {
+        return optional_permissions(args);
     }
     // Check every argument before ever observing a slot or policy.
     let args = reduction_args(args)?;
