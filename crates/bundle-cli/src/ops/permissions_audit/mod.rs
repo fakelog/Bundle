@@ -7,6 +7,26 @@ mod candidate_paths;
 
 pub(super) use candidate::command as candidate_command;
 
+/// The system explanation can use the same checked anonymous snapshot root
+/// as the baseline candidate, without preparing an output or changing state.
+pub(crate) struct DiagnosticScratch {
+    topology: candidate_paths::Topology,
+    scratch: candidate_paths::Scratch,
+}
+impl DiagnosticScratch {
+    pub(crate) fn prepare() -> Result<Self> {
+        let topology = candidate_paths::Topology::read()?;
+        let scratch = candidate_paths::Scratch::prepare(&topology)?;
+        Ok(Self { topology, scratch })
+    }
+    pub(crate) fn file(&self) -> &std::fs::File {
+        self.scratch.file()
+    }
+    pub(crate) fn check(&self) -> Result<()> {
+        Ok(self.scratch.check(&self.topology)?)
+    }
+}
+
 use super::{
     deploy::{hash, open_regular},
     output,

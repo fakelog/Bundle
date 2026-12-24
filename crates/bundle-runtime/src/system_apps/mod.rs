@@ -2,7 +2,9 @@
 //! a limited required-only in-memory approval, subject to local consent.
 //! Ordinary portable copies and CLI-pinned launches do not acquire this
 //! authority. Keep the origin/policy witnesses alive through actual spawn.
+pub(super) mod diagnosis;
 mod origin;
+pub(crate) use origin::open_inspection_input;
 mod policy;
 
 use bundle_core::Result;

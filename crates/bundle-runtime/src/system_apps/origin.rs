@@ -11,8 +11,9 @@ use std::{
     mem::MaybeUninit,
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::fs::FileExt,
+        unix::fs::{FileExt, OpenOptionsExt},
     },
+    path::Path,
 };
 
 const SLOT_PREFIX: &[u8] = b"/usr/lib/bundle/system-apps/";
@@ -326,24 +327,7 @@ impl ProcPin {
     }
 
     fn full_identity_map(&self, name: &CStr) -> Result<()> {
-        let (process, id) = &self.anchors[3];
-        let file = open_at(
-            process.as_raw_fd(),
-            name,
-            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW,
-        )?;
-        require_proc(&file, Some(id.mount), libc::S_IFREG)?;
-        let mut bytes = Vec::new();
-        file.take(257).read_to_end(&mut bytes)?;
-        if bytes.len() > 256
-            || std::str::from_utf8(&bytes)?
-                .split_ascii_whitespace()
-                .collect::<Vec<_>>()
-                != ["0", "0", "4294967295"]
-        {
-            return Err("system application requires full identity UID and GID maps".into());
-        }
-        Ok(())
+        full_identity_map(&self.anchors, name)
     }
 
     fn user(&self) -> Result<User> {
@@ -355,6 +339,115 @@ impl ProcPin {
         }
         Ok(user)
     }
+}
+
+fn full_identity_map(anchors: &[(File, Identity)], name: &CStr) -> Result<()> {
+    let (process, id) = &anchors[3];
+    let file = open_at(
+        process.as_raw_fd(),
+        name,
+        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW,
+    )?;
+    require_proc(&file, Some(id.mount), libc::S_IFREG)?;
+    let mut bytes = Vec::new();
+    file.take(257).read_to_end(&mut bytes)?;
+    if bytes.len() > 256
+        || std::str::from_utf8(&bytes)?
+            .split_ascii_whitespace()
+            .collect::<Vec<_>>()
+            != ["0", "0", "4294967295"]
+    {
+        return Err("system application requires full identity UID and GID maps".into());
+    }
+    Ok(())
+}
+
+/// A diagnostic input FD is NOT the executable of this process. Authenticate
+/// its own procfs magic link and pin the observed object; never use argv[0]
+/// or /proc/self/exe to infer a system slot for the supplied file.
+struct InputPin {
+    anchors: Vec<(File, Identity)>,
+    actual: File,
+    path: Vec<u8>,
+}
+
+impl InputPin {
+    fn open(input: &File) -> Result<Self> {
+        let mut anchors = proc_anchors()?;
+        let (process, process_id) = &anchors[3];
+        let mount = Some(process_id.mount);
+        let fd_dir = directory(process.as_raw_fd(), c"fd")?;
+        let dir_id = require_proc(&fd_dir, mount, libc::S_IFDIR)?;
+        let name = CString::new(input.as_raw_fd().to_string())?;
+        let link = open_at(fd_dir.as_raw_fd(), &name, libc::O_PATH | libc::O_NOFOLLOW)?;
+        let link_id = require_proc(&link, mount, libc::S_IFLNK)?;
+        let path = read_link(&link)?;
+        if !path.starts_with(b"/") || path.contains(&0) {
+            return Err(UNSAFE.into());
+        }
+        // Only follow the authenticated numeric procfd link with O_PATH.
+        let actual = open_at(fd_dir.as_raw_fd(), &name, libc::O_PATH)?;
+        let identity = Identity::read(&actual)?;
+        let again = open_at(fd_dir.as_raw_fd(), &name, libc::O_PATH | libc::O_NOFOLLOW)?;
+        let current_dir = directory(process.as_raw_fd(), c"fd")?;
+        if identity.kind != libc::S_IFREG
+            || identity != Identity::read(input)?
+            || require_proc(&current_dir, mount, libc::S_IFDIR)? != dir_id
+            || require_proc(&again, mount, libc::S_IFLNK)? != link_id
+            || read_link(&again)? != path
+            || read_link(&link)? != path
+        {
+            return Err(CHANGED.into());
+        }
+        same_anchors(&anchors, &proc_anchors()?)?;
+        anchors.push((fd_dir, dir_id));
+        anchors.push((link, link_id));
+        Ok(Self { anchors, actual, path })
+    }
+
+    fn same(&self, fresh: &Self) -> Result<()> {
+        if self.path != fresh.path || Identity::read(&self.actual)? != Identity::read(&fresh.actual)? {
+            return Err(CHANGED.into());
+        }
+        same_anchors(&self.anchors, &fresh.anchors)
+    }
+
+    fn full_maps(&self) -> Result<()> {
+        full_identity_map(&self.anchors, c"uid_map")?;
+        full_identity_map(&self.anchors, c"gid_map")
+    }
+
+    fn reopen(&self, pin: &File) -> Result<File> {
+        let (dir, _) = &self.anchors[4];
+        let name = CString::new(pin.as_raw_fd().to_string())?;
+        // This is the actual numeric link in the authenticated procfd
+        // directory, with the original regular O_PATH descriptor still held.
+        let file = open_at(dir.as_raw_fd(), &name, libc::O_RDONLY | libc::O_NONBLOCK)?;
+        self.same(&Self::open(pin)?)?;
+        let reopened = Self::open(&file)?;
+        if self.path != reopened.path
+            || Identity::read(&self.actual)? != Identity::read(&reopened.actual)?
+            || Identity::read(&self.actual)? != Identity::read(&file)?
+        {
+            return Err(CHANGED.into());
+        }
+        // The two descriptor links differ in number; the authenticated proc
+        // root/self/process and fd-directory pins must still be identical.
+        same_anchors(&self.anchors[..5], &reopened.anchors[..5])?;
+        Ok(file)
+    }
+}
+
+/// CLI-only safe input opening. Classify a regular O_PATH pin before any
+/// data open; do not follow an unverified /proc/self/fd pathname.
+pub(crate) fn open_inspection_input(path: &Path) -> Result<File> {
+    let pin = File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| "cannot open bundle input")?;
+    let input = InputPin::open(&pin).map_err(|_| "cannot authenticate regular bundle input")?;
+    input.reopen(&pin).map_err(|_| "cannot safely read authenticated bundle input".into())
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -585,6 +678,131 @@ impl RootLeaf {
         }
         fresh.current()?;
         self.current()
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum InputKind {
+    Outside,
+    Unknown,
+    Malformed,
+    Reserved,
+}
+
+/// Read-only diagnostic witness. It cannot be used as an Origin or Admission
+/// and does not assert that a future execution will use this slot/runtime.
+pub(crate) struct InspectionInput {
+    pub(super) kind: InputKind,
+    pub(super) id: Option<String>,
+    pub(super) issue: Option<&'static str>,
+    input: Option<InputPin>,
+    slot: Option<RootLeaf>,
+}
+
+impl InspectionInput {
+    pub(super) fn prepare(file: &File) -> Self {
+        let Ok(input) = InputPin::open(file) else {
+            return Self {
+                kind: InputKind::Unknown,
+                id: None,
+                issue: Some("system_input_location_unverified"),
+                input: None,
+                slot: None,
+            };
+        };
+        let path = input.path.as_slice();
+        let leaf = path.strip_prefix(SLOT_PREFIX);
+        if leaf.is_none()
+            && path != b"/usr/lib/bundle/system-apps"
+            && path != b"/usr/lib/bundle/system-apps (deleted)"
+        {
+            return Self {
+                kind: InputKind::Outside,
+                id: None,
+                issue: None,
+                input: Some(input),
+                slot: None,
+            };
+        }
+        let id = leaf
+            .and_then(|leaf| std::str::from_utf8(leaf).ok())
+            .and_then(|leaf| leaf.strip_suffix(Kind::Slot.suffix()))
+            .filter(|id| checked_id(id).is_ok())
+            .map(str::to_owned);
+        let Some(id) = id else {
+            return Self {
+                kind: InputKind::Malformed,
+                id: None,
+                issue: Some("system_reserved_target_malformed"),
+                input: Some(input),
+                slot: None,
+            };
+        };
+        let mut observation = Self {
+            kind: InputKind::Reserved,
+            id: Some(id.clone()),
+            issue: None,
+            input: Some(input),
+            slot: None,
+        };
+        let input = observation.input.as_ref().expect("classified input");
+        if input.full_maps().is_err() {
+            observation.issue = Some("system_inspector_identity_maps_unverified");
+            return observation;
+        }
+        match RootLeaf::open(&id, Kind::Slot) {
+            Ok(slot) => {
+                if Stamp::read(file).ok() == Some(slot.stamp)
+                    && Stamp::read(&input.actual).ok() == Some(slot.stamp)
+                {
+                    observation.slot = Some(slot);
+                    if observation.revalidate(file).is_err() {
+                        observation.slot = None;
+                        observation.issue = Some("system_slot_observation_changed");
+                    }
+                } else {
+                    observation.issue = Some("system_slot_input_mismatch");
+                }
+            }
+            Err(error) => {
+                observation.issue = Some(if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+                {
+                    "system_slot_missing"
+                } else {
+                    "system_slot_unavailable_or_unsafe"
+                });
+            }
+        }
+        observation
+    }
+
+    pub(super) fn authenticated(&self) -> bool {
+        self.input.is_some()
+    }
+
+    pub(super) fn slot_matched(&self) -> bool {
+        self.slot.is_some()
+    }
+
+    /// Repeat after the immutable verification and after local observation.
+    /// Revalidate the independently pinned slot, not the CLI executable.
+    pub(super) fn revalidate(&self, file: &File) -> Result<()> {
+        let original = self.input.as_ref().ok_or(UNSAFE)?;
+        let fresh = InputPin::open(file)?;
+        original.same(&fresh)?;
+        if let Some(slot) = &self.slot {
+            fresh.full_maps()?;
+            slot.revalidate(self.id.as_deref().ok_or(UNSAFE)?)?;
+            if Stamp::read(file)? != slot.stamp
+                || Stamp::read(&fresh.actual)? != slot.stamp
+                || Stamp::read(&original.actual)? != slot.stamp
+            {
+                return Err(CHANGED.into());
+            }
+        }
+        Ok(())
     }
 }
 

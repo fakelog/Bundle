@@ -283,6 +283,22 @@ fn open_dir(path: &Path) -> Result<File> {
         .map_err(|_| UNSAFE)
 }
 
+fn reject_fuse(file: &File) -> Result<()> {
+    // Linux uapi/linux/magic.h (covers fuseblk). Do not trust userspace
+    // filesystem ownership metadata for a protected scratch directory.
+    const FUSE_SUPER_MAGIC: libc::c_long = 0x65735546;
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: fstatfs initializes the supplied struct on success.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), info.as_mut_ptr()) } != 0 {
+        return Err(UNSAFE);
+    }
+    // SAFETY: fstatfs succeeded.
+    if unsafe { info.assume_init() }.f_type as libc::c_long == FUSE_SUPER_MAGIC {
+        return Err(UNSAFE);
+    }
+    Ok(())
+}
+
 impl Scratch {
     pub(super) fn prepare(topology: &Topology) -> Result<Self> {
         let anchor = Path::new("/var/tmp").canonicalize().map_err(|_| UNSAFE)?;
@@ -294,6 +310,7 @@ impl Scratch {
 
     pub(super) fn check(&self, topology: &Topology) -> Result<()> {
         topology.check_pin(&self.file, &self.anchor)?;
+        reject_fuse(&self.file)?;
         // Don't allow another unprivileged user (or the target user) to
         // rename the scratch directory under the pinned descriptor.
         let meta = self.file.metadata().map_err(|_| UNSAFE)?;
@@ -303,6 +320,7 @@ impl Scratch {
         for ancestor in self.anchor.ancestors().skip(1) {
             let pin = open_dir(ancestor)?;
             topology.check_pin(&pin, ancestor)?;
+            reject_fuse(&pin)?;
             let meta = pin.metadata().map_err(|_| UNSAFE)?;
             if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
                 return Err(UNSAFE);

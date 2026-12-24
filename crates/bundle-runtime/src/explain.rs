@@ -1,5 +1,6 @@
 //! Describe the current CLI runtime's launch contract. An observation is not
 //! an authorization token: the launcher still checks everything independently.
+use super::system_apps::diagnosis::{self, SystemAppExplanation};
 use bundle_core::{Permission, Result};
 use bundle_permissions::PermissionView;
 use bundle_sandbox::explain::{self, Evidence};
@@ -69,6 +70,8 @@ pub struct LaunchExplanation {
     pub permissions: Vec<Row>,
     pub runtime_unchecked: BTreeSet<&'static str>,
     pub limitations: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_app: Option<SystemAppExplanation>,
 }
 
 fn finish(
@@ -93,14 +96,59 @@ fn finish(
     }
 }
 
+/// Open a regular input through its authenticated procfd pin for the CLI
+/// inspector. Other entrypoints retain their existing opening semantics.
+pub fn open_explain_input(path: &std::path::Path) -> Result<File> {
+    super::system_apps::open_inspection_input(path)
+}
+
 pub fn explain_permissions(file: &mut File) -> Result<LaunchExplanation> {
-    let package = super::verify_snapshot(file).map_err(|_| "cannot verify package snapshot")?;
+    explain_permissions_with_scratch(file, || None)
+}
+
+/// A caller may lazily supply an already validated, pinned safe disk scratch
+/// directory for a large possible-system snapshot. Ordinary outside-slot
+/// explanation never invokes this callback and retains its existing verifier.
+pub fn explain_permissions_with_scratch(
+    file: &mut File,
+    scratch: impl FnOnce() -> Option<File>,
+) -> Result<LaunchExplanation> {
+    let input = diagnosis::prepare(file);
+    let outside = diagnosis::outside(&input);
+    let package = if outside {
+        let package = super::verify_snapshot(file).map_err(|_| "cannot verify package snapshot")?;
+        // Do not silently omit a location warning if the held outside input
+        // changed during verification; stable outside JSON is unchanged.
+        diagnosis::check_outside(&input, file)?;
+        package
+    } else {
+        let dir = if diagnosis::authenticated(&input)
+            && file.metadata()?.len() > super::snapshot::MEMFD_THRESHOLD
+        {
+            scratch()
+        } else {
+            // If procfd itself was unverifiable, do not trust a directory
+            // obtained through a topology helper. Small memfd remains usable.
+            None
+        };
+        super::verify_snapshot_pinned_scratch(file, dir.as_ref())
+            .map_err(|_| "cannot verify package snapshot with safe anonymous scratch")?
+    };
+    let system_app = diagnosis::observe(&input, file, &package);
     let manifest = &package.manifest;
     let legacy = manifest.permission.is_none();
     let mut blockers = BTreeSet::new();
     let mut unknowns = BTreeSet::new();
 
-    let publisher_status = super::publisher_status(&package).unwrap_or("state_error");
+    // The legacy ordinary publisher/view readers are not the strict,
+    // nonblocking read-only observers used by system diagnosis. Do not
+    // follow a second (possibly alternate HOME/XDG) ordinary state path for
+    // a possible system input, even if its matched root rule is empty.
+    let publisher_status = if outside {
+        super::publisher_status(&package).unwrap_or("state_error")
+    } else {
+        "unchecked"
+    };
     match publisher_status {
         "trusted" | "unsigned_allowed" => {}
         "revoked" => {
@@ -112,6 +160,9 @@ pub fn explain_permissions(file: &mut File) -> Result<LaunchExplanation> {
         "untrusted" => {
             blockers.insert("publisher_untrusted");
         }
+        "unchecked" => {
+            unknowns.insert("ordinary_saved_state_unchecked_for_system_input");
+        }
         _ => {
             unknowns.insert("publisher_state_unreadable");
         }
@@ -122,9 +173,13 @@ pub fn explain_permissions(file: &mut File) -> Result<LaunchExplanation> {
     }
     // The direct path checks publisher trust and qualifies the host bwrap
     // before consent. Explain checks only the passive part of qualification.
-    let view = PermissionView::open(&package.digest, manifest).ok();
+    let view = if outside {
+        PermissionView::open(&package.digest, manifest).ok()
+    } else {
+        None
+    };
     let mut consent_state_readable = view.is_some();
-    if view.is_none() {
+    if outside && view.is_none() {
         unknowns.insert("profile_state_unreadable");
     }
     // Grouped and legacy builtins can share an iteration API. Deduplicate
@@ -165,6 +220,7 @@ pub fn explain_permissions(file: &mut File) -> Result<LaunchExplanation> {
             Some((g, Some(d))) => (d.as_str(), Some(g)),
             Some((true, None)) => ("granted", Some(true)),
             Some((false, None)) => ("not_granted", Some(false)),
+            None if !outside => ("unchecked", None),
             None => ("state_error", None),
         };
         if access == Some(true) {
@@ -180,6 +236,12 @@ pub fn explain_permissions(file: &mut File) -> Result<LaunchExplanation> {
             _ => "required_if_granted",
         };
         let (fact, effect, reason_code, detail) = match decision {
+            "unchecked" => (
+                "dynamic_unchecked",
+                "unverified",
+                "ordinary_saved_state_unchecked_for_system_input",
+                "Ordinary saved decisions and resources are not inspected for a possible system input; see the separate system observation.",
+            ),
             "state_error" => {
                 unknowns.insert("scope_state_unreadable");
                 (
@@ -239,7 +301,18 @@ pub fn explain_permissions(file: &mut File) -> Result<LaunchExplanation> {
         "embedded_runtime_version",
         "managed_registration_and_pin",
     ]);
-    let resources = explain::observe(manifest, &granted, &device_modes);
+    let resources = if outside {
+        explain::observe(manifest, &granted, &device_modes)
+    } else {
+        // Possible system input deserves a static policy/decision diagnosis,
+        // not live device enumeration or inspection of granted host resources.
+        // Generic ordinary routes remain unknown; no duplicate state path
+        // reads and no inference from a prospective administrator approval.
+        unknowns.insert("ordinary_resources_unchecked_for_system_input");
+        runtime_unchecked.insert("ordinary_saved_state_unchecked_for_system_input");
+        runtime_unchecked.insert("ordinary_resources_unchecked_for_system_input");
+        explain::Resources::default()
+    };
     if let Some(code) = resources.selection_blocker {
         blockers.insert(code);
     }
@@ -298,7 +371,9 @@ pub fn explain_permissions(file: &mut File) -> Result<LaunchExplanation> {
             .is_ok_and(|m| m.file_type().is_char_device()),
         graphical_session_cue: super::desktop_session(),
         consent_address_resolved: None,
-        proxy_version_and_startup: if granted.contains(Permission::Notifications.name())
+        proxy_version_and_startup: if !outside {
+            "unchecked"
+        } else if granted.contains(Permission::Notifications.name())
             || granted.contains(Permission::DesktopSettings.name())
         {
             "unchecked"
@@ -362,5 +437,6 @@ pub fn explain_permissions(file: &mut File) -> Result<LaunchExplanation> {
         permissions: rows,
         runtime_unchecked,
         limitations: "Ordinary runtime rules, not launch readiness. System application slot admission, desktop routing, managed registration/pin identity, historical embedded runtime, bwrap version and advertised options, service responses, open handles, namespace creation, driver ABI, mount and application startup are not verified.",
+        system_app,
     })
 }

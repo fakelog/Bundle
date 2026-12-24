@@ -5,6 +5,7 @@ mod inventory;
 mod kit;
 mod permissions;
 mod permissions_audit;
+pub(crate) use permissions_audit::DiagnosticScratch;
 pub(crate) mod policy;
 mod retention;
 

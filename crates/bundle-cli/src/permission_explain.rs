@@ -13,8 +13,19 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
         [path, flag] if flag == "--json" => (path, true),
         _ => return Err(USAGE.into()),
     };
-    let mut file = super::open_regular_bundle(path.as_ref())?;
-    let report = bundle_runtime::explain_permissions(&mut file)?;
+    let mut file = bundle_runtime::open_explain_input(path.as_ref())?;
+    let mut scratch = None;
+    let report = bundle_runtime::explain_permissions_with_scratch(&mut file, || {
+        let guard = crate::ops::DiagnosticScratch::prepare().ok()?;
+        let file = guard.file().try_clone().ok()?;
+        scratch = Some(guard);
+        Some(file)
+    })?;
+    // The checked original scratch descriptor stays live throughout the
+    // verification. Never report a successful snapshot from changed topology.
+    if let Some(guard) = scratch {
+        guard.check()?;
+    }
     if json {
         println!("{}", serde_json::to_string(&report)?);
         return Ok(());
@@ -54,6 +65,32 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
         if let Some(count) = row.candidate_count {
             println!("  Matching node candidates: {count}");
         }
+    }
+    if let Some(system) = &report.system_app {
+        println!(
+            "System file observation: {} · execution origin {}",
+            system.classification, system.execution_origin
+        );
+        println!(
+            "  Slot: {} · policy: {} · local decisions: {} · trust: {}",
+            system.slot_status, system.root_policy_match, system.local_decisions_status, system.local_trust
+        );
+        if let Some(hash) = &system.policy_sha256 {
+            println!("  Policy SHA-256: {hash}");
+        }
+        if let Some(rule) = &system.selected_rule {
+            println!("  Matched build: {} · publisher {}", rule.digest, rule.publisher);
+            println!("  Allowed requests: {}", rule.allowed_requested_scopes.join(", "));
+            println!("  Preapproved required: {}", rule.preapproved_required.join(", "));
+        }
+        println!("  Account: {} · profile: {}", system.account_status, system.profile_status);
+        for reason in system.blockers.iter().chain(&system.unknowns) {
+            println!("  {reason}");
+        }
+        for row in &system.required {
+            println!("  {} [{}]: {} ({})", row.scope, row.saved_decision, row.prospective_effect, row.reason_code);
+        }
+        println!("{}", system.limitations);
     }
     println!("{}", report.limitations);
     Ok(())

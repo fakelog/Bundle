@@ -31,7 +31,7 @@ pub use bus::consent_address_available;
 /// Canonical home directory of an OS account, independent of the process environment.
 mod account;
 mod system_profile;
-pub use system_profile::SystemProfile;
+pub use system_profile::{CanonicalInspection, SystemProfile, inspect_system_profile};
 mod documents;
 pub use documents::read::{validate_exact_read_path, validate_existing_document_id};
 mod folder_source;

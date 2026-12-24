@@ -4,10 +4,10 @@
 //! opening and closing a duplicate of its inode would lose POSIX snapshot
 //! leases. All subsequent name observations use statx relative to pinned
 //! ancestors; all locks and marker lookups stay beneath the held descriptor.
-use crate::ReviewedState;
-use bundle_core::Result;
+use crate::{ReviewedState, ReviewedStates, batch_scope_allowed};
+use bundle_core::{Permission, Result};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
     ffi::{CStr, CString, OsString},
     fs::File,
@@ -555,6 +555,12 @@ struct Account {
 
 impl Account {
     fn acquire() -> Result<Self> {
+        let account = Self::pin()?;
+        account.revalidate()?;
+        Ok(account)
+    }
+
+    fn pin() -> Result<Self> {
         let user = User::read()?;
         Proc::open()?.full_maps()?;
         let mut chain = Chain::root()?;
@@ -569,23 +575,25 @@ impl Account {
         let mut bytes = vec![0; stamp.bytes as usize];
         passwd.read_exact_at(&mut bytes, 0)?;
         let home = passwd_home(&bytes, user.uid)?;
-        let account = Self {
+        Ok(Self {
             user,
             chain,
             passwd,
             stamp,
             bytes,
             home,
-        };
-        account.revalidate()?;
-        Ok(account)
+        })
     }
 
     fn revalidate_metadata(&self) -> Result<()> {
+        check_env(&self.home)?;
+        self.revalidate_account_metadata()
+    }
+
+    fn revalidate_account_metadata(&self) -> Result<()> {
         if User::read()? != self.user {
             return Err(CHANGED.into());
         }
-        check_env(&self.home)?;
         self.chain.revalidate()?;
         if FileStamp::read(&self.passwd)? != self.stamp
             || FileStamp::at(&self.chain.end().file, c"passwd")? != Some(self.stamp)
@@ -597,13 +605,19 @@ impl Account {
 
     fn revalidate(&self) -> Result<()> {
         self.revalidate_metadata()?;
+        self.revalidate_account()?;
+        self.revalidate_metadata()
+    }
+
+    fn revalidate_account(&self) -> Result<()> {
+        self.revalidate_account_metadata()?;
         Proc::open()?.full_maps()?;
         let mut bytes = vec![0; self.bytes.len()];
         self.passwd.read_exact_at(&mut bytes, 0)?;
         if bytes != self.bytes {
             return Err(CHANGED.into());
         }
-        self.revalidate_metadata()
+        self.revalidate_account_metadata()
     }
 }
 
@@ -621,10 +635,17 @@ fn state_chain(account: &Account) -> Result<Chain> {
             // pinned mount and all state descendants on that same mount.
             let parent_mount = chain.end().stamp.id.mount;
             chain
-                .append(component(name)?, account.user.uid, false, Some(parent_mount))
-                .map_err(|e| format!(
-                    "canonical HOME must remain on its administrator-owned parent's mount: {e}"
-                ))?;
+                .append(
+                    component(name)?,
+                    account.user.uid,
+                    false,
+                    Some(parent_mount),
+                )
+                .map_err(|e| {
+                    format!(
+                        "canonical HOME must remain on its administrator-owned parent's mount: {e}"
+                    )
+                })?;
         } else {
             chain.append(component(name)?, 0, false, None)?;
         }
@@ -754,6 +775,63 @@ impl Publisher {
     }
 }
 
+fn marker_stamp(profile: &File, uid: u32, mount: u64, name: &str) -> Result<Option<FileStamp>> {
+    let name = component(name.as_bytes())?;
+    let stamp = FileStamp::at(profile, &name)?;
+    if let Some(stamp) = stamp {
+        // The profile FD is pinned and checked non-FUSE; a leaf must be on
+        // that exact kernel mount. A mounted replacement is not a marker.
+        stamp.private(uid, mount)?;
+        if stamp.bytes != 0 {
+            return Err("invalid canonical permission marker".into());
+        }
+    }
+    Ok(stamp)
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+struct RequiredMarkers(Option<FileStamp>, Option<FileStamp>, Option<FileStamp>);
+
+impl RequiredMarkers {
+    fn observe(profile: &File, uid: u32, mount: u64, key: &str) -> Result<Self> {
+        let parsed = Permission::parse(key)?;
+        if parsed.name() != key {
+            return Err(UNSAFE.into());
+        }
+        Ok(Self(
+            marker_stamp(profile, uid, mount, key)?,
+            marker_stamp(profile, uid, mount, &format!("retry-{key}"))?,
+            marker_stamp(profile, uid, mount, &format!("decided-{key}"))?,
+        ))
+    }
+
+    fn decision(self) -> Result<ReviewedState> {
+        let (grant, retry, decided) = (self.0.is_some(), self.1.is_some(), self.2.is_some());
+        if retry && (!decided || grant) {
+            return Err("contradictory canonical required decision".into());
+        }
+        // Grant-only is a valid older/interrupted explicit grant, never an
+        // undecided state eligible for administrator preapproval.
+        Ok(if grant {
+            ReviewedState::Granted
+        } else if retry {
+            ReviewedState::RetryPending
+        } else if decided {
+            ReviewedState::Denied
+        } else {
+            ReviewedState::Undecided
+        })
+    }
+}
+
+fn checked_lock_stamp(file: &File, uid: u32, mount: u64) -> Result<FileStamp> {
+    let stamp = FileStamp::read(file)?.private(uid, mount)?;
+    if stamp.mode & 0o7777 != 0o600 || stamp.bytes != 0 {
+        return Err("invalid canonical permission lock".into());
+    }
+    Ok(stamp)
+}
+
 pub struct SystemProfile {
     account: Account,
     state: Chain,
@@ -852,18 +930,12 @@ impl SystemProfile {
     }
 
     fn marker_stamp(&self, name: &str) -> Result<Option<FileStamp>> {
-        let name = component(name.as_bytes())?;
-        let stamp = FileStamp::at(&self.profile, &name)?;
-        if let Some(stamp) = stamp {
-            // The profile FD has been pinned and checked non-FUSE; a leaf
-            // must be on that exact kernel mount. A mounted replacement is
-            // not equivalent to a marker even if it reports a matching uid.
-            stamp.private(self.account.user.uid, self.profile_stamp.id.mount)?;
-            if stamp.bytes != 0 {
-                return Err("invalid canonical permission marker".into());
-            }
-        }
-        Ok(stamp)
+        marker_stamp(
+            &self.profile,
+            self.account.user.uid,
+            self.profile_stamp.id.mount,
+            name,
+        )
     }
 
     pub(crate) fn marker(&self, name: &str) -> Result<bool> {
@@ -899,38 +971,19 @@ impl SystemProfile {
     }
 
     pub(crate) fn required_state(&self, key: &str) -> Result<ReviewedState> {
-        let parsed = bundle_core::Permission::parse(key)?;
-        if parsed.name() != key {
-            return Err(UNSAFE.into());
-        }
-        let retry = format!("retry-{key}");
-        let decided = format!("decided-{key}");
-        let observe = || -> Result<_> {
-            Ok((
-                self.marker_stamp(key)?,
-                self.marker_stamp(&retry)?,
-                self.marker_stamp(&decided)?,
-            ))
+        let observe = || {
+            RequiredMarkers::observe(
+                &self.profile,
+                self.account.user.uid,
+                self.profile_stamp.id.mount,
+                key,
+            )
         };
         let first = observe()?;
         if observe()? != first {
             return Err(CHANGED.into());
         }
-        let (grant, retry, decided) = (first.0.is_some(), first.1.is_some(), first.2.is_some());
-        if retry && (!decided || grant) {
-            return Err("contradictory canonical required decision".into());
-        }
-        // Grant-only is a valid older/interrupted explicit grant, never an
-        // undecided state eligible for administrator preapproval.
-        Ok(if grant {
-            ReviewedState::Granted
-        } else if retry {
-            ReviewedState::RetryPending
-        } else if decided {
-            ReviewedState::Denied
-        } else {
-            ReviewedState::Undecided
-        })
+        first.decision()
     }
 
     fn lock_name(name: &str) -> Result<CString> {
@@ -949,12 +1002,7 @@ impl SystemProfile {
     }
 
     fn checked_lock_stamp(&self, file: &File) -> Result<FileStamp> {
-        let stamp =
-            FileStamp::read(file)?.private(self.account.user.uid, self.profile_stamp.id.mount)?;
-        if stamp.mode & 0o7777 != 0o600 || stamp.bytes != 0 {
-            return Err("invalid canonical permission lock".into());
-        }
-        Ok(stamp)
+        checked_lock_stamp(file, self.account.user.uid, self.profile_stamp.id.mount)
     }
 
     pub(crate) fn lock_file(&self, name: &str) -> Result<File> {
@@ -1042,4 +1090,485 @@ impl SystemProfile {
         // verified literal mount source, retaining its pin through staging.
         Ok(self.base.join(name))
     }
+}
+
+// ---- Read-only diagnosis -------------------------------------------------
+// Separate from SystemProfile::acquire: this cannot confer authority, create a
+// directory or marker, initialize a lock, or be passed to a launcher. The CLI
+// process owns no POSIX profile lease. Return only sanitized observations.
+
+/// A point-in-time, read-only observation of the canonical profile used for
+/// nonempty system preapproval. States are present only after a complete
+/// coherent observation. They are saved decisions, NEVER effective overlays.
+pub struct CanonicalInspection {
+    pub account_status: &'static str,
+    pub trust: &'static str,
+    pub profile_status: &'static str,
+    pub states: Option<ReviewedStates>,
+    pub blockers: BTreeSet<&'static str>,
+    pub unknowns: BTreeSet<&'static str>,
+}
+
+impl CanonicalInspection {
+    fn new() -> Self {
+        Self {
+            account_status: "unknown",
+            trust: "not_checked",
+            profile_status: "not_checked",
+            states: None,
+            blockers: BTreeSet::new(),
+            unknowns: BTreeSet::new(),
+        }
+    }
+
+    fn account_unknown(mut self, code: &'static str) -> Self {
+        self.account_status = "unknown";
+        self.trust = "unknown";
+        self.profile_status = "unknown";
+        self.states = None;
+        self.unknowns.insert(code);
+        self
+    }
+
+    fn trust_unknown(mut self, code: &'static str) -> Self {
+        self.trust = "unknown";
+        self.profile_status = "unknown";
+        self.states = None;
+        self.unknowns.insert(code);
+        self
+    }
+
+    fn record_trust(&mut self, trust: &'static str) {
+        self.trust = trust;
+        match trust {
+            "missing" => {
+                self.blockers.insert("canonical_publisher_missing");
+            }
+            "revoked" => {
+                self.blockers.insert("canonical_publisher_revoked");
+            }
+            "untrusted" => {
+                self.blockers.insert("canonical_publisher_untrusted");
+            }
+            _ => {}
+        }
+    }
+}
+
+type ObservationResult<T> = std::result::Result<T, &'static str>;
+const OBS_CHANGED: &str = "canonical_observation_changed";
+const ACCOUNT_UNVERIFIED: &str = "canonical_account_unverified";
+const STATE_UNVERIFIED: &str = "canonical_state_unverified";
+const PUBLISHER_UNVERIFIED: &str = "canonical_publisher_unverified";
+const PROFILE_UNVERIFIED: &str = "canonical_profile_unverified";
+const CHOICES_UNVERIFIED: &str = "canonical_choices_unverified";
+
+/// Keeps the exact original pin (including an empty revoked pin) alive. Do
+/// not construct Publisher/SystemProfile launch authority for diagnosis.
+struct ObservedPin {
+    file: File,
+    stamp: FileStamp,
+    bytes: Vec<u8>,
+}
+
+impl ObservedPin {
+    fn read(dir: &DirPin, name: &CStr, uid: u32) -> ObservationResult<Option<Self>> {
+        let stamp = FileStamp::at(&dir.file, name).map_err(|_| PUBLISHER_UNVERIFIED)?;
+        let Some(stamp) = stamp else {
+            return Ok(None);
+        };
+        let stamp = stamp
+            .private(uid, dir.stamp.id.mount)
+            .map_err(|_| PUBLISHER_UNVERIFIED)?;
+        if !matches!(stamp.bytes, 0 | 32) {
+            return Err(PUBLISHER_UNVERIFIED);
+        }
+        let pin = open_at(dir.file.as_raw_fd(), name, libc::O_PATH | libc::O_NOFOLLOW)
+            .map_err(|_| PUBLISHER_UNVERIFIED)?;
+        if FileStamp::read(&pin).map_err(|_| PUBLISHER_UNVERIFIED)? != stamp {
+            return Err(OBS_CHANGED);
+        }
+        let file = reopen_regular(&pin, stamp, libc::O_RDONLY).map_err(|_| PUBLISHER_UNVERIFIED)?;
+        let mut bytes = vec![0; stamp.bytes as usize];
+        file.read_exact_at(&mut bytes, 0)
+            .map_err(|_| PUBLISHER_UNVERIFIED)?;
+        let observed = Self { file, stamp, bytes };
+        Self::confirm(Some(&observed), dir, name)?;
+        Ok(Some(observed))
+    }
+
+    fn confirm(observed: Option<&Self>, dir: &DirPin, name: &CStr) -> ObservationResult<()> {
+        let current = FileStamp::at(&dir.file, name).map_err(|_| PUBLISHER_UNVERIFIED)?;
+        if current != observed.map(|pin| pin.stamp) {
+            return Err(OBS_CHANGED);
+        }
+        if let Some(pin) = observed {
+            if FileStamp::read(&pin.file).map_err(|_| PUBLISHER_UNVERIFIED)? != pin.stamp {
+                return Err(OBS_CHANGED);
+            }
+            // Bounded to zero or exactly 32 bytes. No passwd/policy bytes
+            // are read while the existing publisher lock is held.
+            let mut bytes = vec![0; pin.bytes.len()];
+            pin.file
+                .read_exact_at(&mut bytes, 0)
+                .map_err(|_| PUBLISHER_UNVERIFIED)?;
+            if bytes != pin.bytes
+                || FileStamp::read(&pin.file).map_err(|_| PUBLISHER_UNVERIFIED)? != pin.stamp
+                || FileStamp::at(&dir.file, name).map_err(|_| PUBLISHER_UNVERIFIED)?
+                    != Some(pin.stamp)
+            {
+                return Err(OBS_CHANGED);
+            }
+        }
+        Ok(())
+    }
+
+    fn trust(observed: Option<&Self>, signer: &[u8; 32]) -> &'static str {
+        match observed.map(|pin| pin.bytes.as_slice()) {
+            None => "missing",
+            Some([]) => "revoked",
+            Some(bytes) if bytes == signer => "trusted",
+            Some(_) => "untrusted",
+        }
+    }
+}
+
+struct ObservedChoices {
+    lock: File,
+    stamp: FileStamp,
+}
+
+impl ObservedChoices {
+    const NAME: &'static CStr = c"permission-choices.lock";
+
+    fn read(profile: &DirPin, user: User) -> ObservationResult<Option<Self>> {
+        let Some(stamp) =
+            FileStamp::at(&profile.file, Self::NAME).map_err(|_| CHOICES_UNVERIFIED)?
+        else {
+            return Ok(None);
+        };
+        // O_PATH before data I/O. Never create a lock to take this snapshot.
+        let pin = open_at(
+            profile.file.as_raw_fd(),
+            Self::NAME,
+            libc::O_PATH | libc::O_NOFOLLOW,
+        )
+        .map_err(|_| CHOICES_UNVERIFIED)?;
+        if checked_lock_stamp(&pin, user.uid, profile.stamp.id.mount)
+            .map_err(|_| CHOICES_UNVERIFIED)?
+            != stamp
+        {
+            return Err(OBS_CHANGED);
+        }
+        let lock = reopen_regular(&pin, stamp, libc::O_RDONLY).map_err(|_| CHOICES_UNVERIFIED)?;
+        lock.try_lock_shared()
+            .map_err(|_| "canonical_choices_busy")?;
+        let observed = Self { lock, stamp };
+        Self::confirm(Some(&observed), profile, user)?;
+        Ok(Some(observed))
+    }
+
+    fn confirm(observed: Option<&Self>, profile: &DirPin, user: User) -> ObservationResult<()> {
+        if FileStamp::at(&profile.file, Self::NAME).map_err(|_| CHOICES_UNVERIFIED)?
+            != observed.map(|choice| choice.stamp)
+        {
+            return Err(OBS_CHANGED);
+        }
+        if let Some(choice) = observed
+            && checked_lock_stamp(&choice.lock, user.uid, profile.stamp.id.mount)
+                .map_err(|_| CHOICES_UNVERIFIED)?
+                != choice.stamp
+        {
+            return Err(OBS_CHANGED);
+        }
+        Ok(())
+    }
+}
+
+/// A strictly existing profile, or twice-confirmed absence beneath the
+/// authenticated state parent. No second open of this directory is needed.
+struct ObservedProfile {
+    profile: Option<DirPin>,
+    choices: Option<ObservedChoices>,
+    markers: BTreeMap<String, RequiredMarkers>,
+}
+
+impl ObservedProfile {
+    fn capture(
+        profile: Option<&DirPin>,
+        user: User,
+        required: &[Permission],
+    ) -> ObservationResult<BTreeMap<String, RequiredMarkers>> {
+        required
+            .iter()
+            .map(|permission| {
+                let key = permission.name();
+                let markers = match profile {
+                    Some(profile) => RequiredMarkers::observe(
+                        &profile.file,
+                        user.uid,
+                        profile.stamp.id.mount,
+                        key,
+                    )
+                    .map_err(|_| "canonical_marker_invalid")?,
+                    // Prospective decisions only, after actual nonexistence has
+                    // been confirmed. Never substitute absence for a failed read.
+                    None => RequiredMarkers::default(),
+                };
+                markers
+                    .decision()
+                    .map_err(|_| "canonical_marker_contradiction")?;
+                Ok((key.to_owned(), markers))
+            })
+            .collect()
+    }
+
+    fn read(
+        bundle: &DirPin,
+        name: &CStr,
+        user: User,
+        required: &[Permission],
+    ) -> ObservationResult<Self> {
+        let stamp = DirStamp::at(&bundle.file, name).map_err(|_| PROFILE_UNVERIFIED)?;
+        let profile = match stamp {
+            Some(expected) => {
+                let pin = open_private_dir(bundle, name, user.uid, false)
+                    .map_err(|_| PROFILE_UNVERIFIED)?;
+                if pin.stamp != expected {
+                    return Err(OBS_CHANGED);
+                }
+                Some(pin)
+            }
+            None => None,
+        };
+        let choices = profile
+            .as_ref()
+            .map(|profile| ObservedChoices::read(profile, user))
+            .transpose()?
+            .flatten();
+        let markers = Self::capture(profile.as_ref(), user, required)?;
+        let observed = Self {
+            profile,
+            choices,
+            markers,
+        };
+        observed.confirm(bundle, name, user, required)?;
+        Ok(observed)
+    }
+
+    fn confirm(
+        &self,
+        bundle: &DirPin,
+        name: &CStr,
+        user: User,
+        required: &[Permission],
+    ) -> ObservationResult<()> {
+        let compare_names = || -> ObservationResult<()> {
+            if DirStamp::at(&bundle.file, name).map_err(|_| PROFILE_UNVERIFIED)?
+                != self.profile.as_ref().map(|p| p.stamp)
+            {
+                return Err(OBS_CHANGED);
+            }
+            if let Some(profile) = &self.profile {
+                recheck_dir(&bundle.file, name, profile).map_err(|_| OBS_CHANGED)?;
+                ObservedChoices::confirm(self.choices.as_ref(), profile, user)?;
+            }
+            Ok(())
+        };
+        compare_names()?;
+        if Self::capture(self.profile.as_ref(), user, required)? != self.markers {
+            return Err(OBS_CHANGED);
+        }
+        compare_names()
+    }
+
+    fn states(&self) -> ObservationResult<ReviewedStates> {
+        self.markers
+            .iter()
+            .map(|(key, markers)| {
+                Ok((
+                    key.clone(),
+                    markers
+                        .decision()
+                        .map_err(|_| "canonical_marker_contradiction")?,
+                ))
+            })
+            .collect()
+    }
+
+    fn unlock(&self) -> ObservationResult<()> {
+        if let Some(choice) = &self.choices {
+            choice.lock.unlock().map_err(|_| CHOICES_UNVERIFIED)?;
+        }
+        Ok(())
+    }
+}
+
+/// Observe exactly one already verified system build's canonical local
+/// decisions. Call only from the CLI inspector (which has no snapshot lease),
+/// never from the runtime after its lease is published. The caller supplies
+/// the verified manifest's grouped required builtin declarations. No
+/// profile/directory/lock/marker/trust creation, no portal or external helper.
+pub fn inspect_system_profile(
+    app_id: &str,
+    digest: &[u8; 32],
+    publisher: &[u8; 32],
+    required: &[Permission],
+) -> CanonicalInspection {
+    let mut report = CanonicalInspection::new();
+    let scopes: BTreeSet<_> = required.iter().map(|p| p.name()).collect();
+    if bundle_core::validate_id(app_id).is_err()
+        || required.iter().any(|p| !batch_scope_allowed(p.name()))
+        || scopes.len() != required.len()
+    {
+        return report.account_unknown("canonical_inspection_input_invalid");
+    }
+
+    // The account proof is the same trust chain as SystemProfile::acquire,
+    // but without any writable profile/lock initialization.
+    if User::read().is_err() {
+        report.account_status = "blocked";
+        report.blockers.insert("canonical_user_identity_required");
+        return report;
+    }
+    let Ok(account) = Account::pin() else {
+        return report.account_unknown(ACCOUNT_UNVERIFIED);
+    };
+    if account.revalidate_account().is_err() {
+        return report.account_unknown(OBS_CHANGED);
+    }
+    if check_env(&account.home).is_err() {
+        report.account_status = "blocked";
+        report.blockers.insert("canonical_environment_mismatch");
+        return report;
+    }
+    if account.revalidate_metadata().is_err() {
+        return report.account_unknown(OBS_CHANGED);
+    }
+    let Ok(state) = state_chain(&account) else {
+        return report.account_unknown(STATE_UNVERIFIED);
+    };
+    if account.revalidate_metadata().is_err() || state.revalidate().is_err() {
+        return report.account_unknown(OBS_CHANGED);
+    }
+    report.account_status = "ok";
+    let bundle = state.end();
+    let Ok(key_name) = component(app_id.as_bytes()) else {
+        return report.account_unknown("canonical_inspection_input_invalid");
+    };
+    let digest_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let Ok(digest_name) = component(digest_hex.as_bytes()) else {
+        return report.account_unknown("canonical_inspection_input_invalid");
+    };
+
+    let expected = match DirStamp::at(&bundle.file, c"publishers") {
+        Ok(expected) => expected,
+        Err(_) => return report.trust_unknown(PUBLISHER_UNVERIFIED),
+    };
+    let Some(expected) = expected else {
+        // No publisher directory; confirm absence with the full account and
+        // parent chain recheck outside any locks. No reason to probe a
+        // profile in this case (actual launch cannot obtain trust).
+        if account.revalidate().is_err()
+            || state.revalidate().is_err()
+            || !matches!(DirStamp::at(&bundle.file, c"publishers"), Ok(None))
+        {
+            return report.account_unknown(OBS_CHANGED);
+        }
+        report.record_trust("missing");
+        return report;
+    };
+    let Ok(dir) = open_private_dir(bundle, c"publishers", account.user.uid, true) else {
+        return report.trust_unknown(PUBLISHER_UNVERIFIED);
+    };
+    if dir.stamp != expected {
+        return report.trust_unknown(OBS_CHANGED);
+    }
+
+    // Publisher -> try choices. Never wait for a writer, never take a lock
+    // on a directory/file that did not exist. Full /etc/passwd reads occur
+    // only outside this section.
+    if dir.file.try_lock_shared().is_err() {
+        return report.trust_unknown("canonical_publisher_busy");
+    }
+    let check_metadata = || -> ObservationResult<()> {
+        account.revalidate_metadata().map_err(|_| OBS_CHANGED)?;
+        state.revalidate().map_err(|_| OBS_CHANGED)?;
+        recheck_dir(&bundle.file, c"publishers", &dir).map_err(|_| OBS_CHANGED)
+    };
+    if check_metadata().is_err() {
+        return report.account_unknown(OBS_CHANGED);
+    }
+    let pin = match ObservedPin::read(&dir, &key_name, account.user.uid) {
+        Ok(pin) => pin,
+        Err(code) => return report.trust_unknown(code),
+    };
+    // Even if the existing key is missing, revoked, or different, show the
+    // same user's saved required decisions if the state can be proven.
+    // Nothing in the result authorizes any use of the observed state.
+    let mut profile = ObservedProfile::read(bundle, &digest_name, account.user, required);
+    if check_metadata().is_err() {
+        return report.account_unknown(OBS_CHANGED);
+    }
+    if let Err(code) = ObservedPin::confirm(pin.as_ref(), &dir, &key_name) {
+        return report.trust_unknown(code);
+    }
+    if let Ok(observed) = &profile {
+        if let Err(code) = observed.confirm(bundle, &digest_name, account.user, required) {
+            profile = Err(code);
+        }
+    }
+    // Release both guards before a final full account byte check.
+    if let Ok(observed) = &profile {
+        if let Err(code) = observed.unlock() {
+            profile = Err(code);
+        }
+    }
+    if dir.file.unlock().is_err() {
+        return report.trust_unknown(PUBLISHER_UNVERIFIED);
+    }
+    if account.revalidate().is_err() || check_metadata().is_err() {
+        return report.account_unknown(OBS_CHANGED);
+    }
+    if let Err(code) = ObservedPin::confirm(pin.as_ref(), &dir, &key_name) {
+        return report.trust_unknown(code);
+    }
+    report.record_trust(ObservedPin::trust(pin.as_ref(), publisher));
+    match profile {
+        Ok(observed) => {
+            let result = observed
+                .confirm(bundle, &digest_name, account.user, required)
+                .and_then(|()| observed.states());
+            match result {
+                Ok(states) => {
+                    report.profile_status = if observed.profile.is_some() {
+                        "existing"
+                    } else {
+                        "absent"
+                    };
+                    report.states = Some(states);
+                }
+                Err(code) => {
+                    report.profile_status = "unknown";
+                    report.unknowns.insert(code);
+                }
+            }
+        }
+        Err(code) => {
+            report.profile_status = "unknown";
+            report.unknowns.insert(code);
+        }
+    }
+    // Don't report a coherent vector if trust or account identity became
+    // unreadable during the final unlocked comparison. Observation remains
+    // point-in-time, not a promise about any later actual launch.
+    if check_metadata().is_err() {
+        report.blockers.clear();
+        return report.account_unknown(OBS_CHANGED);
+    }
+    if let Err(code) = ObservedPin::confirm(pin.as_ref(), &dir, &key_name) {
+        report.blockers.clear();
+        return report.trust_unknown(code);
+    }
+    report
 }
