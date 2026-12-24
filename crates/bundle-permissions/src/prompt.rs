@@ -181,7 +181,33 @@ impl Policy {
         once: &mut ReviewedStates,
         outcome: Outcome,
     ) -> Result<()> {
-        self.commit_request_with_system(manifest, request, once, None, outcome)
+        self.commit_request_with_system(manifest, request, once, None, outcome, || Ok(()))
+    }
+
+    // An ordinary historical lock may still be safe for reduction even if
+    // stricter revision metadata cannot be confirmed. Compare its exact
+    // existing inode and prior private-lock requirements, not a new
+    // publication prerequisite. System mode uses its anchored lock proof.
+    fn validate_denial_lock(&self, name: &str, lock: &File) -> Result<()> {
+        let profile = self.profile.as_deref().ok_or("missing held permission profile")?;
+        self.validate_held_profile(profile)?;
+        if self.system.is_some() {
+            self.validate_lock(name, lock)?;
+        } else {
+            let held = lock.metadata()?;
+            let current = self.base.join(name).symlink_metadata()?;
+            // SAFETY: geteuid takes no arguments.
+            let uid = unsafe { libc::geteuid() };
+            if !held.is_file() || !current.is_file()
+                || held.uid() != uid || current.uid() != uid
+                || held.mode() & 0o077 != 0 || current.mode() & 0o077 != 0
+                || held.nlink() != 1 || current.nlink() != 1
+                || (held.dev(), held.ino()) != (current.dev(), current.ino())
+            {
+                return Err("permission choice/prompt lock changed".into());
+            }
+        }
+        self.validate_held_profile(profile)
     }
 
     fn commit_request_with_system(
@@ -191,6 +217,7 @@ impl Policy {
         once: &mut ReviewedStates,
         system: Option<&SystemApproval>,
         outcome: Outcome,
+        check_denial_authority: impl Fn() -> Result<()>,
     ) -> Result<()> {
         // Do not make a publisher transaction wait behind slow resource staging.
         let choices = self.private_lock_file("permission-choices.lock")?;
@@ -198,15 +225,76 @@ impl Policy {
             .try_lock()
             .map_err(|e| format!("permission choices busy; reopen the package: {e}"))?;
         self.validate_lock("permission-choices.lock", &choices)?;
-        if self.next_request_with_system(manifest, once, system)?.as_ref() != Some(request) {
+        // Positive/once consent still requires the whole original request.
+        // An explicit denial is reduction-only: one malformed or changed
+        // selected row must not suppress another independently safe row.
+        if !matches!(&outcome, Outcome::Deny)
+            && self.next_request_with_system(manifest, once, system)?.as_ref() != Some(request)
+        {
             return Err("permission choices changed during notification".into());
         }
         match outcome {
             Outcome::AllowOnce => once.extend(request.pending.clone()),
-            Outcome::Allow | Outcome::Deny => {
-                let allow = matches!(outcome, Outcome::Allow);
+            Outcome::Allow => {
+                // Positive decisions still stop at the first failure.
                 for key in &request.keys {
-                    self.store_required(key, allow)?;
+                    self.store_required(key, true, &choices)?;
+                }
+            }
+            Outcome::Deny => {
+                let shared = || -> Result<()> {
+                    check_denial_authority()?;
+                    self.validate_denial_lock("permission-choices.lock", &choices)?;
+                    if let Some(system) = system {
+                        system.check(self)?;
+                    } else if self.system.is_some() {
+                        return Err("system approval proof changed".into());
+                    }
+                    Ok(())
+                };
+                let mut failures = Vec::new();
+                for (index, key) in request.keys.iter().enumerate() {
+                    // The user explicitly denied all these original rows.
+                    // Keep the same choices/prompt/publisher/canonical
+                    // authority through the group. A shared drift stops
+                    // further writes rather than re-adopting another lock.
+                    if let Err(error) = shared() {
+                        failures.push(format!(
+                            "shared permission authority no longer confirmed ({error}); not attempted: {}",
+                            request.keys[index..].join(", ")
+                        ));
+                        break;
+                    }
+                    let result = (|| -> Result<()> {
+                        // Do not rebuild the whole request after a prior
+                        // denial: it would reject every remaining row.
+                        // Confirm this exact originally displayed pending
+                        // decision independently instead.
+                        let expected = request.pending.get(*key).ok_or("missing reviewed required scope")?;
+                        if self.reviewed_launch_state(key)? != *expected || !pending_state(*expected) {
+                            return Err("selected pending decision changed".into());
+                        }
+                        self.store_required(key, false, &choices)?;
+                        if self.reviewed_launch_state(key)? != ReviewedState::Denied {
+                            return Err("selected denial not confirmed".into());
+                        }
+                        Ok(())
+                    })();
+                    if let Err(error) = result {
+                        // A malformed marker, I/O failure, or failed revision
+                        // for this one scope may leave uncertainty, but must
+                        // not starve the other independently safe denials.
+                        failures.push(format!("{key}: {error}"));
+                    }
+                }
+                if let Err(error) = shared() {
+                    failures.push(format!("final shared permission authority not confirmed ({error})"));
+                }
+                if !failures.is_empty() {
+                    return Err(format!(
+                        "required permission denial not fully confirmed: {}; inspect current permissions",
+                        failures.join("; ")
+                    ).into());
                 }
             }
             Outcome::Unanswered(_) => return Err("permission request not answered".into()),
@@ -329,7 +417,13 @@ impl Policy {
             self.with_launch_publisher(publisher, false, || {
                 stamp.validate(self, publisher)?;
                 self.validate_lock("permission-prompt.lock", &prompt)?;
-                self.commit_request_with_system(manifest, &request, &mut once, system.as_ref(), outcome)
+                self.commit_request_with_system(
+                    manifest, &request, &mut once, system.as_ref(), outcome,
+                    || {
+                        stamp.validate(self, publisher)?;
+                        self.validate_denial_lock("permission-prompt.lock", &prompt)
+                    },
+                )
             })?;
             if denied {
                 return Err(format!(

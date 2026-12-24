@@ -3,10 +3,11 @@ use bundle_core::{Manifest, Permission, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
+    ffi::CString,
     io::ErrorKind,
     os::{
         fd::AsRawFd,
-        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        unix::{ffi::OsStrExt, fs::{DirBuilderExt, MetadataExt, OpenOptionsExt}},
     },
     path::{Path, PathBuf},
     sync::Arc,
@@ -83,6 +84,15 @@ impl std::fmt::Display for MarkerDurabilityUnknown {
     }
 }
 impl std::error::Error for MarkerDurabilityUnknown {}
+
+#[derive(Debug)]
+struct RequiredRevisionUnknown;
+impl std::fmt::Display for RequiredRevisionUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("required decision revision not confirmed; inspect current permissions before another action")
+    }
+}
+impl std::error::Error for RequiredRevisionUnknown {}
 
 pub struct Policy {
     digest: [u8; 32],
@@ -515,14 +525,14 @@ impl Policy {
         if self.required.is_empty() {
             return Ok(());
         }
-        let _lock = self.choices_lock()?;
+        let choices = self.choices_lock()?;
         for key in &self.required {
             if device_grants::named(key) {
                 // Validate the complete mode even for a decided scope; old
                 // defaults must never manufacture a broad grant from a path list.
                 let observation = device_grants::observe(Some(&self.base), key)?;
                 if !observation.decided {
-                    self.store_required(key, true)?;
+                    self.store_required(key, true, &choices)?;
                 }
                 continue;
             }
@@ -534,7 +544,7 @@ impl Policy {
                 return Err("invalid permission profile: retry without prior decision".into());
             }
             if !decided {
-                self.store_required(key, true)?;
+                self.store_required(key, true, &choices)?;
             }
         }
         Ok(())
@@ -564,10 +574,12 @@ impl Policy {
             .iter()
             .find(|k| k.as_str() == name)
             .ok_or("scope is not a declared required permission")?;
-        let _choices = self.choices_lock()?;
+        let choices = self.choices_lock()?;
         match required_decision(&self.base, key)? {
             RequiredDecision::Granted => Err("permission already granted; revoke it first".into()),
-            RequiredDecision::Pending => Ok(()),
+            // An explicit valid retry supersedes any earlier reviewed
+            // state even if it otherwise has no marker transition.
+            RequiredDecision::Pending => self.bump_required_revision(key, &choices),
             RequiredDecision::Denied => {
                 // Do not let a deny→retry pair resurrect an answer to an older
                 // in-flight request for the same scopes. Never block a prompt
@@ -580,6 +592,8 @@ impl Policy {
                     }
                     Err(error) => return Err(error.into()),
                 }
+                self.validate_lock("permission-prompt.lock", &prompt)?;
+                self.bump_required_revision(key, &choices)?;
                 self.write_marker(&format!("retry-{key}"), true)
             }
         }
@@ -703,7 +717,7 @@ impl Policy {
             self.validate_system_metadata()?;
             self.validate_lock("permission-choices.lock", &choices)?;
             if self.required.iter().any(|name| name == key) {
-                self.store_required(key, true)
+                self.store_required(key, true, &choices)
             } else {
                 prompt::cancel_optional_request(&self.base, key)?;
                 self.write_marker(key, true)
@@ -727,7 +741,7 @@ impl Policy {
             self.validate_system_metadata()?;
             self.validate_lock("permission-choices.lock", &choices)?;
             if self.required.iter().any(|name| name == key) {
-                self.store_required(key, true)
+                self.store_required(key, true, &choices)
             } else {
                 prompt::cancel_optional_request(&self.base, key)?;
                 self.write_marker(key, true)
@@ -827,8 +841,8 @@ impl Policy {
             }
             return self.write_marker(key, grant);
         }
-        let _lock = self.choices_lock()?;
-        self.store_required(key, grant)
+        let choices = self.choices_lock()?;
+        self.store_required(key, grant, &choices)
     }
 
     // Never open and close the digest-directory inode to lock choices: even
@@ -864,12 +878,66 @@ impl Policy {
         Ok(file)
     }
 
+    // Revision metadata is not a permission or an admission receipt. Only
+    // current persistent REQUIRED builtins participate, never an optional/
+    // legacy/named choice or an ephemeral administrator/once overlay.
+    fn check_revision_profile(&self, profile: &fs::File) -> Result<()> {
+        self.validate_held_profile(profile)?;
+        if self.system.is_some() {
+            return Ok(()); // SystemProfile already authenticates the exact native anchors.
+        }
+        // Ordinary portable/managed writers may address the same canonical
+        // digest inode. Authenticate the *held* actual root/profile, not the
+        // spelling of HOME/XDG, and never acquire another profile descriptor.
+        use system_profile::DirStamp;
+        let root = self.profile_parent.as_deref().ok_or("missing held profile parent")?;
+        // SAFETY: geteuid takes no arguments.
+        let uid = unsafe { libc::geteuid() };
+        let root_stamp = DirStamp::read(root)?.require(uid, true, None)?;
+        let stamp = DirStamp::read(profile)?.require(uid, true, Some(root_stamp.id.mount))?;
+        let parent = self.base.parent().ok_or("missing profile parent")?;
+        let parent_path = CString::new(parent.as_os_str().as_bytes())?;
+        let base_path = CString::new(self.base.as_os_str().as_bytes())?;
+        let digest = CString::new(digest_key(&self.digest))?;
+        if root_stamp.id == stamp.id
+            || DirStamp::at(root, &parent_path)? != Some(root_stamp)
+            || DirStamp::at(root, &digest)? != Some(stamp)
+            || DirStamp::at(root, &base_path)? != Some(stamp)
+        {
+            return Err("required revision profile authority changed".into());
+        }
+        self.validate_held_profile(profile)
+    }
+
+    fn bump_required_revision(&self, key: &str, choices: &fs::File) -> Result<()> {
+        use system_profile::required_revision;
+        if !required_revision::eligible(key) || !self.required.iter().any(|name| name == key) {
+            return Ok(());
+        }
+        // Ambiguous/unavailable revision authority must not permit a
+        // positive write. Do not infer a separate ordinary profile from
+        // HOME/XDG spelling or a failed canonical check.
+        let profile = self.profile.as_deref().ok_or(RequiredRevisionUnknown)?;
+        required_revision::bump(profile, choices, key,
+            || {
+                self.check_revision_profile(profile)?;
+                self.validate_lock("permission-choices.lock", choices)
+            },
+            || {
+                // Sync only the already held distinct parent (canonical
+                // SystemProfile has its own pinned parent helper).
+                self.sync_required_parent(profile)
+            },
+        ).map_err(|_| RequiredRevisionUnknown.into())
+    }
+
     // Format remains readable by earlier runtimes: grant exists => granted;
     // decided without grant => revoked; neither => no decision. During first
     // grant, grant-only is already effective and can be completed on retry.
     // During revoke, persist the tombstone before removing the effective
     // grant. A process interruption therefore leaves a valid old/new choice.
-    fn store_required(&self, key: &str, grant: bool) -> Result<()> {
+    // All callers already hold the exact exclusive choices lock.
+    fn store_required(&self, key: &str, grant: bool, choices: &fs::File) -> Result<()> {
         if self.serial_devices.contains(key) && grant {
             return Err("typed serial requires explicit signed path selection".into());
         }
@@ -884,6 +952,7 @@ impl Policy {
             {
                 return Err("explicit all-matching grant required to widen device access".into());
             }
+            self.bump_required_revision(key, choices)?;
             self.write_marker(&retry, false)?;
             let existing = self.marker(key)?;
             self.write_marker(key, true)?;
@@ -898,17 +967,31 @@ impl Policy {
             }
             Ok(())
         } else {
-            let tombstone = self.write_marker(&decided, true);
-            if tombstone.as_ref().is_err_and(|e| !e.is::<MarkerDurabilityUnknown>()) {
-                return tombstone;
+            // Even repeated explicit denials supersede old reviewed state.
+            // Failure of this auxiliary revision is not a reason to retain
+            // an otherwise safely revocable right. Preserve the existing
+            // durable marker transition, but do not report full success.
+            let revision = self.bump_required_revision(key, choices);
+            let withdrawal = (|| -> Result<()> {
+                let tombstone = self.write_marker(&decided, true);
+                if tombstone.as_ref().is_err_and(|e| !e.is::<MarkerDurabilityUnknown>()) {
+                    return tombstone;
+                }
+                // If the tombstone is visible but its fsync was uncertain,
+                // still withdraw the effective grant. Do not report a durable denial.
+                let cleanup = self.write_marker(&retry, false);
+                let grant = self.write_marker(key, false);
+                tombstone?;
+                cleanup?;
+                grant
+            })();
+            match (withdrawal, revision) {
+                (Ok(()), revision) => revision,
+                (Err(error), Ok(())) => Err(error),
+                (Err(error), Err(_)) => Err(format!(
+                    "required denial unconfirmed ({error}); decision revision also unconfirmed"
+                ).into()),
             }
-            // If the tombstone is visible but its fsync was uncertain, still
-            // withdraw the effective grant. Do not report a durable denial.
-            let cleanup = self.write_marker(&retry, false);
-            let grant = self.write_marker(key, false);
-            tombstone?;
-            cleanup?;
-            grant
         }
     }
 
@@ -922,6 +1005,10 @@ impl Policy {
 
     fn sync_required_directory(&self, profile: &fs::File) -> Result<()> {
         profile.sync_all()?;
+        self.sync_required_parent(profile)
+    }
+
+    fn sync_required_parent(&self, profile: &fs::File) -> Result<()> {
         if let Some(proof) = &self.system {
             proof.sync_profile_parent()?;
         } else {

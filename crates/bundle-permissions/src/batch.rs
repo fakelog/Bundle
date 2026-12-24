@@ -99,7 +99,7 @@ pub struct BatchOutcome {
 
 impl Policy {
     pub fn grant_reviewed_required(&self, expected: &ReviewedStates) -> Result<BatchOutcome> {
-        let _lock = self.choices_lock()?;
+        let choices = self.choices_lock()?;
         let now = states(Some(&self.base), &self.required)?;
         if &now != expected {
             return Err("required permission decisions changed; review a fresh plan".into());
@@ -124,7 +124,7 @@ impl Policy {
         let mut outcome = BatchOutcome::default();
         for (key, state) in &now {
             if *state == ReviewedState::Undecided
-                && let Err(error) = self.store_required(key, true)
+                && let Err(error) = self.store_required(key, true, &choices)
             {
                 outcome.error = Some(format!(
                     "could not record {key}: {error}; review a fresh plan before another grant"

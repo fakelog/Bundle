@@ -215,6 +215,26 @@ fn apply_local(chain: &Chain, rows: &mut [WithdrawalRow], serial_keys: &BTreeSet
                 withdrawal.map_err(|_| "unknown")?;
                 revision.map_err(|_| "unknown")?;
                 final_lock.map_err(|_| "unknown")?;
+            } else if row.required() && crate::system_profile::required_revision::eligible(&row.scope) {
+                // This exact current required builtin may share a canonical
+                // profile with a system launch. Advance its non-authority
+                // generation even for repeated denials. An auxiliary
+                // failure must not suppress otherwise safe withdrawal.
+                let dir = chain.profile.as_ref().ok_or("unknown")?;
+                let choices = g.held_file().ok_or("unknown")?;
+                *touched = true;
+                let revision = crate::system_profile::required_revision::bump(
+                    dir, choices, &row.scope,
+                    || chain.revision_current(),
+                    || chain.sync_revision_parent(),
+                );
+                // Preserve the existing withdrawal authority before using
+                // the held directory, even if revision proof failed.
+                g.current(chain)?;
+                let withdrawal = local::withdraw_in_dir(dir, base, &row.scope, true, touched);
+                g.current(chain)?;
+                withdrawal.map_err(|_| "unknown")?;
+                revision.map_err(|_| "unknown")?;
             } else {
                 local::withdraw(base, &row.scope, row.required(), touched).map_err(|_| "unknown")?;
             }

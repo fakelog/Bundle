@@ -7,6 +7,7 @@ use super::{
     CHOICES_UNVERIFIED, OBS_CHANGED, PROFILE_UNVERIFIED, STATE_UNVERIFIED,
     checked_lock_stamp, component, open_at, reopen_regular, state_chain,
 };
+use super::required_revision::{self, RevisionObservation};
 use bundle_core::{Permission, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -28,6 +29,7 @@ const BUSY: &str = "canonical_choices_busy";
 const PROVISION: &str = "canonical_reduction_provisioning_unconfirmed";
 const MARKER: &str = "canonical_reduction_marker_unconfirmed";
 const DURABLE: &str = "canonical_reduction_durability_unconfirmed";
+const REVISION: &str = "canonical_reduction_revision_unconfirmed";
 
 /// Exact tuple already verified by the root-artifact/policy caller. These
 /// borrowed bytes are not a trust assertion or a permission receipt.
@@ -169,23 +171,45 @@ impl Context {
         self.profile_link(observed.profile.as_ref())
     }
 
+    // Re-read the selected version between the original marker, lock and
+    // profile witnesses. Unknown is an explicit reduction-only observation,
+    // not evidence of an absent version or a basis to add authority.
+    fn confirm_selected(
+        &self, observed: &ObservedProfile, scope: Permission, revision: Option<RevisionObservation>,
+    ) -> ObservationResult<()> {
+        self.confirm(observed, scope)?;
+        if let Some(expected) = revision {
+            if selected_revision(observed, scope) != expected {
+                return Err(OBS_CHANGED);
+            }
+            self.confirm(observed, scope)?;
+        }
+        Ok(())
+    }
+
     // After releasing the original guard and completing full root/account
     // reads, detect an intervening busy choices writer using the same held
     // exact lock FD. No new lock file or digest directory FD is acquired.
-    fn confirm_shared(&self, observed: &ObservedProfile, scope: Permission) -> ObservationResult<()> {
-        self.confirm(observed, scope)?;
+    fn confirm_shared(
+        &self, observed: &ObservedProfile, scope: Permission, revision: Option<RevisionObservation>,
+    ) -> ObservationResult<()> {
+        self.confirm_selected(observed, scope, revision)?;
         if let Some(choice) = &observed.choices {
             choice.lock.try_lock_shared().map_err(|_| BUSY)?;
-            let confirmed = self.confirm(observed, scope);
+            let confirmed = self.confirm_selected(observed, scope, revision);
             let unlocked = observed.unlock();
             confirmed?;
             unlocked?;
         }
-        self.confirm(observed, scope)
+        self.confirm_selected(observed, scope, revision)
     }
 }
 fn same_inode(a: Identity, b: Identity) -> bool {
     a.dev == b.dev && a.inode == b.inode
+}
+
+fn selected_revision(observed: &ObservedProfile, scope: Permission) -> RevisionObservation {
+    required_revision::observe(observed.profile.as_ref().map(|p| &p.file), scope.name())
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -193,6 +217,7 @@ struct Observation {
     profile: Option<DirStamp>,
     choices: Option<FileStamp>,
     markers: RequiredMarkers,
+    revision: RevisionObservation,
 }
 impl Observation {
     fn read(observed: &ObservedProfile, scope: Permission) -> ObservationResult<Self> {
@@ -202,6 +227,7 @@ impl Observation {
             profile: observed.profile.as_ref().map(|p| p.stamp),
             choices: observed.choices.as_ref().map(|c| c.stamp),
             markers,
+            revision: selected_revision(observed, scope),
         })
     }
     fn decision(self) -> ObservationResult<ReviewedState> {
@@ -267,7 +293,7 @@ impl Token {
 }
 fn token(binding: &CanonicalReductionBinding<'_>, ctx: &Context, state: Observation) -> [u8; 32] {
     let mut hash = Token(Sha256::new());
-    hash.field(b"bundle-system-required-reduction/v1");
+    hash.field(b"bundle-system-required-reduction/v2");
     hash.field(binding.id.as_bytes());
     hash.field(binding.digest);
     hash.field(binding.publisher);
@@ -290,6 +316,16 @@ fn token(binding: &CanonicalReductionBinding<'_>, ctx: &Context, state: Observat
     hash.maybe_file(state.markers.1);
     hash.field(b"decided");
     hash.maybe_file(state.markers.2);
+    hash.field(b"selected-required-revision");
+    match state.revision {
+        RevisionObservation::Missing => hash.field(b"missing-legacy"),
+        RevisionObservation::Valid { stamp, nonce } => {
+            hash.field(b"valid");
+            hash.file(stamp);
+            hash.field(&nonce);
+        }
+        RevisionObservation::Unknown => hash.field(b"unknown-reduction-only"),
+    }
     hash.0.finalize().into()
 }
 
@@ -314,11 +350,12 @@ pub fn review_required_reduction(
         )?;
         ctx.confirm(&observed, binding.scope)?;
         let state = Observation::read(&observed, binding.scope)?;
+        ctx.confirm_selected(&observed, binding.scope, Some(state.revision))?;
         observed.unlock()?;
         // Full account/passwd and exact root/scratch proof only after
         // release; then independently confirm the original local witnesses.
         ctx.full(&check_root)?;
-        ctx.confirm_shared(&observed, binding.scope)?;
+        ctx.confirm_shared(&observed, binding.scope, Some(state.revision))?;
         Ok((state, token(binding, &ctx, state)))
     })();
     match reviewed {
@@ -424,6 +461,14 @@ fn confirm_mutation(
     ctx.confirm(observed, scope).map_err(stale)
 }
 
+fn confirm_selected_mutation(
+    ctx: &Context, observed: &ObservedProfile, scope: Permission,
+    revision: RevisionObservation, check_root_metadata: &impl Fn() -> Result<()>,
+) -> Step<()> {
+    check_root_metadata().map_err(|_| stale(ROOT))?;
+    ctx.confirm_selected(observed, scope, Some(revision)).map_err(stale)
+}
+
 fn compare_token(binding: &CanonicalReductionBinding<'_>, ctx: &Context, state: Observation, expected: &[u8; 32]) -> Step<()> {
     if state.decision().map_err(blocked)? == ReviewedState::Denied || token(binding, ctx, state) != *expected {
         return Err(stale(STALE));
@@ -494,8 +539,10 @@ fn create_profile(
     // provisioning, and never adopt an EEXIST result as our own directory.
     ctx.full(check_root).map_err(blocked)?;
     confirm_mutation(ctx, observed, binding.scope, check_root_metadata)?;
-    compare_token(binding, ctx, Observation::read(observed, binding.scope).map_err(stale)?, expected)?;
-    if observed.profile.is_some() || observed.choices.is_some() {
+    let state = Observation::read(observed, binding.scope).map_err(stale)?;
+    confirm_selected_mutation(ctx, observed, binding.scope, state.revision, check_root_metadata)?;
+    compare_token(binding, ctx, state, expected)?;
+    if observed.profile.is_some() || observed.choices.is_some() || state.revision != RevisionObservation::Missing {
         return Err(stale(STALE));
     }
     review.profile_provisioning = "unconfirmed";
@@ -511,7 +558,7 @@ fn create_profile(
     let stamp = DirStamp::at(&ctx.bundle().file, &ctx.digest_name).map_err(|_| failed(PROVISION))?
         .ok_or(failed(PROVISION))?;
     observed.profile = Some(open_profile(ctx, stamp)?);
-    confirm_mutation(ctx, observed, binding.scope, check_root_metadata)?;
+    confirm_selected_mutation(ctx, observed, binding.scope, state.revision, check_root_metadata)?;
     own_entries(observed.profile.as_ref().ok_or(failed(PROVISION))?, false)?;
     review.profile_provisioning = "created";
     Ok(())
@@ -537,8 +584,9 @@ fn create_choice(
     ctx.full(check_root).map_err(blocked)?;
     confirm_mutation(ctx, observed, binding.scope, check_root_metadata)?;
     let now = Observation::read(observed, binding.scope).map_err(stale)?;
+    confirm_selected_mutation(ctx, observed, binding.scope, now.revision, check_root_metadata)?;
     if now.choices.is_some() || observed.choices.is_some() || original.choices.is_some()
-        || now.markers != original.markers
+        || now.markers != original.markers || now.revision != original.revision
     {
         return Err(stale(STALE));
     }
@@ -550,9 +598,9 @@ fn create_choice(
     } else if now.profile != original.profile {
         return Err(stale(STALE));
     }
-    let normalized = Observation { profile: original.profile, choices: None, markers: now.markers };
+    let normalized = Observation { profile: original.profile, choices: None, ..now };
     compare_token(binding, ctx, normalized, expected)?;
-    confirm_mutation(ctx, observed, binding.scope, check_root_metadata)?;
+    confirm_selected_mutation(ctx, observed, binding.scope, original.revision, check_root_metadata)?;
     review.choices_provisioning = "unconfirmed";
     // Exclusive creation, never adopt an EEXIST lock. open_at uses 0600.
     let file = open_at(
@@ -569,6 +617,7 @@ fn create_choice(
         if created_file_stamp(&file, profile, ObservedChoices::NAME, ctx.account.user, PROVISION)? != stamp
             || ObservedProfile::capture(Some(profile), ctx.account.user, &[binding.scope]).map_err(stale)?
                 != observed.markers
+            || selected_revision(observed, binding.scope) != original.revision
         {
             return Err(stale(STALE));
         }
@@ -583,7 +632,7 @@ fn create_choice(
     review.choices_provisioning = "created";
     exclusive(ctx, profile, &choices, check_root, check_root_metadata)?;
     observed.choices = Some(choices);
-    confirm_mutation(ctx, observed, binding.scope, check_root_metadata)?;
+    confirm_selected_mutation(ctx, observed, binding.scope, original.revision, check_root_metadata)?;
     if own {
         own_entries(observed.profile.as_ref().ok_or(failed(PROVISION))?, true)?;
     }
@@ -657,8 +706,20 @@ fn durable_tombstone(
     profile.file.sync_all().map_err(|_| failed(DURABLE))?;
     confirm_mutation(ctx, observed, scope, check_root_metadata)?;
 
+    sync_bundle_parent(ctx, observed, scope, check_root_metadata)?;
+    if FileStamp::read(tomb).map_err(|_| failed(MARKER))? != stamp {
+        return Err(stale(STALE));
+    }
+    confirm_mutation(ctx, observed, scope, check_root_metadata)
+}
+
+fn sync_bundle_parent(
+    ctx: &Context, observed: &ObservedProfile, scope: Permission,
+    check_root_metadata: &impl Fn() -> Result<()>,
+) -> Step<()> {
     // The existing pinned bundle parent is distinct; open only "." for
     // directory I/O on that parent, never the digest inode again.
+    let profile = observed.profile.as_ref().ok_or(blocked(PROFILE_UNVERIFIED))?;
     let bundle = ctx.bundle();
     if same_inode(bundle.stamp.id, profile.stamp.id) {
         return Err(stale(STALE));
@@ -670,9 +731,7 @@ fn durable_tombstone(
     }
     confirm_mutation(ctx, observed, scope, check_root_metadata)?;
     parent.sync_all().map_err(|_| failed(DURABLE))?;
-    if DirStamp::read(&parent).map_err(|_| failed(DURABLE))? != bundle.stamp
-        || FileStamp::read(tomb).map_err(|_| failed(MARKER))? != stamp
-    {
+    if DirStamp::read(&parent).map_err(|_| failed(DURABLE))? != bundle.stamp {
         return Err(stale(STALE));
     }
     confirm_mutation(ctx, observed, scope, check_root_metadata)
@@ -757,6 +816,7 @@ fn reduce(
     let mut observed = ObservedProfile { profile, choices: choices.take(), markers: marker_map };
     confirm_mutation(&ctx, &observed, binding.scope, check_root_metadata)?;
     let original = Observation::read(&observed, binding.scope).map_err(blocked)?;
+    confirm_selected_mutation(&ctx, &observed, binding.scope, original.revision, check_root_metadata)?;
     receipt.before = Some(state_name(original.decision().map_err(blocked)?));
     compare_token(binding, &ctx, original, expected)?;
 
@@ -769,9 +829,11 @@ fn reduce(
     // All following work holds the exact exclusive choice lock. Normalize
     // only our verified newly created profile/choice nodes; never substitute
     // a new marker expectation or adopt another process's provisioning.
+    let mut new_revision = None;
     let applied = (|| -> Step<()> {
         confirm_mutation(&ctx, &observed, binding.scope, check_root_metadata)?;
         let mut actual = Observation::read(&observed, binding.scope).map_err(stale)?;
+        confirm_selected_mutation(&ctx, &observed, binding.scope, actual.revision, check_root_metadata)?;
         if receipt.profile_provisioning == "created" {
             if original.profile.is_some() { return Err(stale(STALE)); }
             own_entries(observed.profile.as_ref().ok_or(failed(PROVISION))?, true)?;
@@ -784,10 +846,35 @@ fn reduce(
         if actual != original { return Err(stale(STALE)); }
         compare_token(binding, &ctx, actual, expected)?;
         if receipt.choices_provisioning == "created" {
-            confirm_mutation(&ctx, &observed, binding.scope, check_root_metadata)?;
+            confirm_selected_mutation(&ctx, &observed, binding.scope, original.revision, check_root_metadata)?;
             observed.choices.as_ref().ok_or(failed(PROVISION))?.lock.sync_all()
                 .map_err(|_| failed(DURABLE))?;
-            confirm_mutation(&ctx, &observed, binding.scope, check_root_metadata)?;
+        }
+        confirm_selected_mutation(&ctx, &observed, binding.scope, original.revision, check_root_metadata)?;
+        // Advance the per-scope version only after the original token has
+        // matched, under the same exclusive choices lock and held profile.
+        // The publication helper independently checks the exact old version;
+        // callbacks revalidate the unchanged marker/binding witnesses, not
+        // the revision leaf which the helper is itself replacing.
+        let profile = observed.profile.as_ref().ok_or(failed(PROVISION))?;
+        let choices = observed.choices.as_ref().ok_or(failed(PROVISION))?;
+        let advanced = required_revision::bump_expected(
+            &profile.file, &choices.lock, binding.scope.name(), original.revision,
+            || confirm_mutation(&ctx, &observed, binding.scope, check_root_metadata)
+                .map_err(|failure| failure.reason.into()),
+            || sync_bundle_parent(&ctx, &observed, binding.scope, check_root_metadata)
+                .map_err(|failure| failure.reason.into()),
+        );
+        // A damaged or uncertain version must not suppress an explicit safe
+        // withdrawal. Do not silently repair it or claim success: keep the
+        // old tombstone-first durable marker flow and report uncertainty.
+        // The version may already have advanced even if a later step fails.
+        if let Ok(published) = advanced
+            && matches!(published, RevisionObservation::Valid { .. })
+            && published != original.revision
+            && selected_revision(&observed, binding.scope) == published
+        {
+            new_revision = Some(published);
         }
         commit(&ctx, &mut observed, binding.scope, receipt, check_root_metadata)
     })();
@@ -799,13 +886,20 @@ fn reduce(
     unlocked?;
     post_full?;
     check_root_metadata().map_err(|_| stale(ROOT))?;
-    ctx.confirm_shared(&observed, binding.scope).map_err(stale)?;
+    ctx.confirm_shared(&observed, binding.scope, new_revision).map_err(stale)?;
     confirm_mutation(&ctx, &observed, binding.scope, check_root_metadata)?;
-    if Observation::read(&observed, binding.scope).map_err(stale)?.decision().map_err(stale)?
-        != ReviewedState::Denied
-    {
+    let final_state = Observation::read(&observed, binding.scope).map_err(stale)?;
+    if final_state.decision().map_err(stale)? != ReviewedState::Denied {
         return Err(failed(MARKER));
     }
+    // A failed/ambiguous version publication may still have removed access.
+    // Only acknowledge the operation after both the durable denial and the
+    // newly published exact version have survived independent confirmation.
+    let revision = new_revision.ok_or(failed(REVISION))?;
+    if final_state.revision != revision {
+        return Err(failed(REVISION));
+    }
+    confirm_selected_mutation(&ctx, &observed, binding.scope, revision, check_root_metadata)?;
     receipt.after = Some("denied");
     Ok(())
 }

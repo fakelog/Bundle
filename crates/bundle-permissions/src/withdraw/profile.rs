@@ -4,12 +4,12 @@
 use crate::{Policy, check_private, protected_paths as pins};
 use bundle_core::Result;
 use std::{
-    ffi::OsStr,
+    ffi::{CString, OsStr},
     fs::{self, File},
     io::ErrorKind,
     os::{
         fd::AsRawFd,
-        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        unix::{ffi::OsStrExt, fs::{DirBuilderExt, MetadataExt, OpenOptionsExt}},
     },
     path::{Path, PathBuf},
 };
@@ -131,6 +131,38 @@ impl Chain {
         }
         linked(self.state.as_ref(), "bundle", self.root.as_ref())?;
         linked(self.root.as_ref(), &self.key, self.profile.as_ref())
+    }
+
+    // Additional exact native profile witness for the auxiliary required
+    // revision writer. The existing Chain/Guard were acquired by this
+    // management operation; use only held descriptors and named statx
+    // checks here, not another open of the digest directory.
+    pub(super) fn revision_current(&self) -> Result<()> {
+        use crate::system_profile::DirStamp;
+        let state = self.state.as_ref().ok_or("missing held state home")?;
+        let root = self.root.as_ref().ok_or("missing held profile parent")?;
+        let profile = self.profile.as_ref().ok_or("missing held profile")?;
+        // SAFETY: geteuid has no arguments.
+        let uid = unsafe { libc::geteuid() };
+        let a = DirStamp::read(state)?.require(uid, false, None)?;
+        let b = DirStamp::read(root)?.require(uid, true, Some(a.id.mount))?;
+        let c = DirStamp::read(profile)?.require(uid, true, Some(b.id.mount))?;
+        let path = CString::new(self.state_path.as_os_str().as_bytes())?;
+        let key = CString::new(self.key.as_bytes())?;
+        if a.id == b.id || a.id == c.id || b.id == c.id
+            || DirStamp::at(state, &path)? != Some(a)
+            || DirStamp::at(state, c"bundle")? != Some(b)
+            || DirStamp::at(root, &key)? != Some(c)
+        {
+            return Err("required revision profile authority changed".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn sync_revision_parent(&self) -> Result<()> {
+        self.revision_current()?;
+        self.root.as_ref().ok_or("missing held profile parent")?.sync_all()?;
+        self.revision_current()
     }
 
     pub(super) fn provision(&mut self, touched: &mut bool) -> Result<()> {

@@ -4,6 +4,7 @@
 //! opening and closing a duplicate of its inode would lose POSIX snapshot
 //! leases. All subsequent name observations use statx relative to pinned
 //! ancestors; all locks and marker lookups stay beneath the held descriptor.
+pub(crate) mod required_revision;
 mod reduction;
 pub use reduction::{
     CanonicalReductionBinding, CanonicalReductionReceipt, CanonicalReductionReview,
