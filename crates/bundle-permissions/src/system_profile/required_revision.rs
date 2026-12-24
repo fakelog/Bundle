@@ -515,3 +515,13 @@ pub(super) fn bump_expected_retry(
     }
     bump_inner(profile, choices, key, Some(expected), false, check, sync_parent)
 }
+
+/// Reaffirm only a genuinely absent non-authority revision. The existing
+/// denial is proved by the caller throughout; a Valid or Unknown revision
+/// is never replaced, repaired or invalidated by this route.
+pub(super) fn initialize_expected_missing(
+    profile: &File, choices: &File, key: &str,
+    check: impl Fn() -> Result<()>, sync_parent: impl Fn() -> Result<()>,
+) -> Result<RevisionObservation> {
+    bump_inner(profile, choices, key, Some(RevisionObservation::Missing), false, check, sync_parent)
+}

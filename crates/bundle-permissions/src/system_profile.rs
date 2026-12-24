@@ -7,6 +7,11 @@
 pub(crate) mod required_revision;
 mod reduction;
 mod required_retry;
+mod required_reaffirm;
+pub use required_reaffirm::{
+    CanonicalReaffirmBinding, CanonicalReaffirmReceipt, CanonicalReaffirmReview,
+    review_required_reaffirm, reaffirm_denied_revision,
+};
 pub use required_retry::{
     CanonicalRetryBinding, CanonicalRetryReceipt, CanonicalRetryReview,
     review_required_retry, retry_required_conditionally,

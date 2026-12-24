@@ -8,6 +8,11 @@ mod inventory;
 mod reduction;
 mod required_retry;
 mod required_grant;
+mod required_reaffirm;
+pub use required_reaffirm::{
+    SystemRequiredReaffirmRequest, SystemRequiredReaffirmReview, SystemRequiredReaffirmReceipt,
+    review_system_required_reaffirm, reaffirm_system_required_denied_revision,
+};
 pub use required_grant::{
     SystemRequiredGrantRequest, SystemRequiredGrantReview, SystemRequiredGrantReceipt,
     review_system_required_grant, grant_system_required_permission,

@@ -6,13 +6,18 @@
 //! valid revision of a saved denial; it can arm a prompt, never grant access.
 //! An independent grant-review/grant lane can explicitly save one exact
 //! formerly denied right with its own token and literal acknowledgement.
+//! Reaffirming a legacy denial may initialize only its missing revision,
+//! independently of publisher trust, without changing permission markers.
 use bundle_core::{Permission, Result};
-use bundle_runtime::{SystemRequiredGrantRequest, SystemRequiredReductionRequest, SystemRequiredRetryRequest};
+use bundle_runtime::{
+    SystemRequiredGrantRequest, SystemRequiredReaffirmRequest, SystemRequiredReductionRequest,
+    SystemRequiredRetryRequest,
+};
 use serde::Serialize;
 use std::{cell::RefCell, ffi::OsString, io::{self, Write}};
 
 const HELP: &str = "bundle system-apps list --json\nbundle system-apps inspect ID --json\nbundle system-apps permissions --help";
-const PERMISSIONS_HELP: &str = "bundle system-apps permissions review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions revoke --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-state TOKEN ID SCOPE --json\nbundle system-apps permissions retry-review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions retry --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-retry-state TOKEN ID SCOPE --json\nbundle system-apps permissions grant-review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions grant --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-grant-state TOKEN --confirm-persistent-grant ID SCOPE --json";
+const PERMISSIONS_HELP: &str = "bundle system-apps permissions review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions revoke --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-state TOKEN ID SCOPE --json\nbundle system-apps permissions retry-review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions retry --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-retry-state TOKEN ID SCOPE --json\nbundle system-apps permissions grant-review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions grant --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-grant-state TOKEN --confirm-persistent-grant ID SCOPE --json\nbundle system-apps permissions reaffirm-denied-review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions reaffirm-denied-revision --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-reaffirm-state TOKEN ID SCOPE --json";
 const LIST_LIMIT: usize = 512 * 1024;
 const INSPECT_LIMIT: usize = 256 * 1024;
 
@@ -238,6 +243,83 @@ fn grant_permissions(args: &[OsString]) -> Result<()> {
     }
 }
 
+struct ReaffirmArgs<'a> {
+    id: &'a str,
+    digest: [u8; 32],
+    publisher: [u8; 32],
+    policy: [u8; 32],
+    scope: Permission,
+    reaffirm_token: Option<[u8; 32]>,
+}
+
+fn reaffirm_args(args: &[OsString]) -> Result<ReaffirmArgs<'_>> {
+    // Exact and distinct grammar: review never writes, reaffirm never
+    // consumes a reduction, retry or grant token.
+    let (digest, publisher, policy, id, scope, reaffirm_token) = match args {
+        [verb, a, digest, b, publisher, c, policy, id, scope, json]
+            if verb == "reaffirm-denied-review" && a == "--sha256" && b == "--publisher-sha256"
+                && c == "--policy-sha256" && json == "--json" =>
+        {
+            (digest, publisher, policy, id, scope, None)
+        }
+        [verb, a, digest, b, publisher, c, policy, d, token, id, scope, json]
+            if verb == "reaffirm-denied-revision" && a == "--sha256" && b == "--publisher-sha256"
+                && c == "--policy-sha256" && d == "--if-reaffirm-state" && json == "--json" =>
+        {
+            (digest, publisher, policy, id, scope, Some(exact_sha(token)?))
+        }
+        _ => return Err(PERMISSIONS_HELP.into()),
+    };
+    let id = id.to_str().ok_or("expected canonical system application ID")?;
+    bundle_runtime::validate_system_slot_id(id)?;
+    let scope = bundle_runtime::validate_system_reduction_scope(
+        scope.to_str().ok_or("expected canonical grouped required scope")?)?;
+    Ok(ReaffirmArgs {
+        id, digest: exact_sha(digest)?, publisher: exact_sha(publisher)?,
+        policy: exact_sha(policy)?, scope, reaffirm_token,
+    })
+}
+
+fn reaffirm_permissions(args: &[OsString]) -> Result<()> {
+    // Validate all arguments before observing root slot/policy or profile.
+    // The selected immutable verification's original scratch proof remains
+    // live for all prepublication/postpublication checks and output.
+    let args = reaffirm_args(args)?;
+    let request = SystemRequiredReaffirmRequest {
+        id: args.id, digest: &args.digest, publisher: &args.publisher,
+        policy_sha256: &args.policy, scope: args.scope,
+    };
+    let scratch = RefCell::new(None::<crate::ops::DiagnosticScratch>);
+    let provide = || {
+        let guard = crate::ops::DiagnosticScratch::prepare().ok()?;
+        guard.check().ok()?;
+        let file = guard.file().try_clone().ok()?;
+        *scratch.borrow_mut() = Some(guard);
+        Some(file)
+    };
+    let check = || -> Result<()> {
+        if let Some(guard) = scratch.borrow().as_ref() {
+            guard.check()?;
+        }
+        Ok(())
+    };
+    if let Some(token) = &args.reaffirm_token {
+        let mut report = bundle_runtime::reaffirm_system_required_denied_revision(&request, token, provide, &check)?;
+        if check().is_err() {
+            report.invalidate_scratch();
+        }
+        let ok = report.status == "confirmed";
+        output(&report, INSPECT_LIMIT, ok)
+    } else {
+        let mut report = bundle_runtime::review_system_required_reaffirm(&request, provide, &check)?;
+        if check().is_err() {
+            report.invalidate_scratch();
+        }
+        let ok = report.status == "observed";
+        output(&report, INSPECT_LIMIT, ok)
+    }
+}
+
 fn required_permissions(args: &[OsString]) -> Result<()> {
     if args.is_empty() || matches!(args, [help] if help == "--help" || help == "-h") {
         println!("{PERMISSIONS_HELP}");
@@ -248,6 +330,9 @@ fn required_permissions(args: &[OsString]) -> Result<()> {
     }
     if args.first().is_some_and(|verb| verb == "grant-review" || verb == "grant") {
         return grant_permissions(args);
+    }
+    if args.first().is_some_and(|verb| verb == "reaffirm-denied-review" || verb == "reaffirm-denied-revision") {
+        return reaffirm_permissions(args);
     }
     // Check every argument before ever observing a slot or policy.
     let args = reduction_args(args)?;
