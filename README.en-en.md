@@ -84,6 +84,8 @@ In the development version, desktop integration registers `application/vnd.bundl
 
 ## Permissions and signing
 
+Bundle uses one manifest permission model for portable and system-distributed applications. System admission constrains a verified build; it is not a different sandbox mode. See the [permission architecture and proposed host filesystem/application launch capabilities (Russian)](docs/permissions-model.md). Those two capabilities are not implemented yet.
+
 Permissions are associated with an exact build. Requests can be required or optional and are not granted merely because the application declares them. Available resources include Wayland, network, selected documents, notifications, audio and DRM render devices. Audio access can include microphone and system audio capture. Direct device access should only be granted to trusted applications.
 
 Sign with a privately held Ed25519 key:

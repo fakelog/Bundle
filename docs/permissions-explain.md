@@ -1,5 +1,7 @@
 # Почему не открывается Bundle?
 
+Этот отчёт описывает фактический действующий набор прав. Общий контракт и ещё не реализованные расширения описаны в [архитектуре разрешений](permissions-model.md).
+
 ```sh
 bundle permissions explain Calculator.bundle
 bundle permissions explain Calculator.bundle --json
