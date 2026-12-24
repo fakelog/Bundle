@@ -19,6 +19,20 @@ pub(crate) struct PickedCopy {
     profile: (u64, u64),
 }
 
+/// One accepted ordered chooser response. Paths remain private and no
+/// source metadata/content has been opened at this point.
+pub(crate) struct PickedCopies {
+    paths: Vec<PathBuf>,
+    user: User,
+    profile: (u64, u64),
+}
+
+/// Complete metadata-only batch proof; all original O_PATH source and
+/// ancestor pins remain held. No member can be extracted or sealed alone.
+pub(crate) struct PreparedCopies {
+    sources: Vec<copy_source::CopySource>,
+}
+
 /// One exact proposed source pinned before any chooser. This is not an
 /// accepted copy, and has no sealing/read API or public source getter. Only
 /// confirm_proposed can turn it into the existing PreparedCopy capability.
@@ -84,4 +98,36 @@ pub(crate) fn seal(prepared: PreparedCopy) -> Result<CopySnapshot> {
     // launcher exits. Never promise a hard syscall cancellation deadline.
     bus::run(COPY, filesystem(move || prepared.source.seal(deadline)))
         .map_err(|_| "file copy could not be verified and sealed; launch refused".into())
+}
+
+/// One independent host chooser with multiple selection, not a sequence of
+/// per-file approvals or an existing Documents Portal recipient.
+pub(crate) fn select_many(label: &str, profile_inode: (u64, u64)) -> Result<PickedCopies> {
+    let (paths, user) = bus::run(PICK, copy_source::pick_many(label, profile_inode))
+        .map_err(|_| "file copy selection cancelled, unavailable or unsafe; no sources opened")?;
+    Ok(PickedCopies { paths, user, profile: profile_inode })
+}
+
+/// One bounded metadata-only worker for the entire ordered selection.
+pub(crate) fn prepare_many(picked: PickedCopies, state_root: PathBuf) -> Result<PreparedCopies> {
+    let deadline = Instant::now() + PREPARE;
+    let sources = bus::run(PREPARE, filesystem(move || {
+        copy_source::prepare_many(picked.paths, state_root, picked.profile, picked.user, deadline)
+    })).map_err(|_| "file copy selection unavailable, unsafe, changed, duplicated or exceeds the batch limits; no source read")?;
+    Ok(PreparedCopies { sources })
+}
+
+/// Consume the whole prepared batch after the caller's final consent/trust
+/// check. A single bounded worker reads sequentially and returns only the
+/// complete sealed vector, never a prefix. All source authority is dropped.
+pub(crate) fn seal_many(prepared: PreparedCopies) -> Result<Vec<CopySnapshot>> {
+    let deadline = Instant::now() + COPY;
+    bus::run(COPY, filesystem(move || copy_source::seal_many(prepared.sources, deadline)))
+        .map_err(|_| "file copies could not all be verified and sealed; launch refused".into())
+}
+
+/// Short metadata-only launch receipt verification. No original source,
+/// account name lookup, portal call, byte read or seek reset.
+pub(crate) fn validate_snapshots(snapshots: &[CopySnapshot]) -> Result<()> {
+    copy_source::validate_snapshots(snapshots)
 }

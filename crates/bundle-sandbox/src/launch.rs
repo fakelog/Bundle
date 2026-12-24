@@ -156,6 +156,73 @@ pub fn resource_optional(manifest: &Manifest, permission: Permission) -> bool {
         && !manifest.required(permission)
 }
 
+/// Independently qualify the entire ordered batch before any resource stage.
+/// Inputs are already receipt-bound sealed snapshots, never host data paths.
+fn check_copy_batch(copies: &[(&File, &Path)], uid: u32, gid: u32, runtime: &str) -> Result<()> {
+    use std::{collections::BTreeSet, mem::MaybeUninit};
+    const MAX_BATCH_BYTES: u64 = 64 * 1024 * 1024;
+    const REQUIRED_SEALS: libc::c_int = libc::F_SEAL_WRITE | libc::F_SEAL_GROW
+        | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+    const ID_MASK: u32 = libc::STATX_TYPE | libc::STATX_MODE | libc::STATX_INO
+        | libc::STATX_NLINK | libc::STATX_UID | libc::STATX_GID | libc::STATX_SIZE
+        | libc::STATX_MNT_ID;
+    const TMPFS: libc::c_long = 0x0102_1994;
+    let invalid = "invalid complete sealed file-copy batch";
+    if !(1..=16).contains(&copies.len()) {
+        return Err(invalid.into());
+    }
+    let root = Path::new(runtime).join("bundle-file-copy");
+    let mut inodes = BTreeSet::new();
+    let mut total = 0u64;
+    for (index, (file, path)) in copies.iter().enumerate() {
+        let name = path.file_name().and_then(|name| name.to_str()).ok_or(invalid)?;
+        if name.trim().is_empty() || name.starts_with('.') || name.len() > 255
+            || !name.chars().all(|c| c == ' ' || c.is_ascii_graphic()
+                || c.escape_debug().eq(std::iter::once(c)))
+            || path.as_os_str() != root.join(format!("{:02}", index + 1)).join(name).as_os_str()
+        {
+            return Err(invalid.into());
+        }
+        let fd = file.as_raw_fd();
+        let mut stat = MaybeUninit::<libc::statx>::zeroed();
+        let mut fs = MaybeUninit::<libc::statfs>::zeroed();
+        // SAFETY: these only query the exact live FD, not a pathname. No
+        // data read, offset reset, or file mutation; statx/fstatfs fill records.
+        if unsafe { libc::statx(fd, c"".as_ptr(),
+                libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW, ID_MASK, stat.as_mut_ptr()) } != 0
+            || unsafe { libc::fstatfs(fd, fs.as_mut_ptr()) } != 0
+        {
+            return Err(invalid.into());
+        }
+        let s = unsafe { stat.assume_init() };
+        let kind = unsafe { fs.assume_init() }.f_type as libc::c_long;
+        if s.stx_mask & ID_MASK != ID_MASK || kind != TMPFS
+            || u32::from(s.stx_mode) != (libc::S_IFREG | 0o400)
+            || s.stx_nlink != 0 || s.stx_uid != uid || s.stx_gid != gid
+            || !inodes.insert((s.stx_dev_major, s.stx_dev_minor, s.stx_ino))
+        {
+            // Treat repeat device/inode as duplicate, even if statx recorded
+            // a different mount. The receipt also checks the exact pinned
+            // mount ID of every staged clone against its original snapshot.
+            return Err(invalid.into());
+        }
+        // SAFETY: the preceding metadata check classified this exact FD as
+        // an anonymous native regular file. Query only flags/seals/offset.
+        let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if seals < 0 || seals & REQUIRED_SEALS != REQUIRED_SEALS
+            || flags < 0 || flags & libc::O_PATH != 0 || flags & libc::O_ACCMODE != libc::O_RDWR
+            || fd_flags < 0 || fd_flags & libc::FD_CLOEXEC == 0
+            || unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) } != 0
+        {
+            return Err(invalid.into());
+        }
+        total = total.checked_add(s.stx_size).filter(|n| *n <= MAX_BATCH_BYTES).ok_or(invalid)?;
+    }
+    Ok(())
+}
+
 pub fn launch(
     bwrap: &super::CheckedBwrap,
     driver: (&Path, super::FuseKind),
@@ -228,6 +295,23 @@ pub fn launch_checked_with_serial_stdio(
     let runtime = format!("/run/user/{uid}");
     let manifest = access.manifest();
     let explicit = access.explicit_optional_scope();
+    let selected_copies = access.selected_copies();
+    let copy_setup = if let Some(copies) = selected_copies.as_deref() {
+        if explicit.is_some() || !args.is_empty() || access.selected_copy().is_some()
+            || access.selected_document_view().is_some() || access.selected_folder().is_some()
+            || access.selected_writable().is_some()
+        {
+            return Err("explicit file-copy batch accepts no other action or application arguments".into());
+        }
+        check_copy_batch(copies, uid, gid, &runtime)?;
+        // All setup-only duplicates must exist before adding any batch
+        // staging arguments. Failure drops the complete vector, never a
+        // prefix/subset; the receipt retains the exact original clones.
+        copies.iter().map(|(file, _)| super::bwrap::dup_setup(file))
+            .collect::<std::io::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
     let optional = |p| resource_optional(manifest, p) && explicit != Some(p);
     let network = access.allows(Permission::Network)?;
     let serial_declaration = manifest.devices().find(|(_, selector, _)| selector.is_serial());
@@ -453,7 +537,7 @@ pub fn launch_checked_with_serial_stdio(
     {
         return Err("explicit edit accepts only one confirmed writable document and no extra action/arguments".into());
     }
-    let documents = if selected_copy.is_some() {
+    let documents = if selected_copy.is_some() || selected_copies.is_some() {
         // A one-launch copy is never interchangeable with live or saved
         // documents. Suppress the h-recipient aggregate even if already
         // granted. Other separately granted scopes keep their own contract.
@@ -509,6 +593,20 @@ pub fn launch_checked_with_serial_stdio(
             "/bundle-file-copy",
         ]);
         super::mount::inherit(&mut command, pin);
+    }
+    if selected_copies.is_some() {
+        // A fresh outer private directory contains individually copied,
+        // read-only files at fixed numbered names. Only setup duplicates of
+        // the exact sealed snapshots are read by bwrap. No host source,
+        // source directory, portal recipient or whole batch bind.
+        command.args(["--perms", "0700", "--dir", "/bundle-file-copies"]);
+        for (index, pin) in copy_setup.into_iter().enumerate() {
+            command.args([
+                "--perms", "0400", "--ro-bind-data", &pin.as_raw_fd().to_string(),
+                &format!("/bundle-file-copies/{:02}", index + 1),
+            ]);
+            super::mount::inherit(&mut command, pin);
+        }
     }
     let folders = if let Some((view, _)) = selected_folder {
         if selected.is_some() || !args.is_empty() {
@@ -731,6 +829,19 @@ pub fn launch_checked_with_serial_stdio(
         command.args(["--perms", "0700", "--dir", &root, "--ro-bind", "/bundle-file-copy"]);
         command.arg(virtual_path);
         // No BUNDLE_DOCUMENTS or broad recipient mount for this copy.
+    }
+    if let Some(copies) = selected_copies.as_deref() {
+        let root = format!("{runtime}/bundle-file-copy");
+        command.args(["--perms", "0700", "--dir", &root]);
+        for (index, (_, path)) in copies.iter().enumerate() {
+            let number = format!("{:02}", index + 1);
+            let directory = format!("{root}/{number}");
+            let staged = format!("/bundle-file-copies/{number}");
+            command.args(["--perms", "0700", "--dir", &directory, "--ro-bind", &staged]);
+            command.arg(path);
+        }
+        // No BUNDLE_DOCUMENTS, env list or aggregate mount. Only these
+        // numbered child dirs and exact read-only copies enter inner root.
     }
     if folders {
         let target = format!("{runtime}/bundle-folders");
@@ -956,9 +1067,16 @@ pub fn launch_checked_with_serial_stdio(
         // Only one sandbox-local pathname, not the selected host path, a
         // portal mount or any live source descriptor.
         command.arg(virtual_path);
+    } else if let Some(copies) = selected_copies.as_deref() {
+        // One argv element per confirmed copy, in exact picker response
+        // order. Numbered private directories preserve even equal basenames.
+        command.args(copies.iter().map(|(_, path)| *path));
     } else {
         command.args(args);
     }
+    // The command now owns its argv and setup duplicates. End the borrow
+    // of the receipt before consuming access in its final guarded spawn.
+    drop(selected_copies);
     command.stdin(image);
     super::bwrap::seal_exec(&mut command)?;
     let signals = super::supervisor::Signals::install()?;

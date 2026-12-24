@@ -270,6 +270,9 @@ enum Launch<'a> {
     // None records a malformed/mixed reserved copy action. Only an exact
     // single absolute path may be proposed, never ordinary app argv.
     OpenFileCopyPath(Option<&'a std::ffi::OsStr>),
+    // False means a malformed/mixed reserved batch copy switch. The only
+    // accepted spelling is a single bare switch, with no path proposal.
+    OpenFilesCopy(bool),
     EditFile,
     EditFilePath(Option<&'a std::ffi::OsStr>),
     ReopenDocument(Option<&'a str>),
@@ -286,6 +289,11 @@ fn desktop_session() -> bool {
     let present = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
     // The consent transport resolves and validates the local session bus itself.
     present("WAYLAND_DISPLAY") || present("DISPLAY")
+}
+
+fn copy_files_switch(arg: &std::ffi::OsStr) -> bool {
+    arg == "--bundle-open-files-copy"
+        || arg.as_encoded_bytes().starts_with(b"--bundle-open-files-copy=")
 }
 
 fn copy_file_switch(arg: &std::ffi::OsStr) -> bool {
@@ -323,6 +331,10 @@ fn existing_document_argument(value: &str) -> Result<(&str, &str)> {
 fn embedded_action(args: &[std::ffi::OsString]) -> Action<'_> {
     match args {
         [delimiter, rest @ ..] if delimiter == "--" => Action::Launch(Launch::Desktop(rest)),
+        [arg] if arg == "--bundle-open-files-copy" => Action::Launch(Launch::OpenFilesCopy(true)),
+        args if args.iter().any(|arg| copy_files_switch(arg)) => {
+            Action::Launch(Launch::OpenFilesCopy(false))
+        }
         [arg] if arg == "--bundle-open-file-copy" => Action::Launch(Launch::OpenFileCopy),
         [arg] if copy_file_switch(arg) => {
             use std::os::unix::ffi::OsStrExt;
@@ -438,7 +450,16 @@ fn launch(
         }
         _ => None,
     };
-    if copy.is_some() {
+    let copies = match &action {
+        Action::Launch(Launch::OpenFilesCopy(valid)) => {
+            if !*valid {
+                return Err("use exactly --bundle-open-files-copy without paths or extra arguments".into());
+            }
+            true
+        }
+        _ => false,
+    };
+    if copy.is_some() || copies {
         // SAFETY: identity queries take no arguments. The new host chooser
         // additionally authenticates the actual native non-root session.
         let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
@@ -517,7 +538,7 @@ fn launch(
                 require_trust(package)?;
             }
         }
-        if copy.is_some() {
+        if copy.is_some() || copies {
             // All actual origins reject an unsigned package or anything
             // other than a grouped optional documents declaration before
             // acquiring the digest profile or asking for any consent.
@@ -551,7 +572,7 @@ fn launch(
                     bundle_permissions::validate_optional_scope(&package.manifest, key)?;
                 }
                 let needed = match &action {
-                    Action::Launch(Launch::OpenFile | Launch::OpenFiles | Launch::OpenFilePath(_) | Launch::OpenFileCopy | Launch::OpenFileCopyPath(_) | Launch::ReopenDocument(_)) => Some(Permission::Documents),
+                    Action::Launch(Launch::OpenFile | Launch::OpenFiles | Launch::OpenFilePath(_) | Launch::OpenFileCopy | Launch::OpenFileCopyPath(_) | Launch::OpenFilesCopy(_) | Launch::ReopenDocument(_)) => Some(Permission::Documents),
                     Action::Launch(Launch::OpenFolder) => Some(Permission::DocumentFolders),
                     Action::Launch(Launch::EditFile | Launch::EditFilePath(_)) => Some(Permission::DocumentsWrite),
                     _ => None,
@@ -715,6 +736,7 @@ fn launch(
     let mut folder = None;
     let mut writable_selected = None;
     let mut copy_selected = None;
+    let mut copies_selected = None;
     let mut existing = None;
     let (args, once) = match action {
         Launch::Run(args) => (args, None),
@@ -769,6 +791,21 @@ fn launch(
                     &package.manifest, &package.digest, publisher, &check_system,
                 )?,
             });
+            (&[][..], once)
+        }
+        Launch::OpenFilesCopy(_) => {
+            // Exactly one authenticated multi-selection. Normal required
+            // decisions precede this independent copy consent; the batch
+            // receipt is returned only when every selected file is sealed.
+            let once = desktop_consent()?;
+            if once.is_none() {
+                policy.check_required()?;
+            }
+            check_system()?;
+            let publisher = package.publisher.as_ref().ok_or("missing verified publisher")?;
+            copies_selected = Some(policy.choose_copy_documents(
+                &package.manifest, &package.digest, publisher, &check_system,
+            )?);
             (&[][..], once)
         }
         Launch::EditFile | Launch::EditFilePath(_) => {
@@ -838,6 +875,12 @@ fn launch(
     check_system()?;
     let access = if let Some(existing) = existing {
         existing
+    } else if let Some(copies) = copies_selected {
+        policy.launch_access_with_selected_copies(
+            &package.manifest, &package.digest,
+            package.publisher.as_ref().ok_or("missing verified publisher")?,
+            once, copies,
+        )?
     } else if let Some(copy) = copy_selected {
         policy.launch_access_with_selected_copy(
             &package.manifest, &package.digest,

@@ -56,7 +56,7 @@ mod notify;
 mod prompt;
 pub use prompt::{
     BatchFailure, LaunchAccess, OnceConsent, ReadDocumentBatch, ReadDocumentPath, ReadFolderPath,
-    SelectedCopy, SelectedDocument, SelectedFolder, SelectedWritable, validate_optional_scope,
+    SelectedCopies, SelectedCopy, SelectedDocument, SelectedFolder, SelectedWritable, validate_optional_scope,
 };
 
 /// Lexical validation only for one explicitly proposed file-copy path. No

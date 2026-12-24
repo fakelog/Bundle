@@ -13,7 +13,7 @@ mod optional;
 mod selected;
 mod writable_selected;
 pub use access::LaunchAccess;
-pub use copy_selected::SelectedCopy;
+pub use copy_selected::{SelectedCopies, SelectedCopy};
 pub use folder::{ReadFolderPath, SelectedFolder};
 pub use optional::validate_optional_scope;
 pub(crate) use optional::{cancel_optional_request, optional_request_key};

@@ -15,6 +15,7 @@ use std::{
 };
 
 const SCOPE: Permission = Permission::Documents;
+const MAX_COPIES: usize = 16;
 
 /// Non-cloneable authority for the exact verified build and one sealed copy.
 /// The optional marker pin witnesses the existing local Documents decision,
@@ -64,28 +65,127 @@ impl SelectedCopy<'_> {
 
     pub(super) fn check_staged(&self, staged: &File) -> Result<()> {
         self.check_receipt()?;
-        let original = self.snapshot.file();
-        let a = original.metadata()?;
-        let b = staged.metadata()?;
-        // The staged descriptor is a clone of the exact sealed snapshot, not
-        // a fresh name lookup. Compare the same metadata and mount identity.
-        if Identity::read(original)? != Identity::read(staged)?
-            || (a.dev(), a.ino(), a.len(), a.mode(), a.nlink(), a.uid(), a.gid())
-                != (b.dev(), b.ino(), b.len(), b.mode(), b.nlink(), b.uid(), b.gid())
+        check_snapshot_stage(&self.snapshot, staged)
+    }
+}
+
+/// Ordered, separately sealed copies for a single explicit launch. No
+/// snapshot, path or partial subset is exposed until the entire receipt has
+/// been checked. As for a single copy, saved Documents is only a witness.
+pub struct SelectedCopies<'p> {
+    pub(super) policy: &'p Policy,
+    pub(super) manifest: &'p Manifest,
+    pub(super) publisher: [u8; 32],
+    pub(super) stamp: PublisherStamp,
+    digest: [u8; 32],
+    marker: Option<File>,
+    snapshots: Vec<read_copy::CopySnapshot>,
+    sandbox_paths: Vec<PathBuf>,
+}
+
+impl SelectedCopies<'_> {
+    pub(super) fn sandbox_paths(&self) -> &[PathBuf] {
+        &self.sandbox_paths
+    }
+
+    pub(super) fn check_receipts(&self) -> Result<()> {
+        if self.digest != self.policy.digest
+            || self.manifest.id != self.policy.app_id
+            || !self.manifest.permission.as_ref().is_some_and(|r| r.optional.documents)
+            || self.manifest.required(SCOPE)
+            || !(1..=MAX_COPIES).contains(&self.snapshots.len())
+            || self.snapshots.len() != self.sandbox_paths.len()
         {
-            return Err("staged document copy changed".into());
+            return Err("copies receipt does not match the complete verified selection".into());
         }
-        // SAFETY: live regular memfd, fd flags and SEEK_CUR only. No reset or
-        // read of the shared open-file offset. The snapshot's revalidation
-        // already confirms the seals on this identical inode.
-        let flags = unsafe { libc::fcntl(staged.as_raw_fd(), libc::F_GETFD) };
-        if flags < 0 || flags & libc::FD_CLOEXEC == 0
-            || unsafe { libc::lseek(staged.as_raw_fd(), 0, libc::SEEK_CUR) } != 0
-        {
-            return Err("staged document copy descriptor changed".into());
+        // The backend verifies the complete count, aggregate logical length,
+        // distinct sealed memfd/FD identities, current user and exact offsets.
+        // This is bounded metadata only, not any original source access.
+        read_copy::validate_snapshots(&self.snapshots)?;
+        for (index, (snapshot, path)) in self.snapshots.iter().zip(&self.sandbox_paths).enumerate() {
+            if numbered_virtual_path(index, snapshot)?.as_os_str() != path.as_os_str() {
+                return Err("numbered copy receipt changed or reordered".into());
+            }
         }
         Ok(())
     }
+
+    pub(super) fn check_local(&self, choices: &File, lock: &File) -> Result<()> {
+        native::check_copy_choices(self.policy, choices)?;
+        native::check_copy_marker(self.policy, lock, self.marker.as_ref())
+    }
+
+    pub(super) fn verified_files(&self) -> Result<(File, Vec<File>)> {
+        self.check_receipts()?;
+        let files = self.snapshots.iter()
+            .map(|snapshot| snapshot.file().try_clone())
+            .collect::<std::io::Result<Vec<File>>>()?;
+        let mut files = files.into_iter();
+        let first = files.next().ok_or("empty staged copy set")?;
+        let tail: Vec<File> = files.collect();
+        self.check_staged(&first, &tail)?;
+        Ok((first, tail))
+    }
+
+    pub(super) fn check_staged(&self, first: &File, tail: &[File]) -> Result<()> {
+        self.check_receipts()?;
+        // Never let zip truncate a missing or extra staged FD. Every
+        // position must be the direct clone of that exact original memfd.
+        if tail.len().checked_add(1) != Some(self.snapshots.len()) {
+            return Err("incomplete staged document copy set".into());
+        }
+        for (snapshot, file) in self.snapshots.iter().zip(std::iter::once(first).chain(tail)) {
+            check_batch_snapshot_stage(snapshot, file)?;
+        }
+        Ok(())
+    }
+}
+
+fn check_snapshot_stage(snapshot: &read_copy::CopySnapshot, staged: &File) -> Result<()> {
+    let original = snapshot.file();
+    let a = original.metadata()?;
+    let b = staged.metadata()?;
+    // The staged descriptor is a clone of the exact sealed snapshot, not
+    // a fresh name lookup. Compare the same metadata and mount identity.
+    if Identity::read(original)? != Identity::read(staged)?
+        || (a.dev(), a.ino(), a.len(), a.mode(), a.nlink(), a.uid(), a.gid())
+            != (b.dev(), b.ino(), b.len(), b.mode(), b.nlink(), b.uid(), b.gid())
+    {
+        return Err("staged document copy changed".into());
+    }
+    // SAFETY: live regular memfd, fd flags and SEEK_CUR only. No reset or
+    // read of the shared open-file offset. The snapshot's revalidation
+    // already confirms the seals on this identical inode.
+    let flags = unsafe { libc::fcntl(staged.as_raw_fd(), libc::F_GETFD) };
+    if flags < 0 || flags & libc::FD_CLOEXEC == 0
+        || unsafe { libc::lseek(staged.as_raw_fd(), 0, libc::SEEK_CUR) } != 0
+    {
+        return Err("staged document copy descriptor changed".into());
+    }
+    Ok(())
+}
+
+fn check_batch_snapshot_stage(snapshot: &read_copy::CopySnapshot, staged: &File) -> Result<()> {
+    check_snapshot_stage(snapshot, staged)?;
+    let original = snapshot.file();
+    if staged.as_raw_fd() == original.as_raw_fd() {
+        return Err("staged document copy is not a separate descriptor".into());
+    }
+    // SAFETY: both FDs already denote the same exact sealed regular memfd.
+    // These are constant-size read-only status/seal queries, not byte I/O.
+    let original_flags = unsafe { libc::fcntl(original.as_raw_fd(), libc::F_GETFL) };
+    let staged_flags = unsafe { libc::fcntl(staged.as_raw_fd(), libc::F_GETFL) };
+    let original_seals = unsafe { libc::fcntl(original.as_raw_fd(), libc::F_GET_SEALS) };
+    let staged_seals = unsafe { libc::fcntl(staged.as_raw_fd(), libc::F_GET_SEALS) };
+    let required = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+    if staged_flags < 0 || original_flags != staged_flags
+        || staged_flags & libc::O_ACCMODE != libc::O_RDWR || staged_flags & libc::O_PATH != 0
+        || staged_seals < 0 || original_seals != staged_seals
+        || staged_seals & required != required
+    {
+        return Err("staged document copy status or seals changed".into());
+    }
+    Ok(())
 }
 
 fn virtual_path(snapshot: &read_copy::CopySnapshot) -> Result<PathBuf> {
@@ -99,6 +199,21 @@ fn virtual_path(snapshot: &read_copy::CopySnapshot) -> Result<PathBuf> {
     Ok(PathBuf::from(format!("/run/user/{uid}/bundle-file-copy/{name}")))
 }
 
+fn numbered_virtual_path(index: usize, snapshot: &read_copy::CopySnapshot) -> Result<PathBuf> {
+    if index >= MAX_COPIES {
+        return Err("invalid document copy number".into());
+    }
+    let name = snapshot.basename();
+    if name.contains('/') || safe_basename(Path::new(name))? != name {
+        return Err("invalid virtual document copy name".into());
+    }
+    // SAFETY: geteuid takes no arguments; snapshot validation separately
+    // binds the actual non-root user. Each response position is unique even
+    // if two different accepted files have the same visible basename.
+    let uid = unsafe { libc::geteuid() };
+    Ok(PathBuf::from(format!("/run/user/{uid}/bundle-file-copy/{:02}/{name}", index + 1)))
+}
+
 struct SelectionGuard {
     lock: File,
     marker: Option<File>,
@@ -106,6 +221,17 @@ struct SelectionGuard {
 }
 
 impl SelectionGuard {
+    fn acquire(policy: &Policy, publisher: &[u8; 32]) -> Result<Self> {
+        // Publisher -> try exact documents scope. Retain the scope over the
+        // interaction and source copy, not the publisher guard.
+        policy.with_launch_publisher(Some(publisher), false, || {
+            let lock = native::lock_copy_documents(policy)?;
+            let marker = native::copy_marker_pin(policy)?;
+            let stamp = PublisherStamp::read(policy, Some(publisher))?;
+            Ok(Self { lock, marker, stamp })
+        })
+    }
+
     fn authorize(&self, policy: &Policy, publisher: &[u8; 32]) -> Result<File> {
         // Reverse of normal publisher -> try scope acquisition: never wait
         // on trust while retaining the document selection lock.
@@ -116,6 +242,27 @@ impl SelectionGuard {
 }
 
 impl Policy {
+    fn validate_copy_request(&self, manifest: &Manifest, digest: &[u8; 32]) -> Result<()> {
+        // SAFETY: credential queries take no arguments.
+        let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+        manifest.validate()?;
+        if uid == 0 || uid != euid
+            || self.app_id != manifest.id || &self.digest != digest
+            || !manifest.permission.as_ref().is_some_and(|r| r.optional.documents)
+            || manifest.required(SCOPE)
+            || !self.requested.contains(&SCOPE)
+            || self.required.iter().any(|name| name == SCOPE.name())
+        {
+            return Err("document copy requires the exact signed non-root build's optional documents scope".into());
+        }
+        self.revalidate_system_profile()
+    }
+
+    fn copy_state_root(&self) -> Result<PathBuf> {
+        let literal = self.system.as_ref().map_or(self.base.as_path(), |proof| proof.base());
+        Ok(literal.parent().ok_or("missing profile root")?.to_owned())
+    }
+
     /// One explicit picker selection authorizes only a bounded read-only
     /// copy for this launch. It needs the grouped optional Documents
     /// declaration, a signed locally trusted exact build, and unchanged
@@ -157,30 +304,10 @@ impl Policy {
         if let Some(path) = exact {
             read_copy::validate_exact_copy_path(path)?;
         }
-        // SAFETY: credential queries take no arguments.
-        let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
-        manifest.validate()?;
-        if uid == 0 || uid != euid
-            || self.app_id != manifest.id || &self.digest != digest
-            || !manifest.permission.as_ref().is_some_and(|r| r.optional.documents)
-            || manifest.required(SCOPE)
-            || !self.requested.contains(&SCOPE)
-            || self.required.iter().any(|name| name == SCOPE.name())
-        {
-            return Err("document copy requires the exact signed non-root build's optional documents scope".into());
-        }
-        self.revalidate_system_profile()?;
+        self.validate_copy_request(manifest, digest)?;
         before_commit()?;
-        let literal = self.system.as_ref().map_or(self.base.as_path(), |proof| proof.base());
-        let state_root = literal.parent().ok_or("missing profile root")?.to_owned();
-        // Publisher -> try exact documents scope. Hold only this scope across
-        // the chooser and complete copy. No prompt/source I/O under publisher.
-        let guard = self.with_launch_publisher(Some(publisher), false, || {
-            let lock = native::lock_copy_documents(self)?;
-            let marker = native::copy_marker_pin(self)?;
-            let stamp = PublisherStamp::read(self, Some(publisher))?;
-            Ok(SelectionGuard { lock, marker, stamp })
-        })?;
+        let state_root = self.copy_state_root()?;
+        let guard = SelectionGuard::acquire(self, publisher)?;
         let profile_inode = native::copy_profile_inode(self)?;
         let label = format!(
             "{} · Только чтение одной копии (до 64 МиБ) · Доверенный издатель SHA-256: {} · Сборка SHA-256: {}",
@@ -224,6 +351,54 @@ impl Policy {
         Ok(SelectedCopy {
             policy: self, manifest, publisher: *publisher, stamp: guard.stamp,
             digest: *digest, marker: guard.marker, snapshot, sandbox_path,
+        })
+    }
+
+    /// One explicit multi-file chooser, one selection in response order,
+    /// and an all-or-nothing bounded set of anonymous read-only copies.
+    /// No path proposals, permanent portal grants or permission writes.
+    pub fn choose_copy_documents<'p>(
+        &'p self,
+        manifest: &'p Manifest,
+        digest: &[u8; 32],
+        publisher: &[u8; 32],
+        before_commit: impl Fn() -> Result<()>,
+    ) -> Result<SelectedCopies<'p>> {
+        self.validate_copy_request(manifest, digest)?;
+        before_commit()?;
+        let state_root = self.copy_state_root()?;
+        let guard = SelectionGuard::acquire(self, publisher)?;
+        let profile_inode = native::copy_profile_inode(self)?;
+        let label = format!(
+            "{} · Только чтение 1–16 копий (всего до 64 МиБ) · Доверенный издатель SHA-256: {} · Сборка SHA-256: {}",
+            self.app_id, digest_key(publisher), digest_key(digest)
+        );
+        before_commit()?;
+        drop(guard.authorize(self, publisher)?);
+        let picked = read_copy::select_many(&label, profile_inode)?;
+        let prepared = read_copy::prepare_many(picked, state_root)?;
+
+        // The entire selection is now metadata-pinned and bounded before
+        // opening any source for content. A single fresh root/trust/marker
+        // check authorizes the complete copy; no slow operation under it.
+        before_commit()?;
+        drop(guard.authorize(self, publisher)?);
+        let snapshots = read_copy::seal_many(prepared)?;
+        read_copy::validate_snapshots(&snapshots)?;
+        if !(1..=MAX_COPIES).contains(&snapshots.len()) {
+            return Err("invalid complete selected copy set".into());
+        }
+        let sandbox_paths = snapshots.iter().enumerate()
+            .map(|(index, snapshot)| numbered_virtual_path(index, snapshot))
+            .collect::<Result<Vec<_>>>()?;
+
+        // Every original source is gone. A failed final trust/marker check
+        // drops the whole sealed vector without a partial receipt or grant.
+        before_commit()?;
+        drop(guard.authorize(self, publisher)?);
+        Ok(SelectedCopies {
+            policy: self, manifest, publisher: *publisher, stamp: guard.stamp,
+            digest: *digest, marker: guard.marker, snapshots, sandbox_paths,
         })
     }
 }

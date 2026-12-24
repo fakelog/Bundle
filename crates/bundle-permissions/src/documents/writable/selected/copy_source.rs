@@ -2,7 +2,7 @@
 //! source pinning/lease exclusions, but never the writable portal export,
 //! recipient, SaveFile, Documents activation or stale-rights flow.
 use super::{
-    CHANGED, INVALID, WriteSource, fd_access, filesystem, fs_kind, hex32,
+    CHANGED, INVALID, PickerResults, WriteSource, fd_access, filesystem, fs_kind, hex32,
     owner_uid, runtime_lease_preflight, safe_basename, selected_uri, validate_path,
 };
 use crate::{
@@ -15,7 +15,7 @@ use crate::{
 use bundle_core::Result;
 use futures_util::StreamExt;
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     ffi::CString,
     fs::{File, Permissions},
     io,
@@ -27,9 +27,11 @@ use std::{
     sync::Arc,
     time::Instant,
 };
-use zbus::{Connection, MessageStream, OwnedObjectPath, Variant};
+use zbus::{Connection, Message, MessageStream, OwnedObjectPath, Variant, message::Type as MessageType};
 
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_FILES: usize = 16;
+const MAX_COMPONENTS: usize = 128;
 const CHUNK: usize = 64 * 1024;
 const SEALS: libc::c_int =
     libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
@@ -95,13 +97,85 @@ fn unique_owner(name: &str) -> bool {
     })
 }
 
+fn valid_count(n: usize) -> bool {
+    (1..=MAX_FILES).contains(&n)
+}
+
+/// Check the complete decoded batch *before* opening any source path.
+/// Preserve original bytes and response order; duplicates or excessive
+/// aggregate traversal depth refuse the entire selection.
+fn validate_paths(paths: &[PathBuf]) -> Result<()> {
+    if !valid_count(paths.len()) {
+        return Err(INVALID.into());
+    }
+    let mut raw = BTreeSet::new();
+    let mut components = 0usize;
+    for path in paths {
+        validate_path(path)?;
+        if !raw.insert(path.as_os_str().as_bytes()) {
+            return Err(INVALID.into());
+        }
+        // The lexical validator above already rejects redundant separators,
+        // dot/dotdot and aliases; this counts actual non-root components.
+        components = components.checked_add(path.components().skip(1).count()).ok_or(INVALID)?;
+        if components > MAX_COMPONENTS {
+            return Err(INVALID.into());
+        }
+    }
+    Ok(())
+}
+
+fn selected_many(message: &Message, owner: &str, request: &str) -> Result<Option<Vec<PathBuf>>> {
+    let header = message.header();
+    if !bus::authentic(message, MessageType::Signal, owner)
+        || header.path().is_none_or(|p| p.as_str() != request)
+        || header.interface().is_none_or(|i| i.as_str() != REQUEST)
+        || header.member().is_none_or(|m| m.as_str() != "Response")
+    {
+        return Ok(None);
+    }
+    let body = message.body();
+    if body.len() > 64 * 1024 {
+        return Err(INVALID.into());
+    }
+    body.validate()?;
+    // The existing duplicate-detecting dictionary parser, never an ordinary
+    // HashMap decode whose last duplicate could silently replace "uris".
+    let (code, mut results): (u32, PickerResults) = body.deserialize()?;
+    if code != 0 {
+        return Err("file copies were not approved".into());
+    }
+    let uris = Vec::<String>::try_from(results.0.remove("uris").ok_or(INVALID)?)?;
+    // Existing strict batch URI decoder checks 1–16, per-URI 16 KiB,
+    // local normalized URI syntax and duplicate decoded paths. Tighten the
+    // whole path to the copy lane's visible UTF-8 policy and depth budget.
+    let paths = read::decode_many(&uris)?;
+    validate_paths(&paths)?;
+    Ok(Some(paths))
+}
+
 pub(crate) async fn pick_once(label: &str, profile: Inode) -> Result<(PathBuf, User)> {
-    pick(label, profile, None, None).await
+    pick_one(label, profile, None, None).await
+}
+
+pub(crate) async fn pick_many(label: &str, profile: Inode) -> Result<(Vec<PathBuf>, User)> {
+    pick(label, profile, None, None, true).await
+}
+
+async fn pick_one(
+    label: &str, profile: Inode, hint: Option<&Path>, expected_user: Option<User>,
+) -> Result<(PathBuf, User)> {
+    let (paths, user) = pick(label, profile, hint, expected_user, false).await?;
+    let [path]: [PathBuf; 1] = paths.try_into().map_err(|_| INVALID)?;
+    Ok((path, user))
 }
 
 async fn pick(
-    label: &str, profile: Inode, hint: Option<&Path>, expected_user: Option<User>,
-) -> Result<(PathBuf, User)> {
+    label: &str, profile: Inode, hint: Option<&Path>, expected_user: Option<User>, multiple: bool,
+) -> Result<(Vec<PathBuf>, User)> {
+    if multiple && (hint.is_some() || expected_user.is_some()) {
+        return Err(INVALID.into());
+    }
     let user = User::read()?;
     if expected_user.is_some_and(|expected| expected != user) {
         return Err(CHANGED.into());
@@ -142,7 +216,11 @@ async fn pick(
 
     // Explicit warning: no continuing host right or live file reference,
     // but the recipient is allowed to retain this particular copy.
-    let title = if hint.is_some() {
+    let title = if multiple {
+        format!(
+            "Bundle: выбрать от 1 до 16 файлов общей длиной до 64 МиБ для одной передачи. Приложение сможет сохранить все эти копии ({label})"
+        )
+    } else if hint.is_some() {
         format!(
             "Bundle: подтвердите именно ранее указанный файл; другой выбор отменит передачу. Приложение сможет сохранить одну копию до 64 МиБ ({label})"
         )
@@ -151,10 +229,11 @@ async fn pick(
             "Bundle: передать одну копию файла до 64 МиБ. Приложение сможет сохранить эту копию ({label})"
         )
     };
+    let accept = if multiple { "Передать копии один раз" } else { "Передать копию один раз" };
     let mut options = HashMap::from([
         ("handle_token", Variant::from(token.as_str())),
-        ("accept_label", Variant::from("Передать копию один раз")),
-        ("multiple", Variant::from(false)),
+        ("accept_label", Variant::from(accept)),
+        ("multiple", Variant::from(multiple)),
         ("directory", Variant::from(false)),
     ]);
     if let Some(parent) = hint {
@@ -184,16 +263,26 @@ async fn pick(
 
     while let Some(message) = messages.next().await {
         let message = message?;
-        // Shared strict single URI parser: exact authenticated signal,
-        // bounded body, unique dictionary keys, local URI <= 16 KiB.
-        if let Some(uri) = selected_uri(&message, &epoch.desktop, &request)? {
-            let path = read::local_uri(&uri)?;
-            validate_path(&path)?;
+        let paths = if multiple {
+            selected_many(&message, &epoch.desktop, &request)?
+        } else {
+            // Keep the original single URI parser and lexical acceptance
+            // unchanged for bare and proposed one-file copy.
+            match selected_uri(&message, &epoch.desktop, &request)? {
+                Some(uri) => {
+                    let path = read::local_uri(&uri)?;
+                    validate_path(&path)?;
+                    Some(vec![path])
+                }
+                None => None,
+            }
+        };
+        if let Some(paths) = paths {
             epoch.check(&conn).await?;
             if User::read()? != user {
                 return Err(CHANGED.into());
             }
-            return Ok((path, user));
+            return Ok((paths, user));
         }
     }
     Err("copy file chooser disconnected".into())
@@ -238,7 +327,7 @@ impl CopySource {
     /// exact raw bytes and current User before any source observation.
     pub(crate) async fn confirm(self, label: &str) -> Result<Self> {
         let parent = self.source.path.parent().ok_or(INVALID)?;
-        let (path, user) = pick(
+        let (path, user) = pick_one(
             label, self.source.profile, Some(parent), Some(self.source.user),
         ).await?;
         if path.as_os_str().as_bytes() != self.source.path.as_os_str().as_bytes()
@@ -280,6 +369,18 @@ impl CopySource {
     }
 
     pub(crate) fn seal(self, deadline: Instant) -> Result<CopySnapshot> {
+        let snapshot = self.seal_retained(deadline)?;
+        // Single-file behavior remains consuming: no original source pin
+        // escapes into the returned immutable receipt.
+        drop(self);
+        within(deadline)?;
+        snapshot.revalidate()?;
+        Ok(snapshot)
+    }
+
+    // Exactly the existing single-file copy/read/seal algorithm, but retain
+    // its original O_PATH pins for the caller's complete batch recheck.
+    fn seal_retained(&self, deadline: Instant) -> Result<CopySnapshot> {
         self.check()?;
         within(deadline)?;
         fd_access(&self.source.export, libc::R_OK)?;
@@ -326,17 +427,14 @@ impl CopySource {
         let seal_mask = observed_seals(&memfd)?;
         let stamp = FileStamp::read(&memfd)?;
 
-        // A returned receipt is entirely independent of the source/portal:
-        // close both the content FD and all original path/ancestor pins.
+        // Close the only content FD before returning this anonymous copy.
+        // The batch caller holds every original O_PATH pin until aggregate
+        // validation; the single-file wrapper consumes its proof directly.
         let user = self.source.user;
         let length = self.length;
-        let basename = self.basename;
+        let basename = self.basename.clone();
         drop(input);
-        drop(self.source);
-        let snapshot = CopySnapshot { file: memfd, basename, stamp, seal_mask, user, length };
-        within(deadline)?;
-        snapshot.revalidate()?;
-        Ok(snapshot)
+        Ok(CopySnapshot { file: memfd, basename, stamp, seal_mask, user, length })
     }
 
     fn check_input(&self, input: &File) -> Result<()> {
@@ -352,6 +450,121 @@ impl CopySource {
         }
         Ok(())
     }
+}
+
+fn checked_total(total: &mut u64, length: u64) -> Result<()> {
+    *total = total.checked_add(length).ok_or(INVALID)?;
+    if *total > MAX_BYTES {
+        return Err(UNSUPPORTED.into());
+    }
+    Ok(())
+}
+
+fn source_inode(source: &CopySource) -> Result<Inode> {
+    let meta = source.source.export.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+// Every original source still has its exact initial stamp; same inode via
+// another mount/spelling is not an additional distinct selected file. R_OK
+// is metadata-only, and in the seal phase check it for *all* files before
+// opening any content descriptor.
+fn check_sources(sources: &[CopySource], deadline: Instant, readable: bool) -> Result<()> {
+    if !valid_count(sources.len()) {
+        return Err(INVALID.into());
+    }
+    let first = sources.first().ok_or(INVALID)?;
+    let mut inodes = BTreeSet::new();
+    let mut paths = BTreeSet::new();
+    let mut components = 0usize;
+    let mut total = 0u64;
+    for source in sources {
+        within(deadline)?;
+        if source.source.user != first.source.user
+            || source.source.profile != first.source.profile
+        {
+            return Err(CHANGED.into());
+        }
+        source.check()?;
+        if !paths.insert(source.source.path.as_os_str().as_bytes())
+            || !inodes.insert(source_inode(source)?)
+        {
+            return Err(INVALID.into());
+        }
+        components = components.checked_add(source.source.path.components().skip(1).count()).ok_or(INVALID)?;
+        if components > MAX_COMPONENTS {
+            return Err(INVALID.into());
+        }
+        checked_total(&mut total, source.length)?;
+        if readable {
+            fd_access(&source.source.export, libc::R_OK)?;
+            // Confirm the actual file still has the originally approved
+            // full metadata after the effective access query.
+            if FileStamp::read(&source.source.export)? != source.stamp {
+                return Err(CHANGED.into());
+            }
+        }
+    }
+    within(deadline)
+}
+
+pub(crate) fn prepare_many(
+    paths: Vec<PathBuf>, state_root: PathBuf, profile: Inode, user: User, deadline: Instant,
+) -> Result<Vec<CopySource>> {
+    // This is also checked in the picker, before even entering the worker.
+    // Recheck private input defensively before the first metadata pin.
+    validate_paths(&paths)?;
+    if User::read()? != user {
+        return Err(CHANGED.into());
+    }
+    let mut sources = Vec::with_capacity(paths.len());
+    let mut inodes = BTreeSet::new();
+    let mut total = 0u64;
+    for path in paths {
+        within(deadline)?;
+        let source = CopySource::prepare(path, state_root.clone(), profile, user)?;
+        if !inodes.insert(source_inode(&source)?) {
+            return Err(INVALID.into());
+        }
+        checked_total(&mut total, source.length)?;
+        sources.push(source);
+    }
+    check_sources(&sources, deadline, false)?;
+    Ok(sources)
+}
+
+pub(crate) fn seal_many(sources: Vec<CopySource>, deadline: Instant) -> Result<Vec<CopySnapshot>> {
+    // All members must still be readable and match the original pinned
+    // metadata and aggregate limits before the first content open/read.
+    check_sources(&sources, deadline, true)?;
+    let mut snapshots = Vec::with_capacity(sources.len());
+    for source in &sources {
+        within(deadline)?;
+        // One actual read-only source FD per call. It is closed before the
+        // next file is copied. Original path pins for all files remain held.
+        let snapshot = source.seal_retained(deadline)?;
+        within(deadline)?;
+        snapshot.revalidate()?;
+        snapshots.push(snapshot);
+    }
+    // The first file could have changed while its later siblings were
+    // copied. Recheck all original full stamps, rights and paths together.
+    check_sources(&sources, deadline, true)?;
+    within(deadline)?;
+    validate_snapshots(&snapshots)?;
+    if sources.len() != snapshots.len()
+        || sources.iter().zip(&snapshots).any(|(source, snapshot)| {
+            source.source.user != snapshot.user || source.length != snapshot.length
+                || source.basename != snapshot.basename
+        })
+    {
+        return Err(CHANGED.into());
+    }
+    within(deadline)?;
+    // Never keep source authority in a returned copy vector. On any error
+    // all snapshots and pins are dropped, with no partial result/retry.
+    drop(sources);
+    Ok(snapshots)
 }
 
 fn within(deadline: Instant) -> Result<()> {
@@ -442,4 +655,30 @@ impl CopySnapshot {
         }
         Ok(())
     }
+}
+
+/// Revalidate the complete already-sealed ordered vector without touching
+/// source/portal paths, content, account lookup, or shared OFD positions.
+/// Equal visible basenames are allowed; the launch stages numbered entries.
+pub(crate) fn validate_snapshots(snapshots: &[CopySnapshot]) -> Result<()> {
+    if !valid_count(snapshots.len()) {
+        return Err(INVALID.into());
+    }
+    let user = User::read()?;
+    let mut inodes = BTreeSet::new();
+    let mut fds = BTreeSet::new();
+    let mut total = 0u64;
+    for snapshot in snapshots {
+        snapshot.revalidate()?;
+        let meta = snapshot.file.metadata()?;
+        if snapshot.user != user || snapshot.basename.contains('/')
+            || safe_basename(Path::new(&snapshot.basename))? != snapshot.basename.as_str()
+            || !inodes.insert((meta.dev(), meta.ino()))
+            || !fds.insert(snapshot.file.as_raw_fd())
+        {
+            return Err(CHANGED.into());
+        }
+        checked_total(&mut total, snapshot.length)?;
+    }
+    Ok(())
 }
