@@ -177,6 +177,20 @@ struct SystemPermissionRetryReceipt {
     bool retryMarkerAttempted;
 };
 
+// A persistent grant has a distinct comparison domain, marker and fixed
+// requested-scope risk. It cannot consume a retry or withdrawal review.
+struct SystemPermissionGrantReview {
+    QString status, savedDecision, profileStatus, revisionStatus, promptLockStatus, localTrust, scopeRisk;
+    std::optional<QString> grantStateSha, reason;
+    std::optional<bool> preapprovedByRule;
+};
+struct SystemPermissionGrantReceipt {
+    QString status, revisionChange, promptLockProvisioning, localTrust, scopeRisk;
+    std::optional<QString> before, after, reason;
+    std::optional<bool> preapprovedByRule;
+    bool grantMarkerAttempted;
+};
+
 bool isSystemAppId(const QString &id);
 bool isSystemReductionScope(const QString &scope);
 std::optional<SystemPermissionReview> systemPermissionReview(
@@ -189,6 +203,11 @@ std::optional<SystemPermissionRetryReview> systemPermissionRetryReview(
 std::optional<SystemPermissionRetryReceipt> systemPermissionRetry(
     const QByteArray &wire, const SystemReductionTarget &target,
     const SystemPermissionRetryReview &accepted);
+std::optional<SystemPermissionGrantReview> systemPermissionGrantReview(
+    const QByteArray &wire, const SystemReductionTarget &target);
+std::optional<SystemPermissionGrantReceipt> systemPermissionGrant(
+    const QByteArray &wire, const SystemReductionTarget &target,
+    const SystemPermissionGrantReview &accepted);
 std::optional<SystemSlots> systemSlots(const QByteArray &wire);
 std::optional<SystemInspection> systemInspect(const QByteArray &wire, const QString &expectedId);
 

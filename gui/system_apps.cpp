@@ -21,13 +21,19 @@
 
 namespace {
 
-enum class Request { List, Inspect, Review, Revoke, PostReview, RetryReview, Retry, PostRetryReview };
+enum class Request {
+    List, Inspect, Review, Revoke, PostReview, RetryReview, Retry, PostRetryReview,
+    GrantReview, Grant, PostGrantReview
+};
 
-bool isWriter(Request r) { return r == Request::Revoke || r == Request::Retry; }
-bool isPostRead(Request r) { return r == Request::PostReview || r == Request::PostRetryReview; }
-bool isReviewRead(Request r) { return r == Request::Review || r == Request::RetryReview; }
+bool isWriter(Request r) { return r == Request::Revoke || r == Request::Retry || r == Request::Grant; }
+bool isPostRead(Request r) { return r == Request::PostReview || r == Request::PostRetryReview || r == Request::PostGrantReview; }
+bool isReviewRead(Request r) { return r == Request::Review || r == Request::RetryReview || r == Request::GrantReview; }
 bool isRetryLane(Request r) {
     return r == Request::RetryReview || r == Request::Retry || r == Request::PostRetryReview;
+}
+bool isGrantLane(Request r) {
+    return r == Request::GrantReview || r == Request::Grant || r == Request::PostGrantReview;
 }
 
 QLabel *plainLabel(const QString &text, const char *name)
@@ -242,15 +248,87 @@ QString retryReceiptText(const Ops::SystemReductionTarget &target, const Ops::Sy
         + "\nКод причины: " + code(value.reason);
 }
 
+// The risk strings have already passed the strict per-scope wire validator.
+// Never present arbitrary backend prose or an unvalidated grant response.
+// Keep the exact CLI risk alongside a localized explanation for the user;
+// neither describes actual resources observed on this machine.
+QString grantRiskText(const Ops::SystemReductionTarget &target, const QString &exactRisk)
+{
+    QString localized;
+    if (target.scope == "network")
+        localized = "Доступ к сети хоста, включая локальные службы; без фильтра по доменам.";
+    else if (target.scope == "wayland")
+        localized = "Текущий композитор Wayland и разрешённые им протоколы окон, ввода и буфера "
+                    "обмена; нет изоляции буфера обмена для каждого приложения.";
+    else if (target.scope == "audio")
+        localized = "Общая звуковая служба: воспроизведение, микрофон и захват системного звука.";
+    else if (target.scope == "notifications")
+        localized = "Фильтрованный доступ к методам уведомлений; исходящие широковещательные "
+                    "сообщения D-Bus без адресата также могут быть возможны.";
+    else if (target.scope == "device=dri")
+        localized = "Все предоставленные узлы рендеринга DRI и интерфейсы их драйверов.";
+    else if (target.scope == "x11")
+        localized = "Общий X11 может раскрывать ввод, буфер обмена и содержимое окон других "
+                    "приложений, а также допускать внедрение событий ввода; конфликтует с "
+                    "действующим доступом к сети хоста.";
+    else if (target.scope == "cups")
+        localized = "Раскрывает имя локальной учётной записи и UID/GID; общий планировщик CUPS "
+                    "может допускать просмотр заданий и очередей, печать, администрирование "
+                    "и удалённые серверные обработчики, а не только печать.";
+    else if (target.scope == "pcsc")
+        localized = "Общая служба PC/SC и все карты/токены, доступные по правилам демона; "
+                    "возможны чтение и запись данных, аутентификация, подписание, использование "
+                    "разблокированных карт, управление считывателем и попытки ввода PIN, "
+                    "включая блокировку карты; согласие на каждую операцию не гарантируется.";
+    return QString("РИСК ЗАПРОШЕННОГО ПРАВА: ") + localized
+        + "\nТочное описание CLI: " + exactRisk;
+}
+
+QString grantReviewText(const Ops::SystemReductionTarget &target, const Ops::SystemPermissionGrantReview &value)
+{
+    QString trust = "не подтверждено";
+    if (value.localTrust == "trusted")
+        trust = "точный подписант сейчас доверен в каноническом профиле";
+    else if (value.localTrust == "not_checked")
+        trust = "не проверялось";
+    return grantRiskText(target, value.scopeRisk)
+        + "\n\n" + targetText(target)
+        + "\nВ перечне предварительного согласия: "
+        + (value.preapprovedByRule ? (*value.preapprovedByRule ? "да" : "нет") : "не подтверждено")
+        + "\nСохранённое решение: " + savedDecision(value.savedDecision)
+        + "\nКанонический профиль: " + value.profileStatus
+        + "\nРевизия решения: " + value.revisionStatus
+        + "\nБлокировка диалога: " + value.promptLockStatus
+        + "\nЛокальное доверие: " + trust
+        + "\nКод причины: " + code(value.reason)
+        + "\nЭто наблюдение, не подтверждение фактического доступа или запуска.";
+}
+
+QString grantReceiptText(const Ops::SystemReductionTarget &target, const Ops::SystemPermissionGrantReceipt &value)
+{
+    return grantRiskText(target, value.scopeRisk)
+        + "\n\n" + targetText(target)
+        + "\nРезультат операции: " + value.status
+        + "\nИсходное решение: " + savedDecision(value.before.value_or(QString("unknown")))
+        + "\nКонечное решение в отчёте: " + savedDecision(value.after.value_or(QString("unknown")))
+        + "\nИзменение ревизии: " + value.revisionChange
+        + "\nПодготовка блокировки диалога: " + value.promptLockProvisioning
+        + "\nПопытка создания маркера выдачи: " + (value.grantMarkerAttempted ? "да" : "нет")
+        + "\nЛокальное доверие: " + value.localTrust
+        + "\nКод причины: " + code(value.reason);
+}
+
 class SystemApps final : public QWidget {
     using Target = Ops::SystemReductionTarget;
     using Review = Ops::SystemPermissionReview;
     using RetryReview = Ops::SystemPermissionRetryReview;
+    using GrantReview = Ops::SystemPermissionGrantReview;
     QPushButton *refresh = new QPushButton("Обновить список");
     QPushButton *inspect = new QPushButton("Проверить выбранный слот");
     QPushButton *cancel = new QPushButton("Отменить чтение");
     QPushButton *reviewButton = new QPushButton("Проверить право для запрета…");
     QPushButton *retryReviewButton = new QPushButton("Проверить возможность повторного запроса…");
+    QPushButton *grantReviewButton = new QPushButton("Проверить возможность постоянной выдачи…");
     QComboBox *scopeChoice = new QComboBox;
     QLabel *status = plainLabel("Список не запрашивался. Нажмите «Обновить список».", "systemAppsStatus");
     QLabel *detailStatus = plainLabel("Выберите слот после чтения списка.", "systemAppsDetailStatus");
@@ -310,6 +388,7 @@ class SystemApps final : public QWidget {
         scopeChoice->setEnabled(idle && !eligible.isEmpty());
         reviewButton->setEnabled(idle && selectedTarget().has_value());
         retryReviewButton->setEnabled(idle && selectedTarget().has_value());
+        grantReviewButton->setEnabled(idle && selectedTarget().has_value());
     }
     void clearEligibility() {
         const QSignalBlocker block(scopeChoice);
@@ -322,8 +401,9 @@ class SystemApps final : public QWidget {
         // Eligibility comes solely from the freshly parsed exact root tuple
         // and actual required declarations. A local trust/decision diagnosis
         // can be unknown or revoked. Fresh reduction review checks its own
-        // canonical profile without trust; fresh retry-review must instead
-        // confirm the current exact trusted pin and denied valid revision.
+        // canonical profile without trust; fresh retry-review and
+        // grant-review must instead independently confirm the current
+        // exact trusted pin and denied valid revision.
         if (report.status != "observed" || report.slotStatus != "observed_matching_slot"
             || selectedId() != report.id || !report.artifact || !report.diagnosis)
             return;
@@ -386,8 +466,9 @@ class SystemApps final : public QWidget {
             return;
         poisoned = true;
         output.clear();
-        detailStatus->setText((isRetryLane(request) ? QString("Ответ разрешения повторного запроса")
-                                                   : QString("Ответ отзыва"))
+        detailStatus->setText((isGrantLane(request) ? QString("Ответ постоянной выдачи")
+                              : isRetryLane(request) ? QString("Ответ разрешения повторного запроса")
+                                                     : QString("Ответ отзыва"))
                               + " повреждён или недоступен; результат не подтверждён. "
                                 "Ожидается естественное завершение операции, без отмены и повтора.");
     }
@@ -521,8 +602,17 @@ class SystemApps final : public QWidget {
             "Исторический результат подтверждён; текущее состояние неизвестно или изменилось. "
             "Эта команда не выдавала доступа.");
     }
+    void postGrantUnknown(const QString &fresh = {}) {
+        completeAction(historicalReceipt
+            + "\n\nПостоянная выдача подтверждена отчётом завершившейся команды, "
+              "но новое наблюдение не подтвердило сохранение выдачи." + fresh,
+            "Историческая выдача подтверждена; текущее сохранённое решение неизвестно или изменилось. "
+            "Фактический доступ и запуск не проверялись.");
+    }
     void postReadFailed(Request completed) {
-        if (completed == Request::PostRetryReview)
+        if (completed == Request::PostGrantReview)
+            postGrantUnknown();
+        else if (completed == Request::PostRetryReview)
             postRetryUnknown();
         else
             postUnknown();
@@ -538,7 +628,9 @@ class SystemApps final : public QWidget {
         box->deleteLater();
         clearEligibility();
         detail->clear();
-        detailStatus->setText(isRetryLane(request)
+        detailStatus->setText(isGrantLane(request)
+            ? "Постоянная выдача не начата. Для нового действия заново проверьте слот."
+            : isRetryLane(request)
             ? "Команда разрешения повторного запроса не начата. Для нового действия заново проверьте слот."
             : "Отзыв не начат. Для нового действия заново проверьте слот.");
         updateButtons();
@@ -653,6 +745,69 @@ class SystemApps final : public QWidget {
         box->QDialog::open();
     }
 
+    void confirmGrant(const Target &target, const GrantReview &value) {
+        if (job || confirmation || !sameTarget(target) || request != Request::GrantReview
+            || value.status != "observed" || value.savedDecision != "denied"
+            || value.profileStatus != "existing" || value.revisionStatus != "valid"
+            || value.localTrust != "trusted"
+            || (value.promptLockStatus != "existing" && value.promptLockStatus != "absent")
+            || !value.grantStateSha || !Ops::isSha(*value.grantStateSha)
+            || value.preapprovedByRule != target.preapproved || value.reason || value.scopeRisk.isEmpty()) {
+            clearEligibility();
+            updateButtons();
+            return;
+        }
+        const auto token = ++generation;
+        auto *box = confirmation = new QMessageBox(QMessageBox::Warning,
+            "Постоянно выдать одно обязательное право?",
+            grantReviewText(target, value)
+                + "\n\nВНИМАНИЕ: это постоянное сохранённое разрешение, а не разрешение на один запуск, "
+                  "повтор запроса или предварительное согласие администратора. "
+                  "Вы подтверждаете замену текущего сохранённого отказа выдачей выбранного права; "
+                  "маркер принятого решения сохраняется, отметка повтора отсутствует. "
+                  "Сохранённое право действует для будущих запусков этой точной сборки "
+                  "в этом профиле до явного отзыва. Оно не переносится на другой SHA-256."
+                  "\n\nОбычный или переносимый запуск той же сборки, использующий тот же профиль, "
+                  "а также старый runtime могут учитывать эту выдачу. Это НЕ ограничение только системным слотом. "
+                  "Приложение и уведомление сейчас не запускаются, работающие процессы не останавливаются. "
+                  "Доступность ресурса, прочие разрешения и конфликты (например, X11 и сеть) "
+                  "проверяются независимо при запуске; выдача не подтверждает готовность или фактический доступ."
+                  "\n\nВ существующем профиле может быть создан только отсутствующий точный файл "
+                  "блокировки диалога, обновится служебная ревизия решения и может появиться "
+                  "маркер выдачи. Даже при ошибке выданное право МОЖЕТ уже учитываться: "
+                  "не считайте, что прежний отказ сохранился. Нет автоматического отката, повтора или отзыва. "
+                  "Другие права, доверие, root-политика, установка и порталы не меняются.",
+            QMessageBox::Cancel, this);
+        box->setTextFormat(Qt::PlainText);
+        auto *grant = box->addButton("Сохранить постоянную выдачу этого обязательного права",
+                                     QMessageBox::DestructiveRole);
+        box->setDefaultButton(QMessageBox::Cancel);
+        box->setEscapeButton(QMessageBox::Cancel);
+        connect(box, &QMessageBox::finished, this, [this, box, grant, token, target, value] {
+            if (confirmation != box)
+                return;
+            confirmation = nullptr;
+            const bool accepted = generation == token && box->clickedButton() == grant
+                && sameTarget(target) && !job && request == Request::GrantReview;
+            disconnect(box, nullptr, this, nullptr);
+            box->deleteLater();
+            if (!accepted) {
+                ++generation;
+                clearEligibility();
+                detail->clear();
+                detailStatus->setText("Постоянная выдача не начата. "
+                                      "Для нового действия заново проверьте слот.");
+                updateButtons();
+                return;
+            }
+            // The literal acknowledgement and the distinct grant token
+            // originate only from this explicit persistent-warning modal.
+            start(Request::Grant, target.id, target, {}, {}, value);
+        });
+        updateButtons();
+        box->QDialog::open();
+    }
+
     void handleRetryResult(Request next, const Target &target,
                            const std::optional<RetryReview> &accepted,
                            bool usable, int exit, const QByteArray &wire) {
@@ -745,9 +900,104 @@ class SystemApps final : public QWidget {
         }
     }
 
+    void handleGrantResult(Request next, const Target &target,
+                           const std::optional<GrantReview> &accepted,
+                           bool usable, int exit, const QByteArray &wire) {
+        if (next == Request::Grant) {
+            const auto result = usable && accepted
+                ? Ops::systemPermissionGrant(wire, target, *accepted) : std::nullopt;
+            if (accepted && result && result->scopeRisk == accepted->scopeRisk
+                && result->status == "confirmed" && exit == 0) {
+                historicalReceipt = grantReceiptText(target, *result)
+                    + "\n\nКоманда подтвердила долговечную сохранённую выдачу. "
+                      "Фактический доступ, ресурсы и запуск не проверялись.";
+                detail->setPlainText(historicalReceipt);
+                start(Request::PostGrantReview, target.id, target);
+            } else if (accepted && result && result->scopeRisk == accepted->scopeRisk
+                       && result->status != "confirmed" && exit == 1) {
+                completeAction(grantReceiptText(target, *result)
+                    + "\n\nДаже при ошибке выданное право может уже учитываться. "
+                      "Ревизия или блокировка могли измениться и без попытки создания маркера выдачи. "
+                      "Не считайте прежний отказ сохранённым. Текущее состояние неизвестно; "
+                      "проверьте слот вручную и при необходимости отдельно запросите отзыв.",
+                    "Постоянная выдача не подтверждена; право уже может быть выдано. "
+                    "Автоматического повтора, отката или отзыва нет.");
+            } else {
+                completeAction(targetText(target)
+                    + "\n\nНет пригодного отчёта об операции. Право может уже быть выдано; "
+                      "ревизия или блокировка также могли измениться. Не считайте прежний отказ "
+                      "сохранённым. Проверьте точный слот вручную.",
+                    "Результат постоянной выдачи неизвестен. Автоматического повтора, отката или отзыва нет.");
+            }
+            return;
+        }
+        const auto value = usable ? Ops::systemPermissionGrantReview(wire, target) : std::nullopt;
+        const bool observed = value && value->status == "observed" && exit == 0;
+        const bool nonAction = value && value->status != "observed" && exit == 1;
+        if (next == Request::PostGrantReview) {
+            // A positive review of a now-Granted scope correctly returns
+            // blocked/nonzero, with a known saved grant and no token. A
+            // post-read is never a fresh mutation opportunity. The parser
+            // requires the same exact target's fixed risk in every reply.
+            if (nonAction && value->status == "blocked" && value->savedDecision == "granted"
+                && value->profileStatus == "existing" && value->revisionStatus == "valid"
+                && value->promptLockStatus == "existing" && value->localTrust == "trusted"
+                && value->preapprovedByRule == target.preapproved
+                && value->reason == QString("canonical_grant_denial_required")
+                && !value->grantStateSha && selectedId() == target.id) {
+                completeAction(historicalReceipt + "\n\nНовое наблюдение:\n" + grantReviewText(target, *value),
+                    "Долговечная постоянная выдача подтверждена; в новом наблюдении право выдано "
+                    "как сохранённое решение. Фактический доступ и готовность к запуску не проверялись. "
+                    "Состояние может измениться после наблюдения.");
+            } else {
+                // Any new token from a now-Denied post-read is discarded.
+                postGrantUnknown((observed || nonAction)
+                    ? "\n\nНовое наблюдение:\n" + grantReviewText(target, *value) : QString());
+            }
+            return;
+        }
+        if (next != Request::GrantReview)
+            return;
+        if (observed && sameTarget(target)) {
+            detail->setPlainText(grantReviewText(target, *value));
+            confirmGrant(target, *value);
+        } else {
+            clearEligibility();
+            QString text = nonAction ? grantReviewText(target, *value) : targetText(target);
+            if (nonAction && value->status == "blocked" && value->savedDecision == "denied"
+                && value->revisionStatus == "missing" && value->profileStatus == "existing"
+                && value->localTrust == "trusted" && value->reason == QString("canonical_grant_revision_unverified")) {
+                text += "\n\nИсторический отказ не имеет служебной ревизии. Если вы независимо "
+                        "подтвердили буквальный канонический HOME, XDG_STATE_HOME по умолчанию "
+                        "и точную системную сборку, можно вручную отдельно подтвердить отказ "
+                        "обычной командой актуального CLI:\n"
+                    + QString("bundle revoke --sha256 ") + target.digest + " " + slotPath(target.id)
+                    + " " + target.scope
+                    + "\nОбычная команда не проверяет root системный слот и не является "
+                      "каноническим наблюдением. После неё заново проверьте слот и право. "
+                      "Окно ничего не запускает автоматически.";
+            } else if (nonAction && value->revisionStatus == "unknown") {
+                text += "\n\nРевизия неизвестна или повреждена. Не изменяйте и не удаляйте "
+                        "служебные записи вручную. Новая условная операция не начата; "
+                        "текущее решение не утверждается.";
+            }
+            detail->setPlainText(text);
+            if (nonAction && value->status == "blocked" && value->savedDecision == "granted"
+                && value->revisionStatus == "valid" && value->localTrust == "trusted"
+                && value->reason == QString("canonical_grant_denial_required")) {
+                detailStatus->setText("В свежем наблюдении право уже выдано как сохранённое решение. "
+                                      "Новая выдача не начата; запуск и фактический доступ не проверялись.");
+            } else {
+                detailStatus->setText("Пригодное наблюдение для постоянной выдачи не получено. "
+                                      "Операция не начата; для нового действия заново проверьте слот и право.");
+            }
+        }
+    }
+
     void handleResult(Request next, const QString &id, const std::optional<Target> &target,
                       const std::optional<Review> &accepted,
-                      const std::optional<RetryReview> &acceptedRetry, bool usable, int exit,
+                      const std::optional<RetryReview> &acceptedRetry,
+                      const std::optional<GrantReview> &acceptedGrant, bool usable, int exit,
                       const QByteArray &wire) {
         if (next == Request::List) {
             if (!usable)
@@ -783,6 +1033,10 @@ class SystemApps final : public QWidget {
         }
         if (!target)
             return; // Every required-right request has an exact target.
+        if (isGrantLane(next)) {
+            handleGrantResult(next, *target, acceptedGrant, usable, exit, wire);
+            return;
+        }
         if (isRetryLane(next)) {
             handleRetryResult(next, *target, acceptedRetry, usable, exit, wire);
             return;
@@ -842,7 +1096,8 @@ class SystemApps final : public QWidget {
     }
 
     void start(Request next, const QString &id = {}, std::optional<Target> target = {},
-               std::optional<Review> accepted = {}, std::optional<RetryReview> acceptedRetry = {}) {
+               std::optional<Review> accepted = {}, std::optional<RetryReview> acceptedRetry = {},
+               std::optional<GrantReview> acceptedGrant = {}) {
         if (job || confirmation || acknowledgement)
             return;
         if (next == Request::Inspect && (!Ops::isSystemAppId(id) || selectedId() != id))
@@ -852,7 +1107,8 @@ class SystemApps final : public QWidget {
             return;
         if (isPostRead(next) && (!target || target->id != id))
             return;
-        if ((accepted && next != Request::Revoke) || (acceptedRetry && next != Request::Retry))
+        if ((accepted && next != Request::Revoke) || (acceptedRetry && next != Request::Retry)
+            || (acceptedGrant && next != Request::Grant))
             return;
         QStringList args;
         if (next == Request::List)
@@ -862,6 +1118,8 @@ class SystemApps final : public QWidget {
         else {
             const QString verb = next == Request::Revoke ? "revoke"
                 : next == Request::Retry ? "retry"
+                : next == Request::Grant ? "grant"
+                : isGrantLane(next) ? "grant-review"
                 : isRetryLane(next) ? "retry-review" : "review";
             args = {"system-apps", "permissions", verb,
                     "--sha256", target->digest, "--publisher-sha256", target->publisher,
@@ -887,6 +1145,17 @@ class SystemApps final : public QWidget {
                 }
                 args << "--if-retry-state" << *acceptedRetry->retryStateSha;
                 acceptedRetry->retryStateSha.reset();
+            } else if (next == Request::Grant) {
+                if (!acceptedGrant || !acceptedGrant->grantStateSha
+                    || !Ops::isSha(*acceptedGrant->grantStateSha)) {
+                    clearEligibility();
+                    updateButtons();
+                    return;
+                }
+                args << "--if-grant-state" << *acceptedGrant->grantStateSha << "--confirm-persistent-grant";
+                // The frozen receipt metadata outlives the token; only
+                // this invocation receives the one-use comparison value.
+                acceptedGrant->grantStateSha.reset();
             }
             args << target->id << target->scope << "--json";
         }
@@ -907,14 +1176,23 @@ class SystemApps final : public QWidget {
             detailStatus->setText("Проверяется каноническое решение для права " + target->scope + "…");
         } else if (next == Request::RetryReview) {
             detailStatus->setText("Проверяется возможность повторного запроса права " + target->scope + "…");
+        } else if (next == Request::GrantReview) {
+            detailStatus->setText("Проверяется возможность постоянной выдачи права " + target->scope + "…");
         } else if (isWriter(next)) {
             clearEligibility();
-            detail->setPlainText(targetText(*target));
-            detailStatus->setText(next == Request::Retry
+            detail->setPlainText(next == Request::Grant
+                ? "Принятое наблюдение перед командой (не текущая проверка):\n\n"
+                    + grantReviewText(*target, *acceptedGrant)
+                : targetText(*target));
+            detailStatus->setText(next == Request::Grant
+                ? "Выполняется одна явно подтверждённая постоянная выдача. Не прерывайте операцию."
+                : next == Request::Retry
                 ? "Выполняется одна подтверждённая команда разрешения повторного запроса. Не прерывайте операцию."
                 : "Выполняется один подтверждённый пользователем запрос отзыва. Не прерывайте операцию.");
         } else {
-            detailStatus->setText(next == Request::PostRetryReview
+            detailStatus->setText(next == Request::PostGrantReview
+                ? "Контрольное чтение после подтверждённого отчёта о постоянной выдаче…"
+                : next == Request::PostRetryReview
                 ? "Контрольное чтение после подтверждённого разрешения повторного запроса…"
                 : "Повторное чтение после подтверждённого отчёта об отзыве…");
         }
@@ -955,7 +1233,9 @@ class SystemApps final : public QWidget {
                 if (e == QProcess::FailedToStart) {
                     release(p);
                     completeAction(targetText(*target) + "\n\nCLI не удалось запустить; дочерний процесс не начался.",
-                                   next == Request::Retry
+                                   next == Request::Grant
+                                       ? "Команда постоянной выдачи не начата; текущее состояние не проверено."
+                                       : next == Request::Retry
                                        ? "Команда разрешения повторного запроса не начата; текущее состояние не проверено."
                                        : "Отзыв не начат этой командой; текущее состояние не проверено.");
                 } else {
@@ -972,7 +1252,7 @@ class SystemApps final : public QWidget {
             }
         });
         connect(p, &QProcess::finished, this,
-            [this, p, token, next, id, target, accepted, acceptedRetry](int exit, QProcess::ExitStatus how) {
+            [this, p, token, next, id, target, accepted, acceptedRetry, acceptedGrant](int exit, QProcess::ExitStatus how) {
             if (job != p)
                 return;
             drain(p, QProcess::StandardOutput, token);
@@ -987,14 +1267,18 @@ class SystemApps final : public QWidget {
                 detailStatus->setText("Чтение не подтверждено. Повторите вручную.");
                 return;
             }
-            handleResult(next, id, target, accepted, acceptedRetry, usable, exit, wire);
+            handleResult(next, id, target, accepted, acceptedRetry, acceptedGrant, usable, exit, wire);
             updateButtons();
         });
         QTimer::singleShot(next == Request::List ? 30000 : 120000, this, [this, p, token] {
             if (!current(p, token))
                 return;
             if (writing()) {
-                if (isRetryLane(request)) {
+                if (isGrantLane(request)) {
+                    detailStatus->setText(poisoned
+                        ? "Ответ постоянной выдачи не подтверждён, операция ещё выполняется. Прервать её нельзя."
+                        : "Команда постоянной выдачи ещё выполняется. Прервать её нельзя; ожидается естественное завершение.");
+                } else if (isRetryLane(request)) {
                     detailStatus->setText(poisoned
                         ? "Ответ разрешения повторного запроса не подтверждён, операция ещё выполняется. Прервать её нельзя."
                         : "Команда разрешения повторного запроса ещё выполняется. Прервать её нельзя; ожидается естественное завершение.");
@@ -1015,7 +1299,9 @@ class SystemApps final : public QWidget {
         if (object == QCoreApplication::instance() && event->type() == QEvent::Quit && quitGuard) {
             quitRequested = true;
             if (writing()) {
-                detailStatus->setText(isRetryLane(request)
+                detailStatus->setText(isGrantLane(request)
+                    ? "Завершение приложения отложено до результата постоянной выдачи. Операция не прерывается."
+                    : isRetryLane(request)
                     ? "Завершение приложения отложено до результата разрешения повторного запроса. Операция не прерывается."
                     : "Завершение приложения отложено до результата отзыва. Операция не прерывается.");
             } else if (job && isPostRead(request)) {
@@ -1031,7 +1317,9 @@ class SystemApps final : public QWidget {
         if (writing()) {
             closeRequested = true;
             event->ignore();
-            detailStatus->setText(isRetryLane(request)
+            detailStatus->setText(isGrantLane(request)
+                ? "Закрытие отложено до результата постоянной выдачи. Операция не прерывается."
+                : isRetryLane(request)
                 ? "Закрытие отложено до результата разрешения повторного запроса. Операция не прерывается."
                 : "Закрытие отложено до результата отзыва. Операция не прерывается.");
             return;
@@ -1062,8 +1350,9 @@ public:
             "Системное место установки /usr/lib/bundle/system-apps. Список, проверка слота и "
             "проверка решения доступны только для чтения. Отдельно можно явно запретить одно "
             "обязательное право точной сборки в каноническом профиле или отдельно разрешить "
-            "повторный запрос ранее запрещённого права после строгой проверки. Нет выдачи прав, "
-            "установки или запуска; происхождение будущего процесса не проверяется.",
+            "повторный запрос либо постоянную выдачу одного ранее запрещённого права после "
+            "отдельной строгой проверки и явного подтверждения. Нет установки или запуска; "
+            "происхождение будущего процесса и фактический доступ не проверяются.",
             "systemAppsDisclaimer"));
         auto *bar = new QHBoxLayout;
         refresh->setObjectName("systemAppsRefresh");
@@ -1093,10 +1382,14 @@ public:
         scopeChoice->setPlaceholderText("Выберите обязательное право");
         reviewButton->setObjectName("systemAppsReviewRequired");
         retryReviewButton->setObjectName("systemAppsRetryReviewRequired");
+        grantReviewButton->setObjectName("systemAppsGrantReviewRequired");
         reduction->addWidget(scopeChoice, 1);
         reduction->addWidget(reviewButton);
-        reduction->addWidget(retryReviewButton);
         root->addLayout(reduction);
+        auto *positive = new QHBoxLayout;
+        positive->addWidget(retryReviewButton, 1);
+        positive->addWidget(grantReviewButton, 1);
+        root->addLayout(positive);
         root->addWidget(detailStatus);
         detail->setObjectName("systemAppsDetail");
         detail->setAccessibleName("Наблюдение пакета, политики и локальных решений");
@@ -1115,6 +1408,10 @@ public:
         connect(retryReviewButton, &QPushButton::clicked, this, [this] {
             if (auto target = selectedTarget())
                 start(Request::RetryReview, target->id, *target);
+        });
+        connect(grantReviewButton, &QPushButton::clicked, this, [this] {
+            if (auto target = selectedTarget())
+                start(Request::GrantReview, target->id, *target);
         });
         connect(scopeChoice, &QComboBox::currentIndexChanged, this, [this](int) {
             if (confirmation)

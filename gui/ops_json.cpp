@@ -282,6 +282,41 @@ void observedRetryReview(const SystemPermissionRetryReview &review,
     need(!requireToken || review.retryStateSha.has_value());
     need(!review.retryStateSha || isSha(*review.retryStateSha));
 }
+// Exact v1 fixed requested-scope risk text from the runtime grant schema.
+// Do not trust arbitrary report text, even in a blocked/error reply; this
+// description is not a host resource observation or an admission result.
+const char *grantScopeRisk(const QString &scope) {
+    if (scope == "network")
+        return "Host network access, including local services; no domain filter.";
+    if (scope == "wayland")
+        return "Current Wayland compositor and its permitted window/input/clipboard protocols; not per-application clipboard isolation.";
+    if (scope == "audio")
+        return "Shared audio service: playback, microphone and system audio capture.";
+    if (scope == "notifications")
+        return "Filtered notification method access; outgoing destinationless D-Bus broadcasts may also be possible.";
+    if (scope == "device=dri")
+        return "All exposed DRI render nodes and their driver interfaces.";
+    if (scope == "x11")
+        return "Shared X11 may expose other applications' input, clipboard and window contents and allow input event injection; conflicts with effective host networking.";
+    if (scope == "cups")
+        return "Discloses local account name and UID/GID; shared CUPS scheduler may permit job/queue inspection, printing, administration and remote backends, not print-only.";
+    if (scope == "pcsc")
+        return "Shared PC/SC service and all daemon-authorized cards/tokens; may read/write data, authenticate, sign, use unlocked cards, issue reader control and PIN attempts including card lock; per-operation consent is not guaranteed.";
+    throw Invalid{};
+}
+void observedGrantReview(const SystemPermissionGrantReview &review,
+                        const SystemReductionTarget &target, bool requireToken) {
+    need(review.status == "observed" && review.preapprovedByRule == target.preapproved
+        && review.savedDecision == "denied" && review.profileStatus == "existing"
+        && review.revisionStatus == "valid"
+        && oneOf(review.promptLockStatus, {"existing", "absent"})
+        && review.localTrust == "trusted" && !review.reason
+        && review.scopeRisk == QLatin1String(grantScopeRisk(target.scope)));
+    // Only the accepted typed grant review can match a later receipt. Its
+    // one-use comparison token may already have been discarded by the UI.
+    need(!requireToken || review.grantStateSha.has_value());
+    need(!review.grantStateSha || isSha(*review.grantStateSha));
+}
 quint32 u32(const QVariant &v) {
     const auto n = number(v);
     need(n <= std::numeric_limits<quint32>::max());
@@ -863,6 +898,105 @@ std::optional<SystemPermissionRetryReceipt> systemPermissionRetry(
             // the accepted denial; an outer root/scratch invalidation may
             // also preserve that historical before value. It is never a
             // statement that state stayed unchanged or a basis for retry.
+        }
+        return out;
+    } catch (const Invalid &) { return {}; }
+}
+
+std::optional<SystemPermissionGrantReview> systemPermissionGrantReview(
+    const QByteArray &wire, const SystemReductionTarget &target)
+{
+    try {
+        const auto m = fields(Reader(wire, systemReductionLimit, 20).read(),
+            {"schema","operation","id","sha256","publisher_sha256","policy_sha256","scope",
+             "status","preapproved_by_rule","saved_decision","profile_status","revision_status",
+             "prompt_lock_status","local_trust","grant_state_sha256","reason_code","execution_origin","scope_risk"});
+        systemPermissionAuthority(m, "required_permission_grant_review", target);
+        SystemPermissionGrantReview out{
+            str(m["status"]), str(m["saved_decision"]), str(m["profile_status"]),
+            str(m["revision_status"]), str(m["prompt_lock_status"]), str(m["local_trust"]), str(m["scope_risk"]),
+            nullableSha(m["grant_state_sha256"]), nullableCode(m["reason_code"]),
+            nullableBoolean(m["preapproved_by_rule"])};
+        need(out.scopeRisk == QLatin1String(grantScopeRisk(target.scope)));
+        if (out.status == "observed") {
+            observedGrantReview(out, target, true);
+        } else if (out.status == "blocked" && out.localTrust == "trusted") {
+            // A complete coherent observation can still be ineligible for
+            // grant. No token or positive action is implied by trusted here.
+            need(out.preapprovedByRule == target.preapproved
+                && out.profileStatus == "existing"
+                && oneOf(out.promptLockStatus, {"existing", "absent"})
+                && savedReductionDecision(out.savedDecision) && !out.grantStateSha);
+            need((out.reason == QString("canonical_grant_revision_unverified")
+                    && oneOf(out.revisionStatus, {"missing", "unknown"}))
+                || (out.reason == QString("canonical_grant_denial_required")
+                    && out.revisionStatus == "valid" && out.savedDecision != "denied"));
+        } else {
+            // An incomplete, busy or changed observation cannot retain old
+            // saved facts, trusted status, or any actionable grant token.
+            need(oneOf(out.status, {"blocked", "stale", "unknown"})
+                && out.savedDecision == "unknown" && out.profileStatus == "unknown"
+                && out.revisionStatus == "unknown" && out.promptLockStatus == "unknown"
+                && oneOf(out.localTrust, {"not_checked", "not_confirmed"})
+                && (!out.preapprovedByRule || *out.preapprovedByRule == target.preapproved)
+                && !out.grantStateSha && out.reason);
+        }
+        return out;
+    } catch (const Invalid &) { return {}; }
+}
+
+std::optional<SystemPermissionGrantReceipt> systemPermissionGrant(
+    const QByteArray &wire, const SystemReductionTarget &target,
+    const SystemPermissionGrantReview &accepted)
+{
+    try {
+        const auto m = fields(Reader(wire, systemReductionLimit, 20).read(),
+            {"schema","operation","id","sha256","publisher_sha256","policy_sha256","scope",
+             "status","preapproved_by_rule","before","after","revision_change",
+             "prompt_lock_provisioning","grant_marker_attempted","local_trust","reason_code","execution_origin","scope_risk"});
+        systemPermissionAuthority(m, "required_permission_grant", target);
+        observedGrantReview(accepted, target, false);
+        SystemPermissionGrantReceipt out{
+            str(m["status"]), str(m["revision_change"]), str(m["prompt_lock_provisioning"]),
+            str(m["local_trust"]), str(m["scope_risk"]), nullableReductionDecision(m["before"]),
+            nullableReductionDecision(m["after"]), nullableCode(m["reason_code"]),
+            nullableBoolean(m["preapproved_by_rule"]), boolean(m["grant_marker_attempted"])};
+        need(out.scopeRisk == QLatin1String(grantScopeRisk(target.scope)));
+        need(oneOf(out.revisionChange, {"not_attempted", "advanced", "unconfirmed"})
+            && oneOf(out.promptLockProvisioning, {"not_attempted", "created", "unconfirmed"})
+            && (!out.preapprovedByRule || *out.preapprovedByRule == target.preapproved));
+        const bool revisionAttempted = out.revisionChange != "not_attempted";
+        const bool promptAttempted = out.promptLockProvisioning != "not_attempted";
+        const bool attempted = revisionAttempted || promptAttempted || out.grantMarkerAttempted;
+        // The protocol can only create the one previously absent prompt
+        // lock, then advance the version, then attempt the grant marker.
+        if (accepted.promptLockStatus == "existing")
+            need(!promptAttempted);
+        if (revisionAttempted && accepted.promptLockStatus == "absent")
+            need(out.promptLockProvisioning == "created");
+        if (out.promptLockProvisioning == "unconfirmed")
+            need(!revisionAttempted && !out.grantMarkerAttempted);
+        if (out.grantMarkerAttempted)
+            need(out.revisionChange == "advanced");
+
+        if (out.status == "confirmed") {
+            need(out.preapprovedByRule == target.preapproved
+                && out.before == QString("denied") && out.after == QString("granted")
+                && out.revisionChange == "advanced" && out.grantMarkerAttempted
+                && out.promptLockProvisioning == (accepted.promptLockStatus == "existing"
+                    ? "not_attempted" : "created")
+                && out.localTrust == "trusted" && !out.reason);
+        } else {
+            need(oneOf(out.status, {"blocked", "stale", "error", "unconfirmed"})
+                && !out.after && out.reason
+                && oneOf(out.localTrust, {"not_checked", "not_confirmed"})
+                && (out.status == "unconfirmed") == attempted);
+            if (attempted)
+                need(out.before == QString("denied") && out.localTrust == "not_confirmed");
+            // Before a mutation, a newly observed state may differ from
+            // the accepted denial; an outer root/scratch invalidation may
+            // also preserve that historical before value. It is never a
+            // statement that state stayed unchanged or a basis for grant.
         }
         return out;
     } catch (const Invalid &) { return {}; }
