@@ -56,11 +56,12 @@ impl SelectedWritable<'_> {
 
     /// Only local metadata checks. The full portal/source proof is checked
     /// separately, without retaining the publisher guard.
-    pub(super) fn check_local(&self, choices: &File, lock: &File) -> Result<()> {
-        validate_lock(self.policy, CHOICES, choices)?;
-        validate_lock(self.policy, LOCK, lock)?;
-        same_marker(self.policy, Some(&self.marker))
+    // The launch transaction already proves the held profile and both exact
+    // lock names. Repeat only metadata of those held objects and marker.
+    pub(super) fn check_launch_local(&self, choices: &File, lock: &File) -> Result<()> {
+        check_launch_selected(self.policy, CHOICES, choices, LOCK, lock, MARKER, Some(&self.marker))
     }
+
 }
 
 fn virtual_path(export: &selected::Export) -> Result<PathBuf> {
@@ -207,10 +208,6 @@ fn strict_lock(policy: &Policy, name: &str, wait: bool) -> Result<File> {
     Ok(file)
 }
 
-pub(super) fn lock_choices(policy: &Policy) -> Result<File> {
-    strict_lock(policy, CHOICES, true)
-}
-
 pub(super) fn lock_documents(policy: &Policy) -> Result<File> {
     strict_lock(policy, LOCK, false)
 }
@@ -244,17 +241,39 @@ fn marker_pin(policy: &Policy) -> Result<Option<File>> {
 }
 
 fn same_marker_named(policy: &Policy, name: &CStr, expected: Option<&File>) -> Result<()> {
-    let (_, stamp) = profile(policy)?;
-    match (expected, marker_pin_named(policy, name)?) {
-        (None, None) => Ok(()),
-        (Some(old), Some(new)) => {
-            if empty_stamp(old, stamp.id.mount)? != empty_stamp(&new, stamp.id.mount)? {
-                return Err("writable permission marker changed; reopen the package".into());
-            }
-            Ok(())
-        }
-        _ => Err("writable permission marker changed; reopen the package".into()),
+    if name != MARKER && name != COPY_MARKER {
+        return Err("invalid selected document marker".into());
     }
+    // Keep the original held marker authoritative. Do not open any possibly
+    // replaced entry (including a directory alias) during launch validation.
+    let (dir, stamp) = profile(policy)?;
+    match expected {
+        Some(old) => { named_empty(dir, stamp.id.mount, name, old)?; }
+        None if FileStamp::at(dir, name)?.is_none() => {}
+        None => return Err("document marker changed; reopen the package".into()),
+    }
+    policy.validate_held_profile(dir)
+
+}
+
+pub(super) fn check_launch_selected(policy: &Policy, choices_name: &str, choices: &File,
+    lock_name: &str, lock: &File, marker: &CStr, expected: Option<&File>) -> Result<()> {
+    if marker != MARKER && marker != COPY_MARKER { return Err("invalid selected marker".into()); }
+    let dir = policy.profile.as_deref().ok_or("missing held selected profile")?;
+    let mount = DirStamp::read(dir)?.id.mount;
+    // Exact selected-write/copy legacy lock contract remains 0600.
+    named_empty(dir, mount, &CString::new(choices_name)?, choices)?;
+    named_empty(dir, mount, &CString::new(lock_name)?, lock)?;
+    match expected {
+        Some(old) => { named_empty(dir, mount, marker, old)?; }
+        None if FileStamp::at(dir, marker)?.is_none() => {}
+        None => return Err("selected marker changed".into()),
+    }
+    Ok(())
+}
+
+pub(super) fn check_launch_copy(policy: &Policy, choices: &File, lock: &File, marker: Option<&File>) -> Result<()> {
+    check_launch_selected(policy, CHOICES, choices, COPY_LOCK, lock, COPY_MARKER, marker)
 }
 
 fn same_marker(policy: &Policy, expected: Option<&File>) -> Result<()> {
@@ -279,11 +298,6 @@ pub(super) fn check_copy_marker(policy: &Policy, lock: &File, marker: Option<&Fi
     validate_lock(policy, COPY_LOCK, lock)
         .and_then(|()| same_marker_named(policy, COPY_MARKER, marker))
         .map_err(|_| "selected document copy lock or marker changed; reopen the package".into())
-}
-
-pub(super) fn check_copy_choices(policy: &Policy, choices: &File) -> Result<()> {
-    validate_lock(policy, CHOICES, choices)
-        .map_err(|_| "selected document copy choices guard changed".into())
 }
 
 pub(super) fn copy_profile_inode(policy: &Policy) -> Result<(u64, u64)> {

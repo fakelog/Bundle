@@ -498,22 +498,15 @@ impl Policy {
         Ok(())
     }
 
+    fn needs_launch_choices(&self) -> bool {
+        !self.required.is_empty() || !self.devices.is_empty()
+            || self.requested.iter().any(|p| prompt::optional_request_key(p.name()))
+    }
+
+    // Legacy management-facing helper; every actual LaunchAccess uses the
+    // stricter held-profile ChoicesGuard, even for optional-only launches.
     pub fn lock_required_for_launch(&self) -> Result<Option<fs::File>> {
-        // X11 is incompatible with effective host networking; CUPS exposes
-        // the local scheduler and an account projection; PC/SC exposes the
-        // local smart-card service. Notifications/desktop-settings share a
-        // filtered session proxy. Even optional saved decisions for these
-        // resources need the choices guard throughout staging/spawn.
-        if self.required.is_empty()
-            && self.devices.is_empty()
-            && !self.requested.contains(&Permission::X11)
-            && !self.requested.contains(&Permission::Cups)
-            && !self.requested.contains(&Permission::Pcsc)
-            && !self.requested.contains(&Permission::Notifications)
-            && !self.requested.contains(&Permission::DesktopSettings)
-        {
-            return Ok(None);
-        }
+        if !self.needs_launch_choices() { return Ok(None); }
         let lock = self.choices_lock()?;
         self.check_required()?;
         Ok(Some(lock))

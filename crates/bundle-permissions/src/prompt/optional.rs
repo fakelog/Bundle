@@ -107,11 +107,14 @@ fn create(path: &Path) -> Result<File> {
 }
 
 fn matches_pin(original: &File, path: &Path) -> Result<bool> {
-    let Some(current) = pin(path)? else {
-        return Ok(false);
+    // A replaced path can denote the leased profile itself. Metadata only:
+    // opening and closing a second FD could release its POSIX record lock.
+    let b = match path.symlink_metadata() {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
     };
     let a = original.metadata()?;
-    let b = current.metadata()?;
     if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
         return Ok(false);
     }
@@ -166,26 +169,41 @@ impl Consent {
         matches!(self.grant, Grant::Once)
     }
 
-    pub(super) fn validate(&self, base: &Path) -> Result<()> {
-        self.pending.validate(base)?;
-        let path = base.join(self.scope().name());
-        let current = match &self.grant {
-            Grant::Once => pin(&path)?.is_none(),
-            Grant::Persistent(grant) => matches_pin(grant, &path)?,
+    // Actual launch uses the already-held digest FD and exact active/saved
+    // inode. No lookup via HOME, no second open of a substituted leaf.
+    pub(super) fn validate(&self, profile: &File) -> Result<()> {
+        use crate::system_profile::{DirStamp, FileStamp};
+        use std::ffi::CString;
+        let mount = DirStamp::read(profile)?.id.mount;
+        // SAFETY: geteuid requires no arguments.
+        let uid = unsafe { libc::geteuid() };
+        let same = |name: &str, held: Option<&File>| -> Result<()> {
+            let name = CString::new(name)?;
+            let expected = held.map(|fd| {
+                checked(fd)?;
+                FileStamp::read(fd)?.launch_regular(uid, mount, 0)
+            }).transpose()?;
+            if FileStamp::at(profile, &name)? != expected {
+                return Err("optional permission choice changed; reopen the package".into());
+            }
+            Ok(())
         };
-        if !current {
-            return Err("optional permission choice changed; reopen the package".into());
-        }
-        Ok(())
+        same(&format!("optional-request-{}", self.scope().name()), Some(&self.pending.active))?;
+        same(self.scope().name(), match &self.grant {
+            Grant::Once => None,
+            Grant::Persistent(grant) => Some(grant),
+        })
     }
 
-    // Under the same choices guard as resource staging and the final trusted
-    // spawn. A crashed/abandoned request may leave a marker, but no decision
-    // can be reconstructed from it, and the next prompt replaces it.
-    pub(super) fn consume(&self, base: &Path) -> Result<()> {
-        self.validate(base)?;
-        if !cancel_optional_request(base, self.scope().name())? {
-            return Err("optional permission request was cancelled".into());
+    // Exact cooperative cancellation rendezvous, not a grant or a retry.
+    // A crashed/abandoned request alone confers no permission.
+    pub(super) fn consume(&self, profile: &File) -> Result<()> {
+        use std::{ffi::CString, os::fd::AsRawFd};
+        self.validate(profile)?;
+        let name = CString::new(format!("optional-request-{}", self.scope().name()))?;
+        // SAFETY: held profile and literal component for the validated scope.
+        if unsafe { libc::unlinkat(profile.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
         }
         Ok(())
     }

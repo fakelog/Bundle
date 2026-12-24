@@ -3,6 +3,8 @@
 //! never provisions a profile, lock, revision or publisher pin. Mutation
 //! helpers borrow the existing profile FD: opening and closing an additional
 //! descriptor for that inode could release a process-owned snapshot lease.
+pub(crate) mod launch_leaf;
+
 use crate::{
     Policy,
     device_grants::DeviceGrantMode,
@@ -99,7 +101,9 @@ fn fd_stat(file: &File, mask: u32) -> io::Result<libc::statx> {
     )
 }
 fn at_stat(parent: RawFd, name: &CStr, mask: u32) -> io::Result<Option<libc::statx>> {
-    match stat(parent, name, libc::AT_SYMLINK_NOFOLLOW, mask) {
+    // Observe the name without activating an automount at its terminal
+    // leaf. Compare that unopened entry to the already held authority.
+    match stat(parent, name, libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT, mask) {
         Ok(s) => Ok(Some(s)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),

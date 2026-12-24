@@ -51,9 +51,8 @@ impl SelectedCopy<'_> {
         self.snapshot.revalidate()
     }
 
-    pub(super) fn check_local(&self, choices: &File, lock: &File) -> Result<()> {
-        native::check_copy_choices(self.policy, choices)?;
-        native::check_copy_marker(self.policy, lock, self.marker.as_ref())
+    pub(super) fn check_launch_local(&self, choices: &File, lock: &File) -> Result<()> {
+        native::check_launch_copy(self.policy, choices, lock, self.marker.as_ref())
     }
 
     pub(super) fn verified_file(&self) -> Result<File> {
@@ -110,9 +109,8 @@ impl SelectedCopies<'_> {
         Ok(())
     }
 
-    pub(super) fn check_local(&self, choices: &File, lock: &File) -> Result<()> {
-        native::check_copy_choices(self.policy, choices)?;
-        native::check_copy_marker(self.policy, lock, self.marker.as_ref())
+    pub(super) fn check_launch_local(&self, choices: &File, lock: &File) -> Result<()> {
+        native::check_launch_copy(self.policy, choices, lock, self.marker.as_ref())
     }
 
     pub(super) fn verified_files(&self) -> Result<(File, Vec<File>)> {

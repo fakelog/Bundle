@@ -47,7 +47,7 @@ pub(super) fn serial_keys(manifest: &Manifest) -> BTreeSet<String> {
         .map(|(name, _, _)| format!("device={name}")).collect()
 }
 
-fn valid_serial_paths(paths: &BTreeSet<String>) -> bool {
+pub(super) fn valid_serial_paths(paths: &BTreeSet<String>) -> bool {
     (1..=16).contains(&paths.len()) && paths.iter().all(|path| serial_node(path).is_some())
 }
 
@@ -79,7 +79,7 @@ fn encode(paths: &BTreeSet<String>) -> Result<Vec<u8>> {
     Ok(body)
 }
 
-fn decode(bytes: &[u8]) -> Result<DeviceGrantMode> {
+pub(super) fn decode(bytes: &[u8]) -> Result<DeviceGrantMode> {
     if bytes.is_empty() {
         return Ok(DeviceGrantMode::AllMatching);
     }

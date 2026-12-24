@@ -7,6 +7,8 @@ use bundle_core::{Device, Manifest, Permission, Result};
 use std::{fs::File, os::unix::fs::MetadataExt, sync::Arc};
 
 mod access;
+mod launch_authority;
+mod launch_decisions;
 mod copy_selected;
 mod folder;
 mod optional;

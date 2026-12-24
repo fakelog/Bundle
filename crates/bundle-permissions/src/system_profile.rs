@@ -54,6 +54,9 @@ const MAX_NAME: usize = 255;
 const MAX_PATH: usize = 4096;
 // Linux uapi/linux/magic.h: kernel FUSE superblock type (also fuseblk).
 const FUSE_SUPER_MAGIC: libc::c_long = 0x65735546;
+// Linux uapi/linux/magic.h. A not-yet-triggered autofs directory may
+// activate on lookup of a child despite AT_NO_AUTOMOUNT on the terminal name.
+const AUTOFS_SUPER_MAGIC: libc::c_long = 0x0187;
 const ID_MASK: u32 = libc::STATX_INO | libc::STATX_MNT_ID | libc::STATX_TYPE;
 const MODE_MASK: u32 = ID_MASK | libc::STATX_MODE | libc::STATX_UID | libc::STATX_GID;
 const FILE_MASK: u32 =
@@ -62,15 +65,24 @@ const FILE_MASK: u32 =
 // A userspace filesystem can fabricate root-owned metadata for an entire
 // ancestor chain. Check every actual pinned security directory or file,
 // including the existing profile descriptor, without reopening that inode.
-fn reject_fuse(file: &File) -> Result<()> {
+fn super_magic(file: &File) -> Result<libc::c_long> {
     let mut info = MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: fstatfs initializes this record for the live file descriptor.
     if unsafe { libc::fstatfs(file.as_raw_fd(), info.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error().into());
     }
     // SAFETY: fstatfs succeeded.
-    if unsafe { info.assume_init() }.f_type as libc::c_long == FUSE_SUPER_MAGIC {
+    Ok(unsafe { info.assume_init() }.f_type as libc::c_long)
+}
+fn reject_fuse(file: &File) -> Result<()> {
+    if super_magic(file)? == FUSE_SUPER_MAGIC {
         return Err("canonical system application authority paths cannot be backed by FUSE".into());
+    }
+    Ok(())
+}
+fn reject_launch_fs(file: &File) -> Result<()> {
+    if matches!(super_magic(file)?, FUSE_SUPER_MAGIC | AUTOFS_SUPER_MAGIC) {
+        return Err("launch authority cannot descend into FUSE or inactive autofs".into());
     }
     Ok(())
 }
@@ -125,7 +137,9 @@ fn fd_stat(file: &File, mask: u32) -> Result<libc::statx> {
 }
 
 fn at_stat(parent: &File, name: &CStr, mask: u32) -> Result<Option<libc::statx>> {
-    match stat(parent.as_raw_fd(), name, libc::AT_SYMLINK_NOFOLLOW, mask) {
+    // Observe the name without activating an automount at its terminal
+    // leaf. Compare that unopened entry to the already held authority.
+    match stat(parent.as_raw_fd(), name, libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT, mask) {
         Ok(info) => Ok(Some(info)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
@@ -151,6 +165,11 @@ impl Identity {
     pub(super) fn read(file: &File) -> Result<Self> {
         Ok(Self::from_stat(&fd_stat(file, ID_MASK)?))
     }
+
+    // POSIX directory leases attach to the inode, not its vfsmount.
+    pub(super) fn same_inode(self, other: Self) -> bool {
+        self.dev == other.dev && self.inode == other.inode
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -174,11 +193,26 @@ impl DirStamp {
         reject_fuse(file)?;
         Ok(Self::from_stat(&fd_stat(file, MODE_MASK)?))
     }
+    pub(super) fn read_launch(file: &File) -> Result<Self> {
+        reject_launch_fs(file)?;
+        Ok(Self::from_stat(&fd_stat(file, MODE_MASK)?))
+    }
     pub(super) fn at(parent: &File, name: &CStr) -> Result<Option<Self>> {
         Ok(at_stat(parent, name, MODE_MASK)?
             .as_ref()
             .map(Self::from_stat))
     }
+    /// Portable launch may reuse an existing owner-only native directory
+    /// (e.g. a read-only publisher directory), unlike canonical system state
+    /// which must still be exactly 0700. No special or group/other access.
+    pub(super) fn launch_private(self, uid: u32, mount: Option<u64>) -> Result<Self> {
+        let dir = self.require(uid, false, mount)?;
+        if dir.mode & 0o7077 != 0 {
+            return Err(UNSAFE.into());
+        }
+        Ok(dir)
+    }
+
     pub(super) fn require(self, uid: u32, private: bool, mount: Option<u64>) -> Result<Self> {
         if self.id.kind != libc::S_IFDIR
             || self.uid != uid
@@ -225,6 +259,29 @@ impl FileStamp {
             .as_ref()
             .map(Self::from_stat))
     }
+    pub(super) fn launch_regular(self, uid: u32, mount: u64, len: u64) -> Result<Self> {
+        // Actual ordinary launch does not require one fixed owner access
+        // mode. No non-owner access, special bits, links or foreign mount.
+        let stamp = self;
+        if stamp.id.kind != libc::S_IFREG || stamp.uid != uid || stamp.links != 1
+            || stamp.id.mount != mount || stamp.mode & 0o7077 != 0 || stamp.bytes != len
+        {
+            return Err("unexpected launch authority file length".into());
+        }
+        Ok(stamp)
+    }
+
+    pub(super) fn launch_empty_marker(self, uid: u32, mount: u64, strict: bool) -> Result<()> {
+        if self.id.kind != libc::S_IFREG || self.id.mount != mount || self.bytes != 0 {
+            return Err("invalid launch marker".into());
+        }
+        if strict {
+            self.private(uid, mount)?;
+            if self.mode & 0o7777 != 0o600 { return Err("invalid private launch marker".into()); }
+        }
+        Ok(())
+    }
+
     fn root_file(self) -> Result<Self> {
         if self.id.kind != libc::S_IFREG
             || self.uid != 0
@@ -301,6 +358,75 @@ pub(super) fn require_proc(file: &File, mount: Option<u64>, kind: u32) -> Result
     Ok(id)
 }
 
+/// Distinct from an unsafe/replaced proc or authority. Only a failed
+/// data-capable open of the already classified exact pinned regular file
+/// gets this marker. Optional named records may remain Unknown.
+#[derive(Debug)]
+pub(super) struct LaunchDataUnavailable(io::Error);
+impl std::fmt::Display for LaunchDataUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "launch device grant content unavailable: {}", self.0)
+    }
+}
+impl std::error::Error for LaunchDataUnavailable {}
+
+// A launch can already own a process POSIX lease on its digest. For any
+// fresh proc-related FD, exclude that inode before opening, and immediately
+// reclassify the new FD before any error can drop it. Mount IDs alone cannot
+// distinguish bind aliases of a leased inode.
+fn guarded_proc_open(
+    parent: RawFd, name: &CStr, flags: i32, kind: u32, leased: Option<Identity>,
+) -> Result<File> {
+    guarded_proc_open_exact(parent, name, flags, kind, leased, None)
+}
+
+fn guarded_proc_open_exact(
+    parent: RawFd, name: &CStr, flags: i32, kind: u32, leased: Option<Identity>,
+    expected: Option<Identity>,
+) -> Result<File> {
+    let Some(leased) = leased else { return Ok(open_at(parent, name, flags)?); };
+    let stat_flags = libc::AT_NO_AUTOMOUNT |
+        if flags & libc::O_NOFOLLOW != 0 { libc::AT_SYMLINK_NOFOLLOW } else { 0 };
+    let before = Identity::from_stat(&stat(parent, name, stat_flags, ID_MASK)?);
+    if before.kind != kind || before.same_inode(leased) || expected.is_some_and(|id| id != before) {
+        return Err(CHANGED.into());
+    }
+    let file = match open_at(parent, name, flags) {
+        Ok(file) => file,
+        Err(e) if expected.is_some() && flags & libc::O_ACCMODE == libc::O_RDONLY
+            && e.raw_os_error().is_some_and(|errno| matches!(errno, libc::EACCES | libc::EPERM | libc::EIO)) =>
+        {
+            return Err(LaunchDataUnavailable(e).into());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let actual = match Identity::read(&file) {
+        Ok(id) if !id.same_inode(leased) => id,
+        _ => {
+            std::mem::forget(file);
+            return Err(CHANGED.into());
+        }
+    };
+    if actual != before ||
+        Identity::from_stat(&stat(parent, name, stat_flags, ID_MASK)?) != before {
+        return Err(CHANGED.into());
+    }
+    Ok(file)
+}
+
+pub(super) fn launch_directory_at(parent: RawFd, name: &CStr, leased: Identity) -> Result<File> {
+    let dir = guarded_proc_open(parent, name, libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY,
+        libc::S_IFDIR, Some(leased))?;
+    reject_launch_fs(&dir)?;
+    Ok(dir)
+}
+
+pub(super) fn launch_symlink_at(parent: RawFd, name: &CStr, leased: Identity) -> Result<File> {
+    let link = guarded_proc_open(parent, name, libc::O_PATH | libc::O_NOFOLLOW, libc::S_IFLNK, Some(leased))?;
+    reject_launch_fs(&link)?;
+    Ok(link)
+}
+
 /// Authenticate the current process in the actual procfs mount. `self` may
 /// render an outer PID namespace's number; do not use a caller's numeric path.
 pub(super) struct Proc {
@@ -308,15 +434,29 @@ pub(super) struct Proc {
     _proc: File,
     _self_link: File,
     process: File,
+    pid: CString,
     mount: u64,
+    leased: Option<Identity>,
+    launch_native: bool,
 }
 
 impl Proc {
     pub(super) fn open() -> Result<Self> {
-        let root = directory(libc::AT_FDCWD, c"/")?;
-        let proc = directory(root.as_raw_fd(), c"proc")?;
+        Self::open_checked(None, false)
+    }
+
+    pub(super) fn open_for_launch(leased: Identity) -> Result<Self> {
+        Self::open_checked(Some(leased), true)
+    }
+
+    fn open_checked(leased: Option<Identity>, launch_native: bool) -> Result<Self> {
+        let dir_flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+        let root = guarded_proc_open(libc::AT_FDCWD, c"/", dir_flags, libc::S_IFDIR, leased)?;
+        if launch_native { reject_launch_fs(&root)?; }
+        let proc = guarded_proc_open(root.as_raw_fd(), c"proc", dir_flags, libc::S_IFDIR, leased)?;
         let mount = require_proc(&proc, None, libc::S_IFDIR)?.mount;
-        let link = open_at(proc.as_raw_fd(), c"self", libc::O_PATH | libc::O_NOFOLLOW)?;
+        let link = guarded_proc_open(proc.as_raw_fd(), c"self", libc::O_PATH | libc::O_NOFOLLOW,
+            libc::S_IFLNK, leased)?;
         let link_id = require_proc(&link, Some(mount), libc::S_IFLNK)?;
         let pid = read_link(&link)?;
         if pid.len() > 10
@@ -330,10 +470,11 @@ impl Proc {
         {
             return Err(UNSAFE.into());
         }
-        let process = directory(proc.as_raw_fd(), &CString::new(pid.as_slice())?)?;
+        let process = guarded_proc_open(proc.as_raw_fd(), &CString::new(pid.as_slice())?,
+            dir_flags, libc::S_IFDIR, leased)?;
         let id = require_proc(&process, Some(mount), libc::S_IFDIR)?;
-        let followed = open_at(proc.as_raw_fd(), c"self", libc::O_PATH | libc::O_DIRECTORY)?;
-        let again = open_at(proc.as_raw_fd(), c"self", libc::O_PATH | libc::O_NOFOLLOW)?;
+        let followed = guarded_proc_open(proc.as_raw_fd(), c"self", libc::O_PATH | libc::O_DIRECTORY, libc::S_IFDIR, leased)?;
+        let again = guarded_proc_open(proc.as_raw_fd(), c"self", libc::O_PATH | libc::O_NOFOLLOW, libc::S_IFLNK, leased)?;
         if require_proc(&followed, Some(mount), libc::S_IFDIR)? != id
             || require_proc(&again, Some(mount), libc::S_IFLNK)? != link_id
             || read_link(&again)? != pid
@@ -346,19 +487,24 @@ impl Proc {
             _proc: proc,
             _self_link: link,
             process,
+            pid: CString::new(pid)?,
             mount,
+            leased,
+            launch_native,
         })
     }
 
     pub(super) fn full_maps(&self) -> Result<()> {
         for name in [c"uid_map", c"gid_map"] {
-            let pin = open_at(
-                self.process.as_raw_fd(),
-                name,
-                libc::O_PATH | libc::O_NOFOLLOW,
-            )?;
+            let pin = guarded_proc_open(self.process.as_raw_fd(), name,
+                libc::O_PATH | libc::O_NOFOLLOW, libc::S_IFREG, self.leased)?;
             let id = require_proc(&pin, Some(self.mount), libc::S_IFREG)?;
-            let file = reopen_regular(&pin, FileStamp::read(&pin)?, libc::O_RDONLY)?;
+            let stamp = FileStamp::read(&pin)?;
+            let file = if self.leased.is_some() {
+                reopen_regular_with_proc(self, &pin, stamp, libc::O_RDONLY)?
+            } else {
+                reopen_regular(&pin, stamp, libc::O_RDONLY)?
+            };
             if require_proc(&file, Some(self.mount), libc::S_IFREG)? != id {
                 return Err(CHANGED.into());
             }
@@ -377,13 +523,23 @@ impl Proc {
     }
 
     pub(super) fn fd_dir(&self) -> Result<File> {
-        let dir = directory(self.process.as_raw_fd(), c"fd")?;
+        self.fd_dir_with_lease(self.leased)
+    }
+
+    fn fd_dir_with_lease(&self, leased: Option<Identity>) -> Result<File> {
+        let dir = guarded_proc_open(self.process.as_raw_fd(), c"fd",
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW, libc::S_IFDIR, leased)?;
         require_proc(&dir, Some(self.mount), libc::S_IFDIR)?;
         Ok(dir)
     }
 
     pub(super) fn link(&self, dir: &File, name: &CStr) -> Result<File> {
-        let link = open_at(dir.as_raw_fd(), name, libc::O_PATH | libc::O_NOFOLLOW)?;
+        self.link_with_lease(dir, name, self.leased)
+    }
+
+    fn link_with_lease(&self, dir: &File, name: &CStr, leased: Option<Identity>) -> Result<File> {
+        let link = guarded_proc_open(dir.as_raw_fd(), name,
+            libc::O_PATH | libc::O_NOFOLLOW, libc::S_IFLNK, leased)?;
         require_proc(&link, Some(self.mount), libc::S_IFLNK)?;
         Ok(link)
     }
@@ -391,7 +547,7 @@ impl Proc {
     /// Compare the same genuine procfs root/self/numeric process anchors.
     /// Shared by the native session-bus pin; no account or profile reads.
     pub(super) fn revalidate_proc(&self) -> Result<()> {
-        let current = Self::open()?;
+        let current = Self::open_checked(self.leased, self.launch_native)?;
         if self.mount != current.mount {
             return Err(CHANGED.into());
         }
@@ -412,49 +568,157 @@ impl Proc {
         self.mount
     }
 
+    // Canonical launch retains these anchors before the profile lease.
+    // Under publisher custody compare exact current metadata only; avoid
+    // walking a fresh /proc path or re-reading account maps/passwd.
+    fn verify_named_anchors(&self) -> Result<()> {
+        let id_at = |dir: RawFd, name: &CStr, flags: i32| -> Result<Identity> {
+            Ok(Identity::from_stat(&stat(dir, name, flags | libc::AT_NO_AUTOMOUNT, ID_MASK)?))
+        };
+        reject_launch_fs(&self._root)?;
+        let root = Identity::read(&self._root)?;
+        let proc = require_proc(&self._proc, Some(self.mount), libc::S_IFDIR)?;
+        let slink = require_proc(&self._self_link, Some(self.mount), libc::S_IFLNK)?;
+        let process = require_proc(&self.process, Some(self.mount), libc::S_IFDIR)?;
+        if id_at(libc::AT_FDCWD, c"/", libc::AT_SYMLINK_NOFOLLOW)? != root
+            || id_at(self._root.as_raw_fd(), c"proc", libc::AT_SYMLINK_NOFOLLOW)? != proc
+            || id_at(self._proc.as_raw_fd(), c"self", libc::AT_SYMLINK_NOFOLLOW)? != slink
+            || id_at(self._proc.as_raw_fd(), &self.pid, libc::AT_SYMLINK_NOFOLLOW)? != process
+            || id_at(self._proc.as_raw_fd(), c"self", 0)? != process
+            || read_link(&self._self_link)? != self.pid.as_bytes() {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+
+    // Retain the existing three-argument API for account/revision readers.
+    // Even that late open excludes the observed profile inode; canonical
+    // launch instead supplies its already pinned fd directory below.
     fn verify_profile_link(&self, profile: &File, stamp: DirStamp, base: &Path) -> Result<()> {
-        let dir = self.fd_dir()?;
+        self.verify_named_anchors()?;
+        let dir = self.fd_dir_with_lease(Some(stamp.id))?;
+        self.verify_profile_link_pinned(&dir, profile, stamp, base)
+    }
+
+    fn verify_profile_link_pinned(&self, dir: &File, profile: &File, stamp: DirStamp, base: &Path) -> Result<()> {
+        self.verify_named_anchors()?;
+        let fd_id = require_proc(dir, Some(self.mount), libc::S_IFDIR)?;
+        let check_fd_dir = || -> Result<()> {
+            if Identity::from_stat(&stat(self.process.as_raw_fd(), c"fd",
+                libc::AT_NO_AUTOMOUNT | libc::AT_SYMLINK_NOFOLLOW, ID_MASK)?) != fd_id
+                || require_proc(dir, Some(self.mount), libc::S_IFDIR)? != fd_id {
+                return Err(CHANGED.into());
+            }
+            Ok(())
+        };
+        check_fd_dir()?;
         let name = CString::new(profile.as_raw_fd().to_string())?;
-        let link = self.link(&dir, &name)?;
+        let link = self.link_with_lease(dir, &name, Some(stamp.id))?;
         let id = require_proc(&link, Some(self.mount), libc::S_IFLNK)?;
-        // Following the kernel magic link with statx DOES NOT OPEN the digest
-        // inode; opening any extra profile FD would drop the process lease on close.
+        // Following the genuine numeric magic link with statx does NOT
+        // open the leased directory. Never duplicate that actual inode.
         let target = DirStamp::from_stat(&stat(dir.as_raw_fd(), &name, 0, MODE_MASK)?);
-        let again = self.link(&dir, &name)?;
+        let again = self.link_with_lease(dir, &name, Some(stamp.id))?;
         if target != stamp
-            || DirStamp::read(profile)? != stamp
+            || DirStamp::read_launch(profile)? != stamp
             || require_proc(&again, Some(self.mount), libc::S_IFLNK)? != id
             || read_link(&link)? != base.as_os_str().as_bytes()
             || read_link(&again)? != base.as_os_str().as_bytes()
         {
             return Err(CHANGED.into());
         }
-        Ok(())
+        check_fd_dir()?;
+        self.verify_named_anchors()
     }
+}
+
+pub(super) fn require_launch_mkdir_mode(leased: Identity) -> Result<()> {
+    let proc = Proc::open_for_launch(leased)?;
+    let pin = guarded_proc_open(proc.process.as_raw_fd(), c"status",
+        libc::O_PATH | libc::O_NOFOLLOW, libc::S_IFREG, Some(leased))?;
+    let id = require_proc(&pin, Some(proc.mount), libc::S_IFREG)?;
+    let stamp = FileStamp::read(&pin)?;
+    let file = reopen_regular_with_proc(&proc, &pin, stamp, libc::O_RDONLY)?;
+    if require_proc(&file, Some(proc.mount), libc::S_IFREG)? != id {
+        return Err(CHANGED.into());
+    }
+    // Umask is in the initial lines of the genuine Linux task status.
+    // Read a bounded prefix, not account inventory. No global umask change.
+    let mut prefix = Vec::new();
+    file.take(4096).read_to_end(&mut prefix)?;
+    proc.verify_named_anchors()?;
+    let mut mode = None;
+    for line in prefix.split(|&b| b == b'\n') {
+        if let Some(field) = line.strip_prefix(b"Umask:") {
+            let field = std::str::from_utf8(field)?.trim();
+            if mode.is_some() || field.len() != 4 || !field.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+                return Err("launch umask unavailable".into());
+            }
+            mode = Some(u32::from_str_radix(field, 8)?);
+        }
+    }
+    if mode.is_none_or(|mode| mode & 0o700 != 0) {
+        return Err("cannot provision private publishers directory with current umask".into());
+    }
+    Ok(())
 }
 
 // Reopen exactly a classified regular file through the live numeric proc FD
 // link. Never open an untrusted leaf by name after checking its metadata.
 pub(super) fn reopen_regular(pin: &File, stamp: FileStamp, flags: i32) -> Result<File> {
-    if stamp.id.kind != libc::S_IFREG {
+    let proc = Proc::open()?;
+    reopen_regular_with_proc(&proc, pin, stamp, flags)
+}
+
+pub(super) fn reopen_launch_regular(pin: &File, stamp: FileStamp, flags: i32, leased: Identity) -> Result<File> {
+    let proc = Proc::open_for_launch(leased)?;
+    reopen_regular_with_proc(&proc, pin, stamp, flags)
+}
+
+fn reopen_regular_with_proc(proc: &Proc, pin: &File, stamp: FileStamp, flags: i32) -> Result<File> {
+    if stamp.id.kind != libc::S_IFREG || proc.leased.is_some_and(|leased| leased.same_inode(stamp.id)) {
         return Err(UNSAFE.into());
     }
-    let proc = Proc::open()?;
     let dir = proc.fd_dir()?;
+    let dir_id = require_proc(&dir, Some(proc.mount), libc::S_IFDIR)?;
     let name = CString::new(pin.as_raw_fd().to_string())?;
     let link = proc.link(&dir, &name)?;
     let link_id = require_proc(&link, Some(proc.mount), libc::S_IFLNK)?;
     if FileStamp::from_stat(&stat(dir.as_raw_fd(), &name, 0, FILE_MASK)?) != stamp {
         return Err(CHANGED.into());
     }
-    let file = open_at(dir.as_raw_fd(), &name, flags | libc::O_NONBLOCK)?;
-    let again = proc.link(&dir, &name)?;
-    if require_proc(&again, Some(proc.mount), libc::S_IFLNK)? != link_id
-        || FileStamp::read(&file)? != stamp
-        || FileStamp::read(pin)? != stamp
-    {
-        return Err(CHANGED.into());
-    }
+    let text = if proc.leased.is_some() { Some(read_link(&link)?) } else { None };
+    let validate_link = || -> Result<()> {
+        let again = proc.link(&dir, &name)?;
+        if require_proc(&again, Some(proc.mount), libc::S_IFLNK)? != link_id
+            || FileStamp::read(pin)? != stamp {
+            return Err(CHANGED.into());
+        }
+        if let Some(text) = &text {
+            if read_link(&again)? != *text || read_link(&link)? != *text
+                || FileStamp::from_stat(&stat(dir.as_raw_fd(), &name, 0, FILE_MASK)?) != stamp
+                || Identity::from_stat(&stat(proc.process.as_raw_fd(), c"fd",
+                    libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT, ID_MASK)?) != dir_id
+                || require_proc(&dir, Some(proc.mount), libc::S_IFDIR)? != dir_id {
+                return Err(CHANGED.into());
+            }
+            proc.verify_named_anchors()?;
+        }
+        Ok(())
+    };
+    let file = match guarded_proc_open_exact(dir.as_raw_fd(), &name, flags | libc::O_NONBLOCK,
+        libc::S_IFREG, proc.leased, Some(stamp.id)) {
+        Ok(file) => file,
+        Err(e) if e.is::<LaunchDataUnavailable>() => {
+            // Stable record I/O failure may be Unknown only after the exact
+            // proc authority and original regular source are still proven.
+            validate_link()?;
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
+    if FileStamp::read(&file)? != stamp { return Err(CHANGED.into()); }
+    validate_link()?;
     Ok(file)
 }
 
@@ -486,7 +750,7 @@ struct DirPin {
 }
 
 /// A fixed chain of real directories. Each directory is pinned through the
-/// traversal; on recheck every name is opened relative to its preceding pin.
+/// traversal; on recheck each name is verified beneath its preceding pin.
 struct Chain {
     names: Vec<CString>,
     dirs: Vec<DirPin>,
@@ -494,7 +758,7 @@ struct Chain {
 impl Chain {
     fn root() -> Result<Self> {
         let file = directory(libc::AT_FDCWD, c"/")?;
-        let stamp = DirStamp::read(&file)?.require(0, false, None)?;
+        let stamp = DirStamp::read_launch(&file)?.require(0, false, None)?;
         Ok(Self {
             names: vec![],
             dirs: vec![DirPin { file, stamp }],
@@ -506,7 +770,7 @@ impl Chain {
     }
     fn append(&mut self, name: CString, uid: u32, private: bool, mount: Option<u64>) -> Result<()> {
         let file = directory(self.end().file.as_raw_fd(), &name)?;
-        let stamp = DirStamp::read(&file)?.require(uid, private, mount)?;
+        let stamp = DirStamp::read_launch(&file)?.require(uid, private, mount)?;
         if DirStamp::at(&self.end().file, &name)? != Some(stamp) {
             return Err(CHANGED.into());
         }
@@ -515,19 +779,24 @@ impl Chain {
         Ok(())
     }
     fn revalidate(&self) -> Result<()> {
-        let root = directory(libc::AT_FDCWD, c"/")?;
-        if DirStamp::read(&root)? != self.dirs[0].stamp {
+        // Never freshly open account/state ancestry while a digest may be
+        // leased. A renamed directory (or a bind alias) could otherwise lose
+        // the process's lease when a mismatching FD was closed. A full named
+        // DirStamp includes kind and kernel mount ID; each corresponding
+        // held pin is independently proven native, including the root.
+        let root = &self.dirs[0];
+        let current_root = || -> Result<DirStamp> {
+            Ok(DirStamp::from_stat(&stat(
+                libc::AT_FDCWD, c"/", libc::AT_SYMLINK_NOFOLLOW, MODE_MASK,
+            )?))
+        };
+        if current_root()? != root.stamp || DirStamp::read_launch(&root.file)? != root.stamp {
             return Err(CHANGED.into());
         }
-        let mut current = root;
-        for (name, pin) in self.names.iter().zip(&self.dirs[1..]) {
-            let next = directory(current.as_raw_fd(), name)?;
-            if DirStamp::read(&next)? != pin.stamp || DirStamp::read(&pin.file)? != pin.stamp {
-                return Err(CHANGED.into());
-            }
-            current = next;
+        for (name, pair) in self.names.iter().zip(self.dirs.windows(2)) {
+            recheck_dir(&pair[0].file, name, &pair[1])?;
         }
-        if DirStamp::read(&self.dirs[0].file)? != self.dirs[0].stamp {
+        if current_root()? != root.stamp {
             return Err(CHANGED.into());
         }
         Ok(())
@@ -657,8 +926,12 @@ impl Account {
     }
 
     fn revalidate_account(&self) -> Result<()> {
+        self.revalidate_account_with_lease(None)
+    }
+
+    fn revalidate_account_with_lease(&self, leased: Option<Identity>) -> Result<()> {
         self.revalidate_account_metadata()?;
-        Proc::open()?.full_maps()?;
+        Proc::open_checked(leased, leased.is_some())?.full_maps()?;
         let mut bytes = vec![0; self.bytes.len()];
         self.passwd.read_exact_at(&mut bytes, 0)?;
         if bytes != self.bytes {
@@ -719,7 +992,7 @@ fn open_private_dir(parent: &DirPin, name: &CStr, uid: u32, io_open: bool) -> Re
     } else {
         directory(parent.file.as_raw_fd(), name)?
     };
-    let stamp = DirStamp::read(&file)?.require(uid, true, Some(parent.stamp.id.mount))?;
+    let stamp = DirStamp::read_launch(&file)?.require(uid, true, Some(parent.stamp.id.mount))?;
     if DirStamp::at(&parent.file, name)? != Some(stamp) {
         return Err(CHANGED.into());
     }
@@ -742,7 +1015,7 @@ fn mkdir_if_missing(parent: &File, name: &CStr) -> Result<()> {
 }
 
 fn recheck_dir(parent: &File, name: &CStr, pin: &DirPin) -> Result<()> {
-    if DirStamp::read(&pin.file)? != pin.stamp || DirStamp::at(parent, name)? != Some(pin.stamp) {
+    if DirStamp::read_launch(&pin.file)? != pin.stamp || DirStamp::at(parent, name)? != Some(pin.stamp) {
         return Err(CHANGED.into());
     }
     Ok(())
@@ -802,7 +1075,41 @@ impl Publisher {
     }
 
     fn lock(&self, bundle: &DirPin, uid: u32, nonblocking: bool) -> Result<File> {
-        let fresh = open_private_dir(bundle, c"publishers", uid, true)?;
+        self.lock_anchored(bundle, uid, nonblocking, None)
+    }
+
+    fn lock_anchored(
+        &self, bundle: &DirPin, uid: u32, nonblocking: bool, leased: Option<Identity>,
+    ) -> Result<File> {
+        let fresh = if let Some(leased) = leased {
+            // A runtime may already hold a POSIX lease on its digest inode.
+            // Never open and subsequently close that same inode via a
+            // replaced/bind-mounted publishers directory. Scope this extra
+            // check to calls which actually hold the profile.
+            let expected = self.dir.stamp;
+            if DirStamp::at(&bundle.file, c"publishers")? != Some(expected)
+                || expected.id.same_inode(leased)
+            {
+                return Err(CHANGED.into());
+            }
+            let file = open_at(bundle.file.as_raw_fd(), c"publishers",
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)?;
+            let id = match Identity::read(&file) {
+                Ok(id) if !id.same_inode(leased) => id,
+                _ => {
+                    std::mem::forget(file);
+                    return Err(CHANGED.into());
+                }
+            };
+            if id != expected.id || DirStamp::read(&file)? != expected
+                || DirStamp::at(&bundle.file, c"publishers")? != Some(expected)
+            {
+                return Err(CHANGED.into());
+            }
+            DirPin { file, stamp: expected }
+        } else {
+            open_private_dir(bundle, c"publishers", uid, true)?
+        };
         if fresh.stamp != self.dir.stamp {
             return Err(CHANGED.into());
         }
@@ -888,6 +1195,8 @@ pub struct SystemProfile {
     profile_stamp: DirStamp,
     base: PathBuf,
     fd_path: PathBuf,
+    proc: Proc,
+    proc_fd: File,
     resources: Mutex<BTreeMap<String, DirPin>>,
 }
 
@@ -903,6 +1212,8 @@ impl SystemProfile {
         let publisher = Publisher::acquire(bundle, account.user, app_id, publisher)?;
         let digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         let digest_name = component(digest.as_bytes())?;
+        let mut proc = Proc::open_checked(None, true)?;
+        let proc_fd = proc.fd_dir()?;
         account.revalidate()?;
         state.revalidate()?;
         let guard = publisher.lock(bundle, account.user.uid, false)?;
@@ -915,6 +1226,10 @@ impl SystemProfile {
         let profile = open_private_dir(bundle, &digest_name, account.user.uid, true)?;
         let base = account.home.join(".local/state/bundle").join(digest);
         let fd_path = PathBuf::from(format!("/proc/self/fd/{}", profile.file.as_raw_fd()));
+        for fd in [&proc._root, &proc._proc, &proc._self_link, &proc.process, &proc_fd] {
+            if Identity::read(fd)?.same_inode(profile.stamp.id) { return Err(CHANGED.into()); }
+        }
+        proc.leased = Some(profile.stamp.id);
         let result = Self {
             account,
             state,
@@ -924,6 +1239,8 @@ impl SystemProfile {
             profile_stamp: profile.stamp,
             base,
             fd_path,
+            proc,
+            proc_fd,
             resources: Mutex::new(BTreeMap::new()),
         };
         result.revalidate_metadata()?;
@@ -962,7 +1279,7 @@ impl SystemProfile {
         {
             return Err(CHANGED.into());
         }
-        Proc::open()?.verify_profile_link(&self.profile, self.profile_stamp, &self.base)?;
+        self.proc.verify_profile_link_pinned(&self.proc_fd, &self.profile, self.profile_stamp, &self.base)?;
         for (name, pin) in self.resources.lock().map_err(|_| CHANGED)?.iter() {
             recheck_dir(&self.profile, &component(name.as_bytes())?, pin)?;
         }
@@ -971,7 +1288,7 @@ impl SystemProfile {
 
     pub fn revalidate(&self) -> Result<()> {
         self.revalidate_metadata()?;
-        self.account.revalidate()?;
+        self.account.revalidate_account_with_lease(Some(self.profile_stamp.id))?;
         self.publisher.revalidate_bytes(self.state.end())?;
         self.revalidate_metadata()
     }
@@ -1093,7 +1410,7 @@ impl SystemProfile {
         self.revalidate_metadata()?;
         let guard = self
             .publisher
-            .lock(self.state.end(), self.account.user.uid, true)?;
+            .lock_anchored(self.state.end(), self.account.user.uid, true, Some(self.profile_stamp.id))?;
         self.revalidate_metadata()?;
         Ok(guard)
     }
@@ -1102,7 +1419,7 @@ impl SystemProfile {
         self.revalidate_metadata()?;
         let guard = self
             .publisher
-            .lock(self.state.end(), self.account.user.uid, false)?;
+            .lock_anchored(self.state.end(), self.account.user.uid, false, Some(self.profile_stamp.id))?;
         self.revalidate_metadata()?;
         Ok(guard)
     }
