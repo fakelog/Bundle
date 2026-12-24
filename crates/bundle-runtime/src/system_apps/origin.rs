@@ -11,7 +11,10 @@ use std::{
     mem::MaybeUninit,
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::fs::{FileExt, OpenOptionsExt},
+        unix::{
+            ffi::OsStrExt,
+            fs::{FileExt, OpenOptionsExt},
+        },
     },
     path::Path,
 };
@@ -448,6 +451,73 @@ pub(crate) fn open_inspection_input(path: &Path) -> Result<File> {
         .map_err(|_| "cannot open bundle input")?;
     let input = InputPin::open(&pin).map_err(|_| "cannot authenticate regular bundle input")?;
     input.reopen(&pin).map_err(|_| "cannot safely read authenticated bundle input".into())
+}
+
+/// Candidate inputs are explicit ordinary files, not a lookup service.
+/// Resolve the exact validated raw path beneath the real root or cwd, without
+/// following either ordinary symlinks or procfs-style magic links. Hold the
+/// resulting O_PATH inode across authentication and the eventual data open.
+pub(super) fn open_candidate_input(path: &Path) -> Result<File> {
+    let raw = path.as_os_str().as_bytes();
+    const INVALID: &str = "invalid explicit candidate input path";
+    if raw.is_empty() || raw.len() >= libc::PATH_MAX as usize || raw.contains(&0) {
+        return Err(INVALID.into());
+    }
+    let (base, relative) = if let Some(relative) = raw.strip_prefix(b"/") {
+        (c"/", relative)
+    } else {
+        (c".", raw.strip_prefix(b"./").unwrap_or(raw))
+    };
+    // Path::components normalizes repeated separators and dot components;
+    // check raw bytes instead so malformed requests never select another file.
+    if relative.split(|&byte| byte == b'/').any(|component| {
+        component.is_empty() || component == b"." || component == b".." || component.len() > NAME_MAX
+    }) {
+        return Err(INVALID.into());
+    }
+    let name = CString::new(relative)?;
+    let anchor = directory(libc::AT_FDCWD, base)?;
+    let anchor_id = Identity::read(&anchor)?;
+    // SAFETY: open_how is the Linux UAPI record of three u64 fields; all-zero
+    // is its empty state (no flags, creation mode or resolution restrictions).
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS;
+    // SAFETY: anchor is a live directory FD, name is a NUL-terminated relative
+    // pathname and how points to the correctly sized, initialized UAPI record.
+    // No fallback is used when this kernel cannot enforce the restrictions.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            anchor.as_raw_fd(),
+            name.as_ptr(),
+            &how as *const libc::open_how,
+            std::mem::size_of_val(&how),
+        )
+    };
+    if fd < 0 {
+        return Err("cannot resolve explicit candidate input safely".into());
+    }
+    // SAFETY: a successful openat2 returns a fresh owned file descriptor.
+    let pin = unsafe { File::from_raw_fd(fd as libc::c_int) };
+    let stamp = Stamp::read(&pin)?;
+    if stamp.identity.kind != libc::S_IFREG || stamp.links == 0 {
+        return Err("candidate input must be a named regular file".into());
+    }
+    let input = InputPin::open(&pin)?;
+    if Stamp::read(&pin)? != stamp || Stamp::read(&input.actual)? != stamp {
+        return Err(CHANGED.into());
+    }
+    // Reopen only the authenticated procfs FD link, never the caller's path.
+    let file = input.reopen(&pin)?;
+    if Stamp::read(&file)? != stamp
+        || Stamp::read(&pin)? != stamp
+        || Identity::read(&anchor)? != anchor_id
+        || Identity::read(&directory(libc::AT_FDCWD, base)?)? != anchor_id
+    {
+        return Err(CHANGED.into());
+    }
+    Ok(file)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

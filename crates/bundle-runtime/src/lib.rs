@@ -1,7 +1,7 @@
 mod device_access;
 pub use bundle_permissions::{
     AuditError, DeviceGrantMode, PersistentAuditRow, PersistentAuditSnapshot, WithdrawalReport,
-    valid_device_path,
+    check_candidate_publisher, valid_device_path,
 };
 pub use device_access::{
     DeviceCandidate, DeviceInventory, change_named_device, device_inventory, grant_device_paths,
@@ -22,6 +22,17 @@ use bundle_sandbox::FuseKind;
 pub use bundle_sandbox::{BWRAP, CheckedBwrap, PROXY_PATH, enter_if_helper, proxy_version};
 pub use explain::{LaunchExplanation, explain_permissions, explain_permissions_with_scratch, open_explain_input};
 pub use system_apps::diagnosis::{RequiredObservation, SystemAppExplanation, SystemRule};
+pub use system_apps::{
+    MAX_SYSTEM_POLICY_BYTES, SystemPolicy, SystemPolicyBuild, check_system_policy,
+    parse_system_policy,
+};
+
+/// Explicit system-policy draft inputs do not accept path aliases or special
+/// files. The ordinary explain/launch path is deliberately separate.
+pub fn open_system_policy_candidate_input(path: &std::path::Path) -> Result<std::fs::File> {
+    system_apps::open_candidate_input(path)
+}
+
 use std::io::{Read, Seek};
 
 const BACKENDS: &[&dyn FilesystemBackend] = &[&Erofs, &Squashfs, &Dwarfs];

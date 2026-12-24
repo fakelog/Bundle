@@ -18,7 +18,8 @@ pub use withdraw::{WithdrawalReport, revoke_all_permissions};
 
 mod audit;
 pub use audit::{
-    AuditError, PersistentAuditRow, PersistentAuditSnapshot, persistent_permission_snapshot,
+    AuditError, PersistentAuditRow, PersistentAuditSnapshot, check_candidate_publisher,
+    persistent_permission_snapshot,
 };
 mod batch;
 pub use batch::{BatchOutcome, ReviewedState, ReviewedStates, batch_scope_allowed};

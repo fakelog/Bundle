@@ -270,6 +270,41 @@ fn profile_rows(
     Err(AuditError::Changed)
 }
 
+/// Observe the one existing local publisher pin for an offline policy draft.
+/// Do not create a state/profile/lock file or wait for a publisher writer.
+/// The caller must verify all artifacts first and compare them to this exact
+/// signer, not use a different saved policy row as trust.
+pub fn check_candidate_publisher(id: &str, publisher: &[u8; 32]) -> bundle_core::Result<()> {
+    bundle_core::validate_id(id).map_err(|_| AuditError::InvalidState)?;
+    let root_path = Policy::state_home()
+        .map_err(|_| AuditError::Unavailable)?
+        .join("bundle");
+    let root = directory(Some(&root_path))?;
+    let publishers_path = child(root.as_ref(), "publishers");
+    let publishers = directory(publishers_path.as_deref())?;
+    if publishers.is_none() {
+        return Err("existing local publisher pin required".into());
+    }
+    try_shared(publishers.as_ref())?;
+    let pin_path = child(publishers.as_ref(), id);
+    let before = publisher_pin(pin_path.as_deref())?;
+    let after = publisher_pin(pin_path.as_deref())?;
+    if !equal_files(
+        before.as_ref().map(|(f, _)| f),
+        after.as_ref().map(|(f, _)| f),
+    )? || before.as_ref().map(|(_, b)| b) != after.as_ref().map(|(_, b)| b)
+    {
+        return Err(AuditError::Changed.into());
+    }
+    confirm_dir(publishers.as_ref(), publishers_path.as_deref())?;
+    confirm_dir(root.as_ref(), Some(&root_path))?;
+    if before.as_ref().map(|(_, b)| b.as_slice()) != Some(publisher.as_slice()) {
+        return Err("existing exact local publisher pin required".into());
+    }
+    // Guard drops before any candidate output (a pipe can block).
+    Ok(())
+}
+
 /// Observe one verified, bounded manifest. Never verify image bytes while
 /// holding policy locks. Reads only marker metadata, device selection records
 /// and the exact app's publisher pin. No portal/resource discovery or writes.

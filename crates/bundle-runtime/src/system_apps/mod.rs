@@ -5,7 +5,14 @@
 pub(super) mod diagnosis;
 mod origin;
 pub(crate) use origin::open_inspection_input;
+pub(super) fn open_candidate_input(path: &std::path::Path) -> bundle_core::Result<std::fs::File> {
+    origin::open_candidate_input(path)
+}
 mod policy;
+pub use policy::{
+    MAX_SYSTEM_POLICY_BYTES, SystemPolicy, SystemPolicyBuild, check_system_policy,
+    parse_system_policy,
+};
 
 use bundle_core::Result;
 use bundle_format::Package;
