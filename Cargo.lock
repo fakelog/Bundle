@@ -48,6 +48,7 @@ dependencies = [
  "bundle-format",
  "bundle-fs",
  "bundle-fs-erofs",
+ "bundle-permissions",
  "bundle-runtime",
  "bundle-xdg",
  "libc",

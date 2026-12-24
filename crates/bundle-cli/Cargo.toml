@@ -12,6 +12,7 @@ bundle-core.workspace = true
 bundle-format.workspace = true
 bundle-fs.workspace = true
 bundle-runtime.workspace = true
+bundle-permissions.workspace = true
 bundle-fs-erofs.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
