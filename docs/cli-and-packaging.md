@@ -136,6 +136,7 @@ bundle sdk inspect payload --manifest app.toml --json
 ```sh
 ./reader.bundle --bundle-open-file                    # выбрать и открыть один файл
 ./reader.bundle --bundle-open-files                   # открыть до 16 в одном процессе
+./reader.bundle --bundle-open-file-copy               # одна RO-копия до 64 МиБ, без новой portal-выдачи
 bundle documents choose-many --sha256 DIGEST reader.bundle --json  # выбрать несколько без запуска
 bundle documents choose --sha256 DIGEST reader.bundle --json   # выбрать без запуска
 bundle documents path reader.bundle DOC_ID --json               # только посмотреть путь
@@ -153,6 +154,10 @@ bundle documents path reader.bundle DOC_ID --json               # только �
 по одному такому пути на строку только при подтверждении всего выбора. `--sha256 DIGEST`
 необязателен; если указан и не совпадает, выбор не начинается.
 [Границы доступа и примеры](open-document.md).
+Для `--bundle-open-file-copy` требуется подписанная доверенная сборка с
+optional `documents`. Выбор только через явный системный диалог, без
+`=PATH`, сохранения разрешения или монтирования других read-записей на
+этот запуск. [Ограничения одноразовой копии](open-document.md#открыть-только-одноразовую-копию-файла).
 
 Для приложения, которому нужен каталог, а не файлы: `./reader.bundle --bundle-open-folder`.
 Команды без запуска: `bundle documents folders choose [--sha256 DIGEST] reader.bundle [--json]`

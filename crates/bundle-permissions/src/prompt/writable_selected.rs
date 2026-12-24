@@ -21,6 +21,8 @@ const MARKER: &CStr = c"documents-write";
 const PICKER: &str = "documents-write-picker.lock";
 const LOCK: &str = "documents-write.lock";
 const CHOICES: &str = "permission-choices.lock";
+const COPY_LOCK: &str = "documents.lock";
+const COPY_MARKER: &CStr = c"documents";
 const NOT_CONFIRMED: &str =
     "selected writable grant not confirmed; inspect or revoke this build's writable grants before retrying";
 
@@ -153,7 +155,7 @@ fn validate_lock(policy: &Policy, name: &str, lock: &File) -> Result<()> {
 }
 
 fn strict_lock(policy: &Policy, name: &str, wait: bool) -> Result<File> {
-    if !matches!(name, PICKER | LOCK | CHOICES) {
+    if !matches!(name, PICKER | LOCK | CHOICES | COPY_LOCK) {
         return Err("invalid selected writable lock".into());
     }
     let (dir, profile_stamp) = profile(policy)?;
@@ -213,15 +215,18 @@ pub(super) fn lock_documents(policy: &Policy) -> Result<File> {
     strict_lock(policy, LOCK, false)
 }
 
-fn marker_pin(policy: &Policy) -> Result<Option<File>> {
+fn marker_pin_named(policy: &Policy, name: &CStr) -> Result<Option<File>> {
+    if name != MARKER && name != COPY_MARKER {
+        return Err("invalid selected document marker".into());
+    }
     let (dir, profile_stamp) = profile(policy)?;
-    let pin = match pin_named(dir, MARKER) {
+    let pin = match pin_named(dir, name) {
         Ok(pin) => {
-            named_empty(dir, profile_stamp.id.mount, MARKER, &pin)?;
+            named_empty(dir, profile_stamp.id.mount, name, &pin)?;
             Some(pin)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if FileStamp::at(dir, MARKER)?.is_some() {
+            if FileStamp::at(dir, name)?.is_some() {
                 return Err("writable permission marker changed".into());
             }
             None
@@ -234,9 +239,13 @@ fn marker_pin(policy: &Policy) -> Result<Option<File>> {
     Ok(pin)
 }
 
-fn same_marker(policy: &Policy, expected: Option<&File>) -> Result<()> {
+fn marker_pin(policy: &Policy) -> Result<Option<File>> {
+    marker_pin_named(policy, MARKER)
+}
+
+fn same_marker_named(policy: &Policy, name: &CStr, expected: Option<&File>) -> Result<()> {
     let (_, stamp) = profile(policy)?;
-    match (expected, marker_pin(policy)?) {
+    match (expected, marker_pin_named(policy, name)?) {
         (None, None) => Ok(()),
         (Some(old), Some(new)) => {
             if empty_stamp(old, stamp.id.mount)? != empty_stamp(&new, stamp.id.mount)? {
@@ -246,6 +255,42 @@ fn same_marker(policy: &Policy, expected: Option<&File>) -> Result<()> {
         }
         _ => Err("writable permission marker changed; reopen the package".into()),
     }
+}
+
+fn same_marker(policy: &Policy, expected: Option<&File>) -> Result<()> {
+    same_marker_named(policy, MARKER, expected)
+}
+
+// These narrow wrappers share the audited native leaf/lock classification
+// with the ephemeral file-copy flow. Its only marker observation is
+// documents (presence or absence); it never calls the writer's publication
+// or rollback logic. The existing write/picker contract is unchanged.
+pub(super) fn lock_copy_documents(policy: &Policy) -> Result<File> {
+    strict_lock(policy, COPY_LOCK, false)
+        .map_err(|_| "selected document copy scope busy or unavailable".into())
+}
+
+pub(super) fn copy_marker_pin(policy: &Policy) -> Result<Option<File>> {
+    marker_pin_named(policy, COPY_MARKER)
+        .map_err(|_| "selected document copy marker not confirmed".into())
+}
+
+pub(super) fn check_copy_marker(policy: &Policy, lock: &File, marker: Option<&File>) -> Result<()> {
+    validate_lock(policy, COPY_LOCK, lock)
+        .and_then(|()| same_marker_named(policy, COPY_MARKER, marker))
+        .map_err(|_| "selected document copy lock or marker changed; reopen the package".into())
+}
+
+pub(super) fn check_copy_choices(policy: &Policy, choices: &File) -> Result<()> {
+    validate_lock(policy, CHOICES, choices)
+        .map_err(|_| "selected document copy choices guard changed".into())
+}
+
+pub(super) fn copy_profile_inode(policy: &Policy) -> Result<(u64, u64)> {
+    // Derive only from the already-held original digest profile FD. Never
+    // open or close a duplicate of the snapshot-lease inode for this check.
+    let meta = profile(policy)?.0.metadata()?;
+    Ok((meta.dev(), meta.ino()))
 }
 
 struct SelectionGuard {

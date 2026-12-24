@@ -1,6 +1,6 @@
 use super::{
     OnceConsent, Policy, PublisherStamp, ReadDocumentBatch, ReadDocumentPath, SelectedDocument,
-    SelectedFolder, SelectedWritable, writable_selected,
+    SelectedCopy, SelectedFolder, SelectedWritable, writable_selected,
 };
 use crate::{
     DeviceGrantMode, Directory, device_grants, documents::read,
@@ -78,6 +78,7 @@ enum Receipt<'p> {
     Existing(ExistingRead<'p>),
     Folder(SelectedFolder<'p>),
     Writable(SelectedWritable<'p>),
+    Copy(SelectedCopy<'p>),
 }
 
 struct ExistingRead<'p> {
@@ -92,7 +93,7 @@ struct ExistingRead<'p> {
 impl<'p> Receipt<'p> {
     fn scope(&self) -> Permission {
         match self {
-            Self::Documents(_) | Self::Existing(_) => Permission::Documents,
+            Self::Documents(_) | Self::Existing(_) | Self::Copy(_) => Permission::Documents,
             Self::Folder(_) => Permission::DocumentFolders,
             Self::Writable(_) => Permission::DocumentsWrite,
         }
@@ -104,6 +105,7 @@ impl<'p> Receipt<'p> {
             Self::Existing(s) => (s.policy, s.manifest, Some(&s.publisher), &s.stamp),
             Self::Folder(s) => (s.policy, s.manifest, s.publisher.as_ref(), &s.stamp),
             Self::Writable(s) => (s.policy, s.manifest, Some(&s.publisher), &s.stamp),
+            Self::Copy(s) => (s.policy, s.manifest, Some(&s.publisher), &s.stamp),
         }
     }
 
@@ -111,7 +113,7 @@ impl<'p> Receipt<'p> {
         match self {
             Self::Documents(s) => Some(s.documents()),
             Self::Existing(s) => Some(std::slice::from_ref(&s.info)),
-            Self::Folder(_) | Self::Writable(_) => None,
+            Self::Folder(_) | Self::Writable(_) | Self::Copy(_) => None,
         }
     }
 
@@ -138,6 +140,10 @@ impl<'p> Receipt<'p> {
                 writable.check_receipt()?;
                 let (id_dir, file) = writable.export.launch_view()?;
                 Ok((id_dir, vec![file]))
+            }
+            Self::Copy(copy) => {
+                // One exact memfd, not a portal view or a host directory.
+                Ok((copy.verified_file()?, Vec::new()))
             }
         }
     }
@@ -223,6 +229,30 @@ impl Policy {
             Some(publisher),
             once,
             Some(Receipt::Writable(selected)),
+        )
+    }
+
+    /// Launch from one explicitly selected sealed copy, without granting
+    /// the ordinary Documents Portal view. Normal required consent and
+    /// canonical system overlays remain distinct; no optional one-shot
+    /// action may be combined with this specific user selection.
+    pub fn launch_access_with_selected_copy<'p>(
+        &'p self,
+        manifest: &'p Manifest,
+        digest: &[u8; 32],
+        publisher: &[u8; 32],
+        once: Option<OnceConsent<'p>>,
+        selected: SelectedCopy<'p>,
+    ) -> Result<LaunchAccess<'p>> {
+        if once.as_ref().is_some_and(|t| t.optional.is_some()) {
+            return Err("document copy is an exclusive explicit action".into());
+        }
+        self.launch_access_selected(
+            manifest,
+            digest,
+            Some(publisher),
+            once,
+            Some(Receipt::Copy(selected)),
         )
     }
 
@@ -404,7 +434,8 @@ impl Policy {
             .capture_desktop_choices(publisher);
         }
         let exact_write = matches!(selected.as_ref(), Some(Receipt::Writable(_)));
-        let choices = if exact_write {
+        let exact_copy = matches!(selected.as_ref(), Some(Receipt::Copy(_)));
+        let choices = if exact_write || exact_copy {
             writable_selected::lock_choices(self)?
         } else {
             self.choices_lock()?
@@ -438,6 +469,8 @@ impl Policy {
             let scope = receipt.scope();
             let lock = if exact_write {
                 writable_selected::lock_documents(self)?
+            } else if exact_copy {
+                writable_selected::lock_copy_documents(self)?
             } else {
                 self.document_lock(scope)?
             };
@@ -453,6 +486,18 @@ impl Policy {
                     access.check_required()?;
                     access.check_optional()
                 })?;
+            } else if let Receipt::Copy(copy) = &receipt {
+                // Missing saved Documents is an allowed witness, not an
+                // implicit grant. Check the exact state observed during
+                // consent instead of enforcing a persistent marker.
+                self.with_launch_publisher(publisher, true, || {
+                    copy.stamp.validate(self, publisher)?;
+                    let choices = access._choices.as_ref().ok_or("missing selected copy choices guard")?;
+                    copy.check_local(choices, &lock)?;
+                    copy.check_receipt()?;
+                    access.check_required()?;
+                    access.check_optional()
+                })?;
             } else {
                 access.check_selection_marker(scope)?;
             }
@@ -462,6 +507,15 @@ impl Policy {
                     writable.stamp.validate(self, publisher)?;
                     let choices = access._choices.as_ref().ok_or("missing selected writable choices guard")?;
                     writable.check_local(choices, &lock)?;
+                    access.check_required()?;
+                    access.check_optional()
+                })?;
+            } else if let Receipt::Copy(copy) = &receipt {
+                self.with_launch_publisher(publisher, true, || {
+                    copy.stamp.validate(self, publisher)?;
+                    let choices = access._choices.as_ref().ok_or("missing selected copy choices guard")?;
+                    copy.check_local(choices, &lock)?;
+                    copy.check_staged(&view)?;
                     access.check_required()?;
                     access.check_optional()
                 })?;
@@ -617,6 +671,15 @@ impl<'p> LaunchAccess<'p> {
             writable.check_receipt()?;
             let choices = self._choices.as_ref().ok_or("missing selected writable choices guard")?;
             writable.check_local(choices, &selection._documents)
+        } else if let Receipt::Copy(copy) = receipt {
+            let choices = self._choices.as_ref().ok_or("missing selected copy choices guard")?;
+            copy.check_local(choices, &selection._documents)?;
+            if !selection.virtual_files.is_empty() {
+                return Err("document copy cannot carry a portal view".into());
+            }
+            // Only local metadata and the sealed inode, including the final
+            // check under the publisher guard. No source/portal revalidation.
+            copy.check_staged(&selection.view)
         } else if matches!(receipt, Receipt::Existing(_)) {
             if !crate::withdraw_local::marker_present(
                 &self.policy.base,
@@ -659,7 +722,7 @@ impl<'p> LaunchAccess<'p> {
         let s = self.selected.as_ref()?;
         match &s.receipt {
             Receipt::Folder(folder) => Some((&s.view, Path::new(&folder.info().sandbox_path))),
-            Receipt::Documents(_) | Receipt::Existing(_) | Receipt::Writable(_) => None,
+            Receipt::Documents(_) | Receipt::Existing(_) | Receipt::Writable(_) | Receipt::Copy(_) => None,
         }
     }
 
@@ -672,6 +735,16 @@ impl<'p> LaunchAccess<'p> {
             Receipt::Writable(writable) => Some((
                 &selection.view, writable.export.id(), writable.sandbox_path(),
             )),
+            _ => None,
+        }
+    }
+
+    /// Exact anonymous sealed copy and one virtual sandbox path, never an
+    /// ordinary Documents Portal or source descriptor.
+    pub fn selected_copy(&self) -> Option<(&File, &Path)> {
+        let selection = self.selected.as_ref()?;
+        match &selection.receipt {
+            Receipt::Copy(copy) => Some((&selection.view, copy.sandbox_path())),
             _ => None,
         }
     }
@@ -795,6 +868,11 @@ impl<'p> LaunchAccess<'p> {
         self.policy.directory(which)
     }
     pub fn documents(&self) -> Result<Option<PathBuf>> {
+        // Even a previously enabled aggregate Documents marker must not
+        // expose its saved h-recipient view during a one-file copy launch.
+        if self.selected_copy().is_some() {
+            return Ok(None);
+        }
         self.policy.documents()
     }
     pub fn folder_view(&self) -> Result<Option<PathBuf>> {
@@ -948,6 +1026,12 @@ impl<'p> LaunchAccess<'p> {
 
 impl StagedSelection<'_> {
     fn revalidate(&self) -> Result<()> {
+        if let Receipt::Copy(copy) = &self.receipt {
+            // The source has already been closed. Revalidate only the exact
+            // sealed snapshot and the staged clone; never poll a portal or
+            // attempt to recover the original file from a virtual name.
+            return copy.check_staged(&self.view);
+        }
         if let Receipt::Writable(writable) = &self.receipt {
             // The staged ID directory and virtual file are direct clones of
             // the Export's exact original pins. The backend revalidates both

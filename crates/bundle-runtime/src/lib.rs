@@ -266,6 +266,9 @@ enum Launch<'a> {
     ChooseFile,
     OpenFile,
     OpenFilePath(Option<&'a std::ffi::OsStr>),
+    // Only the exact single embedded copy switch is valid; false records
+    // a reserved but malformed/mixed request, never ordinary app argv.
+    OpenFileCopy(bool),
     EditFile,
     EditFilePath(Option<&'a std::ffi::OsStr>),
     ReopenDocument(Option<&'a str>),
@@ -282,6 +285,11 @@ fn desktop_session() -> bool {
     let present = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
     // The consent transport resolves and validates the local session bus itself.
     present("WAYLAND_DISPLAY") || present("DISPLAY")
+}
+
+fn copy_file_switch(arg: &std::ffi::OsStr) -> bool {
+    arg == "--bundle-open-file-copy"
+        || arg.as_encoded_bytes().starts_with(b"--bundle-open-file-copy=")
 }
 
 fn edit_file_switch(arg: &std::ffi::OsStr) -> bool {
@@ -314,6 +322,10 @@ fn existing_document_argument(value: &str) -> Result<(&str, &str)> {
 fn embedded_action(args: &[std::ffi::OsString]) -> Action<'_> {
     match args {
         [delimiter, rest @ ..] if delimiter == "--" => Action::Launch(Launch::Desktop(rest)),
+        [arg] if arg == "--bundle-open-file-copy" => Action::Launch(Launch::OpenFileCopy(true)),
+        args if args.iter().any(|arg| copy_file_switch(arg)) => {
+            Action::Launch(Launch::OpenFileCopy(false))
+        }
         [arg] if arg == "--bundle-edit-file" => Action::Launch(Launch::EditFile),
         [arg] if edit_file_switch(arg) => {
             use std::os::unix::ffi::OsStrExt;
@@ -408,6 +420,21 @@ fn launch(
             return Err("explicit file open requires a non-root graphical session".into());
         }
     }
+    let copy = match &action {
+        Action::Launch(Launch::OpenFileCopy(true)) => true,
+        Action::Launch(Launch::OpenFileCopy(false)) => {
+            return Err("use exactly --bundle-open-file-copy without a pathname or other arguments".into());
+        }
+        _ => false,
+    };
+    if copy {
+        // SAFETY: identity queries take no arguments. The new host chooser
+        // additionally authenticates the actual native non-root session.
+        let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+        if uid == 0 || uid != euid || !desktop_session() {
+            return Err("explicit file copy requires a non-root graphical session".into());
+        }
+    }
     let edit = match &action {
         Action::Launch(Launch::EditFile) => Some(None),
         Action::Launch(Launch::EditFilePath(path)) => {
@@ -479,6 +506,23 @@ fn launch(
                 require_trust(package)?;
             }
         }
+        if copy {
+            // All actual origins reject an unsigned package or anything
+            // other than a grouped optional documents declaration before
+            // acquiring the digest profile or asking for any consent.
+            if package.publisher.is_none() {
+                return Err("explicit file copy requires a signed, locally trusted publisher".into());
+            }
+            if !package.manifest.permission.as_ref().is_some_and(|requests| {
+                requests.optional.builtins().any(|p| p == Permission::Documents)
+                    && !package.manifest.required(Permission::Documents)
+            }) {
+                return Err("explicit file copy requires optional documents".into());
+            }
+            if admission.is_none() {
+                require_trust(package)?;
+            }
+        }
         if let Some(admission) = admission {
             let scopes = admission.admit(source, package)?;
             if !scopes.is_empty() && matches!(&action, Action::Launch(Launch::ChooseFile)) {
@@ -496,7 +540,7 @@ fn launch(
                     bundle_permissions::validate_optional_scope(&package.manifest, key)?;
                 }
                 let needed = match &action {
-                    Action::Launch(Launch::OpenFile | Launch::OpenFiles | Launch::OpenFilePath(_) | Launch::ReopenDocument(_)) => Some(Permission::Documents),
+                    Action::Launch(Launch::OpenFile | Launch::OpenFiles | Launch::OpenFilePath(_) | Launch::OpenFileCopy(_) | Launch::ReopenDocument(_)) => Some(Permission::Documents),
                     Action::Launch(Launch::OpenFolder) => Some(Permission::DocumentFolders),
                     Action::Launch(Launch::EditFile | Launch::EditFilePath(_)) => Some(Permission::DocumentsWrite),
                     _ => None,
@@ -659,6 +703,7 @@ fn launch(
     let mut selected = None;
     let mut folder = None;
     let mut writable_selected = None;
+    let mut copy_selected = None;
     let mut existing = None;
     let (args, once) = match action {
         Launch::Run(args) => (args, None),
@@ -694,6 +739,22 @@ fn launch(
             )?);
             (&[][..], None)
         }
+        Launch::OpenFileCopy(true) => {
+            // Normal required consent and any canonical administrator
+            // overlay precede a separate, explicit one-launch copy picker.
+            // Do not enable documents or add a saved portal grant.
+            let once = desktop_consent()?;
+            if once.is_none() {
+                policy.check_required()?;
+            }
+            check_system()?;
+            let publisher = package.publisher.as_ref().ok_or("missing verified publisher")?;
+            copy_selected = Some(policy.choose_copy_document(
+                &package.manifest, &package.digest, publisher, &check_system,
+            )?);
+            (&[][..], once)
+        }
+        Launch::OpenFileCopy(false) => return Err("invalid explicit file copy request".into()),
         Launch::EditFile | Launch::EditFilePath(_) => {
             // Required consent (including the existing root overlay when
             // eligible) precedes the independent, persistent SaveFile
@@ -761,6 +822,12 @@ fn launch(
     check_system()?;
     let access = if let Some(existing) = existing {
         existing
+    } else if let Some(copy) = copy_selected {
+        policy.launch_access_with_selected_copy(
+            &package.manifest, &package.digest,
+            package.publisher.as_ref().ok_or("missing verified publisher")?,
+            once, copy,
+        )?
     } else if let Some(writable) = writable_selected {
         policy.launch_access_with_selected_writable(
             &package.manifest, &package.digest,

@@ -56,7 +56,7 @@ mod notify;
 mod prompt;
 pub use prompt::{
     BatchFailure, LaunchAccess, OnceConsent, ReadDocumentBatch, ReadDocumentPath, ReadFolderPath,
-    SelectedDocument, SelectedFolder, SelectedWritable, validate_optional_scope,
+    SelectedCopy, SelectedDocument, SelectedFolder, SelectedWritable, validate_optional_scope,
 };
 
 /// Lexical validation for the embedded exact existing-file edit control.

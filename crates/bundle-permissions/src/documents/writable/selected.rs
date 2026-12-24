@@ -2,6 +2,7 @@
 //! neither Save As nor the old whole writable-recipient view. The source FD
 //! and host path never escape this module; only a selected portal ID directory
 //! and its exact virtual file may be staged by the sandbox.
+pub(crate) mod copy_source;
 use super::safe_basename;
 use crate::{
     account_home_path,
@@ -413,6 +414,14 @@ fn source_link(proc: &Proc, file: &File, path: &Path, mark: SourceMark, user: Us
 }
 impl WriteSource {
     fn open(path: PathBuf, state_root: PathBuf, profile: Inode) -> Result<Self> {
+        Self::open_checked(path, state_root, profile, |_| Ok(()))
+    }
+    // Copy-only callers may refuse the actual HOME mount before descending
+    // below it. The existing writer uses the original no-op check.
+    fn open_checked(
+        path: PathBuf, state_root: PathBuf, profile: Inode,
+        home_check: impl FnOnce(&File) -> Result<()>,
+    ) -> Result<Self> {
         validate_path(&path)?;
         let user = User::read()?;
         let proc = Proc::open()?;
@@ -429,6 +438,7 @@ impl WriteSource {
         let mut parts = components(relative, true)?;
         let leaf = parts.pop().ok_or(INVALID)?;
         let (home_dir, home_stamp) = home.end();
+        home_check(home_dir)?;
         let mut parents: Vec<(OsString, File)> = Vec::new();
         let mut parent_stamps = Vec::new();
         for name in parts {

@@ -441,12 +441,24 @@ pub fn launch_checked_with_serial_stdio(
     let selected = access.selected_document_view();
     let selected_folder = access.selected_folder();
     let selected_writable = access.selected_writable();
+    let selected_copy = access.selected_copy();
+    if selected_copy.is_some()
+        && (selected.is_some() || selected_folder.is_some() || selected_writable.is_some()
+            || !args.is_empty() || explicit.is_some())
+    {
+        return Err("explicit file copy accepts only one sealed copy and no extra action/arguments".into());
+    }
     if selected_writable.is_some()
         && (selected.is_some() || selected_folder.is_some() || !args.is_empty() || explicit.is_some())
     {
         return Err("explicit edit accepts only one confirmed writable document and no extra action/arguments".into());
     }
-    let documents = if let Some(view) = selected {
+    let documents = if selected_copy.is_some() {
+        // A one-launch copy is never interchangeable with live or saved
+        // documents. Suppress the h-recipient aggregate even if already
+        // granted. Other separately granted scopes keep their own contract.
+        false
+    } else if let Some(view) = selected {
         // Bind the single verified FUSE view for the entire selection. Explicit
         // open must not fall through to optional best-effort document staging.
         if !args.is_empty() {
@@ -464,6 +476,40 @@ pub fn launch_checked_with_serial_stdio(
     } else {
         false
     };
+    if let Some((copy, virtual_path)) = selected_copy {
+        use std::os::unix::fs::MetadataExt;
+        let directory = format!("{runtime}/bundle-file-copy");
+        let basename = virtual_path.file_name().and_then(|name| name.to_str())
+            .ok_or("invalid selected file-copy filename")?;
+        if basename.trim().is_empty() || basename.starts_with('.') || basename.len() > 255
+            || !basename.chars().all(|c| c == ' ' || c.is_ascii_graphic()
+                || c.escape_debug().eq(std::iter::once(c)))
+            || virtual_path.as_os_str() != Path::new(&directory).join(basename).as_os_str()
+        {
+            return Err("invalid selected file-copy sandbox path".into());
+        }
+        // Defense in depth at the transfer boundary. Do not consume this
+        // sealed descriptor here: the exact setup-only duplicate is read by
+        // Bubblewrap from offset zero. The original selected source is gone.
+        let meta = copy.metadata()?;
+        let required_seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW
+            | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+        // SAFETY: both calls only query the live sealed copy descriptor.
+        let seals = unsafe { libc::fcntl(copy.as_raw_fd(), libc::F_GET_SEALS) };
+        let offset = unsafe { libc::lseek(copy.as_raw_fd(), 0, libc::SEEK_CUR) };
+        if !meta.is_file() || meta.nlink() != 0 || meta.uid() != uid
+            || meta.mode() & 0o7777 != 0o400 || meta.len() > 64 * 1024 * 1024
+            || seals < 0 || seals & required_seals != required_seals || offset != 0
+        {
+            return Err("selected file copy is not a verified sealed snapshot".into());
+        }
+        let pin = super::bwrap::dup_setup(copy)?;
+        command.args([
+            "--perms", "0400", "--ro-bind-data", &pin.as_raw_fd().to_string(),
+            "/bundle-file-copy",
+        ]);
+        super::mount::inherit(&mut command, pin);
+    }
     let folders = if let Some((view, _)) = selected_folder {
         if selected.is_some() || !args.is_empty() {
             return Err("selected-folder launch accepts only the confirmed folder".into());
@@ -679,6 +725,12 @@ pub fn launch_checked_with_serial_stdio(
             "BUNDLE_DOCUMENTS",
             &format!("{runtime}/doc"),
         ]);
+    }
+    if let Some((_, virtual_path)) = selected_copy {
+        let root = format!("{runtime}/bundle-file-copy");
+        command.args(["--perms", "0700", "--dir", &root, "--ro-bind", "/bundle-file-copy"]);
+        command.arg(virtual_path);
+        // No BUNDLE_DOCUMENTS or broad recipient mount for this copy.
     }
     if folders {
         let target = format!("{runtime}/bundle-folders");
@@ -899,6 +951,10 @@ pub fn launch_checked_with_serial_stdio(
     } else if let Some((_, _, virtual_path)) = selected_writable {
         // One virtual pathname after the fixed manifest argv. The original
         // proposed host pathname never crosses the application boundary.
+        command.arg(virtual_path);
+    } else if let Some((_, virtual_path)) = selected_copy {
+        // Only one sandbox-local pathname, not the selected host path, a
+        // portal mount or any live source descriptor.
         command.arg(virtual_path);
     } else {
         command.args(args);
