@@ -111,6 +111,35 @@ pub fn launch(
     access: LaunchAccess<'_>,
     args: &[std::ffi::OsString],
 ) -> Result<i32> {
+    launch_checked(
+        bwrap,
+        driver,
+        image,
+        original,
+        bounds,
+        access,
+        args,
+        None,
+        || Ok(()),
+        || Ok(()),
+    )
+}
+
+/// Preserve the staged launch and its consent locks. Full observations run
+/// before the short publisher guard; the final hook checks only the pinned
+/// metadata witnesses immediately before the actual spawn.
+pub fn launch_checked(
+    bwrap: &super::CheckedBwrap,
+    driver: (&Path, super::FuseKind),
+    image: File,
+    original: (&File, &File),
+    bounds: (u64, u64),
+    access: LaunchAccess<'_>,
+    args: &[std::ffi::OsString],
+    required_signer: Option<&[u8; 32]>,
+    before_publisher: impl FnOnce() -> Result<()>,
+    before_spawn: impl FnOnce() -> Result<()>,
+) -> Result<i32> {
     // SAFETY: identity queries have no preconditions. Map these IDs in a
     // fresh user namespace so D-Bus EXTERNAL uses the actual peer identity.
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
@@ -461,8 +490,9 @@ pub fn launch(
     command.stdin(image);
     super::bwrap::seal_exec(&mut command)?;
     let signals = super::supervisor::Signals::install()?;
-    let mut child = access.start(|| {
+    let mut child = access.start_checked(required_signer, before_publisher, || {
         bwrap.recheck()?;
+        before_spawn()?;
         Ok(command.spawn()?)
     })?;
     // Release parent copies of setup descriptors, including sealed fonts.

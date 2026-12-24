@@ -361,6 +361,6 @@ pub fn explain_permissions(file: &mut File) -> Result<LaunchExplanation> {
         },
         permissions: rows,
         runtime_unchecked,
-        limitations: "Current runtime rules, not launch readiness. Desktop routing, managed registration/pin identity, historical embedded runtime, bwrap version and advertised options, service responses, open handles, namespace creation, driver ABI, mount and application startup are not verified.",
+        limitations: "Ordinary runtime rules, not launch readiness. System application slot admission, desktop routing, managed registration/pin identity, historical embedded runtime, bwrap version and advertised options, service responses, open handles, namespace creation, driver ABI, mount and application startup are not verified.",
     })
 }

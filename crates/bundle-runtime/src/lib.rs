@@ -7,6 +7,7 @@ pub use device_access::{
     DeviceCandidate, DeviceInventory, change_named_device, device_inventory, grant_device_paths,
 };
 mod explain;
+mod system_apps;
 use bundle_core::{Permission, Result};
 use bundle_format::Package;
 use bundle_fs::FilesystemBackend;
@@ -190,7 +191,7 @@ pub fn run_pinned(
     args: &[std::ffi::OsString],
     expected: Option<&str>,
 ) -> Result<i32> {
-    launch(file, Action::Launch(Launch::Run(args)), expected)
+    launch(file, Action::Launch(Launch::Run(args)), expected, None)
 }
 
 // Only Launch variants can enter the sandbox. State-only actions remain
@@ -214,7 +215,7 @@ enum Launch<'a> {
 }
 
 pub fn run_desktop(file: &mut std::fs::File) -> Result<i32> {
-    launch(file, Action::Launch(Launch::Desktop(&[])), None)
+    launch(file, Action::Launch(Launch::Desktop(&[])), None, None)
 }
 
 fn desktop_session() -> bool {
@@ -299,10 +300,22 @@ fn embedded_action(args: &[std::ffi::OsString]) -> Action<'_> {
 
 pub fn run_embedded(file: &mut std::fs::File, args: &[std::ffi::OsString]) -> Result<i32> {
     let action = embedded_action(args);
-    launch(file, action, None)
+    // Admission is an execution boundary, not a restriction on withdrawal
+    // or other explicit state-only operations. Do not derive it from argv0.
+    let admission = if matches!(&action, Action::Launch(_)) {
+        system_apps::Admission::prepare(file)?
+    } else {
+        None
+    };
+    launch(file, action, None, admission.as_ref())
 }
 
-fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) -> Result<i32> {
+fn launch(
+    file: &mut std::fs::File,
+    action: Action<'_>,
+    expected: Option<&str>,
+    admission: Option<&system_apps::Admission>,
+) -> Result<i32> {
     // An argv pathname is a proposed selection, never proof of user consent.
     // Reject malformed explicit modes before acquiring a profile or prompting.
     if let Action::Launch(Launch::OpenFilePath(path)) = &action {
@@ -343,7 +356,12 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
         }
         _ => None,
     };
-    let shared = shared::acquire(file)?;
+    let shared = shared::acquire(file, |source, package| {
+        if let Some(admission) = admission {
+            admission.admit(source, package)?;
+        }
+        Ok(())
+    })?;
     let package = &shared.package;
     require_trust(package)?;
     if expected.is_some_and(|key| key != package.key()) {
@@ -378,6 +396,16 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
     {
         return Err("documents was not requested".into());
     }
+    // The actual image has passed the same root ceiling as the source.
+    // Check again before any user consent or resource preparation.
+    let check_system = || -> Result<()> {
+        if let Some(admission) = admission {
+            admission.revalidate(file)?;
+            require_trust(package)?;
+        }
+        Ok(())
+    };
+    check_system()?;
     let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
     let action = match action {
         Action::Launch(action) => action,
@@ -399,6 +427,7 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
     // request permissions or open a picker for an unsupported sandbox.
     let bwrap = CheckedBwrap::qualify()?;
     let desktop_consent = || -> Result<_> {
+        check_system()?;
         if !desktop_session() {
             return Ok(None);
         }
@@ -408,6 +437,9 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
             package.publisher.as_ref(),
         )?;
         require_trust(package)?;
+        // A root change during required consent must stop the next explicit
+        // optional request or document picker as well as the eventual spawn.
+        check_system()?;
         Ok(once)
     };
     let mut selected = None;
@@ -429,6 +461,7 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
             (&[][..], Some(token))
         }
         Launch::ReopenDocument(_) => {
+            check_system()?;
             // This mode cannot prompt or modify permission state. Every
             // required grant must already be persistently effective.
             let (_, id) = reopen.ok_or("missing verified document receipt selection")?;
@@ -484,11 +517,15 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
             (&[][..], once)
         }
         Launch::ChooseFile => {
+            check_system()?;
             policy.set(Permission::Documents, true)?;
             require_trust(package)?;
             (&[][..], None)
         }
     };
+    // Consent might take minutes. Do not stage a sandbox from a superseded
+    // slot or policy, even if every saved user permission still allows it.
+    check_system()?;
     let access = if let Some(existing) = existing {
         existing
     } else {
@@ -509,8 +546,19 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
             )?,
         }
     };
+    check_system()?;
     let (driver, kind) = driver(package.filesystem)?;
-    bundle_sandbox::launch(
+    let required_signer = if admission.is_some() {
+        Some(
+            package
+                .publisher
+                .as_ref()
+                .ok_or("system application must be signed")?,
+        )
+    } else {
+        None
+    };
+    bundle_sandbox::launch_checked(
         &bwrap,
         (&driver, kind),
         shared.image.try_clone()?,
@@ -518,6 +566,14 @@ fn launch(file: &mut std::fs::File, action: Action<'_>, expected: Option<&str>) 
         (package.offset, package.size),
         access,
         args,
+        required_signer,
+        check_system,
+        || {
+            if let Some(admission) = admission {
+                admission.revalidate_metadata(file)?;
+            }
+            Ok(())
+        },
     )
 }
 

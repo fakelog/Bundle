@@ -89,13 +89,20 @@ pub(super) fn validated_snapshot(pin: &File, expected_len: Option<u64>) -> Resul
     Ok(Some(image))
 }
 
-pub(super) fn acquire(source: &mut File) -> Result<Shared> {
+pub(super) fn acquire(
+    source: &mut File,
+    check: impl Fn(&File, &Package) -> Result<()>,
+) -> Result<Shared> {
     let meta = source.metadata()?;
     if !meta.is_file() {
         return Err("expected regular bundle".into());
     }
     // Never select a running image by an unverified footer or pathname.
-    let digest = verify(source)?.digest;
+    let digest = {
+        let observed = verify(source)?;
+        check(source, &observed)?;
+        observed.digest
+    };
     let profile = File::open(Policy::profile_dir(&digest)?)?;
     profile.lock()?;
     let mut image = match existing(&profile, meta.len())? {
@@ -107,6 +114,7 @@ pub(super) fn acquire(source: &mut File) -> Result<Shared> {
     if package.digest != digest {
         return Err("bundle changed during snapshot".into());
     }
+    check(source, &package)?;
     image.rewind()?;
     record(
         &profile,

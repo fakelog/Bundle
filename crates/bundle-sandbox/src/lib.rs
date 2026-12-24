@@ -17,7 +17,7 @@ mod limits;
 mod mount;
 mod supervisor;
 use bundle_core::Result;
-pub use launch::launch;
+pub use launch::{launch, launch_checked};
 pub use mount::enter_if_helper;
 use std::{
     fs::File,

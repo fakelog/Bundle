@@ -1,0 +1,58 @@
+//! A distro-owned slot has an additional launch ceiling, never a grant.
+//! Ordinary portable copies and CLI-pinned launches do not acquire this
+//! authority. Keep the origin/policy witnesses alive through actual spawn.
+mod origin;
+mod policy;
+
+use bundle_core::Result;
+use bundle_format::Package;
+use std::fs::File;
+
+pub(super) struct Admission {
+    origin: origin::Origin,
+    policy: origin::PolicyPin,
+    bytes: Vec<u8>,
+}
+
+impl Admission {
+    pub(super) fn prepare(executable: &File) -> Result<Option<Self>> {
+        let Some(origin) = origin::classify(executable)? else {
+            return Ok(None);
+        };
+        let policy = origin::open_policy(origin.id())?;
+        let bytes = policy.read_bytes()?;
+        let admission = Self {
+            origin,
+            policy,
+            bytes,
+        };
+        admission.revalidate(executable)?;
+        Ok(Some(admission))
+    }
+
+    /// Check both the source observation (before profile acquisition) and the
+    /// immutable verified snapshot. The administrator's policy selects exact
+    /// signed artifacts and their declarations, not the user's saved rights.
+    pub(super) fn admit(&self, executable: &File, package: &Package) -> Result<()> {
+        self.revalidate(executable)?;
+        policy::admit(&self.bytes, self.origin.id(), package)?;
+        crate::require_trust(package)
+    }
+
+    /// Repeat the exact-byte root checks after consent and completed resource
+    /// staging, before taking any final publisher guard.
+    pub(super) fn revalidate(&self, executable: &File) -> Result<()> {
+        self.origin.revalidate(executable)?;
+        self.policy.revalidate(self.origin.id(), &self.bytes)?;
+        self.origin.revalidate(executable)
+    }
+
+    /// Immediately before spawn use only the secure path and pinned metadata
+    /// witnesses for the bytes checked before the publisher lock. There is
+    /// no policy-content read or parser work under that short guard.
+    pub(super) fn revalidate_metadata(&self, executable: &File) -> Result<()> {
+        self.origin.revalidate_metadata(executable)?;
+        self.policy.revalidate_metadata(self.origin.id())?;
+        Ok(())
+    }
+}

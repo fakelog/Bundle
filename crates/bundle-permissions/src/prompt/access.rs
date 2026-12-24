@@ -435,6 +435,28 @@ impl LaunchAccess<'_> {
 
     /// Keep choices and prompt guards through spawn, never through supervision.
     pub fn start<T>(self, spawn: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.start_with_publisher(None, spawn)
+    }
+
+    /// A root-admitted launch still needs the ordinary local publisher pin.
+    /// Apply the same short, nonblocking final lock even when this launch
+    /// carries neither one-shot consent nor a selected document.
+    pub fn start_with_publisher<T>(
+        self,
+        required_signer: Option<&[u8; 32]>,
+        spawn: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        self.start_checked(required_signer, || Ok(()), spawn)
+    }
+
+    /// Allow full admission observations only outside the publisher guard,
+    /// after selected-portal revalidation and before its short final lock.
+    pub fn start_checked<T>(
+        self,
+        required_signer: Option<&[u8; 32]>,
+        before_publisher: impl FnOnce() -> Result<()>,
+        spawn: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         if let Some(selection) = &self.selected {
             // Resource staging can take time. Confirm every original source,
             // read grant and virtual file again, not just the first receipt.
@@ -447,6 +469,13 @@ impl LaunchAccess<'_> {
             .as_ref()
             .map(|t| t.publisher.as_ref())
             .or_else(|| self.selected.as_ref().map(|s| s.receipt.authority().2));
+        if let Some(required) = required_signer
+            && publisher.is_some_and(|key| key != Some(required))
+        {
+            return Err("launch authority does not match required publisher".into());
+        }
+        let publisher = publisher.or_else(|| required_signer.map(Some));
+        before_publisher()?;
         if let Some(key) = publisher {
             // Reverse of management's normal order: one nonblocking lock for
             // both decisions, even when a one-shot grant and a file coexist.
