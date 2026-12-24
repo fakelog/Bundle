@@ -499,8 +499,7 @@ impl Policy {
     }
 
     fn needs_launch_choices(&self) -> bool {
-        !self.required.is_empty() || !self.devices.is_empty()
-            || self.requested.iter().any(|p| prompt::optional_request_key(p.name()))
+        !self.required.is_empty() || !self.devices.is_empty() || !self.requested.is_empty()
     }
 
     // Legacy management-facing helper; every actual LaunchAccess uses the
@@ -633,8 +632,14 @@ impl Policy {
         if !self.allows(p)? {
             return Ok(None);
         }
-        let (app, _) = portal_scope(&self.portal_id, p)?;
-        documents::writable_view(&app).map(Some)
+        self.writable_view_enabled().map(Some)
+    }
+
+    // Only for an already enabled management/launch choice. No fresh grant
+    // observation: actual LaunchAccess supplies its frozen recipient mode.
+    fn writable_view_enabled(&self) -> Result<fs::File> {
+        let (app, _) = portal_scope(&self.portal_id, Permission::DocumentsWrite)?;
+        documents::writable_view(&app)
     }
 
     /// Interactive host operation. Never wait on the chooser while holding
@@ -702,10 +707,19 @@ impl Policy {
         if !self.allows(p)? {
             return Ok(None);
         }
+        self.portal_view_enabled(p).map(Some)
+    }
+
+    // The gate above remains for Policy callers; actual launch uses its
+    // frozen local marker/recipient transaction, not another live lookup.
+    fn portal_view_enabled(&self, p: Permission) -> Result<PathBuf> {
+        if !matches!(p, Permission::Documents | Permission::DocumentFolders) {
+            return Err("expected enabled read document or folder view".into());
+        }
         self.portal("mount", p)?;
         let runtime = env::var_os("XDG_RUNTIME_DIR").ok_or("missing XDG_RUNTIME_DIR")?;
         let (id, _) = portal_scope(&self.portal_id, p)?;
-        Ok(Some(PathBuf::from(runtime).join("doc/by-app").join(id)))
+        Ok(PathBuf::from(runtime).join("doc/by-app").join(id))
     }
 
     /// Explicit grant of the one CUPS scope for a verified signed build.

@@ -5,6 +5,7 @@ use super::{
 use super::{
     launch_authority::{ChoicesGuard, LaunchPublisher, Profile},
     launch_decisions::Decisions,
+    launch_portals::{PortalDecisions, SelectionKind},
 };
 use crate::{DeviceGrantMode, Directory, documents::read};
 use bundle_core::{Manifest, Permission, Result};
@@ -27,6 +28,7 @@ pub struct LaunchAccess<'p> {
     profile_authority: Arc<Profile>,
     _choices: Option<ChoicesGuard>,
     decisions: Decisions,
+    portals: PortalDecisions,
     selected: Option<StagedSelection<'p>>,
 }
 
@@ -34,7 +36,6 @@ struct StagedSelection<'p> {
     receipt: Receipt<'p>,
     view: File,
     virtual_files: Vec<File>,
-    _documents: ChoicesGuard,
 }
 
 // The file and folder recipients are disjoint. ExistingRead carries only
@@ -57,6 +58,17 @@ struct ExistingRead<'p> {
 }
 
 impl<'p> Receipt<'p> {
+    fn kind(&self) -> SelectionKind {
+        match self {
+            Self::Documents(_) => SelectionKind::ReadBatch,
+            Self::Existing(_) => SelectionKind::ExistingRead,
+            Self::Folder(_) => SelectionKind::Folder,
+            Self::Writable(_) => SelectionKind::Edit,
+            Self::Copy(_) => SelectionKind::Copy,
+            Self::Copies(_) => SelectionKind::Copies,
+        }
+    }
+
     fn scope(&self) -> Permission {
         match self {
             Self::Documents(_) | Self::Existing(_) | Self::Copy(_) | Self::Copies(_) => {
@@ -312,10 +324,13 @@ impl Policy {
         // ExistingRead has no separate chooser token. This same anchored
         // publisher witness and choices guard precede the first portal read
         // and remain the authority through the actual outer child spawn.
-        let mut access = self.prepare_launch(manifest, Some(publisher), consent, true)?;
-        let documents =
-            ChoicesGuard::acquire_recipient(self, Arc::clone(&access.profile_authority), scope)?;
-        super::launch_authority::check_selection_marker(self, scope, true)?;
+        let mut access = self.prepare_launch(
+            manifest,
+            Some(publisher),
+            consent,
+            SelectionKind::ExistingRead,
+        )?;
+        access.portals.validate(self)?;
         let observed = read::open_existing(&self.portal_id, id)?;
         let info = ReadDocumentPath::new(
             &self.app_id,
@@ -325,12 +340,6 @@ impl Policy {
             true,
         )?;
         let (view, file) = observed.pins()?;
-        access.with_trust(None, || {
-            access.check_required()?;
-            access.check_optional()?;
-            super::launch_authority::check_selection_marker(self, scope, true)?;
-            Ok(())
-        })?;
         let receipt = Receipt::Existing(ExistingRead {
             policy: self,
             manifest,
@@ -342,8 +351,12 @@ impl Policy {
             receipt,
             view,
             virtual_files: vec![file],
-            _documents: documents,
         });
+        access.with_trust(None, || {
+            access.check_required()?;
+            access.check_optional()?;
+            access.validate_portal_local()
+        })?;
         Ok(access)
     }
 
@@ -376,11 +389,12 @@ impl Policy {
         manifest: &'p Manifest,
         publisher: Option<&[u8; 32]>,
         once: Option<OnceConsent<'p>>,
-        selected: bool,
+        selection: SelectionKind,
     ) -> Result<LaunchAccess<'p>> {
         self.revalidate_system_profile()?;
         let profile_authority = Arc::new(Profile::read(self)?);
-        let needs_choices = selected || once.is_some() || self.needs_launch_choices();
+        let needs_choices =
+            selection != SelectionKind::None || once.is_some() || self.needs_launch_choices();
         let choices = if needs_choices {
             Some(ChoicesGuard::acquire(self, Arc::clone(&profile_authority))?)
         } else {
@@ -390,6 +404,13 @@ impl Policy {
         // global guard while observing variable-length named device records.
         let trust = LaunchPublisher::capture(self, Arc::clone(&profile_authority), publisher)?;
         let decisions = Decisions::capture(self, manifest, once.as_ref())?;
+        let portals = PortalDecisions::capture(
+            self,
+            manifest,
+            Arc::clone(&profile_authority),
+            choices.as_ref(),
+            selection,
+        )?;
         let access = LaunchAccess {
             policy: self,
             manifest,
@@ -398,12 +419,16 @@ impl Policy {
             trust,
             profile_authority,
             decisions,
+            portals,
             _choices: choices,
             selected: None,
         };
+        // The intended selected receipt may not be assembled yet. Internal
+        // metadata proof only; never expose this temporary access to staging.
         access.with_trust(None, || {
             access.check_required()?;
-            access.check_optional()
+            access.check_optional()?;
+            access.portals.validate(self)
         })?;
         Ok(access)
     }
@@ -424,16 +449,16 @@ impl Policy {
                 return Err("selected portal entry does not match the verified launch".into());
             }
         }
-        let mut access = self.prepare_launch(manifest, publisher, once, selected.is_some())?;
+        let selection = selected.as_ref().map_or(SelectionKind::None, Receipt::kind);
+        let mut access = self.prepare_launch(manifest, publisher, once, selection)?;
         if let Some(receipt) = selected {
-            // choices -> exact recipient lock (try). Never resurrect a revoked
-            // optional marker and never wait behind an active host picker.
             let scope = receipt.scope();
-            let lock = ChoicesGuard::acquire_recipient(
-                self,
-                Arc::clone(&access.profile_authority),
-                scope,
-            )?;
+            access
+                .portals
+                .check_selection(Some((receipt.kind(), scope)))?;
+            // This exact row already owns the recipient lock; never reacquire
+            // it through an independent file description or nested flock.
+            let lock = access.portals.recipient(scope)?;
             access.with_trust(receipt.authority().3, || {
                 let choices = access
                     ._choices
@@ -442,21 +467,22 @@ impl Policy {
                     .file();
                 match &receipt {
                     Receipt::Writable(w) => {
-                        w.check_launch_local(choices, &lock)?;
+                        w.check_launch_local(choices, lock.file())?;
                         w.check_receipt()?;
                     }
                     Receipt::Copy(c) => {
-                        c.check_launch_local(choices, &lock)?;
+                        c.check_launch_local(choices, lock.file())?;
                         c.check_receipt()?;
                     }
                     Receipt::Copies(c) => {
-                        c.check_launch_local(choices, &lock)?;
+                        c.check_launch_local(choices, lock.file())?;
                         c.check_receipts()?;
                     }
                     _ => access.check_selection_marker(scope)?,
                 }
                 access.check_required()?;
-                access.check_optional()
+                access.check_optional()?;
+                access.portals.validate(self)
             })?;
             // Full external portal/FUSE revalidation is never under publisher.
             let (view, files) = receipt.verified_view()?;
@@ -464,16 +490,20 @@ impl Policy {
                 receipt,
                 view,
                 virtual_files: files,
-                _documents: lock,
             });
         }
-        if let Some(s) = &access.selected {
-            access.with_trust(s.receipt.authority().3, || {
+        // Return only a complete, exact receipt (or exactly no selection).
+        access.with_trust(
+            access
+                .selected
+                .as_ref()
+                .and_then(|s| s.receipt.authority().3),
+            || {
                 access.check_required()?;
                 access.check_optional()?;
-                access.check_receipt_marker(s)
-            })?;
-        }
+                access.validate_portal_local()
+            },
+        )?;
         Ok(access)
     }
 }
@@ -532,21 +562,22 @@ impl<'p> LaunchAccess<'p> {
     }
 
     fn check_receipt_marker(&self, selection: &StagedSelection<'_>) -> Result<()> {
-        selection._documents.validate(self.policy)?;
         let receipt = &selection.receipt;
+        let lock = self.portals.recipient(receipt.scope())?;
+        lock.validate(self.policy)?;
         if let Receipt::Writable(writable) = receipt {
             writable.check_receipt()?;
             let choices = self
                 ._choices
                 .as_ref()
                 .ok_or("missing selected writable choices guard")?;
-            writable.check_launch_local(choices, &selection._documents)
+            writable.check_launch_local(choices, lock.file())
         } else if let Receipt::Copy(copy) = receipt {
             let choices = self
                 ._choices
                 .as_ref()
                 .ok_or("missing selected copy choices guard")?;
-            copy.check_launch_local(choices, &selection._documents)?;
+            copy.check_launch_local(choices, lock.file())?;
             if !selection.virtual_files.is_empty() {
                 return Err("document copy cannot carry a portal view".into());
             }
@@ -558,7 +589,7 @@ impl<'p> LaunchAccess<'p> {
                 ._choices
                 .as_ref()
                 .ok_or("missing selected copies choices guard")?;
-            copies.check_launch_local(choices, &selection._documents)?;
+            copies.check_launch_local(choices, lock.file())?;
             // Under the final short publisher guard as well as before it,
             // require the entire ordered set of exact sealed clones.
             copies.check_staged(&selection.view, &selection.virtual_files)
@@ -571,6 +602,28 @@ impl<'p> LaunchAccess<'p> {
         } else {
             self.check_selection_marker(receipt.scope())
         }
+    }
+
+    /// Mandatory local proof, kept outside any optional external-resource
+    /// fallback. No portal calls, FUSE filesystem exchange or data reads.
+    /// The actual selected discriminant and scope must match captured intent.
+    pub fn validate_portal_local(&self) -> Result<()> {
+        self.profile_authority.validate(self.policy)?;
+        if let Some(choices) = &self._choices {
+            choices.validate(self.policy)?;
+        } else if self.portals.requires_choices() {
+            return Err("missing portal choices guard".into());
+        }
+        self.portals.validate(self.policy)?;
+        self.portals.check_selection(
+            self.selected
+                .as_ref()
+                .map(|s| (s.receipt.kind(), s.receipt.scope())),
+        )?;
+        if let Some(selection) = &self.selected {
+            self.check_receipt_marker(selection)?;
+        }
+        Ok(())
     }
 
     /// Only the validated recipient view and its sandbox path leave the
@@ -689,10 +742,8 @@ impl<'p> LaunchAccess<'p> {
     }
     pub fn allows(&self, p: Permission) -> Result<bool> {
         match p {
-            // Aggregate portal markers use separate recipient locks. They are
-            // deliberately NOT covered by the nonportal snapshot guarantee.
             Permission::Documents | Permission::DocumentFolders | Permission::DocumentsWrite => {
-                self.policy.allows(p)
+                Ok(self.portals.allows(p))
             }
             _ => Ok(self.decisions.builtin(p)),
         }
@@ -718,31 +769,33 @@ impl<'p> LaunchAccess<'p> {
     pub fn directory(&self, which: Directory) -> Result<PathBuf> {
         self.policy.directory(which)
     }
+    // These return only the external backend outcome for a frozen
+    // Aggregate mode. Local witness changes abort via validate_portal_local,
+    // never through the sandbox's optional-resource failure handling.
     pub fn documents(&self) -> Result<Option<PathBuf>> {
-        // Even a previously enabled aggregate Documents marker must not
-        // expose its saved h-recipient view during any explicit copy launch.
-        if self
-            .selected
-            .as_ref()
-            .is_some_and(|s| matches!(&s.receipt, Receipt::Copy(_) | Receipt::Copies(_)))
-        {
+        if !self.portals.aggregate(Permission::Documents) {
             return Ok(None);
         }
-        self.policy.documents()
+        self.policy
+            .portal_view_enabled(Permission::Documents)
+            .map(Some)
     }
     pub fn folder_view(&self) -> Result<Option<PathBuf>> {
-        self.policy.folder_view()
-    }
-    pub fn writable_document_view(&self) -> Result<Option<File>> {
-        // Never widen an exact selected edit to the other saved writable
-        // exports, even though its durable aggregate marker is enabled.
-        if self.selected_writable().is_some() {
+        if !self.portals.aggregate(Permission::DocumentFolders) {
             return Ok(None);
         }
-        self.policy.writable_document_view()
+        self.policy
+            .portal_view_enabled(Permission::DocumentFolders)
+            .map(Some)
+    }
+    pub fn writable_document_view(&self) -> Result<Option<File>> {
+        if !self.portals.aggregate(Permission::DocumentsWrite) {
+            return Ok(None);
+        }
+        self.policy.writable_view_enabled().map(Some)
     }
 
-    /// Keep choices and prompt guards through spawn, never through supervision.
+    /// Keep choices, recipient and prompt guards through spawn, never through supervision.
     pub fn start<T>(self, spawn: impl FnOnce() -> Result<T>) -> Result<T> {
         self.start_with_publisher(None, spawn)
     }
@@ -766,11 +819,11 @@ impl<'p> LaunchAccess<'p> {
         before_publisher: impl FnOnce() -> Result<()>,
         spawn: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
+        self.validate_portal_local()?;
         if let Some(selection) = &self.selected {
             // Resource staging can take time. Confirm every original source,
             // selected grant and virtual file again, not just the first receipt.
             // Never hold the publisher lock across a portal/FUSE exchange.
-            self.check_receipt_marker(selection)?;
             selection.revalidate()?;
         }
         if required_signer.is_some_and(|required| Some(required) != self.publisher.as_ref()) {
@@ -780,24 +833,14 @@ impl<'p> LaunchAccess<'p> {
         self.check_required()?;
         self.check_optional()?;
         self.decisions.full(self.policy, self.once.as_ref())?;
+        self.validate_portal_local()?;
         self.with_trust(
             self.selected.as_ref().and_then(|s| s.receipt.authority().3),
             || {
                 self.policy.validate_system_metadata()?;
                 self.check_required()?;
                 self.check_optional()?;
-                if let Some(s) = &self.selected {
-                    if self.policy.system.is_some() {
-                        let name = match s.receipt.scope() {
-                            Permission::Documents => "documents.lock",
-                            Permission::DocumentFolders => "document-folders.lock",
-                            Permission::DocumentsWrite => "documents-write.lock",
-                            _ => return Err("invalid system document scope".into()),
-                        };
-                        self.policy.validate_lock(name, &s._documents)?;
-                    }
-                    self.check_receipt_marker(s)?;
-                }
+                self.validate_portal_local()?;
                 if let Some(optional) = self.once.as_ref().and_then(|t| t.optional.as_ref()) {
                     optional.consume(
                         self.policy

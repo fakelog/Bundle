@@ -298,6 +298,9 @@ pub fn launch_checked_with_serial_stdio(
     let abi = super::abi_layout::HostAbiLayout::open()?;
     let manifest = access.manifest();
     let explicit = access.explicit_optional_scope();
+    // The exact explicit selection and local portal choices must be valid
+    // even before staging the first setup-only sealed-copy duplicate.
+    access.validate_portal_local()?;
     let selected_copies = access.selected_copies();
     let copy_setup = if let Some(copies) = selected_copies.as_deref() {
         if explicit.is_some() || !args.is_empty() || access.selected_copy().is_some()
@@ -525,6 +528,11 @@ pub fn launch_checked_with_serial_stdio(
     } else {
         None
     };
+    // Reject changed/missing local recipient authority and any mismatched
+    // explicit selection before the optional external portal backend calls.
+    // available(..., optional) may omit an unavailable remote resource, never
+    // an invalid local launch transaction.
+    access.validate_portal_local()?;
     let selected = access.selected_document_view();
     let selected_folder = access.selected_folder();
     let selected_writable = access.selected_writable();

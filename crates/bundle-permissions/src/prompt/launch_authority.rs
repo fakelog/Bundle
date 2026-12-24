@@ -436,8 +436,8 @@ impl ChoicesGuard {
         Self::lock(policy, profile, CHOICES, false)
     }
 
-    /// Only for the selected receipt that already requires this recipient's
-    /// exclusive lock. This does not acquire aggregate portal guards.
+    /// One actual recipient guard per declared portal scope, selected or
+    /// aggregate (including disabled). Acquire in h/f/w order without wait.
     pub(super) fn acquire_recipient(
         policy: &Policy,
         profile: Arc<Profile>,
