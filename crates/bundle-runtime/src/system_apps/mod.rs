@@ -7,6 +7,11 @@ mod origin;
 mod inventory;
 mod reduction;
 mod required_retry;
+mod required_grant;
+pub use required_grant::{
+    SystemRequiredGrantRequest, SystemRequiredGrantReview, SystemRequiredGrantReceipt,
+    review_system_required_grant, grant_system_required_permission,
+};
 pub use required_retry::{
     SystemRequiredRetryRequest, SystemRequiredRetryReview, SystemRequiredRetryReceipt,
     review_system_required_retry, retry_system_required_permission,

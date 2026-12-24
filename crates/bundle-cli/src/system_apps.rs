@@ -4,13 +4,15 @@
 //! profile/choices under the existing protected canonical root. A separate
 //! positive retry-review/retry lane requires the exact trusted signer and
 //! valid revision of a saved denial; it can arm a prompt, never grant access.
+//! An independent grant-review/grant lane can explicitly save one exact
+//! formerly denied right with its own token and literal acknowledgement.
 use bundle_core::{Permission, Result};
-use bundle_runtime::{SystemRequiredReductionRequest, SystemRequiredRetryRequest};
+use bundle_runtime::{SystemRequiredGrantRequest, SystemRequiredReductionRequest, SystemRequiredRetryRequest};
 use serde::Serialize;
 use std::{cell::RefCell, ffi::OsString, io::{self, Write}};
 
 const HELP: &str = "bundle system-apps list --json\nbundle system-apps inspect ID --json\nbundle system-apps permissions --help";
-const PERMISSIONS_HELP: &str = "bundle system-apps permissions review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions revoke --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-state TOKEN ID SCOPE --json\nbundle system-apps permissions retry-review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions retry --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-retry-state TOKEN ID SCOPE --json";
+const PERMISSIONS_HELP: &str = "bundle system-apps permissions review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions revoke --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-state TOKEN ID SCOPE --json\nbundle system-apps permissions retry-review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions retry --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-retry-state TOKEN ID SCOPE --json\nbundle system-apps permissions grant-review --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY ID SCOPE --json\nbundle system-apps permissions grant --sha256 DIGEST --publisher-sha256 SIGNER --policy-sha256 POLICY --if-grant-state TOKEN --confirm-persistent-grant ID SCOPE --json";
 const LIST_LIMIT: usize = 512 * 1024;
 const INSPECT_LIMIT: usize = 256 * 1024;
 
@@ -158,6 +160,84 @@ fn retry_permissions(args: &[OsString]) -> Result<()> {
     }
 }
 
+struct GrantArgs<'a> {
+    id: &'a str,
+    digest: [u8; 32],
+    publisher: [u8; 32],
+    policy: [u8; 32],
+    scope: Permission,
+    grant_token: Option<[u8; 32]>,
+}
+
+fn grant_args(args: &[OsString]) -> Result<GrantArgs<'_>> {
+    // Explicit persistent access is a separate reviewed operation. The
+    // literal acknowledgement is mandatory in precisely the mutating
+    // grammar, not inferred from a review or any other scope selection.
+    let (digest, publisher, policy, id, scope, grant_token) = match args {
+        [verb, a, digest, b, publisher, c, policy, id, scope, json]
+            if verb == "grant-review" && a == "--sha256" && b == "--publisher-sha256"
+                && c == "--policy-sha256" && json == "--json" =>
+        {
+            (digest, publisher, policy, id, scope, None)
+        }
+        [verb, a, digest, b, publisher, c, policy, d, token, confirm, id, scope, json]
+            if verb == "grant" && a == "--sha256" && b == "--publisher-sha256"
+                && c == "--policy-sha256" && d == "--if-grant-state"
+                && confirm == "--confirm-persistent-grant" && json == "--json" =>
+        {
+            (digest, publisher, policy, id, scope, Some(exact_sha(token)?))
+        }
+        _ => return Err(PERMISSIONS_HELP.into()),
+    };
+    let id = id.to_str().ok_or("expected canonical system application ID")?;
+    bundle_runtime::validate_system_slot_id(id)?;
+    let scope = bundle_runtime::validate_system_reduction_scope(
+        scope.to_str().ok_or("expected canonical grouped required scope")?)?;
+    Ok(GrantArgs {
+        id, digest: exact_sha(digest)?, publisher: exact_sha(publisher)?,
+        policy: exact_sha(policy)?, scope, grant_token,
+    })
+}
+
+fn grant_permissions(args: &[OsString]) -> Result<()> {
+    // No root/profile/scratch observation until the exact grammar, hashes,
+    // ID, one required builtin key and (for grant) acknowledgement match.
+    let args = grant_args(args)?;
+    let request = SystemRequiredGrantRequest {
+        id: args.id, digest: &args.digest, publisher: &args.publisher,
+        policy_sha256: &args.policy, scope: args.scope,
+    };
+    let scratch = RefCell::new(None::<crate::ops::DiagnosticScratch>);
+    let provide = || {
+        let guard = crate::ops::DiagnosticScratch::prepare().ok()?;
+        guard.check().ok()?;
+        let file = guard.file().try_clone().ok()?;
+        *scratch.borrow_mut() = Some(guard);
+        Some(file)
+    };
+    let check = || -> Result<()> {
+        if let Some(guard) = scratch.borrow().as_ref() {
+            guard.check()?;
+        }
+        Ok(())
+    };
+    if let Some(token) = &args.grant_token {
+        let mut report = bundle_runtime::grant_system_required_permission(&request, token, provide, &check)?;
+        if check().is_err() {
+            report.invalidate_scratch();
+        }
+        let ok = report.status == "confirmed";
+        output(&report, INSPECT_LIMIT, ok)
+    } else {
+        let mut report = bundle_runtime::review_system_required_grant(&request, provide, &check)?;
+        if check().is_err() {
+            report.invalidate_scratch();
+        }
+        let ok = report.status == "observed";
+        output(&report, INSPECT_LIMIT, ok)
+    }
+}
+
 fn required_permissions(args: &[OsString]) -> Result<()> {
     if args.is_empty() || matches!(args, [help] if help == "--help" || help == "-h") {
         println!("{PERMISSIONS_HELP}");
@@ -165,6 +245,9 @@ fn required_permissions(args: &[OsString]) -> Result<()> {
     }
     if args.first().is_some_and(|verb| verb == "retry-review" || verb == "retry") {
         return retry_permissions(args);
+    }
+    if args.first().is_some_and(|verb| verb == "grant-review" || verb == "grant") {
+        return grant_permissions(args);
     }
     // Check every argument before ever observing a slot or policy.
     let args = reduction_args(args)?;

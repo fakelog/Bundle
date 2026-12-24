@@ -1,7 +1,9 @@
-//! Exact reviewed retry of a denied canonical required decision. Unlike
-//! withdrawal, this requires an existing trusted publisher pin and a valid
-//! revision. It never grants access, removes the tombstone, or initializes a
-//! profile/choice/trust directory. All locks are nonblocking.
+//! Exact reviewed positive actions on a denied canonical required decision.
+//! Unlike withdrawal, both require an existing trusted publisher pin and a
+//! valid revision. Retry and persistent grant have distinct typed bindings,
+//! comparison domains and marker transitions, but share the exact proof and
+//! durability protocol. Neither removes the tombstone, initializes a profile,
+//! choices or trust directory, or launches an app. All locks are nonblocking.
 use super::{
     DirPin, DirStamp, FileStamp, ObservedChoices, Publisher, RequiredMarkers, ReviewedState,
     User, checked_lock_stamp, component, open_at, reopen_regular,
@@ -69,6 +71,147 @@ pub struct CanonicalRetryReceipt {
     pub reason_code: Option<&'static str>,
 }
 
+/// Distinct explicit persistent-grant request for one already denied
+/// canonical required scope. The protected root witness is comparison
+/// material, not permission or publisher authority.
+pub struct CanonicalGrantBinding<'a> {
+    pub id: &'a str,
+    pub digest: &'a [u8; 32],
+    pub publisher: &'a [u8; 32],
+    pub policy_sha256: &'a [u8; 32],
+    pub scope: Permission,
+    pub preapproved: bool,
+    pub root_witness: &'a [u8; 32],
+}
+
+#[derive(Serialize)]
+pub struct CanonicalGrantReview {
+    pub status: &'static str,
+    pub saved_decision: &'static str,
+    pub profile_status: &'static str,
+    pub revision_status: &'static str,
+    pub prompt_lock_status: &'static str,
+    pub local_trust: &'static str,
+    pub grant_state_sha256: Option<String>,
+    pub reason_code: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+pub struct CanonicalGrantReceipt {
+    pub status: &'static str,
+    pub before: Option<&'static str>,
+    pub after: Option<&'static str>,
+    pub revision_change: &'static str,
+    pub prompt_lock_provisioning: &'static str,
+    pub grant_marker_attempted: bool,
+    pub local_trust: &'static str,
+    pub reason_code: Option<&'static str>,
+}
+
+// Action is private and chosen exclusively by the distinct typed entry
+// points, never inferred from a token, path, marker name or caller string.
+#[derive(Clone, Copy)]
+enum Action { Retry, Grant }
+impl Action {
+    fn domain(self) -> &'static [u8] {
+        match self {
+            Self::Retry => b"bundle-system-required-retry/v1",
+            Self::Grant => b"bundle-system-required-grant/v1",
+        }
+    }
+    fn destination(self) -> ReviewedState {
+        match self {
+            Self::Retry => ReviewedState::RetryPending,
+            Self::Grant => ReviewedState::Granted,
+        }
+    }
+    fn marker_name(self, scope: Permission) -> Result<std::ffi::CString> {
+        match self {
+            Self::Retry => component(format!("retry-{}", scope.name()).as_bytes()),
+            Self::Grant => component(scope.name().as_bytes()),
+        }
+    }
+    fn with_marker(self, stamp: FileStamp, decided: Option<FileStamp>) -> RequiredMarkers {
+        match self {
+            Self::Retry => RequiredMarkers(None, Some(stamp), decided),
+            Self::Grant => RequiredMarkers(Some(stamp), None, decided),
+        }
+    }
+    fn marker(self, markers: RequiredMarkers) -> Option<FileStamp> {
+        match self { Self::Retry => markers.1, Self::Grant => markers.0 }
+    }
+    fn reason(self, reason: &'static str) -> &'static str {
+        // Keep every existing retry code unchanged; map only action-specific
+        // codes at the grant wire boundary. Shared account/lock errors retain
+        // their established codes and meaning.
+        if matches!(self, Self::Retry) { return reason; }
+        match reason {
+            INVALID => "canonical_grant_input_invalid",
+            ROOT => "canonical_grant_root_unverified",
+            PROFILE => "canonical_grant_profile_unverified",
+            CHOICES => "canonical_grant_choices_unverified",
+            PROMPT => "canonical_grant_prompt_lock_unverified",
+            TRUST => "canonical_grant_local_trust_unverified",
+            STALE => "canonical_grant_state_changed",
+            DENIED => "canonical_grant_denial_required",
+            REVISION => "canonical_grant_revision_unverified",
+            MARKER => "canonical_grant_marker_unconfirmed",
+            DURABLE => "canonical_grant_durability_unconfirmed",
+            _ => reason,
+        }
+    }
+}
+
+struct PositiveBinding<'a> {
+    action: Action,
+    id: &'a str,
+    digest: &'a [u8; 32],
+    publisher: &'a [u8; 32],
+    policy_sha256: &'a [u8; 32],
+    scope: Permission,
+    preapproved: bool,
+    root_witness: &'a [u8; 32],
+}
+impl<'a> PositiveBinding<'a> {
+    fn retry(binding: &CanonicalRetryBinding<'a>) -> Self {
+        Self {
+            action: Action::Retry, id: binding.id, digest: binding.digest,
+            publisher: binding.publisher, policy_sha256: binding.policy_sha256,
+            scope: binding.scope, preapproved: binding.preapproved, root_witness: binding.root_witness,
+        }
+    }
+    fn grant(binding: &CanonicalGrantBinding<'a>) -> Self {
+        Self {
+            action: Action::Grant, id: binding.id, digest: binding.digest,
+            publisher: binding.publisher, policy_sha256: binding.policy_sha256,
+            scope: binding.scope, preapproved: binding.preapproved, root_witness: binding.root_witness,
+        }
+    }
+}
+
+// Internal observations/receipts share mechanics, not serialized fields.
+// Only the typed public entry points choose the operation-specific result.
+struct PositiveReview {
+    status: &'static str,
+    saved_decision: &'static str,
+    profile_status: &'static str,
+    revision_status: &'static str,
+    prompt_lock_status: &'static str,
+    local_trust: &'static str,
+    state_sha256: Option<String>,
+    reason_code: Option<&'static str>,
+}
+struct PositiveReceipt {
+    status: &'static str,
+    before: Option<&'static str>,
+    after: Option<&'static str>,
+    revision_change: &'static str,
+    prompt_lock_provisioning: &'static str,
+    marker_attempted: bool,
+    local_trust: &'static str,
+    reason_code: Option<&'static str>,
+}
+
 #[derive(Clone, Copy)]
 struct Failure { status: &'static str, reason: &'static str }
 type Step<T> = std::result::Result<T, Failure>;
@@ -77,7 +220,7 @@ fn stale(reason: &'static str) -> Failure { Failure { status: "stale", reason } 
 fn unknown(reason: &'static str) -> Failure { Failure { status: "unknown", reason } }
 fn failed(reason: &'static str) -> Failure { Failure { status: "error", reason } }
 
-fn allowed(binding: &CanonicalRetryBinding<'_>) -> bool {
+fn allowed(binding: &PositiveBinding<'_>) -> bool {
     bundle_core::validate_id(binding.id).is_ok()
         && required_revision::eligible(binding.scope.name())
         && (!binding.preapproved || crate::batch_scope_allowed(binding.scope.name()))
@@ -172,7 +315,7 @@ struct Proof {
 }
 impl Proof {
     fn read(
-        binding: &CanonicalRetryBinding<'_>, mode: LockMode,
+        binding: &PositiveBinding<'_>, mode: LockMode,
         check_root: &impl Fn() -> Result<()>, check_root_metadata: &impl Fn() -> Result<()>,
         local_trust: &mut &'static str,
     ) -> Step<Self> {
@@ -293,9 +436,9 @@ impl Proof {
     }
 }
 
-fn token(binding: &CanonicalRetryBinding<'_>, proof: &Proof, observed: Observation) -> [u8; 32] {
+fn token(binding: &PositiveBinding<'_>, proof: &Proof, observed: Observation) -> [u8; 32] {
     let mut hash = Token::new();
-    hash.field(b"bundle-system-required-retry/v1");
+    hash.field(binding.action.domain());
     hash.field(binding.root_witness);
     hash.field(binding.id.as_bytes());
     hash.field(binding.digest);
@@ -343,10 +486,10 @@ fn token(binding: &CanonicalRetryBinding<'_>, proof: &Proof, observed: Observati
 /// Passive: no creation, no prompt, no marker or revision writes. The same
 /// existing locks and local witnesses must survive both guarded snapshots
 /// with the full root/account proof outside the publisher guard.
-pub fn review_required_retry(
-    binding: &CanonicalRetryBinding<'_>, check_root: impl Fn() -> Result<()>,
+fn review_positive(
+    binding: &PositiveBinding<'_>, check_root: impl Fn() -> Result<()>,
     check_root_metadata: impl Fn() -> Result<()>,
-) -> CanonicalRetryReview {
+) -> PositiveReview {
     let mut trust = "not_checked";
     let result = (|| -> Step<(Observation, [u8; 32])> {
         let proof = Proof::read(binding, LockMode::Shared, &check_root, &check_root_metadata, &mut trust)?;
@@ -374,7 +517,7 @@ pub fn review_required_retry(
             let decision = observed.decision().ok();
             let valid = matches!(observed.revision, RevisionObservation::Valid { .. });
             let eligible = decision == Some(ReviewedState::Denied) && valid;
-            CanonicalRetryReview {
+            PositiveReview {
                 status: if eligible { "observed" } else { "blocked" },
                 saved_decision: decision.map(state_name).unwrap_or("unknown"),
                 profile_status: "existing",
@@ -385,20 +528,20 @@ pub fn review_required_retry(
                 },
                 prompt_lock_status: if observed.prompt.is_some() { "existing" } else { "absent" },
                 local_trust: "trusted",
-                retry_state_sha256: eligible.then(|| hex(&sha)),
+                state_sha256: eligible.then(|| hex(&sha)),
                 reason_code: if eligible { None } else if !valid { Some(REVISION) } else { Some(DENIED) },
             }
         }
-        Err(error) => CanonicalRetryReview {
+        Err(error) => PositiveReview {
             status: error.status, saved_decision: "unknown", profile_status: "unknown",
             revision_status: "unknown", prompt_lock_status: "unknown", local_trust: trust,
-            retry_state_sha256: None, reason_code: Some(error.reason),
+            state_sha256: None, reason_code: Some(error.reason),
         },
     }
 }
 
 fn original_matches(
-    binding: &CanonicalRetryBinding<'_>, proof: &Proof, original: Observation, actual: Observation,
+    binding: &PositiveBinding<'_>, proof: &Proof, original: Observation, actual: Observation,
     expected: &[u8; 32], own_prompt: bool,
 ) -> Step<()> {
     // Normalize only the new current prompt inode created by this call,
@@ -427,8 +570,8 @@ fn created_stamp(file: &File, proof: &Proof, name: &CStr, reason: &'static str) 
     Ok(stamp)
 }
 fn create_prompt(
-    binding: &CanonicalRetryBinding<'_>, proof: &mut Proof, original: Observation, expected: &[u8; 32],
-    receipt: &mut CanonicalRetryReceipt, check_root: &impl Fn() -> Result<()>,
+    binding: &PositiveBinding<'_>, proof: &mut Proof, original: Observation, expected: &[u8; 32],
+    receipt: &mut PositiveReceipt, check_root: &impl Fn() -> Result<()>,
     check_root_metadata: &impl Fn() -> Result<()>,
 ) -> Step<Observation> {
     if proof.prompt.is_some() || original.prompt.is_some() { return Err(stale(STALE)); }
@@ -476,7 +619,7 @@ fn create_prompt(
     Ok(actual)
 }
 
-// The old denial remains linked and durable before any positive retry marker.
+// The old denial remains linked and durable before either positive marker.
 fn sync_denial(
     proof: &Proof, current: Observation, own_prompt: bool,
     check_root_metadata: &impl Fn() -> Result<()>,
@@ -504,37 +647,37 @@ fn sync_denial(
     check()
 }
 
-fn publish_retry(
-    proof: &Proof, current: Observation, receipt: &mut CanonicalRetryReceipt,
+fn publish_marker(
+    action: Action, proof: &Proof, current: Observation, receipt: &mut PositiveReceipt,
     check_root_metadata: &impl Fn() -> Result<()>,
 ) -> Step<(File, Observation)> {
     proof.confirm(current, check_root_metadata)?;
     if current.decision()? != ReviewedState::Denied { return Err(stale(STALE)); }
-    let name = component(format!("retry-{}", proof.scope.name()).as_bytes()).map_err(|_| blocked(INVALID))?;
+    let name = action.marker_name(proof.scope).map_err(|_| blocked(INVALID))?;
     // The caller holds the exact short publisher guard plus exclusive local
     // locks. There is no replacement, no removal, and no retry after error.
-    receipt.retry_marker_attempted = true;
+    receipt.marker_attempted = true;
     let file = open_at(proof.profile.file.as_raw_fd(), &name,
         libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .map_err(|_| failed(MARKER))?;
     let mut stamp = created_stamp(&file, proof, &name, MARKER)?;
-    let mut after = Observation { markers: RequiredMarkers(None, Some(stamp), current.markers.2), ..current };
+    let mut after = Observation { markers: action.with_marker(stamp, current.markers.2), ..current };
     proof.confirm(after, check_root_metadata)?;
     if stamp.mode & 0o7777 != 0o600 {
         file.set_permissions(Permissions::from_mode(0o600)).map_err(|_| failed(MARKER))?;
         let changed = created_stamp(&file, proof, &name, MARKER)?;
         if changed.id != stamp.id { return Err(stale(STALE)); }
         stamp = changed;
-        after.markers.1 = Some(stamp);
+        after.markers = action.with_marker(stamp, current.markers.2);
     }
     if stamp.mode & 0o7777 != 0o600 { return Err(failed(MARKER)); }
-    if after.decision()? != ReviewedState::RetryPending { return Err(failed(MARKER)); }
+    if after.decision()? != action.destination() { return Err(failed(MARKER)); }
     proof.confirm(after, check_root_metadata)?;
     Ok((file, after))
 }
 
 fn apply(
-    binding: &CanonicalRetryBinding<'_>, expected: &[u8; 32], receipt: &mut CanonicalRetryReceipt,
+    binding: &PositiveBinding<'_>, expected: &[u8; 32], receipt: &mut PositiveReceipt,
     check_root: &impl Fn() -> Result<()>, check_root_metadata: &impl Fn() -> Result<()>,
 ) -> Step<()> {
     let mut proof = Proof::read(binding, LockMode::Exclusive, check_root, check_root_metadata, &mut receipt.local_trust)?;
@@ -576,7 +719,7 @@ fn apply(
     let guard = proof.publisher_guard(check_root_metadata)?;
     proof.confirm(advanced, check_root_metadata)?;
     original_matches(binding, &proof, original, Observation { revision: current.revision, ..advanced }, expected, own_prompt)?;
-    let (file, after) = publish_retry(&proof, advanced, receipt, check_root_metadata)?;
+    let (file, after) = publish_marker(binding.action, &proof, advanced, receipt, check_root_metadata)?;
     drop(guard);
     // Full scratch/root/account confirmation after the only marker
     // attempt is outside the global publisher guard. On failure the
@@ -585,7 +728,7 @@ fn apply(
     // Same file, same local locks, exact old decided and new revision. No
     // publisher lock over these durability operations; recheck actual pin.
     let check = || proof.confirm(after, check_root_metadata);
-    let marker_stamp = after.markers.1.ok_or(failed(MARKER))?;
+    let marker_stamp = binding.action.marker(after.markers).ok_or(failed(MARKER))?;
     check()?;
     file.sync_all().map_err(|_| failed(DURABLE))?;
     if FileStamp::read(&file).map_err(|_| failed(MARKER))? != marker_stamp { return Err(stale(STALE)); }
@@ -606,32 +749,91 @@ fn apply(
     proof.ctx.full(check_root).map_err(stale)?;
     proof.confirm(after, check_root_metadata)?;
     if FileStamp::read(&file).map_err(|_| failed(MARKER))? != marker_stamp { return Err(stale(STALE)); }
-    receipt.after = Some("retry_pending");
+    receipt.after = Some(state_name(binding.action.destination()));
     receipt.local_trust = "trusted";
     Ok(())
 }
 
-/// One conditional management action. No permission is granted: a successful
-/// receipt means only that a new durable retry marker and successor revision
-/// survived the same exact trust/root/local proofs, with the denial intact.
-pub fn retry_required_conditionally(
-    binding: &CanonicalRetryBinding<'_>, expected: &[u8; 32],
+fn apply_positive(
+    binding: &PositiveBinding<'_>, expected: &[u8; 32],
     check_root: impl Fn() -> Result<()>, check_root_metadata: impl Fn() -> Result<()>,
-) -> CanonicalRetryReceipt {
-    let mut receipt = CanonicalRetryReceipt {
+) -> PositiveReceipt {
+    let mut receipt = PositiveReceipt {
         status: "error", before: None, after: None, revision_change: "not_attempted",
-        prompt_lock_provisioning: "not_attempted", retry_marker_attempted: false,
+        prompt_lock_provisioning: "not_attempted", marker_attempted: false,
         local_trust: "not_checked", reason_code: None,
     };
     match apply(binding, expected, &mut receipt, &check_root, &check_root_metadata) {
         Ok(()) => receipt.status = "confirmed",
         Err(error) => {
             receipt.status = if receipt.prompt_lock_provisioning != "not_attempted"
-                || receipt.revision_change != "not_attempted" || receipt.retry_marker_attempted
+                || receipt.revision_change != "not_attempted" || receipt.marker_attempted
             { "unconfirmed" } else if error.status == "unknown" { "error" } else { error.status };
             receipt.after = None;
             receipt.reason_code = Some(error.reason);
         }
     }
     receipt
+}
+
+/// Passive retry review, retaining the exact original token framing.
+/// Neither the review nor its token grants access or re-arms a prompt.
+pub fn review_required_retry(
+    binding: &CanonicalRetryBinding<'_>, check_root: impl Fn() -> Result<()>,
+    check_root_metadata: impl Fn() -> Result<()>,
+) -> CanonicalRetryReview {
+    let review = review_positive(&PositiveBinding::retry(binding), check_root, check_root_metadata);
+    CanonicalRetryReview {
+        status: review.status, saved_decision: review.saved_decision,
+        profile_status: review.profile_status, revision_status: review.revision_status,
+        prompt_lock_status: review.prompt_lock_status, local_trust: review.local_trust,
+        retry_state_sha256: review.state_sha256, reason_code: review.reason_code,
+    }
+}
+
+/// One conditional retry; never grants access or removes the decided marker.
+/// The receipt confirms only the durable retry marker and successor revision.
+pub fn retry_required_conditionally(
+    binding: &CanonicalRetryBinding<'_>, expected: &[u8; 32],
+    check_root: impl Fn() -> Result<()>, check_root_metadata: impl Fn() -> Result<()>,
+) -> CanonicalRetryReceipt {
+    let receipt = apply_positive(&PositiveBinding::retry(binding), expected, check_root, check_root_metadata);
+    CanonicalRetryReceipt {
+        status: receipt.status, before: receipt.before, after: receipt.after,
+        revision_change: receipt.revision_change, prompt_lock_provisioning: receipt.prompt_lock_provisioning,
+        retry_marker_attempted: receipt.marker_attempted, local_trust: receipt.local_trust,
+        reason_code: receipt.reason_code,
+    }
+}
+
+/// Read-only, explicit persistent-grant review for one already denied scope.
+/// Its separate comparison domain cannot be used to perform a retry.
+pub fn review_required_grant(
+    binding: &CanonicalGrantBinding<'_>, check_root: impl Fn() -> Result<()>,
+    check_root_metadata: impl Fn() -> Result<()>,
+) -> CanonicalGrantReview {
+    let review = review_positive(&PositiveBinding::grant(binding), check_root, check_root_metadata);
+    CanonicalGrantReview {
+        status: review.status, saved_decision: review.saved_decision,
+        profile_status: review.profile_status, revision_status: review.revision_status,
+        prompt_lock_status: review.prompt_lock_status, local_trust: review.local_trust,
+        grant_state_sha256: review.state_sha256,
+        reason_code: review.reason_code.map(|reason| Action::Grant.reason(reason)),
+    }
+}
+
+/// One exact persistent grant: create only the selected saved grant marker
+/// after the reviewed denial, trust and valid successor revision are proven.
+/// Never remove the decided marker, create a retry marker or launch an app.
+pub fn grant_required_conditionally(
+    binding: &CanonicalGrantBinding<'_>, expected: &[u8; 32],
+    check_root: impl Fn() -> Result<()>, check_root_metadata: impl Fn() -> Result<()>,
+) -> CanonicalGrantReceipt {
+    let receipt = apply_positive(&PositiveBinding::grant(binding), expected, check_root, check_root_metadata);
+    CanonicalGrantReceipt {
+        status: receipt.status, before: receipt.before, after: receipt.after,
+        revision_change: receipt.revision_change, prompt_lock_provisioning: receipt.prompt_lock_provisioning,
+        grant_marker_attempted: receipt.marker_attempted, local_trust: receipt.local_trust,
+        reason_code: receipt.reason_code.map(|reason| Action::Grant.reason(reason)),
+    }
 }

@@ -31,6 +31,8 @@ pub use system_apps::{
     review_system_required_permission, revoke_system_required_permission, validate_system_reduction_scope,
     SystemRequiredRetryRequest, SystemRequiredRetryReview, SystemRequiredRetryReceipt,
     review_system_required_retry, retry_system_required_permission,
+    SystemRequiredGrantRequest, SystemRequiredGrantReview, SystemRequiredGrantReceipt,
+    review_system_required_grant, grant_system_required_permission,
 };
 
 /// Explicit system-policy draft inputs do not accept path aliases or special

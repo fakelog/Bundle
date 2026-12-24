@@ -51,6 +51,8 @@ pub use system_profile::{
     review_required_reduction, revoke_required_reduction,
     CanonicalRetryBinding, CanonicalRetryReceipt, CanonicalRetryReview,
     review_required_retry, retry_required_conditionally,
+    CanonicalGrantBinding, CanonicalGrantReceipt, CanonicalGrantReview,
+    review_required_grant, grant_required_conditionally,
 };
 mod documents;
 pub use documents::read::{validate_exact_read_path, validate_existing_document_id};

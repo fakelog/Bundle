@@ -10,6 +10,8 @@ mod required_retry;
 pub use required_retry::{
     CanonicalRetryBinding, CanonicalRetryReceipt, CanonicalRetryReview,
     review_required_retry, retry_required_conditionally,
+    CanonicalGrantBinding, CanonicalGrantReceipt, CanonicalGrantReview,
+    review_required_grant, grant_required_conditionally,
 };
 pub use reduction::{
     CanonicalReductionBinding, CanonicalReductionReceipt, CanonicalReductionReview,
