@@ -32,6 +32,8 @@ impl SerialSelection {
 pub mod explain;
 mod filter;
 mod fonts;
+mod fuse_driver;
+pub use fuse_driver::FuseDriverError;
 mod gpu;
 mod launch;
 mod limits;
@@ -44,12 +46,11 @@ pub use mount::enter_if_helper;
 use std::{
     fs::File,
     os::fd::AsRawFd,
-    path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FuseKind {
     Erofs,
     Squashfs,
@@ -91,9 +92,17 @@ pub fn host_abi_layout_status() -> (&'static str, String) {
     abi_layout::passive_status()
 }
 
+/// Passive qualification of the fixed system driver selected for this format.
+/// Only a bounded executable header, metadata and capabilities are observed;
+/// this does not execute the driver or certify its loader, ABI or mounting.
+/// The returned path is diagnostic, never launch authority.
+pub fn passive_driver_path(kind: FuseKind) -> std::result::Result<std::path::PathBuf, FuseDriverError> {
+    fuse_driver::passive_driver_path(kind)
+}
+
 fn mount_command(
     bwrap: &CheckedBwrap,
-    driver: &Path,
+    driver: &fuse_driver::CheckedFuseDriver<'_>,
     abi: &abi_layout::HostAbiLayout,
 ) -> Result<Command> {
     let mut command = bwrap.command()?;
@@ -132,10 +141,13 @@ fn mount_command(
             "/tmp",
             "--dir",
             "/app",
-            "--ro-bind",
-        ])
-        .arg(driver)
-        .args(["/driver", "--cap-add", "CAP_SYS_ADMIN"]);
+        ]);
+    // Exactly the qualified driver inode, never a path resolved again by
+    // Bubblewrap. Only a setup duplicate is inherited and consumed.
+    let driver_fd = driver.mount_source()?;
+    command
+        .args(["--ro-bind-fd", &driver_fd.as_raw_fd().to_string(), "/driver", "--cap-add", "CAP_SYS_ADMIN"]);
+    mount::inherit(&mut command, driver_fd);
     Ok(command)
 }
 
@@ -154,7 +166,6 @@ fn helper(command: &mut Command, mode: &str) -> Result<()> {
 }
 
 pub fn check_fuse(
-    driver: &Path,
     kind: FuseKind,
     image: File,
     offset: u64,
@@ -163,11 +174,14 @@ pub fn check_fuse(
 ) -> Result<()> {
     let bwrap = CheckedBwrap::qualify()?;
     let abi = abi_layout::HostAbiLayout::open()?;
-    let mut command = mount_command(&bwrap, driver, &abi)?;
+    // This diagnostic route has no live per-digest profile lease.
+    let driver = fuse_driver::CheckedFuseDriver::open(kind, None)?;
+    let mut command = mount_command(&bwrap, &driver, &abi)?;
     helper(&mut command, "check")?;
     command
         .arg(abi.encode())
-        .arg(kind.key())
+        .arg(driver.encode())
+        .arg(driver.kind().key())
         .arg(offset.to_string())
         .arg(size.to_string())
         .arg(entry)
@@ -177,9 +191,10 @@ pub fn check_fuse(
     abi.recheck()?;
     bwrap.recheck()?;
     abi.recheck_metadata()?;
+    driver.recheck()?;
     let mut child = command.spawn()?;
-    // Keep the original layout pins until the helper has finished checking
-    // its independently reopened staged paths (only setup dup was passed).
+    // Keep the original layout and driver pins until the helper has finished
+    // checking its independently reopened staged paths (only setup dups were passed).
     drop(command);
     let start = Instant::now();
     loop {

@@ -165,35 +165,52 @@ fn abi_layout() -> Check {
         "Fixed merged-/usr paths and known aliases only; no ELF interpreter, application ABI, namespace, FUSE or launch readiness checked. Check the system package layout if unsupported.",
     )
 }
+fn fuse_driver(id: &'static str, kind: bundle_runtime::FuseKind, required: bool, next: &'static str) -> Check {
+    match bundle_runtime::passive_driver_path(kind) {
+        Ok(path) => {
+            // Preserve the historical erofsfuse: PATH line and the same
+            // JSON path/detail shape; this is a qualified diagnostic path.
+            let mut check = Check::new(id, Status::Ok, required, path.display().to_string(), next);
+            check.path_is_utf8 = Some(path.to_str().is_some());
+            check
+        }
+        Err(error) => Check::new(
+            id,
+            match error.kind() {
+                "missing" => Status::Missing,
+                "unsupported" => Status::Unsupported,
+                _ => Status::Unknown,
+            },
+            required,
+            error.to_string(),
+            next,
+        ),
+    }
+}
 fn checks(p: Profile) -> Vec<Check> {
     let mut rows = vec![];
     if p.includes(Profile::Run) {
         rows.push(bwrap());
         rows.push(abi_layout());
-        for (id, backend, help) in [
+        for (id, kind, help) in [
             (
                 "squashfuse_ll",
-                "squashfs",
-                "Optional: install the SquashFS FUSE driver.",
+                bundle_runtime::FuseKind::Squashfs,
+                "Optional: install the system SquashFS FUSE driver. Fixed path and ELF metadata only; not executed.",
             ),
             (
                 "dwarfs",
-                "dwarfs",
-                "Optional: install the DwarFS FUSE driver.",
+                bundle_runtime::FuseKind::Dwarfs,
+                "Optional: install the system DwarFS FUSE driver. Fixed path and ELF metadata only; not executed.",
             ),
         ] {
-            rows.push(located(
-                id,
-                bundle_runtime::driver(backend).map(|(path, _)| path),
-                false,
-                help,
-            ));
+            rows.push(fuse_driver(id, kind, false, help));
         }
-        rows.push(located(
+        rows.push(fuse_driver(
             "erofsfuse",
-            bundle_fs_erofs::driver_path(),
+            bundle_runtime::FuseKind::Erofs,
             true,
-            "Install a compatible EROFS FUSE driver with --offset.",
+            "Install a compatible system EROFS FUSE driver with --offset. Fixed path and ELF metadata only; not executed.",
         ));
         rows.push(
             match File::options().read(true).write(true).open("/dev/fuse") {

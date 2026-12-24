@@ -1,10 +1,8 @@
 use bundle_core::Result;
 use bundle_fs::FilesystemBackend;
 use std::{
-    env,
     fs::File,
     io::{self, Read},
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -81,7 +79,6 @@ impl FilesystemBackend for Dwarfs {
 
     fn check_entry(&self, image: File, offset: u64, size: u64, entry: &str) -> Result<()> {
         bundle_sandbox::check_fuse(
-            &driver_path()?,
             bundle_sandbox::FuseKind::Dwarfs,
             image,
             offset,
@@ -91,24 +88,9 @@ impl FilesystemBackend for Dwarfs {
     }
 }
 
+/// Passive diagnostic only; execution uses the pinned sandbox driver.
 pub fn driver_path() -> Result<PathBuf> {
-    let dedicated = Path::new("/usr/libexec/bundle/dwarfs");
-    let path = if dedicated.try_exists()? {
-        dedicated.to_owned()
-    } else {
-        env::split_paths(&env::var_os("PATH").unwrap_or_default())
-            .filter(|p| p.is_absolute())
-            .map(|p| p.join("dwarfs"))
-            .find(|p| p.is_file())
-            .ok_or("dwarfs driver missing")?
-    }
-    .canonicalize()?;
-    let metadata = path.metadata()?;
-    let mode = metadata.permissions().mode();
-    if !metadata.is_file() || mode & 0o111 == 0 || mode & 0o6022 != 0 {
-        return Err("unsafe or non-executable dwarfs driver".into());
-    }
-    Ok(path)
+    Ok(bundle_sandbox::passive_driver_path(bundle_sandbox::FuseKind::Dwarfs)?)
 }
 
 #[cfg(test)]

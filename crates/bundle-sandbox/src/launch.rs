@@ -225,7 +225,7 @@ fn check_copy_batch(copies: &[(&File, &Path)], uid: u32, gid: u32, runtime: &str
 
 pub fn launch(
     bwrap: &super::CheckedBwrap,
-    driver: (&Path, super::FuseKind),
+    kind: super::FuseKind,
     image: File,
     original: (&File, &File),
     bounds: (u64, u64),
@@ -234,7 +234,7 @@ pub fn launch(
 ) -> Result<i32> {
     launch_checked(
         bwrap,
-        driver,
+        kind,
         image,
         original,
         bounds,
@@ -251,7 +251,7 @@ pub fn launch(
 /// metadata witnesses immediately before the actual spawn.
 pub fn launch_checked(
     bwrap: &super::CheckedBwrap,
-    driver: (&Path, super::FuseKind),
+    kind: super::FuseKind,
     image: File,
     original: (&File, &File),
     bounds: (u64, u64),
@@ -262,7 +262,7 @@ pub fn launch_checked(
     before_spawn: impl FnOnce() -> Result<()>,
 ) -> Result<i32> {
     launch_checked_with_serial_stdio(
-        bwrap, driver, image, original, bounds, access, args, required_signer,
+        bwrap, kind, image, original, bounds, access, args, required_signer,
         // A compatibility wrapper cannot know when its caller acquired
         // this access token or reused a previously closed output FD. Do not
         // capture late; typed serial outputs fail closed to null.
@@ -275,7 +275,7 @@ pub fn launch_checked(
 /// serial stage is actually selected.
 pub fn launch_checked_with_serial_stdio(
     bwrap: &super::CheckedBwrap,
-    driver: (&Path, super::FuseKind),
+    kind: super::FuseKind,
     image: File,
     original: (&File, &File),
     bounds: (u64, u64),
@@ -293,6 +293,11 @@ pub fn launch_checked_with_serial_stdio(
         return Err("refusing root execution".into());
     }
     let runtime = format!("/run/user/{uid}");
+    // Driver qualification occurs after Shared has published its POSIX
+    // snapshot lease. Borrow that exact original descriptor, never reopen
+    // or duplicate the leased directory. All new driver opens are checked
+    // against its inode, including authenticated procfs reopens.
+    let driver = super::fuse_driver::CheckedFuseDriver::open(kind, Some(original.0))?;
     // This is a structural host projection, not an app ABI/readiness test.
     // Pin it before resource staging and retain through the outer helper.
     let abi = super::abi_layout::HostAbiLayout::open()?;
@@ -449,8 +454,7 @@ pub fn launch_checked_with_serial_stdio(
     } else {
         None
     };
-    let (path, kind) = driver;
-    let mut command = super::mount_command(bwrap, path, &abi)?;
+    let mut command = super::mount_command(bwrap, &driver, &abi)?;
     // This setup-only duplicate is consumed by Bubblewrap after it verifies
     // the device/inode of the read-only mount. Keep the exec pin CLOEXEC.
     let mount_fd = bwrap.mount_source()?;
@@ -770,9 +774,10 @@ pub fn launch_checked_with_serial_stdio(
     command
         .arg(bwrap.identity().encode())
         .arg(abi.encode())
+        .arg(driver.encode())
         .arg(network.to_string())
         .arg(serial.as_ref().map_or_else(|| super::devices::identities(&nodes), |selection| selection.plan()))
-        .arg(kind.key())
+        .arg(driver.kind().key())
         .arg(bounds.0.to_string())
         .arg(bounds.1.to_string())
         .arg(&manifest.entrypoint)
@@ -1117,6 +1122,10 @@ pub fn launch_checked_with_serial_stdio(
         // and compares the exact staged paths before starting the driver
         // and again before constructing/spawning the inner sandbox.
         abi.recheck()?;
+        // The selected exact driver, higher-priority absence proofs and
+        // authenticated regular ELF/capability observations can involve
+        // filesystem I/O. Keep that out of the global publisher guard.
+        driver.recheck()?;
         Ok(())
     }, || {
         bwrap.recheck()?;
@@ -1170,6 +1179,7 @@ pub fn launch_checked_with_serial_stdio(
     // only setup-only duplicates of data/config/cache reach Bubblewrap.
     drop(private_home);
     drop(abi);
+    drop(driver);
     Ok(status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))

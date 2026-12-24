@@ -3,7 +3,7 @@ use crate::{
     FuseKind,
     abi_layout::StagedAbiLayout,
     bwrap::{BwrapIdentity, HelperBwrap},
-    filter, limits,
+    filter, fuse_driver::StagedFuseDriver, limits,
 };
 use bundle_core::Result;
 use std::{
@@ -39,12 +39,15 @@ pub fn enter_if_helper() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     // Only these supervisor-generated fields are text. The application argv is opaque.
     let code = match args.as_slice() {
-        [mode, abi, kind, offset, size, entry] if mode == "check" => {
+        [mode, abi, driver, kind, offset, size, entry] if mode == "check" => {
             // The host's pins are NOT inherited by the helper. Reopen the
             // fixed staged paths before starting the trusted FUSE driver.
             let abi = StagedAbiLayout::open(control_text(abi)?)?;
+            let kind = FuseKind::parse(control_text(kind)?)?;
+            let driver = StagedFuseDriver::open(kind, control_text(driver)?)?;
             let _mount = Mount::start(
-                FuseKind::parse(control_text(kind)?)?,
+                &driver,
+                kind,
                 control_text(offset)?.parse()?,
                 control_text(size)?.parse()?,
                 true,
@@ -57,6 +60,7 @@ pub fn enter_if_helper() -> Result<()> {
             mode,
             identity,
             abi,
+            driver,
             network,
             devices,
             kind,
@@ -87,8 +91,11 @@ pub fn enter_if_helper() -> Result<()> {
             // Device staging may have taken time after opening the ABI
             // layout. Validate the same staged layout before the driver.
             abi.recheck()?;
+            let kind = FuseKind::parse(control_text(kind)?)?;
+            let driver = StagedFuseDriver::open(kind, control_text(driver)?)?;
             let _mount = Mount::start(
-                FuseKind::parse(control_text(kind)?)?,
+                &driver,
+                kind,
                 control_text(offset)?.parse()?,
                 control_text(size)?.parse()?,
                 false,
@@ -133,13 +140,13 @@ fn control_text(value: &OsStr) -> Result<&str> {
 struct Mount;
 
 impl Mount {
-    fn start(kind: FuseKind, offset: u64, size: u64, check: bool) -> Result<Self> {
+    fn start(qualified: &StagedFuseDriver, kind: FuseKind, offset: u64, size: u64, check: bool) -> Result<Self> {
         let options = if check {
             "ro,nosuid,nodev,noexec"
         } else {
             "ro,nosuid,nodev"
         };
-        let mut driver = Command::new("/driver");
+        let mut driver = qualified.command()?;
         match kind {
             FuseKind::Erofs => {
                 driver
@@ -167,7 +174,12 @@ impl Mount {
             .stderr(Stdio::null());
         limits::restrict(&mut driver, limits::Target::Driver);
         filter::restrict_driver(&mut driver, check)?;
+        // Final callback overrides std Command's executable lookup with
+        // direct execve of the held staged descriptor, preserving argv0
+        // /driver and the existing seccomp/limits/network hooks. No shell.
+        qualified.seal_exec(&mut driver)?;
         let mut child = driver.spawn()?;
+        drop(driver);
         let start = Instant::now();
         loop {
             if let Some(status) = child.try_wait()? {

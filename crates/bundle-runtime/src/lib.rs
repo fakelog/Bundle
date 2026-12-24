@@ -19,9 +19,9 @@ pub use bundle_permissions::{
     BatchFailure, BatchOutcome, ReviewedState, ReviewedStates, batch_scope_allowed, set_publisher,
     with_existing_publisher_lock,
 };
-use bundle_sandbox::FuseKind;
 pub use bundle_sandbox::{
-    BWRAP, CheckedBwrap, PROXY_PATH, enter_if_helper, host_abi_layout_status, proxy_version,
+    BWRAP, CheckedBwrap, FuseDriverError, FuseKind, PROXY_PATH, enter_if_helper,
+    host_abi_layout_status, passive_driver_path, proxy_version,
 };
 pub use explain::{LaunchExplanation, explain_permissions, explain_permissions_with_scratch, open_explain_input};
 pub use system_apps::diagnosis::{RequiredObservation, SystemAppExplanation, SystemRule};
@@ -59,13 +59,20 @@ pub fn filesystem(name: &str) -> Result<&'static dyn FilesystemBackend> {
         .ok_or("filesystem not registered".into())
 }
 
-pub fn driver(filesystem: &str) -> Result<(std::path::PathBuf, FuseKind)> {
+fn driver_kind(filesystem: &str) -> Result<FuseKind> {
     Ok(match filesystem {
-        "erofs" => (bundle_fs_erofs::driver_path()?, FuseKind::Erofs),
-        "dwarfs" => (bundle_fs_dwarfs::driver_path()?, FuseKind::Dwarfs),
-        "squashfs" => (bundle_fs_squashfs::driver_path()?, FuseKind::Squashfs),
+        "erofs" => FuseKind::Erofs,
+        "dwarfs" => FuseKind::Dwarfs,
+        "squashfs" => FuseKind::Squashfs,
         _ => return Err("no runtime for filesystem".into()),
     })
+}
+
+/// Passive diagnostic path and format only. Actual launch accepts a format
+/// and independently qualifies/pins its fixed system driver.
+pub fn driver(filesystem: &str) -> Result<(std::path::PathBuf, FuseKind)> {
+    let kind = driver_kind(filesystem)?;
+    Ok((passive_driver_path(kind)?, kind))
 }
 
 pub fn sign(
@@ -994,7 +1001,7 @@ fn launch(
         }
     };
     check_system()?;
-    let (driver, kind) = driver(package.filesystem)?;
+    let kind = driver_kind(package.filesystem)?;
     let required_signer = if admission.is_some() {
         Some(
             package
@@ -1007,7 +1014,7 @@ fn launch(
     };
     bundle_sandbox::launch_checked_with_serial_stdio(
         &bwrap,
-        (&driver, kind),
+        kind,
         shared.image.try_clone()?,
         (shared.profile.as_ref(), &shared.image),
         (package.offset, package.size),
