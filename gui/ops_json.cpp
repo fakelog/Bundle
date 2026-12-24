@@ -212,6 +212,59 @@ std::optional<QString> nullableCode(const QVariant &v) {
 std::optional<QString> nullableSha(const QVariant &v) {
     return v.isValid() ? std::optional<QString>(sha(v)) : std::nullopt;
 }
+bool savedReductionDecision(const QString &state) {
+    return oneOf(state, {"granted", "undecided", "denied", "retry_pending"});
+}
+std::optional<QString> nullableReductionDecision(const QVariant &v) {
+    if (!v.isValid()) return {};
+    const auto state = str(v);
+    need(savedReductionDecision(state));
+    return state;
+}
+void reductionAuthority(const QVariantMap &m, const char *operation,
+                        const SystemReductionTarget &target) {
+    // Both the expected and the reported tuple use canonical wire spelling.
+    // No ordinary trust observation or execution/admission result can be
+    // substituted for this strictly reduction-only proof.
+    need(isSystemAppId(target.id) && isSha(target.digest) && isSha(target.publisher)
+        && isSha(target.policySha) && requiredScope(target.scope)
+        && (!target.preapproved || preapprovalScope(target.scope)));
+    need(number(m["schema"]) == 1 && str(m["operation"]) == QLatin1String(operation)
+        && str(m["id"]) == target.id && sha(m["sha256"]) == target.digest
+        && sha(m["publisher_sha256"]) == target.publisher
+        && sha(m["policy_sha256"]) == target.policySha
+        && str(m["scope"]) == target.scope
+        && str(m["local_trust"]) == "not_checked_for_reduction"
+        && str(m["execution_origin"]) == "unchecked");
+}
+void observedReductionReview(const SystemPermissionReview &review,
+                             const SystemReductionTarget &target, bool requireToken) {
+    need(review.status == "observed" && review.preapprovedByRule == target.preapproved
+        && !review.reason && savedReductionDecision(review.savedDecision)
+        && oneOf(review.profileStatus, {"existing", "absent"}));
+    // Nonexistent profile means no saved markers, not a saved grant,
+    // explicit denial or retry. All three other states require an existing
+    // canonical profile. Candidate-only is not an effective grant.
+    if (review.profileStatus == "absent")
+        need(review.savedDecision == "undecided");
+    const char *effect = "ordinary_consent";
+    if (review.savedDecision == "granted")
+        effect = "saved";
+    else if (review.savedDecision == "denied")
+        effect = "blocked";
+    else if (review.savedDecision == "undecided" && target.preapproved)
+        effect = "candidate_only";
+    need(review.effect == QLatin1String(effect));
+    if (review.savedDecision == "denied") {
+        need(!review.stateSha);
+    } else {
+        // The receipt matcher may receive the accepted review after its
+        // one-use token was discarded; the review parser itself always
+        // requires the exact actionable SHA.
+        need(!requireToken || review.stateSha.has_value());
+        need(!review.stateSha || isSha(*review.stateSha));
+    }
+}
 quint32 u32(const QVariant &v) {
     const auto n = number(v);
     need(n <= std::numeric_limits<quint32>::max());
@@ -611,6 +664,94 @@ std::optional<DocumentRevocation> documentRevoke(
 
 bool isSystemAppId(const QString &id) {
     return validId(id, 248);
+}
+
+bool isSystemReductionScope(const QString &scope) {
+    return requiredScope(scope);
+}
+
+std::optional<SystemPermissionReview> systemPermissionReview(
+    const QByteArray &wire, const SystemReductionTarget &target)
+{
+    try {
+        const auto m = fields(Reader(wire, systemReductionLimit, 20).read(),
+            {"schema","operation","id","sha256","publisher_sha256","policy_sha256","scope",
+             "status","preapproved_by_rule","saved_decision","profile_status","effect",
+             "state_sha256","reason_code","local_trust","execution_origin"});
+        reductionAuthority(m, "required_permission_review", target);
+        SystemPermissionReview out{
+            str(m["status"]), str(m["saved_decision"]), str(m["profile_status"]), str(m["effect"]),
+            nullableSha(m["state_sha256"]), nullableCode(m["reason_code"]),
+            nullableBoolean(m["preapproved_by_rule"])};
+        if (out.status == "observed") {
+            observedReductionReview(out, target, true);
+        } else {
+            // Preparation failures have no known root-rule inclusion, and
+            // canonical-state observation failures may retain it. Neither
+            // failure can carry an actionable token or a known saved state.
+            need(oneOf(out.status, {"unknown", "stale", "blocked"})
+                && out.savedDecision == "unknown" && out.profileStatus == "unknown"
+                && out.effect == "unknown" && !out.stateSha && out.reason
+                && (!out.preapprovedByRule || *out.preapprovedByRule == target.preapproved));
+        }
+        return out;
+    } catch (const Invalid &) { return {}; }
+}
+
+std::optional<SystemPermissionRevoke> systemPermissionRevoke(
+    const QByteArray &wire, const SystemReductionTarget &target,
+    const SystemPermissionReview &accepted)
+{
+    try {
+        const auto m = fields(Reader(wire, systemReductionLimit, 20).read(),
+            {"schema","operation","id","sha256","publisher_sha256","policy_sha256","scope",
+             "status","preapproved_by_rule","before","after","mutation_attempted",
+             "profile_provisioning","choices_provisioning","reason_code","local_trust","execution_origin"});
+        reductionAuthority(m, "required_permission_revoke", target);
+        observedReductionReview(accepted, target, false);
+        need(accepted.savedDecision != "denied");
+
+        SystemPermissionRevoke out{
+            str(m["status"]), nullableReductionDecision(m["before"]),
+            nullableReductionDecision(m["after"]), nullableCode(m["reason_code"]),
+            nullableBoolean(m["preapproved_by_rule"]), boolean(m["mutation_attempted"]),
+            str(m["profile_provisioning"]), str(m["choices_provisioning"])};
+        need(oneOf(out.profileProvisioning, {"not_attempted", "created", "unconfirmed"})
+            && oneOf(out.choicesProvisioning, {"not_attempted", "created", "unconfirmed"})
+            && (!out.preapprovedByRule || *out.preapprovedByRule == target.preapproved));
+
+        if (out.status == "confirmed") {
+            need(out.preapprovedByRule == target.preapproved
+                && out.before == accepted.savedDecision && out.after == QString("denied")
+                && out.mutationAttempted && !out.reason
+                && out.profileProvisioning != "unconfirmed"
+                && out.choicesProvisioning != "unconfirmed");
+            // An absent reviewed profile needs both exact self-provisions;
+            // an existing profile can only need a new choices lock.
+            if (accepted.profileStatus == "absent")
+                need(out.profileProvisioning == "created" && out.choicesProvisioning == "created");
+            else
+                need(out.profileProvisioning == "not_attempted"
+                    && oneOf(out.choicesProvisioning, {"not_attempted", "created"}));
+        } else {
+            need(oneOf(out.status, {"stale", "blocked", "unconfirmed", "error"})
+                && !out.after && out.reason);
+            if (out.mutationAttempted) {
+                need(out.status == "unconfirmed" && out.before == accepted.savedDecision);
+            } else if (out.status == "unconfirmed") {
+                // A root/scratch invalidation after provisional directory
+                // or lock creation can be uncertain even without any marker
+                // mutation. Do not require a falsely successful/no-op report.
+                need(out.profileProvisioning != "not_attempted"
+                    || out.choicesProvisioning != "not_attempted");
+            }
+            // On a stale/blocked/error result, a newly observed before
+            // decision can legitimately differ (even Denied). Provisioning
+            // may already have happened. No nonconfirmed branch asserts
+            // unchanged local state or reuses the old token.
+        }
+        return out;
+    } catch (const Invalid &) { return {}; }
 }
 
 std::optional<SystemSlots> systemSlots(const QByteArray &wire) {

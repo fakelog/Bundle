@@ -2,6 +2,6 @@
 
 class QWidget;
 
-// Independent read-only system-slot browser. No automatic discovery occurs
-// at construction; the operator explicitly requests each observation.
+// Independent system-slot browser. No automatic discovery occurs at
+// construction; observation and exact conditional required denial are explicit.
 QWidget *createSystemApps(QWidget *parent = nullptr);

@@ -764,12 +764,13 @@ public:
         toolbar->addWidget(refresh);
         auto *systems = new QPushButton("Системные приложения…");
         systems->setObjectName("systemApps");
-        systems->setAccessibleName("Системные приложения Bundle, только чтение");
+        systems->setAccessibleName("Системные приложения Bundle: проверка и явный отзыв одного обязательного права");
         toolbar->addWidget(systems);
         root->addLayout(toolbar);
         connect(systems, &QPushButton::clicked, this, [this] {
             if (!systemAppsWindow) {
-                systemAppsWindow = createSystemApps(this);
+                // Independent top-level: closing Manager must not destroy a system-app writer.
+                systemAppsWindow = createSystemApps(nullptr);
                 systemAppsWindow->setAttribute(Qt::WA_DeleteOnClose);
             }
             systemAppsWindow->show();

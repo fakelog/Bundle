@@ -138,7 +138,38 @@ struct SystemInspection {
     std::optional<QString> reason;
 };
 
+// The canonical required-right reduction is distinct from ordinary local
+// grants. Bind both subprocess reports to the exact inspected root tuple
+// and, for a receipt, to the exact review the operator accepted.
+constexpr qsizetype systemReductionLimit = 256 * 1024;
+struct SystemReductionTarget {
+    QString id, digest, publisher, policySha, scope;
+    bool preapproved;
+    bool operator==(const SystemReductionTarget &r) const {
+        return id == r.id && digest == r.digest && publisher == r.publisher
+            && policySha == r.policySha && scope == r.scope && preapproved == r.preapproved;
+    }
+};
+struct SystemPermissionReview {
+    QString status, savedDecision, profileStatus, effect;
+    std::optional<QString> stateSha, reason;
+    std::optional<bool> preapprovedByRule;
+};
+struct SystemPermissionRevoke {
+    QString status;
+    std::optional<QString> before, after, reason;
+    std::optional<bool> preapprovedByRule;
+    bool mutationAttempted;
+    QString profileProvisioning, choicesProvisioning;
+};
+
 bool isSystemAppId(const QString &id);
+bool isSystemReductionScope(const QString &scope);
+std::optional<SystemPermissionReview> systemPermissionReview(
+    const QByteArray &wire, const SystemReductionTarget &target);
+std::optional<SystemPermissionRevoke> systemPermissionRevoke(
+    const QByteArray &wire, const SystemReductionTarget &target,
+    const SystemPermissionReview &accepted);
 std::optional<SystemSlots> systemSlots(const QByteArray &wire);
 std::optional<SystemInspection> systemInspect(const QByteArray &wire, const QString &expectedId);
 
