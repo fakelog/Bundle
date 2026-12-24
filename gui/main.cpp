@@ -20,7 +20,7 @@ int main(int argc, char **argv)
     parser.addHelpOption();
     QCommandLineOption operations("operations", "Операторский обзор без изменения состояния");
     parser.addOption(operations);
-    QCommandLineOption systemApps("system-apps", "Системные приложения Bundle (проверка и явный отзыв обязательного права)");
+    QCommandLineOption systemApps("system-apps", "Системные приложения Bundle (проверка, явный отзыв или разрешение повторного запроса обязательного права)");
     parser.addOption(systemApps);
     parser.addPositionalArgument("FILE", "Путь к пакету Bundle", "[FILE]");
     parser.process(app);

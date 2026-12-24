@@ -221,11 +221,10 @@ std::optional<QString> nullableReductionDecision(const QVariant &v) {
     need(savedReductionDecision(state));
     return state;
 }
-void reductionAuthority(const QVariantMap &m, const char *operation,
-                        const SystemReductionTarget &target) {
-    // Both the expected and the reported tuple use canonical wire spelling.
-    // No ordinary trust observation or execution/admission result can be
-    // substituted for this strictly reduction-only proof.
+void systemPermissionAuthority(const QVariantMap &m, const char *operation,
+                               const SystemReductionTarget &target) {
+    // The only common part of retry and reduction is the exact inspected
+    // root tuple. No trust assertion or comparison token is shared.
     need(isSystemAppId(target.id) && isSha(target.digest) && isSha(target.publisher)
         && isSha(target.policySha) && requiredScope(target.scope)
         && (!target.preapproved || preapprovalScope(target.scope)));
@@ -234,8 +233,14 @@ void reductionAuthority(const QVariantMap &m, const char *operation,
         && sha(m["publisher_sha256"]) == target.publisher
         && sha(m["policy_sha256"]) == target.policySha
         && str(m["scope"]) == target.scope
-        && str(m["local_trust"]) == "not_checked_for_reduction"
         && str(m["execution_origin"]) == "unchecked");
+}
+void reductionAuthority(const QVariantMap &m, const char *operation,
+                        const SystemReductionTarget &target) {
+    systemPermissionAuthority(m, operation, target);
+    // The reduction-only trust value must never be interpreted as positive
+    // local publisher trust or as a retry review.
+    need(str(m["local_trust"]) == "not_checked_for_reduction");
 }
 void observedReductionReview(const SystemPermissionReview &review,
                              const SystemReductionTarget &target, bool requireToken) {
@@ -264,6 +269,18 @@ void observedReductionReview(const SystemPermissionReview &review,
         need(!requireToken || review.stateSha.has_value());
         need(!review.stateSha || isSha(*review.stateSha));
     }
+}
+void observedRetryReview(const SystemPermissionRetryReview &review,
+                        const SystemReductionTarget &target, bool requireToken) {
+    need(review.status == "observed" && review.preapprovedByRule == target.preapproved
+        && review.savedDecision == "denied" && review.profileStatus == "existing"
+        && review.revisionStatus == "valid"
+        && oneOf(review.promptLockStatus, {"existing", "absent"})
+        && review.localTrust == "trusted" && !review.reason);
+    // The accepted typed review survives one subprocess invocation, but the
+    // sensitive-to-staleness comparison token itself need not be retained.
+    need(!requireToken || review.retryStateSha.has_value());
+    need(!review.retryStateSha || isSha(*review.retryStateSha));
 }
 quint32 u32(const QVariant &v) {
     const auto n = number(v);
@@ -749,6 +766,103 @@ std::optional<SystemPermissionRevoke> systemPermissionRevoke(
             // decision can legitimately differ (even Denied). Provisioning
             // may already have happened. No nonconfirmed branch asserts
             // unchanged local state or reuses the old token.
+        }
+        return out;
+    } catch (const Invalid &) { return {}; }
+}
+
+std::optional<SystemPermissionRetryReview> systemPermissionRetryReview(
+    const QByteArray &wire, const SystemReductionTarget &target)
+{
+    try {
+        const auto m = fields(Reader(wire, systemReductionLimit, 20).read(),
+            {"schema","operation","id","sha256","publisher_sha256","policy_sha256","scope",
+             "status","preapproved_by_rule","saved_decision","profile_status","revision_status",
+             "prompt_lock_status","local_trust","retry_state_sha256","reason_code","execution_origin"});
+        systemPermissionAuthority(m, "required_permission_retry_review", target);
+        SystemPermissionRetryReview out{
+            str(m["status"]), str(m["saved_decision"]), str(m["profile_status"]),
+            str(m["revision_status"]), str(m["prompt_lock_status"]), str(m["local_trust"]),
+            nullableSha(m["retry_state_sha256"]), nullableCode(m["reason_code"]),
+            nullableBoolean(m["preapproved_by_rule"])};
+        if (out.status == "observed") {
+            observedRetryReview(out, target, true);
+        } else if (out.status == "blocked" && out.localTrust == "trusted") {
+            // A complete coherent observation can still be ineligible for
+            // retry. No token or positive action is implied by trusted here.
+            need(out.preapprovedByRule == target.preapproved
+                && out.profileStatus == "existing"
+                && oneOf(out.promptLockStatus, {"existing", "absent"})
+                && savedReductionDecision(out.savedDecision) && !out.retryStateSha);
+            need((out.reason == QString("canonical_retry_revision_unverified")
+                    && oneOf(out.revisionStatus, {"missing", "unknown"}))
+                || (out.reason == QString("canonical_retry_denial_required")
+                    && out.revisionStatus == "valid" && out.savedDecision != "denied"));
+        } else {
+            // An incomplete, busy or changed observation cannot retain old
+            // saved facts, trusted status, or any actionable retry token.
+            need(oneOf(out.status, {"blocked", "stale", "unknown"})
+                && out.savedDecision == "unknown" && out.profileStatus == "unknown"
+                && out.revisionStatus == "unknown" && out.promptLockStatus == "unknown"
+                && oneOf(out.localTrust, {"not_checked", "not_confirmed"})
+                && (!out.preapprovedByRule || *out.preapprovedByRule == target.preapproved)
+                && !out.retryStateSha && out.reason);
+        }
+        return out;
+    } catch (const Invalid &) { return {}; }
+}
+
+std::optional<SystemPermissionRetryReceipt> systemPermissionRetry(
+    const QByteArray &wire, const SystemReductionTarget &target,
+    const SystemPermissionRetryReview &accepted)
+{
+    try {
+        const auto m = fields(Reader(wire, systemReductionLimit, 20).read(),
+            {"schema","operation","id","sha256","publisher_sha256","policy_sha256","scope",
+             "status","preapproved_by_rule","before","after","revision_change",
+             "prompt_lock_provisioning","retry_marker_attempted","local_trust","reason_code","execution_origin"});
+        systemPermissionAuthority(m, "required_permission_retry", target);
+        observedRetryReview(accepted, target, false);
+        SystemPermissionRetryReceipt out{
+            str(m["status"]), str(m["revision_change"]), str(m["prompt_lock_provisioning"]),
+            str(m["local_trust"]), nullableReductionDecision(m["before"]),
+            nullableReductionDecision(m["after"]), nullableCode(m["reason_code"]),
+            nullableBoolean(m["preapproved_by_rule"]), boolean(m["retry_marker_attempted"])};
+        need(oneOf(out.revisionChange, {"not_attempted", "advanced", "unconfirmed"})
+            && oneOf(out.promptLockProvisioning, {"not_attempted", "created", "unconfirmed"})
+            && (!out.preapprovedByRule || *out.preapprovedByRule == target.preapproved));
+        const bool revisionAttempted = out.revisionChange != "not_attempted";
+        const bool promptAttempted = out.promptLockProvisioning != "not_attempted";
+        const bool attempted = revisionAttempted || promptAttempted || out.retryMarkerAttempted;
+        // The protocol can only create the one previously absent prompt
+        // lock, then advance the version, then attempt the retry marker.
+        if (accepted.promptLockStatus == "existing")
+            need(!promptAttempted);
+        if (revisionAttempted && accepted.promptLockStatus == "absent")
+            need(out.promptLockProvisioning == "created");
+        if (out.promptLockProvisioning == "unconfirmed")
+            need(!revisionAttempted && !out.retryMarkerAttempted);
+        if (out.retryMarkerAttempted)
+            need(out.revisionChange == "advanced");
+
+        if (out.status == "confirmed") {
+            need(out.preapprovedByRule == target.preapproved
+                && out.before == QString("denied") && out.after == QString("retry_pending")
+                && out.revisionChange == "advanced" && out.retryMarkerAttempted
+                && out.promptLockProvisioning == (accepted.promptLockStatus == "existing"
+                    ? "not_attempted" : "created")
+                && out.localTrust == "trusted" && !out.reason);
+        } else {
+            need(oneOf(out.status, {"blocked", "stale", "error", "unconfirmed"})
+                && !out.after && out.reason
+                && oneOf(out.localTrust, {"not_checked", "not_confirmed"})
+                && (out.status == "unconfirmed") == attempted);
+            if (attempted)
+                need(out.before == QString("denied") && out.localTrust == "not_confirmed");
+            // Before a mutation, a newly observed state may differ from
+            // the accepted denial; an outer root/scratch invalidation may
+            // also preserve that historical before value. It is never a
+            // statement that state stayed unchanged or a basis for retry.
         }
         return out;
     } catch (const Invalid &) { return {}; }

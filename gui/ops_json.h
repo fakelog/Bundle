@@ -163,6 +163,20 @@ struct SystemPermissionRevoke {
     QString profileProvisioning, choicesProvisioning;
 };
 
+// Retry is a distinct positive management action. Its comparison token and
+// local trust evidence cannot be substituted for a reduction review.
+struct SystemPermissionRetryReview {
+    QString status, savedDecision, profileStatus, revisionStatus, promptLockStatus, localTrust;
+    std::optional<QString> retryStateSha, reason;
+    std::optional<bool> preapprovedByRule;
+};
+struct SystemPermissionRetryReceipt {
+    QString status, revisionChange, promptLockProvisioning, localTrust;
+    std::optional<QString> before, after, reason;
+    std::optional<bool> preapprovedByRule;
+    bool retryMarkerAttempted;
+};
+
 bool isSystemAppId(const QString &id);
 bool isSystemReductionScope(const QString &scope);
 std::optional<SystemPermissionReview> systemPermissionReview(
@@ -170,6 +184,11 @@ std::optional<SystemPermissionReview> systemPermissionReview(
 std::optional<SystemPermissionRevoke> systemPermissionRevoke(
     const QByteArray &wire, const SystemReductionTarget &target,
     const SystemPermissionReview &accepted);
+std::optional<SystemPermissionRetryReview> systemPermissionRetryReview(
+    const QByteArray &wire, const SystemReductionTarget &target);
+std::optional<SystemPermissionRetryReceipt> systemPermissionRetry(
+    const QByteArray &wire, const SystemReductionTarget &target,
+    const SystemPermissionRetryReview &accepted);
 std::optional<SystemSlots> systemSlots(const QByteArray &wire);
 std::optional<SystemInspection> systemInspect(const QByteArray &wire, const QString &expectedId);
 
