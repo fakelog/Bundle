@@ -59,6 +59,12 @@ pub use prompt::{
     SelectedCopy, SelectedDocument, SelectedFolder, SelectedWritable, validate_optional_scope,
 };
 
+/// Lexical validation only for one explicitly proposed file-copy path. No
+/// source pin, content open or consent is acquired by this check.
+pub fn validate_exact_copy_path(path: &Path) -> Result<()> {
+    documents::read_copy::validate_exact_copy_path(path)
+}
+
 /// Lexical validation for the embedded exact existing-file edit control.
 /// This does not open a file, export a document or establish write consent.
 pub fn validate_exact_write_path(path: &Path) -> Result<()> {

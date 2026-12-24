@@ -23,7 +23,7 @@ use std::{
         fd::{AsRawFd, FromRawFd},
         unix::{ffi::OsStrExt, fs::{FileExt, MetadataExt, PermissionsExt}},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
 };
@@ -96,7 +96,16 @@ fn unique_owner(name: &str) -> bool {
 }
 
 pub(crate) async fn pick_once(label: &str, profile: Inode) -> Result<(PathBuf, User)> {
+    pick(label, profile, None, None).await
+}
+
+async fn pick(
+    label: &str, profile: Inode, hint: Option<&Path>, expected_user: Option<User>,
+) -> Result<(PathBuf, User)> {
     let user = User::read()?;
+    if expected_user.is_some_and(|expected| expected != user) {
+        return Err(CHANGED.into());
+    }
     let uid = user.uid;
     filesystem(move || runtime_lease_preflight(uid, profile)).await?;
     let proof = bus::session_proof().await?;
@@ -133,15 +142,32 @@ pub(crate) async fn pick_once(label: &str, profile: Inode) -> Result<(PathBuf, U
 
     // Explicit warning: no continuing host right or live file reference,
     // but the recipient is allowed to retain this particular copy.
-    let title = format!(
-        "Bundle: передать одну копию файла до 64 МиБ. Приложение сможет сохранить эту копию ({label})"
-    );
-    let options = HashMap::from([
+    let title = if hint.is_some() {
+        format!(
+            "Bundle: подтвердите именно ранее указанный файл; другой выбор отменит передачу. Приложение сможет сохранить одну копию до 64 МиБ ({label})"
+        )
+    } else {
+        format!(
+            "Bundle: передать одну копию файла до 64 МиБ. Приложение сможет сохранить эту копию ({label})"
+        )
+    };
+    let mut options = HashMap::from([
         ("handle_token", Variant::from(token.as_str())),
         ("accept_label", Variant::from("Передать копию один раз")),
         ("multiple", Variant::from(false)),
         ("directory", Variant::from(false)),
     ]);
+    if let Some(parent) = hint {
+        // Only a raw, NUL-terminated parent directory hint. Never send a
+        // current_file/current_name, auto-select a basename or use SaveFile.
+        // The host chooser remains the sole source of explicit acceptance.
+        let mut bytes = parent.as_os_str().as_bytes().to_vec();
+        if !parent.is_absolute() || bytes.is_empty() || bytes.contains(&0) || bytes.len() > 4096 {
+            return Err(INVALID.into());
+        }
+        bytes.push(0);
+        options.insert("current_folder", Variant::from(bytes));
+    }
     let reply = bus::call(
         &conn, &epoch.desktop, DESKTOP_PATH, "org.freedesktop.portal.FileChooser", "OpenFile",
         &("", title, options),
@@ -205,6 +231,30 @@ impl CopySource {
         let prepared = Self { source, stamp, length, fs, basename };
         prepared.check()?;
         Ok(prepared)
+    }
+
+    /// Confirm this same held source using a fresh host OpenFile chooser.
+    /// The response path is only lexically decoded, never opened. Compare its
+    /// exact raw bytes and current User before any source observation.
+    pub(crate) async fn confirm(self, label: &str) -> Result<Self> {
+        let parent = self.source.path.parent().ok_or(INVALID)?;
+        let (path, user) = pick(
+            label, self.source.profile, Some(parent), Some(self.source.user),
+        ).await?;
+        if path.as_os_str().as_bytes() != self.source.path.as_os_str().as_bytes()
+            || user != self.source.user
+        {
+            return Err(CHANGED.into());
+        }
+        Ok(self)
+    }
+
+    /// Revalidate only the original complete source proof after exact
+    /// confirmation. This does not create a new source observation or read
+    /// data: all original inode/stamp/ancestor/exclusion pins must still agree.
+    pub(crate) fn recheck_proposed(self) -> Result<Self> {
+        self.check()?;
+        Ok(self)
     }
 
     fn check(&self) -> Result<()> {

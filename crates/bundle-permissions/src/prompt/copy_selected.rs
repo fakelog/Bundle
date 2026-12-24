@@ -127,6 +127,36 @@ impl Policy {
         publisher: &[u8; 32],
         before_commit: impl Fn() -> Result<()>,
     ) -> Result<SelectedCopy<'p>> {
+        self.choose_copy_document_inner(manifest, digest, publisher, None, before_commit)
+    }
+
+    /// A proposed path is not consent. Pin its metadata before the separate
+    /// host chooser and require that the user confirms the exact same file.
+    /// The public bare picker retains its existing behavior.
+    pub fn choose_copy_document_path<'p>(
+        &'p self,
+        manifest: &'p Manifest,
+        digest: &[u8; 32],
+        publisher: &[u8; 32],
+        exact: &Path,
+        before_commit: impl Fn() -> Result<()>,
+    ) -> Result<SelectedCopy<'p>> {
+        self.choose_copy_document_inner(manifest, digest, publisher, Some(exact), before_commit)
+    }
+
+    fn choose_copy_document_inner<'p>(
+        &'p self,
+        manifest: &'p Manifest,
+        digest: &[u8; 32],
+        publisher: &[u8; 32],
+        exact: Option<&Path>,
+        before_commit: impl Fn() -> Result<()>,
+    ) -> Result<SelectedCopy<'p>> {
+        // Reject an invalid proposal lexically before policy, profile or lock
+        // work even when a direct library caller bypasses runtime parsing.
+        if let Some(path) = exact {
+            read_copy::validate_exact_copy_path(path)?;
+        }
         // SAFETY: credential queries take no arguments.
         let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
         manifest.validate()?;
@@ -157,11 +187,25 @@ impl Policy {
             self.app_id, digest_key(publisher), digest_key(digest)
         );
         // System admission and the exact trust/marker witness are rechecked
-        // before showing the chooser. Neither check is held through it.
+        // before either showing the bare chooser or pinning a proposal.
+        // Neither publisher guard nor full system check spans source I/O.
         before_commit()?;
         drop(guard.authorize(self, publisher)?);
-        let picked = read_copy::select(&label, profile_inode)?;
-        let prepared = read_copy::prepare(picked, state_root)?;
+        let prepared = if let Some(path) = exact {
+            // Metadata-only pin of the exact proposed file before any chooser.
+            // The backend's next step checks that the accepted URI names
+            // this very path and the same original verified source, without
+            // opening for data or looking up an alternative selected file.
+            let proposed = read_copy::prepare_proposed(path, state_root, profile_inode)?;
+            before_commit()?;
+            drop(guard.authorize(self, publisher)?);
+            // The backend uses distinct explicit confirmation wording for
+            // the proposed path, in addition to the same build identity.
+            read_copy::confirm_proposed(&label, proposed)?
+        } else {
+            let picked = read_copy::select(&label, profile_inode)?;
+            read_copy::prepare(picked, state_root)?
+        };
 
         // The accepted source is now only a pinned metadata observation.
         // Recheck the same system admission, publisher stamp and local

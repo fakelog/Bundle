@@ -266,9 +266,10 @@ enum Launch<'a> {
     ChooseFile,
     OpenFile,
     OpenFilePath(Option<&'a std::ffi::OsStr>),
-    // Only the exact single embedded copy switch is valid; false records
-    // a reserved but malformed/mixed request, never ordinary app argv.
-    OpenFileCopy(bool),
+    OpenFileCopy,
+    // None records a malformed/mixed reserved copy action. Only an exact
+    // single absolute path may be proposed, never ordinary app argv.
+    OpenFileCopyPath(Option<&'a std::ffi::OsStr>),
     EditFile,
     EditFilePath(Option<&'a std::ffi::OsStr>),
     ReopenDocument(Option<&'a str>),
@@ -322,9 +323,15 @@ fn existing_document_argument(value: &str) -> Result<(&str, &str)> {
 fn embedded_action(args: &[std::ffi::OsString]) -> Action<'_> {
     match args {
         [delimiter, rest @ ..] if delimiter == "--" => Action::Launch(Launch::Desktop(rest)),
-        [arg] if arg == "--bundle-open-file-copy" => Action::Launch(Launch::OpenFileCopy(true)),
+        [arg] if arg == "--bundle-open-file-copy" => Action::Launch(Launch::OpenFileCopy),
+        [arg] if copy_file_switch(arg) => {
+            use std::os::unix::ffi::OsStrExt;
+            let path = arg.as_bytes().strip_prefix(b"--bundle-open-file-copy=")
+                .map(std::ffi::OsStr::from_bytes);
+            Action::Launch(Launch::OpenFileCopyPath(path))
+        }
         args if args.iter().any(|arg| copy_file_switch(arg)) => {
-            Action::Launch(Launch::OpenFileCopy(false))
+            Action::Launch(Launch::OpenFileCopyPath(None))
         }
         [arg] if arg == "--bundle-edit-file" => Action::Launch(Launch::EditFile),
         [arg] if edit_file_switch(arg) => {
@@ -421,13 +428,17 @@ fn launch(
         }
     }
     let copy = match &action {
-        Action::Launch(Launch::OpenFileCopy(true)) => true,
-        Action::Launch(Launch::OpenFileCopy(false)) => {
-            return Err("use exactly --bundle-open-file-copy without a pathname or other arguments".into());
+        Action::Launch(Launch::OpenFileCopy) => Some(None),
+        Action::Launch(Launch::OpenFileCopyPath(path)) => {
+            let path = std::path::Path::new(path.ok_or("use exactly --bundle-open-file-copy or --bundle-open-file-copy=/absolute/path")?);
+            // A proposed pathname is not consent or source access. Reject
+            // malformed/mixed controls before any profile or consent work.
+            bundle_permissions::validate_exact_copy_path(path)?;
+            Some(Some(path))
         }
-        _ => false,
+        _ => None,
     };
-    if copy {
+    if copy.is_some() {
         // SAFETY: identity queries take no arguments. The new host chooser
         // additionally authenticates the actual native non-root session.
         let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
@@ -506,7 +517,7 @@ fn launch(
                 require_trust(package)?;
             }
         }
-        if copy {
+        if copy.is_some() {
             // All actual origins reject an unsigned package or anything
             // other than a grouped optional documents declaration before
             // acquiring the digest profile or asking for any consent.
@@ -540,7 +551,7 @@ fn launch(
                     bundle_permissions::validate_optional_scope(&package.manifest, key)?;
                 }
                 let needed = match &action {
-                    Action::Launch(Launch::OpenFile | Launch::OpenFiles | Launch::OpenFilePath(_) | Launch::OpenFileCopy(_) | Launch::ReopenDocument(_)) => Some(Permission::Documents),
+                    Action::Launch(Launch::OpenFile | Launch::OpenFiles | Launch::OpenFilePath(_) | Launch::OpenFileCopy | Launch::OpenFileCopyPath(_) | Launch::ReopenDocument(_)) => Some(Permission::Documents),
                     Action::Launch(Launch::OpenFolder) => Some(Permission::DocumentFolders),
                     Action::Launch(Launch::EditFile | Launch::EditFilePath(_)) => Some(Permission::DocumentsWrite),
                     _ => None,
@@ -739,22 +750,27 @@ fn launch(
             )?);
             (&[][..], None)
         }
-        Launch::OpenFileCopy(true) => {
+        Launch::OpenFileCopy | Launch::OpenFileCopyPath(_) => {
             // Normal required consent and any canonical administrator
             // overlay precede a separate, explicit one-launch copy picker.
-            // Do not enable documents or add a saved portal grant.
+            // A proposed path requires the same held inode and exact user
+            // selection; it never grants access by itself. No saved grant.
             let once = desktop_consent()?;
             if once.is_none() {
                 policy.check_required()?;
             }
             check_system()?;
             let publisher = package.publisher.as_ref().ok_or("missing verified publisher")?;
-            copy_selected = Some(policy.choose_copy_document(
-                &package.manifest, &package.digest, publisher, &check_system,
-            )?);
+            copy_selected = Some(match copy.ok_or("missing explicit file copy request")? {
+                Some(path) => policy.choose_copy_document_path(
+                    &package.manifest, &package.digest, publisher, path, &check_system,
+                )?,
+                None => policy.choose_copy_document(
+                    &package.manifest, &package.digest, publisher, &check_system,
+                )?,
+            });
             (&[][..], once)
         }
-        Launch::OpenFileCopy(false) => return Err("invalid explicit file copy request".into()),
         Launch::EditFile | Launch::EditFilePath(_) => {
             // Required consent (including the existing root overlay when
             // eligible) precedes the independent, persistent SaveFile

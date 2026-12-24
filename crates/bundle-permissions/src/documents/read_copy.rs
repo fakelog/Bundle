@@ -1,10 +1,10 @@
 //! One explicitly accepted file copied to a sealed anonymous snapshot.
 //! Separate the host picker, metadata-only source preparation, and actual
 //! read so the permission caller can revalidate consent/trust in between.
-use super::{bus, filesystem, writable::selected::copy_source};
+use super::{bus, filesystem, writable::selected::{copy_source, validate_path}};
 use bundle_core::Result;
 use crate::system_profile::User;
-use std::{path::PathBuf, time::{Duration, Instant}};
+use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
 
 pub(crate) use copy_source::CopySnapshot;
 
@@ -17,6 +17,19 @@ pub(crate) struct PickedCopy {
     path: PathBuf,
     user: User,
     profile: (u64, u64),
+}
+
+/// One exact proposed source pinned before any chooser. This is not an
+/// accepted copy, and has no sealing/read API or public source getter. Only
+/// confirm_proposed can turn it into the existing PreparedCopy capability.
+pub(crate) struct ProposedCopy {
+    source: copy_source::CopySource,
+}
+
+/// Lexical validation only: preserve the exact raw path, without resolving,
+/// opening, reading, choosing or granting access to anything.
+pub(crate) fn validate_exact_copy_path(path: &Path) -> Result<()> {
+    validate_path(path).map_err(|_| "expected a normalized absolute path to one visible file".into())
 }
 
 /// O_PATH metadata pins only. The source can be read solely by consuming
@@ -35,6 +48,32 @@ pub(crate) fn prepare(picked: PickedCopy, state_root: PathBuf) -> Result<Prepare
     let source = bus::run(PREPARE, filesystem(move || {
         copy_source::CopySource::prepare(picked.path, state_root, picked.profile, picked.user)
     })).map_err(|_| "file copy source is unavailable, unsafe, changed or exceeds 64 MiB; no source read")?;
+    Ok(PreparedCopy { source })
+}
+
+/// Called only after the caller's verified build/trust/required checks.
+/// Acquire metadata-only O_PATH pins for the original proposal, never file
+/// content and never a PreparedCopy before the independent chooser consent.
+pub(crate) fn prepare_proposed(
+    path: &Path, state_root: PathBuf, profile_inode: (u64, u64),
+) -> Result<ProposedCopy> {
+    validate_exact_copy_path(path)?;
+    let path = path.to_owned();
+    let source = bus::run(PREPARE, filesystem(move || {
+        let user = User::read()?;
+        copy_source::CopySource::prepare(path, state_root, profile_inode, user)
+    })).map_err(|_| "proposed copy source is unavailable, unsafe, changed or exceeds 64 MiB; no source read")?;
+    Ok(ProposedCopy { source })
+}
+
+/// Preserve the exact originally held proof across a fresh chooser. The
+/// picker parent/response are not authority to reopen a different file.
+/// A second bounded metadata worker only rechecks the original proof.
+pub(crate) fn confirm_proposed(label: &str, proposed: ProposedCopy) -> Result<PreparedCopy> {
+    let accepted = bus::run(PICK, proposed.source.confirm(label))
+        .map_err(|_| "file copy confirmation cancelled, unavailable or did not match the proposal; no source read")?;
+    let source = bus::run(PREPARE, filesystem(move || accepted.recheck_proposed()))
+        .map_err(|_| "proposed copy source changed after confirmation; no source read")?;
     Ok(PreparedCopy { source })
 }
 
