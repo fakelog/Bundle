@@ -20,6 +20,24 @@ const MAX_LINK: usize = 64 * 1024;
 const NAME_MAX: usize = 255;
 const UNSAFE: &str = "cannot authenticate system application origin";
 const CHANGED: &str = "system application origin or policy changed";
+// Linux uapi/linux/magic.h: kernel FUSE superblock type (also fuseblk).
+const FUSE_SUPER_MAGIC: libc::c_long = 0x65735546;
+
+// Ownership/mode returned by a userspace filesystem can be chosen by its
+// server. Never treat such metadata as administrator authority. Inspect the
+// actual pinned security-path FD, not a textual mount name or its pathname.
+fn reject_fuse(file: &File) -> Result<()> {
+    let mut info = MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: fstatfs initializes this record for the live file descriptor.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), info.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: fstatfs succeeded.
+    if unsafe { info.assume_init() }.f_type as libc::c_long == FUSE_SUPER_MAGIC {
+        return Err("system application authority paths cannot be backed by FUSE".into());
+    }
+    Ok(())
+}
 
 fn open_at(parent: libc::c_int, name: &CStr, flags: libc::c_int) -> io::Result<File> {
     // SAFETY: a live directory FD (or AT_FDCWD) and a NUL-terminated path.
@@ -126,6 +144,7 @@ struct Stamp {
 }
 impl Stamp {
     fn read(file: &File) -> Result<Self> {
+        reject_fuse(file)?;
         let info = stat(file, STAMP_MASK)?;
         Ok(Self {
             identity: Identity::from_stat(&info),
@@ -371,6 +390,7 @@ struct DirectoryStamp {
 }
 impl DirectoryStamp {
     fn read(file: &File) -> Result<Self> {
+        reject_fuse(file)?;
         let info = stat(file, MODE_MASK)?;
         let stamp = Self {
             id: Identity::from_stat(&info),
