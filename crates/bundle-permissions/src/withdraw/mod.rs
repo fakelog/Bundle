@@ -1,6 +1,11 @@
 //! Explicit host-side withdrawal of persistent consent, never a launch path.
 //! An error in one independent group does not roll back a confirmed reduction.
 mod profile;
+mod document_item;
+pub use document_item::{
+    DocumentInspectReport, DocumentInventoryReport, DocumentRevokeReport,
+    document_inspect, document_inventory, document_revoke_if,
+};
 use crate::{
     audit, device_grants, digest_key, document_portal_id, documents::withdraw as remote,
     portal_scope, withdraw_local as local,

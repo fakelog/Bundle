@@ -417,6 +417,16 @@ bundle documents list reader.bundle --json
 bundle documents revoke --sha256 DIGEST reader.bundle DOC_ID
 ```
 
+В Bundle Manager «Сохранённые записи…» отдельно показывает документы, папки
+и writable-записи точной сборки, даже если локальное разрешение выключено.
+Выберите один ID, проверьте текущие фактические права и подтвердите точечный
+отзыв. CLI поддерживает тот же workflow: `inventory --sha256 DIGEST FILE --json`,
+`inspect --sha256 DIGEST FILE DOC_ID --json` и условный
+`revoke --sha256 DIGEST --if-entry-state TOKEN FILE DOC_ID --json` после
+`bundle documents` (или `documents folders`, `documents writable`). Это
+проверка метаданных портала, не автоматическая выдача и не атомарный CAS.
+[Подробнее о безопасном просмотре и отзыве записи](docs/open-document.md#точный-просмотр-и-условный-отзыв-одной-сохранённой-записи).
+
 Команда `list` выводит отсортированные идентификаторы, в том числе ID, который
 портал сообщил при выборе файла. Имена, абсолютные пути и содержимое файлов
 не выводятся. Подставьте в `revoke` идентификатор документа и хеш сборки из

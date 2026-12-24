@@ -141,6 +141,12 @@ bundle documents choose --sha256 DIGEST reader.bundle --json   # выбрать 
 bundle documents path reader.bundle DOC_ID --json               # только посмотреть путь
 ```
 
+Точный просмотр и отзыв сохранённой записи без запуска: для `documents`,
+`documents folders` и `documents writable` используйте `inventory --sha256 DIGEST FILE --json`,
+затем `inspect --sha256 DIGEST FILE DOC_ID --json` и только после проверки
+`revoke --sha256 DIGEST --if-entry-state TOKEN FILE DOC_ID --json`.
+[Статусы, права и границы сравнения состояния](open-document.md#точный-просмотр-и-условный-отзыв-одной-сохранённой-записи).
+
 Замените `DIGEST` на хеш сборки из `bundle permissions --json reader.bundle`
 и `DOC_ID` на `document_id` из квитанции. Без `--json` команды `choose` и
 `path` печатают путь внутри песочницы, а не путь хоста. `choose-many` печатает

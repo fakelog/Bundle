@@ -251,6 +251,20 @@ impl Protection {
         literal_anchor()
     }
 
+    // Additional native-storage requirement for the new conditional portal
+    // entry review, without changing the legacy withdrawal/exchange contract.
+    // No directory is created, no file content is opened, and every observed
+    // ancestor is the exact symlink-free protected consent route.
+    pub(crate) fn native_consent_authority(&self) -> Result<()> {
+        self.check_consent_authority()?;
+        crate::system_profile::DirStamp::read(&self.anchor)?;
+        for path in self.prefix.ancestors() {
+            let pinned = absolute_dir(path)?;
+            crate::system_profile::DirStamp::read(&pinned)?;
+        }
+        self.check_consent_authority()
+    }
+
     /// Existing selected directory, or verified absence below an existing anchor.
     pub(crate) fn selected_directory(&self) -> Result<Option<File>> {
         self.check_consent_authority()?;

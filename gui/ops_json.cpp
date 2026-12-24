@@ -20,17 +20,18 @@ class Reader {
     qsizetype pos = 0;
     int nodesLeft;
     int fieldLimit;
+    qsizetype valueStringLimit;
     char peek() const { return pos < b.size() ? b[pos] : '\0'; }
     bool take(char c) { if (peek() != c) return false; ++pos; return true; }
     void space() {
         while (peek() == ' ' || peek() == '\n' || peek() == '\r' || peek() == '\t') ++pos;
     }
-    QString string() {
+    QString string(qsizetype limit = 255) {
         need(take('"'));
         const auto start = pos;
         while (peek() != '"') {
             const unsigned char c = peek();
-            need(c >= 0x20 && c <= 0x7e && c != '\\' && pos - start < 255);
+            need(c >= 0x20 && c <= 0x7e && c != '\\' && pos - start < limit);
             ++pos;
         }
         const auto s = QString::fromLatin1(b.constData() + start, pos - start);
@@ -76,7 +77,7 @@ class Reader {
             }
             return a;
         }
-        if (peek() == '"') return string();
+        if (peek() == '"') return string(valueStringLimit);
         if (literal("true", 4)) return true;
         if (literal("false", 5)) return false;
         if (literal("null", 4)) return {};
@@ -90,8 +91,10 @@ class Reader {
         return QVariant::fromValue(n);
     }
 public:
-    Reader(const QByteArray &bytes, qsizetype cap, int maxFields = 10)
-        : b(bytes), nodesLeft(cap == inventoryLimit ? 160000 : 8000), fieldLimit(maxFields)
+    Reader(const QByteArray &bytes, qsizetype cap, int maxFields = 10,
+           qsizetype maxValueString = 255)
+        : b(bytes), nodesLeft(cap == inventoryLimit ? 160000 : 8000),
+          fieldLimit(maxFields), valueStringLimit(maxValueString)
     {
         need(b.size() <= cap);
     }
@@ -129,6 +132,49 @@ QString idAfter(const QVariant &v, const QString &last) {
 }
 bool oneOf(const QString &s, std::initializer_list<const char *> values) {
     return std::any_of(values.begin(), values.end(), [&](const char *v) { return s == QLatin1String(v); });
+}
+bool boolean(const QVariant &v) {
+    need(v.typeId() == QMetaType::Bool);
+    return v.toBool();
+}
+std::optional<bool> nullableBoolean(const QVariant &v) {
+    return v.isValid() ? std::optional<bool>(boolean(v)) : std::nullopt;
+}
+QString documentId(const QVariant &v) {
+    const auto s = str(v);
+    need(!s.isEmpty() && s.size() <= 255 && s != "." && s != "..");
+    for (const QChar c : s)
+        need((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.');
+    return s;
+}
+std::optional<QString> documentName(const QVariant &v) {
+    if (!v.isValid())
+        return {};
+    const auto hex = str(v);
+    need(!hex.isEmpty() && hex.size() <= 510 && hex.size() % 2 == 0);
+    for (const auto c : hex)
+        need((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+    const auto bytes = QByteArray::fromHex(hex.toLatin1());
+    const auto name = QString::fromUtf8(bytes);
+    need(name.toUtf8() == bytes && !name.trimmed().isEmpty()
+        && !name.startsWith('.') && !name.contains('/'));
+    for (const auto c : name.toUcs4()) {
+        const auto cat = QChar::category(c);
+        // In addition to invalid UTF-8 and ASCII controls, exclude format
+        // controls (including bidi overrides/isolates), explicit line and
+        // paragraph separators. Never interpret the resulting text as HTML.
+        need(QChar::isPrint(c) && cat != QChar::Other_Format
+            && cat != QChar::Separator_Line && cat != QChar::Separator_Paragraph);
+    }
+    return name;
+}
+void documentAuthority(const QVariantMap &m, const char *operation, const QString &id,
+                       const QString &digest, const QString &scope) {
+    need(number(m["schema"]) == 1 && str(m["operation"]) == QLatin1String(operation)
+        && idAfter(m["id"], {}) == id && sha(m["sha256"]) == digest
+        && str(m["scope"]) == scope
+        && oneOf(scope, {"documents", "document-folders", "documents-write"}));
 }
 Record record(const QVariant &v, bool verify) {
     const auto m = fields(v, {"digest", "publisher_fingerprint", "integrity", "trust", "requested_scopes"});
@@ -236,6 +282,91 @@ std::optional<SerialInventory> serialInventory(
             previous = path;
         }
         need(out.accessMode == "none" ? selectedCount == 0 : selectedCount >= 1);
+        return out;
+    } catch (const Invalid &) { return {}; }
+}
+
+std::optional<DocumentInventory> documentInventory(
+    const QByteArray &wire, const QString &expectedId, const QString &expectedDigest,
+    const QString &expectedScope)
+{
+    try {
+        const auto m = fields(Reader(wire, documentInventoryLimit, 10, 510).read(),
+            {"schema","operation","id","sha256","scope","local_enabled","portal_status","entries"});
+        documentAuthority(m, "document_inventory", expectedId, expectedDigest, expectedScope);
+        const auto status = str(m["portal_status"]);
+        need(oneOf(status, {"ok", "unavailable"}));
+        DocumentInventory out{nullableBoolean(m["local_enabled"]), status == "ok", {}};
+        if (out.available) {
+            QString previous;
+            for (const auto &v : array(m["entries"], maxApps)) {
+                const auto row = fields(v, {"document_id", "name_utf8_hex"});
+                auto id = documentId(row["document_id"]);
+                need(id > previous);
+                out.entries.append(DocumentEntry{id, documentName(row["name_utf8_hex"])});
+                previous = id;
+            }
+        } else {
+            need(!m["entries"].isValid());
+        }
+        return out;
+    } catch (const Invalid &) { return {}; }
+}
+
+std::optional<DocumentInspection> documentInspect(
+    const QByteArray &wire, const QString &expectedId, const QString &expectedDigest,
+    const QString &expectedScope, const QString &expectedDocument)
+{
+    try {
+        const auto m = fields(Reader(wire, documentInventoryLimit, 10, 510).read(),
+            {"schema","operation","id","sha256","scope","local_enabled","status","entry"});
+        documentAuthority(m, "document_inspect", expectedId, expectedDigest, expectedScope);
+        const auto status = str(m["status"]);
+        need(oneOf(status, {"present", "absent", "unknown"}));
+        DocumentInspection out{nullableBoolean(m["local_enabled"]), status, {}};
+        if (status == "present") {
+            const auto row = fields(m["entry"], {"document_id","name_utf8_hex","rights","entry_state_sha256"});
+            const auto id = documentId(row["document_id"]);
+            need(id == expectedDocument);
+            DocumentDetails details{{id, documentName(row["name_utf8_hex"])}, {},
+                                    sha(row["entry_state_sha256"])};
+            QString previous;
+            for (const auto &v : array(row["rights"], 4)) {
+                const auto right = str(v);
+                need(right > previous && oneOf(right, {"delete", "grant-permissions", "read", "write"}));
+                details.rights.append(right);
+                previous = right;
+            }
+            need(!details.rights.isEmpty());
+            out.entry = details;
+        } else {
+            need(!m["entry"].isValid());
+        }
+        return out;
+    } catch (const Invalid &) { return {}; }
+}
+
+std::optional<DocumentRevocation> documentRevoke(
+    const QByteArray &wire, const QString &expectedId, const QString &expectedDigest,
+    const QString &expectedScope, const QString &expectedDocument)
+{
+    try {
+        const auto m = fields(Reader(wire, documentInventoryLimit).read(),
+            {"schema","operation","id","sha256","scope","document_id","status",
+             "mutation_attempted","method_acknowledged","selected_absent"});
+        documentAuthority(m, "document_revoke", expectedId, expectedDigest, expectedScope);
+        need(documentId(m["document_id"]) == expectedDocument);
+        DocumentRevocation out{str(m["status"]), boolean(m["mutation_attempted"]),
+                               nullableBoolean(m["method_acknowledged"]),
+                               nullableBoolean(m["selected_absent"])};
+        if (out.status == "confirmed") {
+            need(out.attempted && out.acknowledged == true && out.selectedAbsent == true);
+        } else if (oneOf(out.status, {"blocked", "stale"})) {
+            need(!out.attempted && !out.acknowledged && !out.selectedAbsent);
+        } else {
+            need(out.status == "unconfirmed" && out.attempted
+                && out.acknowledged.has_value() && !out.selectedAbsent);
+        }
         return out;
     } catch (const Invalid &) { return {}; }
 }

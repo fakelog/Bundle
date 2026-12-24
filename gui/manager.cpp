@@ -2,8 +2,10 @@
 #include "ops_json.h"
 
 #include <unistd.h>
+#include <algorithm>
 
 #include <QApplication>
+#include <QAbstractItemView>
 #include <QCloseEvent>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -30,6 +32,7 @@
 #include <QScrollBar>
 #include <QSet>
 #include <QStyle>
+#include <QTableWidget>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -251,6 +254,491 @@ QVBoxLayout *description(const QString &title, const QString &text)
     return layout;
 }
 
+// A separate modal transaction owns its exact package identity and one child
+// process at a time. The main manager remains disabled throughout; no
+// portal receipt is reused as a command-line path or broad grant.
+struct PortalTarget {
+    QString file, id, digest, scope, publisher; // publisher is display-only
+};
+
+bool documentScope(const QString &scope)
+{
+    return scope == "documents" || scope == "document-folders" || scope == "documents-write";
+}
+
+class PortalItemsDialog final : public QDialog
+{
+public:
+    PortalItemsDialog(const PortalTarget &pinned, const QString &program, QWidget *parent)
+        : QDialog(parent), target(pinned), executable(program)
+    {
+        setWindowTitle("Сохранённые записи портала");
+        setWindowModality(Qt::WindowModal);
+        resize(790, 520);
+        auto *layout = new QVBoxLayout(this);
+        const auto publisher = target.publisher.isEmpty() ? QString("Пакет не подписан")
+                                                           : target.publisher;
+        layout->addWidget(valueLabel("portalIdentity",
+            "ID приложения: " + target.id + "\nSHA-256 сборки: " + target.digest
+            + "\nОбласть: " + target.scope
+            + "\nИздатель в предыдущем снимке: " + publisher));
+        layout->addWidget(localMarker);
+        layout->addWidget(status);
+        auto *hint = label("Каждая строка — отдельная сохранённая запись портала, не путь хоста. "
+                           "Локальное разрешение и записи портала могут отличаться. "
+                           "Выберите одну строку; её актуальные права будут проверены перед подтверждением.");
+        hint->setWordWrap(true);
+        layout->addWidget(hint);
+        table->setObjectName("portalItems");
+        table->setAccessibleName("Сохранённые записи портала");
+        table->setColumnCount(2);
+        table->setHorizontalHeaderLabels({"ID записи", "Имя"});
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->setSelectionBehavior(QAbstractItemView::SelectRows);
+        table->setSelectionMode(QAbstractItemView::SingleSelection);
+        table->setSortingEnabled(false); // exact sorted order of the observation
+        table->setWordWrap(false);
+        table->setTextElideMode(Qt::ElideNone);
+        table->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+        layout->addWidget(table, 1);
+        layout->addWidget(notice);
+        auto *buttons = new QHBoxLayout;
+        refresh->setObjectName("portalRefresh");
+        revoke->setObjectName("portalRevoke");
+        refresh->setAutoDefault(false);
+        revoke->setAutoDefault(false);
+        buttons->addWidget(refresh);
+        buttons->addStretch(1);
+        buttons->addWidget(revoke);
+        auto *close = new QPushButton("Закрыть");
+        close->setDefault(true);
+        buttons->addWidget(close);
+        layout->addLayout(buttons);
+        connect(table, &QTableWidget::itemSelectionChanged, this, [this] { updateButtons(); });
+        connect(refresh, &QPushButton::clicked, this, [this] {
+            if (stage == Stage::Idle)
+                loadInventory(false);
+        });
+        connect(revoke, &QPushButton::clicked, this, [this] { inspectSelection(); });
+        connect(close, &QPushButton::clicked, this, [this] { requestClose(); });
+        updateButtons();
+        refresh->setEnabled(false); // the initial read starts once on opening
+        QTimer::singleShot(0, this, [this] {
+            if (stage == Stage::Idle && isVisible())
+                loadInventory(false);
+        });
+    }
+
+    // Closing an idle dialog or cancelling a read/confirmation is safe.
+    // During the mutating subprocess the close request is not accepted:
+    // its result could otherwise be lost after an external side effect.
+    bool requestClose()
+    {
+        if (stage == Stage::Apply) {
+            notice->setText("Отзыв уже выполняется. Дождитесь ответа; операция не прерывается при закрытии.");
+            return false;
+        }
+        if (stage == Stage::Confirm && confirmation) {
+            closePending = true;
+            confirmation->reject();
+            return true;
+        }
+        if (active && readOnly(stage)) {
+            closePending = true;
+            invalid = true;
+            if (stage == Stage::Verify)
+                uncertainty = true;
+            if (active->state() != QProcess::NotRunning)
+                active->kill(); // only a read-only child
+            return true;
+        }
+        QDialog::reject();
+        return true;
+    }
+
+    bool currentStateUnconfirmed() const { return uncertainty; }
+
+protected:
+    void reject() override { requestClose(); }
+    void closeEvent(QCloseEvent *event) override
+    {
+        if (stage == Stage::Idle && !active) {
+            QDialog::closeEvent(event);
+            return;
+        }
+        event->ignore();
+        requestClose();
+    }
+
+private:
+    enum class Stage { Idle, Inventory, Inspect, Confirm, Apply, Verify };
+    const PortalTarget target;
+    const QString executable;
+    Stage stage = Stage::Idle;
+    QProcess *active = nullptr;
+    quint64 generation = 0;
+    bool invalid = false;
+    bool closePending = false;
+    bool uncertainty = false;
+    bool inventoryKnown = false;
+    QByteArray output;
+    qsizetype errorSize = 0;
+    QVector<Ops::DocumentEntry> rows;
+    QString selectedId;
+    QMessageBox *confirmation = nullptr;
+    QTableWidget *table = new QTableWidget;
+    QPushButton *refresh = new QPushButton("Обновить список");
+    QPushButton *revoke = new QPushButton("Проверить и отозвать…");
+    QLabel *localMarker = valueLabel("portalLocalMarker", "Локальное разрешение: состояние неизвестно");
+    QLabel *status = valueLabel("portalStatus", "Список ещё не прочитан");
+    QLabel *notice = valueLabel("portalNotice", {});
+
+    static bool readOnly(Stage s)
+    {
+        return s == Stage::Inventory || s == Stage::Inspect || s == Stage::Verify;
+    }
+
+    static QString displayName(const Ops::DocumentEntry &entry)
+    {
+        return entry.name.value_or(QString("Имя недоступно"));
+    }
+
+    void marker(std::optional<bool> enabled)
+    {
+        localMarker->setText(!enabled.has_value() ? "Локальное разрешение: состояние неизвестно"
+                            : *enabled ? "Локальное разрешение: включено"
+                                       : "Локальное разрешение: выключено");
+    }
+
+    std::optional<QString> explicitRow() const
+    {
+        const int row = table->currentRow();
+        if (!inventoryKnown || row < 0 || row >= rows.size()
+            || !table->item(row, 0) || !table->item(row, 0)->isSelected())
+            return {};
+        return rows.at(row).id;
+    }
+
+    void updateButtons()
+    {
+        const bool idle = stage == Stage::Idle && !active;
+        refresh->setEnabled(idle);
+        table->setEnabled(idle && inventoryKnown);
+        revoke->setEnabled(idle && explicitRow().has_value());
+    }
+
+    void clearRows()
+    {
+        inventoryKnown = false;
+        rows.clear();
+        table->clearSelection();
+        table->setRowCount(0);
+    }
+
+    void idle()
+    {
+        stage = Stage::Idle;
+        closePending = false;
+        updateButtons();
+    }
+
+    QStringList args(const QString &operation, const QString &id = {},
+                     const QString &token = {}) const
+    {
+        QStringList argv{"documents"};
+        if (target.scope == "document-folders")
+            argv.append("folders");
+        else if (target.scope == "documents-write")
+            argv.append("writable");
+        argv += QStringList{operation, "--sha256", target.digest};
+        if (!token.isEmpty())
+            argv += QStringList{"--if-entry-state", token};
+        argv.append(target.file);
+        if (!id.isEmpty())
+            argv.append(id);
+        argv.append("--json");
+        return argv;
+    }
+
+    void loadInventory(bool afterRevoke)
+    {
+        clearRows();
+        marker({});
+        status->setText("Чтение сохранённых записей…");
+        if (!afterRevoke) {
+            selectedId.clear();
+            notice->clear();
+        }
+        start(afterRevoke ? Stage::Verify : Stage::Inventory, args("inventory"));
+    }
+
+    void inspectSelection()
+    {
+        if (stage != Stage::Idle)
+            return;
+        const auto id = explicitRow();
+        if (!id)
+            return;
+        selectedId = *id;
+        notice->clear();
+        status->setText("Проверка текущей записи и фактических прав…");
+        start(Stage::Inspect, args("inspect", selectedId));
+    }
+
+    bool current(QProcess *process, quint64 serial) const
+    {
+        return active == process && generation == serial;
+    }
+
+    void drain(QProcess *process, QProcess::ProcessChannel channel)
+    {
+        process->setReadChannel(channel);
+        char buffer[8192];
+        while (process->bytesAvailable() > 0) {
+            const auto n = process->read(buffer, sizeof buffer);
+            if (n <= 0)
+                break;
+            if (invalid)
+                continue;
+            if (channel == QProcess::StandardError) {
+                if (n > 65536 - errorSize)
+                    invalid = true;
+                else
+                    errorSize += n;
+            } else if (n > Ops::documentInventoryLimit - output.size()) {
+                invalid = true;
+            } else {
+                output.append(buffer, n);
+            }
+            if (invalid) {
+                output.clear();
+                if (readOnly(stage) && process->state() != QProcess::NotRunning)
+                    process->kill();
+            }
+        }
+    }
+
+    void start(Stage next, const QStringList &arguments)
+    {
+        if (active)
+            return;
+        stage = next;
+        output.clear();
+        errorSize = 0;
+        invalid = false;
+        closePending = false;
+        auto *process = new QProcess(this);
+        active = process;
+        const quint64 serial = ++generation;
+        process->setProgram(executable);
+        process->setArguments(arguments);
+        process->setStandardInputFile(QProcess::nullDevice());
+        process->setProcessChannelMode(QProcess::SeparateChannels);
+        connect(process, &QProcess::readyReadStandardOutput, this, [this, process, serial] {
+            if (current(process, serial))
+                drain(process, QProcess::StandardOutput);
+        });
+        connect(process, &QProcess::readyReadStandardError, this, [this, process, serial] {
+            if (current(process, serial))
+                drain(process, QProcess::StandardError);
+        });
+        connect(process, &QProcess::started, this, [this, process, serial] {
+            if (current(process, serial) && invalid && readOnly(stage))
+                process->kill();
+        });
+        connect(process, &QProcess::errorOccurred, this,
+                [this, process, serial](QProcess::ProcessError e) {
+            if (!current(process, serial))
+                return;
+            invalid = true;
+            if (e == QProcess::FailedToStart)
+                complete(process, serial, false, -1);
+        });
+        connect(process, &QProcess::finished, this,
+                [this, process, serial](int code, QProcess::ExitStatus exit) {
+            if (current(process, serial))
+                complete(process, serial, exit == QProcess::NormalExit, code);
+        });
+        QTimer::singleShot(60000, this, [this, process, serial] {
+            if (!current(process, serial) || process->state() == QProcess::NotRunning)
+                return;
+            if (readOnly(stage)) {
+                invalid = true;
+                process->kill();
+            } else if (stage == Stage::Apply) {
+                notice->setText("Отзыв ещё выполняется. Ожидаем ответ, не повторяем операцию.");
+            }
+        });
+        updateButtons();
+        process->start();
+    }
+
+    void unknown(const QString &why, std::optional<bool> local = {})
+    {
+        clearRows();
+        marker(local);
+        status->setText("Текущий список не подтверждён");
+        notice->setText(why);
+        idle();
+    }
+
+    void showInventory(const Ops::DocumentInventory &inventory, bool afterRevoke)
+    {
+        clearRows();
+        marker(inventory.localEnabled);
+        if (!inventory.available) {
+            status->setText("Портал недоступен: число записей неизвестно");
+            notice->setText(afterRevoke
+                ? "Ответ об отзыве получен, но текущее отсутствие записи не подтверждено. Обновите список вручную."
+                : "Список не удалось прочитать. Это не подтверждённый пустой список. Обновите вручную.");
+            if (afterRevoke)
+                uncertainty = true;
+            idle();
+            return;
+        }
+        rows = inventory.entries;
+        table->setRowCount(static_cast<int>(rows.size()));
+        for (qsizetype i = 0; i < rows.size(); ++i) {
+            // QTableWidgetItem's standard text delegate displays literal text.
+            table->setItem(static_cast<int>(i), 0, new QTableWidgetItem(rows.at(i).id));
+            table->setItem(static_cast<int>(i), 1, new QTableWidgetItem(displayName(rows.at(i))));
+        }
+        table->setCurrentCell(-1, -1);
+        table->clearSelection();
+        table->resizeColumnsToContents();
+        inventoryKnown = true;
+        uncertainty = false;
+        status->setText(rows.isEmpty() ? "Подтверждённый пустой список (0 записей)"
+                                       : QString("Подтверждённый снимок: %1 записей").arg(rows.size()));
+        if (afterRevoke) {
+            const bool present = std::any_of(rows.begin(), rows.end(), [this](const auto &r) {
+                return r.id == selectedId;
+            });
+            notice->setText(present
+                ? "Отзыв был подтверждён, но запись с тем же ID присутствует в новом списке. "
+                  "Текущее отсутствие не подтверждено. Автоматического повтора нет."
+                : "Отзыв подтверждён; в новом снимке этой записи нет. "
+                  "Список может измениться после чтения.");
+        } else {
+            notice->setText("Это снимок сохранённых записей, не проверка живого доступа.");
+        }
+        selectedId.clear();
+        idle();
+    }
+
+    void confirmSelection(const Ops::DocumentDetails &entry)
+    {
+        stage = Stage::Confirm;
+        updateButtons();
+        const auto name = entry.entry.name ? "«" + *entry.entry.name + "»"
+                                           : QString("Имя недоступно");
+        const auto rights = entry.rights.join(", "); // strict present receipt: nonempty actual rights
+        QMessageBox confirm(QMessageBox::Warning, "Отозвать одну запись?",
+            "ID приложения: " + target.id + "\nSHA-256 сборки: " + target.digest
+            + "\nОбласть: " + target.scope + "\nID записи: " + entry.entry.id
+            + "\nТекущее имя: " + name + "\nФактические права портала: " + rights
+            + "\n\nОтзыв касается только этой записи. Он не восстанавливает изменённое "
+              "содержимое и не закрывает уже открытые дескрипторы. Продолжить?",
+            QMessageBox::Yes | QMessageBox::Cancel, this);
+        confirmation = &confirm;
+        confirm.setTextFormat(Qt::PlainText);
+        confirm.setDefaultButton(QMessageBox::Cancel);
+        confirm.setEscapeButton(QMessageBox::Cancel);
+        const int choice = confirm.exec();
+        confirmation = nullptr;
+        if (closePending) {
+            idle();
+            QDialog::reject();
+            return;
+        }
+        if (choice != QMessageBox::Yes || selectedId != entry.entry.id || !Ops::isSha(entry.stateSha)) {
+            table->clearSelection();
+            status->setText("Предыдущий снимок списка");
+            notice->setText("Отзыв не начат. Для нового выбора будет заново проверена текущая запись.");
+            idle();
+            return;
+        }
+        clearRows();
+        marker({});
+        status->setText("Отзыв одной точной записи…");
+        uncertainty = true;
+        start(Stage::Apply, args("revoke", selectedId, entry.stateSha));
+    }
+
+    void complete(QProcess *process, quint64 serial, bool normalExit, int code)
+    {
+        if (!current(process, serial))
+            return;
+        drain(process, QProcess::StandardOutput);
+        drain(process, QProcess::StandardError);
+        const Stage completed = stage;
+        const bool response = normalExit && !invalid;
+        const QByteArray wire = output;
+        output.clear();
+        active = nullptr;
+        ++generation;
+        process->disconnect(this);
+        process->deleteLater();
+
+        if (closePending && readOnly(completed)) {
+            idle();
+            QDialog::reject();
+            return;
+        }
+        // No arbitrary output or stderr is displayed. A valid unavailable
+        // response is intentionally distinct from a confirmed empty array.
+        if (completed == Stage::Inventory || completed == Stage::Verify) {
+            const bool afterRevoke = completed == Stage::Verify;
+            const auto inventory = response ? Ops::documentInventory(wire, target.id, target.digest,
+                                                       target.scope) : std::nullopt;
+            if (inventory && (inventory->available ? code == 0 : code != 0)) {
+                showInventory(*inventory, afterRevoke);
+                return;
+            }
+            if (afterRevoke)
+                uncertainty = true;
+            unknown(afterRevoke
+                ? "После подтверждённого ответа об отзыве не удалось прочитать новый список. "
+                  "Текущее состояние неизвестно; обновите вручную."
+                : "Не удалось подтвердить список записей. Обновите вручную.");
+            return;
+        }
+        if (completed == Stage::Inspect) {
+            const auto observed = response ? Ops::documentInspect(wire, target.id, target.digest,
+                                                target.scope, selectedId) : std::nullopt;
+            if (observed && observed->status == "present" && code == 0 && observed->entry) {
+                marker(observed->localEnabled);
+                confirmSelection(*observed->entry);
+                return;
+            }
+            unknown(observed && observed->status == "absent" && code != 0
+                ? "Выбранная запись не обнаружена при новом наблюдении. Отзыв не начат; обновите список."
+                : "Текущая запись или права не подтверждены. Отзыв не начат; обновите список.",
+                observed && observed->status != "present" && code != 0
+                    ? observed->localEnabled : std::nullopt);
+            return;
+        }
+        if (completed == Stage::Apply) {
+            const auto receipt = response ? Ops::documentRevoke(wire, target.id, target.digest,
+                                               target.scope, selectedId) : std::nullopt;
+            if (receipt && code == 0 && receipt->status == "confirmed" && receipt->attempted
+                && receipt->acknowledged == true && receipt->selectedAbsent == true) {
+                // The receipt proves only that operation. Exactly one new
+                // read-only observation is needed before displaying current rows.
+                loadInventory(true);
+                return;
+            }
+            uncertainty = true;
+            unknown(receipt && code != 0 && receipt->status == "stale"
+                ? "Запись изменилась после проверки. Отзыв не начат. Обновите список и решите заново."
+                : receipt && code != 0 && receipt->status == "blocked"
+                ? "Отзыв не начат: операция заблокирована. Обновите список."
+                : "Результат отзыва не подтверждён; запись могла измениться. "
+                  "Обновите список вручную. Автоматического повтора нет.");
+        }
+    }
+};
+
 class Manager final : public QWidget
 {
 public:
@@ -351,6 +839,8 @@ private:
 
     QProcess cli;
     QProcess serialCli;
+    PortalItemsDialog *portalDialog = nullptr;
+    bool portalParentCloseRequested = false;
     SerialStage serialStage = SerialStage::Idle;
     std::optional<SerialTarget> serialTarget;
     QStringList serialChosen;
@@ -389,6 +879,12 @@ private:
 
     void closeEvent(QCloseEvent *event) override
     {
+        if (portalDialog) {
+            event->ignore();
+            if (portalDialog->requestClose())
+                portalParentCloseRequested = true;
+            return;
+        }
         if (serialStage != SerialStage::Idle) {
             event->ignore();
             serialCloseRequested = true;
@@ -493,6 +989,8 @@ private:
 
     void load(const QString &selected)
     {
+        if (portalDialog)
+            return;
         clearDetails();
         path = selected;
         file->setText(path);
@@ -508,7 +1006,7 @@ private:
 
     void run(const QStringList &args = {})
     {
-        if (serialStage != SerialStage::Idle)
+        if (serialStage != SerialStage::Idle || portalDialog)
             return;
         receiptLabel->hide();
         reservedPath.clear();
@@ -602,6 +1100,59 @@ private:
             if (error->isHidden())
                 close();
         }
+    }
+
+    bool portalTargetStillShown(const PortalTarget &target) const
+    {
+        static const QRegularExpression idPattern(R"(\A[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\z)");
+        if (!details || target.file != path || target.id != appId || target.digest != digest
+            || target.id.size() > 255 || !idPattern.match(target.id).hasMatch()
+            || !Ops::isSha(target.digest) || !documentScope(target.scope))
+            return false;
+        for (const auto &row : shownPackage["permissions"].toArray())
+            if (row.toObject()["name"].toString() == target.scope)
+                return true;
+        return false;
+    }
+
+    void beginPortalItems(const PortalTarget &target)
+    {
+        if (portalDialog || mutating || cli.state() != QProcess::NotRunning
+            || serialStage != SerialStage::Idle || serialCli.state() != QProcess::NotRunning
+            || !portalTargetStillShown(target))
+            return;
+        PortalItemsDialog dialog(target, cli.program(), this);
+        portalDialog = &dialog;
+        portalParentCloseRequested = false;
+        open->setEnabled(false);
+        refresh->setEnabled(false);
+        details->setEnabled(false);
+        dialog.exec();
+        portalDialog = nullptr;
+        if (details)
+            details->setEnabled(true);
+        open->setEnabled(true);
+        refresh->setEnabled(true);
+        if (dialog.currentStateUnconfirmed())
+            showError("Текущее состояние портальной записи не подтверждено. "
+                      "Откройте «Сохранённые записи…» для нового наблюдения.");
+        if (portalParentCloseRequested) {
+            portalParentCloseRequested = false;
+            close();
+        }
+    }
+
+    QPushButton *portalItemsAction(const QString &name)
+    {
+        auto *button = new QPushButton("Сохранённые записи…");
+        button->setObjectName("portal-items-" + name);
+        button->setAccessibleName("Сохранённые записи: " + name);
+        PortalTarget target{path, appId, digest, name, publisherSha};
+        // Withdrawal/inventory remain available after local disable, unsigned
+        // or blocked publisher policy. Exact digest and scope are still required.
+        button->setEnabled(portalTargetStillShown(target));
+        connect(button, &QPushButton::clicked, this, [this, target] { beginPortalItems(target); });
+        return button;
     }
 
     bool serialTargetStillShown(const SerialTarget &target) const
@@ -752,7 +1303,7 @@ private:
 
     void beginSerialPicker(const SerialTarget &target)
     {
-        if (serialStage != SerialStage::Idle || mutating || cli.state() != QProcess::NotRunning
+        if (serialStage != SerialStage::Idle || portalDialog || mutating || cli.state() != QProcess::NotRunning
             || !serialTargetStillShown(target) || !serialPicker || !serialPicker->isEnabled())
             return;
         serialTarget = target;
@@ -1290,6 +1841,8 @@ private:
                 actions->addWidget(action("grant", "Разрешить все совпадения…", name));
             else if (!named && !granted)
                 actions->addWidget(action("grant", "Разрешить", name));
+            if (documents)
+                actions->addWidget(portalItemsAction(name));
             if (name == "documents")
                 actions->addWidget(action("choose-many", "Выбрать несколько файлов…"));
             if (editable)

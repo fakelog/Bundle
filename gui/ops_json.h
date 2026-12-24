@@ -9,6 +9,7 @@ namespace Ops {
 constexpr qsizetype inventoryLimit = 4 * 1024 * 1024;
 constexpr qsizetype planLimit = 1024 * 1024;
 constexpr qsizetype serialInventoryLimit = 64 * 1024;
+constexpr qsizetype documentInventoryLimit = 4 * 1024 * 1024;
 constexpr int maxApps = 4096;
 constexpr int maxActions = 128;
 
@@ -60,11 +61,48 @@ struct SerialInventory {
     QStringList absent;
 };
 
+// Portal items have opaque IDs, not filesystem paths. A null display name
+// is a valid inventory result; neither the UI nor parser guesses a path.
+struct DocumentEntry {
+    QString id;
+    std::optional<QString> name;
+};
+struct DocumentInventory {
+    std::optional<bool> localEnabled;
+    bool available;
+    QVector<DocumentEntry> entries;
+};
+struct DocumentDetails {
+    DocumentEntry entry;
+    QStringList rights;
+    QString stateSha;
+};
+struct DocumentInspection {
+    std::optional<bool> localEnabled;
+    QString status;
+    std::optional<DocumentDetails> entry;
+};
+struct DocumentRevocation {
+    QString status;
+    bool attempted;
+    std::optional<bool> acknowledged;
+    std::optional<bool> selectedAbsent;
+};
+
 bool isSha(const QString &s);
 bool isSerialPath(const QString &s);
 std::optional<SerialInventory> serialInventory(
     const QByteArray &wire, const QString &expectedId, const QString &expectedDigest,
     const QString &expectedPublisher, const QString &expectedName);
+std::optional<DocumentInventory> documentInventory(
+    const QByteArray &wire, const QString &expectedId, const QString &expectedDigest,
+    const QString &expectedScope);
+std::optional<DocumentInspection> documentInspect(
+    const QByteArray &wire, const QString &expectedId, const QString &expectedDigest,
+    const QString &expectedScope, const QString &expectedDocument);
+std::optional<DocumentRevocation> documentRevoke(
+    const QByteArray &wire, const QString &expectedId, const QString &expectedDigest,
+    const QString &expectedScope, const QString &expectedDocument);
 std::optional<Inventory> inventory(const QByteArray &wire, bool verificationRequested);
 std::optional<Plan> plan(const QByteArray &wire);
 } // namespace Ops

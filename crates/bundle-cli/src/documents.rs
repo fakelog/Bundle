@@ -15,7 +15,10 @@ pub(super) const HELP: &str = "  bundle documents choose [--sha256 DIGEST] FILE 
   bundle documents folders list FILE [--json]
   bundle documents folders revoke [--sha256 DIGEST] FILE FOLDER_ID
   bundle documents writable list FILE [--json]
-  bundle documents writable revoke [--sha256 DIGEST] FILE DOC_ID\n  bundle documents writable reserve [--sha256 DIGEST] FILE [--json]\n  bundle documents writable path FILE DOC_ID [--json]";
+  bundle documents writable revoke [--sha256 DIGEST] FILE DOC_ID\n  bundle documents writable reserve [--sha256 DIGEST] FILE [--json]\n  bundle documents writable path FILE DOC_ID [--json]
+  bundle documents [folders|writable] inventory --sha256 DIGEST FILE --json
+  bundle documents [folders|writable] inspect --sha256 DIGEST FILE DOC_ID --json
+  bundle documents [folders|writable] revoke --sha256 DIGEST --if-entry-state TOKEN FILE DOC_ID --json";
 
 fn list(path: &Path, json: bool, permission: Permission) -> Result<()> {
     let (package, view) = bundle_runtime::inspect_permissions(&mut File::open(path)?)?;
@@ -215,12 +218,115 @@ fn writable_path(path: &Path, id: &str, json: bool) -> Result<()> {
     )
 }
 
+// The new exact review/reduction interface is intentionally more strict
+// than the old convenience SHA option: the displayed digest/token must be
+// the canonical, lowercase value, not silently normalized or omitted.
+fn canonical_sha(value: &str) -> Result<&str> {
+    if value.len() != 64
+        || !value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("expected canonical lowercase SHA-256".into());
+    }
+    Ok(value)
+}
+
+enum ReviewAction<'a> {
+    Inventory,
+    Inspect(&'a str),
+    Revoke { id: &'a str, state: &'a str },
+}
+
+fn verified_review_package(path: &Path, digest: &str) -> Result<bundle_format::Package> {
+    // SAFETY: these credential queries have no preconditions. Never even
+    // verify a review package as root or a different effective account.
+    let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+    if uid == 0 || uid != euid {
+        return Err("expected the target non-root user".into());
+    }
+    let mut source = bundle_runtime::open_explain_input(path)
+        .map_err(|_| "cannot open an authenticated regular Bundle input")?;
+    // Use anonymous, immutable verification only. Keep the reviewed native
+    // scratch descriptor for large inputs, with no implicit TMPDIR or HOME
+    // fallback. Scratch topology checks confer no profile or portal rights.
+    let scratch = if source.metadata()?.len() > 64 * 1024 * 1024 {
+        Some(crate::ops::DiagnosticScratch::prepare()
+            .map_err(|_| "safe anonymous verification scratch unavailable")?)
+    } else {
+        None
+    };
+    let package = bundle_runtime::verify_snapshot_pinned_scratch(
+        &mut source, scratch.as_ref().map(crate::ops::DiagnosticScratch::file),
+    ).map_err(|_| "cannot verify immutable Bundle snapshot")?;
+    if let Some(scratch) = &scratch {
+        scratch.check().map_err(|_| "verification scratch changed")?;
+    }
+    if package.key() != digest {
+        return Err("verified build SHA-256 differs; review the current package again".into());
+    }
+    Ok(package)
+}
+
+fn exact_review(path: &Path, digest: &str, scope: Permission, action: ReviewAction<'_>) -> Result<()> {
+    let digest = canonical_sha(digest)?;
+    // Parse and reject malformed entry identifiers/token before any input,
+    // profile or portal observation. Legacy commands are not routed here.
+    match &action {
+        ReviewAction::Inventory => {}
+        ReviewAction::Inspect(id) => bundle_permissions::validate_existing_document_id(id)?,
+        ReviewAction::Revoke { id, state } => {
+            bundle_permissions::validate_existing_document_id(id)?;
+            canonical_sha(state)?;
+        }
+    }
+    let package = verified_review_package(path, digest)?;
+    match action {
+        ReviewAction::Inventory => {
+            let report = bundle_permissions::document_inventory(&package.manifest, &package.digest, scope)?;
+            println!("{}", serde_json::to_string(&report)?);
+            if report.portal_status != "ok" {
+                return Err("document inventory unavailable; no empty-list claim".into());
+            }
+        }
+        ReviewAction::Inspect(id) => {
+            let report = bundle_permissions::document_inspect(&package.manifest, &package.digest, scope, id)?;
+            println!("{}", serde_json::to_string(&report)?);
+            if report.status != "present" {
+                return Err("document entry not confirmed present; review a fresh inventory".into());
+            }
+        }
+        ReviewAction::Revoke { id, state } => {
+            let report = bundle_permissions::document_revoke_if(&package.manifest, &package.digest, scope, id, state)?;
+            println!("{}", serde_json::to_string(&report)?);
+            if report.status != "confirmed" {
+                return Err("document entry withdrawal not confirmed; observe the current inventory and decide anew".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn command(args: &[OsString]) -> Result<()> {
     let (permission, args) = match args {
         [scope, rest @ ..] if scope == "writable" => (Permission::DocumentsWrite, rest),
         [scope, rest @ ..] if scope == "folders" => (Permission::DocumentFolders, rest),
         _ => (Permission::Documents, args),
     };
+    // A malformed conditional invocation must never fall through to the
+    // legacy unconditional revoke. Reserve this new control flag in revoke
+    // syntax; exact legacy paths can still be spelled with a ./ prefix.
+    if args.first().is_some_and(|op| op == "revoke")
+        && args.iter().skip(1).any(|arg| {
+            arg == "--if-entry-state" || arg.as_encoded_bytes().starts_with(b"--if-entry-state=")
+        })
+    {
+        return match args {
+            [op, sha, digest, condition, token, file, id, json]
+                if op == "revoke" && sha == "--sha256" && condition == "--if-entry-state" && json == "--json" =>
+                exact_review(file.as_ref(), text(digest)?, permission,
+                    ReviewAction::Revoke { id: text(id)?, state: text(token)? }),
+            _ => Err(HELP.into()),
+        };
+    }
     match args {
         [] => println!("{HELP}"),
         [flag] if flag == "--help" || flag == "-h" => println!("{HELP}"),
@@ -269,6 +375,12 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
                 _ => return Err(HELP.into()),
             }
         }
+        [op, sha, digest, file, json]
+            if op == "inventory" && sha == "--sha256" && json == "--json" =>
+                exact_review(file.as_ref(), text(digest)?, permission, ReviewAction::Inventory)?,
+        [op, sha, digest, file, id, json]
+            if op == "inspect" && sha == "--sha256" && json == "--json" =>
+                exact_review(file.as_ref(), text(digest)?, permission, ReviewAction::Inspect(text(id)?))?,
         [op, file] if op == "list" => list(file.as_ref(), false, permission)?,
         [op, file, flag] if op == "list" && flag == "--json" => {
             list(file.as_ref(), true, permission)?

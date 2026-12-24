@@ -82,6 +82,40 @@ impl Chain {
         Ok(chain)
     }
 
+    /// The new exact document-entry lane requires native protected storage.
+    /// The caller authenticates procfs before this descriptor-based walk.
+    /// Keep the legacy withdrawal inspector and its contract unchanged.
+    pub(super) fn inspect_native(key: &str) -> Result<Self> {
+        let state_path = Policy::state_home()?;
+        let state_location = pins::Protection::resolve_consent_state(&state_path)?;
+        state_location.native_consent_authority()?;
+        let state = state_location.selected_directory()?;
+        let root = child(state.as_ref(), "bundle", false, &mut false)?;
+        let profile = child(root.as_ref(), key, false, &mut false)?;
+        let chain = Self {
+            state_path,
+            state_location,
+            state,
+            root,
+            profile,
+            key: key.to_owned(),
+        };
+        chain.native_current()?;
+        Ok(chain)
+    }
+
+    pub(super) fn native_current(&self) -> Result<()> {
+        // Resolve the actual current configured route again (the initial
+        // missing anchor may have been provisioned by an explicit apply).
+        let location = pins::Protection::resolve_consent_state(&self.state_path)?;
+        location.native_consent_authority()?;
+        for held in [&self.state, &self.root, &self.profile].into_iter().flatten() {
+            crate::system_profile::DirStamp::read(held)?;
+        }
+        self.current()?;
+        location.native_consent_authority()
+    }
+
     pub(super) fn current(&self) -> Result<()> {
         if let Some(expected) = &self.state {
             let dir = pins::Protection::resolve_consent_state(&self.state_path)?

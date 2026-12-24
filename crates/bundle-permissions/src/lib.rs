@@ -14,7 +14,11 @@ use std::{
 
 mod withdraw;
 mod withdraw_local;
-pub use withdraw::{WithdrawalReport, revoke_all_permissions};
+pub use withdraw::{
+    DocumentInspectReport, DocumentInventoryReport, DocumentRevokeReport,
+    WithdrawalReport, document_inspect, document_inventory, document_revoke_if,
+    revoke_all_permissions,
+};
 
 mod audit;
 pub use audit::{
