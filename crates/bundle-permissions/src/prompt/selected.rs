@@ -2,7 +2,7 @@
 //! The printable receipt is not a capability. Launch takes only the private,
 //! non-cloneable selection carrying the verified source and publisher pins.
 use super::PublisherStamp;
-use crate::{PermissionView, Policy, digest_key, documents::read};
+use crate::{DocumentScope, PermissionView, Policy, digest_key, documents::read};
 use bundle_core::{Manifest, Permission, Result};
 use std::{fmt, fs::File, path::Path};
 
@@ -216,8 +216,9 @@ impl Policy {
             guard.stamp.validate(self, publisher)?;
             self.validate_lock(
                 match p {
-                    Permission::Documents => "documents.lock",
-                    Permission::DocumentFolders => "document-folders.lock",
+                    Permission::Documents | Permission::DocumentFolders => {
+                        self.document_binding.for_permission(p)?.lock()
+                    }
                     _ => return Err("invalid selected document scope".into()),
                 },
                 &guard._documents,
@@ -257,7 +258,8 @@ impl Policy {
             self.prepare_read_selection(Permission::Documents, manifest, digest, publisher)?;
         let source = read::select(&guard.label)?;
         drop(self.selection_publisher_guard(&guard.stamp, publisher)?);
-        let export = read::commit(&self.portal_id, guard.first, source, || {
+        let recipient = self.document_binding.for_scope(DocumentScope::Read);
+        let export = read::commit(recipient.id(), guard.first, source, || {
             self.selection_publisher_guard(&guard.stamp, publisher)
         })?;
         let commit = || -> Result<ReadDocumentPath> {
@@ -345,7 +347,8 @@ impl Policy {
                     ))
                 })?,
         );
-        let exports = read::commit_many(&self.portal_id, guard.first, sources, || {
+        let recipient = self.document_binding.for_scope(DocumentScope::Read);
+        let exports = read::commit_many(recipient.id(), guard.first, sources, || {
             self.selection_publisher_guard(&guard.stamp, publisher)
         })
         .map_err(observe)?;
@@ -393,7 +396,8 @@ impl PermissionView {
         if !self.requested.contains(&p) {
             return Err("documents was not requested".into());
         }
-        let rel = read::path(&self.portal_id, id)?;
+        let recipient = self.document_binding.for_scope(DocumentScope::Read);
+        let rel = read::path(recipient.id(), id)?;
         ReadDocumentPath::new(&self.app_id, &self.digest, id, &rel, self.allows(p)?)
     }
 }

@@ -6,7 +6,8 @@ use super::{
     profile::{self, Chain, Guard},
 };
 use crate::{
-    digest_key,
+    DocumentBinding, digest_key,
+    document_recipient::DocumentRecipient,
     documents::review::{self, NamedId, Observed, RevokeOutcome},
     protected_paths,
     system_profile::{DirStamp, FileStamp, Proc, User, checked_lock_stamp},
@@ -156,7 +157,11 @@ fn acquire(
     Ok(guard)
 }
 
-fn marker_sample(c: &Chain, user: User, scope: Permission) -> Result<Option<FileStamp>> {
+fn marker_sample(
+    c: &Chain,
+    user: User,
+    recipient: &DocumentRecipient,
+) -> Result<Option<FileStamp>> {
     let Some(dir) = c.profile.as_ref() else {
         return Ok(None);
     };
@@ -164,31 +169,32 @@ fn marker_sample(c: &Chain, user: User, scope: Permission) -> Result<Option<File
         .require(user.uid, false, None)?
         .id
         .mount;
-    let name = scope.name();
-    let leaf = CString::new(name)?;
+    let name = recipient.marker();
+    let leaf = recipient.marker_leaf();
     let present = withdraw_local::marker_present(&profile::at(dir), name)?;
     let result = match protected_paths::pin_child(dir, OsStr::new(name)) {
         Ok(pin) => Some(checked_lock_stamp(&pin, user.uid, mount)?),
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
-    if present != result.is_some() || FileStamp::at(dir, &leaf)? != result {
+    if present != result.is_some() || FileStamp::at(dir, leaf)? != result {
         return Err(CHANGED.into());
     }
     Ok(result)
 }
 
-fn local_enabled(key: &str, scope: Permission, name: &'static str) -> Option<bool> {
+fn local_enabled(key: &str, recipient: &DocumentRecipient) -> Option<bool> {
     let observe = || -> Result<bool> {
         let user = User::read()?;
         let proc = Proc::open()?;
         let chain = anchored_chain(&proc, user, key)?;
+        let name = recipient.lock();
         // Read-only: take a shared existing lock if present, otherwise prove
         // absence before and after. Never provision directories or a lock.
         let guard = acquire(&proc, user, &chain, name, false, &mut false)?;
-        let a = marker_sample(&chain, user, scope)?;
+        let a = marker_sample(&chain, user, recipient)?;
         guard_current(&proc, user, &chain, &guard, name)?;
-        let b = marker_sample(&chain, user, scope)?;
+        let b = marker_sample(&chain, user, recipient)?;
         guard_current(&proc, user, &chain, &guard, name)?;
         if a != b {
             return Err(CHANGED.into());
@@ -207,10 +213,12 @@ pub fn document_inventory(
     digest: &[u8; 32],
     scope: Permission,
 ) -> Result<DocumentInventoryReport> {
-    let lock_name = target(manifest, scope)?;
+    target(manifest, scope)?;
+    let binding = DocumentBinding::legacy(digest);
+    let recipient = binding.for_permission(scope)?;
     let sha256 = digest_key(digest);
-    let local_enabled = local_enabled(&sha256, scope, lock_name);
-    let entries = review::inventory(&manifest.id, digest, scope).ok();
+    let local_enabled = local_enabled(&sha256, recipient);
+    let entries = review::inventory(&manifest.id, recipient).ok();
     Ok(DocumentInventoryReport {
         schema: 1,
         operation: "document_inventory",
@@ -233,11 +241,13 @@ pub fn document_inspect(
     scope: Permission,
     id: &str,
 ) -> Result<DocumentInspectReport> {
-    let lock_name = target(manifest, scope)?;
+    target(manifest, scope)?;
     validate_existing_document_id(id)?;
+    let binding = DocumentBinding::legacy(digest);
+    let recipient = binding.for_permission(scope)?;
     let sha256 = digest_key(digest);
-    let local_enabled = local_enabled(&sha256, scope, lock_name);
-    let (status, entry) = match review::inspect(&manifest.id, digest, scope, id) {
+    let local_enabled = local_enabled(&sha256, recipient);
+    let (status, entry) = match review::inspect(&manifest.id, recipient, id) {
         Ok(Some(entry)) => ("present", Some(entry)),
         Ok(None) => ("absent", None),
         Err(_) => ("unknown", None),
@@ -290,10 +300,11 @@ fn apply(
         guard_current(&proc, user, &chain, &guard, name)
     };
     current()?;
+    let binding = DocumentBinding::legacy(digest);
+    let recipient = binding.for_permission(scope)?;
     Ok(review::revoke_if(
         &manifest.id,
-        digest,
-        scope,
+        recipient,
         id,
         expected,
         current,

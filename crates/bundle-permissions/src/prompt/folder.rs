@@ -1,7 +1,7 @@
 //! Explicit read-only project-folder selection. An opaque proof stays in the
 //! host process; the printable receipt carries a virtual path, never a host FD.
 use super::PublisherStamp;
-use crate::{PermissionView, Policy, digest_key, documents::read::folder, portal_scope};
+use crate::{PermissionView, Policy, digest_key, documents::read::folder};
 use bundle_core::{Manifest, Permission, Result};
 use std::path::Path;
 
@@ -83,11 +83,11 @@ impl Policy {
         publisher: Option<&[u8; 32]>,
     ) -> Result<SelectedFolder<'p>> {
         let p = Permission::DocumentFolders;
-        let (app, _) = portal_scope(&self.portal_id, p)?;
+        let recipient = self.document_binding.for_permission(p)?;
         let guard = self.prepare_read_selection(p, manifest, digest, publisher)?;
         let selected = folder::select(&guard.label)?;
         drop(self.selection_publisher_guard(&guard.stamp, publisher)?);
-        let export = folder::commit(&app, guard.first, selected, || {
+        let export = folder::commit(recipient.id(), guard.first, selected, || {
             self.selection_publisher_guard(&guard.stamp, publisher)
         })?;
         let info = (|| -> Result<_> {
@@ -128,8 +128,8 @@ impl PermissionView {
         if !self.requested.contains(&p) {
             return Err("document-folders was not requested".into());
         }
-        let (app, _) = portal_scope(&self.portal_id, p)?;
-        let relative = folder::path(&app, id)?;
+        let recipient = self.document_binding.for_permission(p)?;
+        let relative = folder::path(recipient.id(), id)?;
         ReadFolderPath::new(&self.app_id, &self.digest, id, &relative, self.allows(p)?)
     }
 }

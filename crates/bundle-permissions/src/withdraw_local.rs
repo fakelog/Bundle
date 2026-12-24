@@ -191,10 +191,7 @@ pub(super) fn withdraw(base: &Path, scope: &str, required: bool, touched: &mut b
 }
 
 fn check_portal_marker(key: &str) -> Result<()> {
-    if matches!(
-        key,
-        "documents" | "document-folders" | "documents-write" | "documents-write-choosing"
-    ) {
+    if crate::document_recipient::valid_marker(key) {
         Ok(())
     } else {
         Err("invalid portal marker".into())

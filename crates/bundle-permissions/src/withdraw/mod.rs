@@ -3,8 +3,8 @@
 mod document_item;
 mod profile;
 use crate::{
-    audit, device_grants, digest_key, document_portal_id, documents::withdraw as remote,
-    portal_scope, withdraw_local as local,
+    DocumentBinding, DocumentScope, audit, device_grants, digest_key,
+    documents::withdraw as remote, withdraw_local as local,
 };
 use bundle_core::{Manifest, Permission, Result};
 pub use document_item::{
@@ -20,9 +20,9 @@ use std::{
 
 const CHOICES: &str = "permission-choices.lock";
 const PORTALS: [(Permission, &str); 3] = [
-    (Permission::Documents, "documents.lock"),
-    (Permission::DocumentFolders, "document-folders.lock"),
-    (Permission::DocumentsWrite, "documents-write.lock"),
+    (Permission::Documents, DocumentScope::Read.lock()),
+    (Permission::DocumentFolders, DocumentScope::Folder.lock()),
+    (Permission::DocumentsWrite, DocumentScope::Write.lock()),
 ];
 
 #[derive(Serialize)]
@@ -108,6 +108,7 @@ fn observe(
     profile: Option<&std::fs::File>,
     row: &WithdrawalRow,
     serial_keys: &BTreeSet<String>,
+    binding: &DocumentBinding,
 ) -> Result<&'static str> {
     if row.group() == CHOICES {
         if serial_keys.contains(&row.scope) {
@@ -129,9 +130,9 @@ fn observe(
     let Some(base) = base else {
         return Ok("disabled");
     };
-    let granted = local::marker_present(base, &row.scope)?;
-    let choosing =
-        row.scope == "documents-write" && local::marker_present(base, "documents-write-choosing")?;
+    let granted = local::marker_present(base, binding.marker_name(&row.scope))?;
+    let choosing = row.scope == Permission::DocumentsWrite.name()
+        && local::marker_present(base, binding.choosing_marker())?;
     Ok(match (granted, choosing) {
         (true, true) => "granted_choosing",
         (false, true) => "choosing",
@@ -147,6 +148,7 @@ fn snapshot(
     chain: &Chain,
     rows: &[WithdrawalRow],
     serial_keys: &BTreeSet<String>,
+    binding: &DocumentBinding,
 ) -> Vec<LockResult<&'static str>> {
     let base = chain.profile.as_ref().map(profile::at);
     let mut guards = BTreeMap::new();
@@ -166,8 +168,14 @@ fn snapshot(
                     crate::serial_state::authenticate_reduction_choice(dir, choices)
                         .map_err(|_| "unknown")?;
                 }
-                observe(base.as_deref(), chain.profile.as_ref(), row, serial_keys)
-                    .map_err(|_| "unknown")
+                observe(
+                    base.as_deref(),
+                    chain.profile.as_ref(),
+                    row,
+                    serial_keys,
+                    binding,
+                )
+                .map_err(|_| "unknown")
             })
             .collect::<Vec<_>>()
     };
@@ -276,7 +284,7 @@ fn apply_local(
 fn apply_portals(
     chain: &Chain,
     rows: &mut [WithdrawalRow],
-    digest: &[u8; 32],
+    binding: &DocumentBinding,
     touched: &mut bool,
 ) -> bool {
     let base = chain.profile.as_ref().map(profile::at);
@@ -306,9 +314,9 @@ fn apply_portals(
             row.portal.status = "unknown";
             continue;
         };
-        let marker = local::disable_marker(base, p.name(), touched);
+        let marker = local::disable_marker(base, binding.marker_name(p.name()), touched);
         let cancel = if p == Permission::DocumentsWrite {
-            local::disable_marker(base, "documents-write-choosing", touched)
+            local::disable_marker(base, binding.choosing_marker(), touched)
         } else {
             Ok(())
         };
@@ -320,7 +328,6 @@ fn apply_portals(
         // Even a bad local marker is not evidence that the remote list is empty.
         available.push((i, p, guard));
     }
-    let file_id = document_portal_id(digest);
     let mut consulted = false;
     // Keep already-cleaned scopes locked while independent recipients finish.
     // Never combine observations from before/after a portal service restart.
@@ -332,10 +339,10 @@ fn apply_portals(
             row.local_result = "changed";
             continue;
         }
-        match portal_scope(&file_id, *p) {
-            Ok((app, _)) => {
+        match binding.for_permission(*p) {
+            Ok(recipient) => {
                 consulted = true;
-                let mut result = remote::withdraw_recipient(&app);
+                let mut result = remote::withdraw_recipient(recipient.id());
                 if let Some(epoch) = result.epoch.take() {
                     epochs.push((*i, epoch));
                 }
@@ -383,6 +390,7 @@ pub fn revoke_all_permissions(
     }
     manifest.validate()?;
     let serial_keys = device_grants::serial_keys(manifest);
+    let binding = DocumentBinding::legacy(digest);
     let mut report = WithdrawalReport {
         schema: 1,
         operation: "revoke_all_permissions",
@@ -424,7 +432,7 @@ pub fn revoke_all_permissions(
         }
         return Ok(report);
     };
-    let initial = snapshot(&chain, &report.scopes, &serial_keys);
+    let initial = snapshot(&chain, &report.scopes, &serial_keys, &binding);
     for (row, seen) in report.scopes.iter_mut().zip(initial) {
         match seen {
             Ok(state) => row.before = state,
@@ -463,13 +471,13 @@ pub fn revoke_all_permissions(
         return Ok(report);
     } else {
         apply_local(&chain, &mut report.scopes, &serial_keys, &mut touched);
-        portal_consulted = apply_portals(&chain, &mut report.scopes, digest, &mut touched);
+        portal_consulted = apply_portals(&chain, &mut report.scopes, &binding, &mut touched);
     }
     // A new state directory, renamed profile, changed local decision, busy
     // writer or vanished lock makes the completed picture uncertain.
     let made_progress =
         touched || portal_consulted || report.scopes.iter().any(|r| r.local_result == "confirmed");
-    let final_state = snapshot(&chain, &report.scopes, &serial_keys);
+    let final_state = snapshot(&chain, &report.scopes, &serial_keys, &binding);
     for (row, seen) in report.scopes.iter_mut().zip(final_state) {
         match seen {
             Ok(state) => {

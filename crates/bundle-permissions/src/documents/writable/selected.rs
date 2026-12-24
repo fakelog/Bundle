@@ -1006,15 +1006,7 @@ fn rw(entry: &Entry) -> bool {
     entry.rights == ["read", "write"]
 }
 fn check_recipient(app: &str) -> Result<()> {
-    if !app
-        .strip_prefix("os.medusa.Bundle.w")
-        .is_some_and(|digest| {
-            digest.len() == 64
-                && digest
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
-    {
+    if !crate::DocumentScope::Write.valid_recipient(app) {
         return Err(INVALID.into());
     }
     Ok(())

@@ -31,14 +31,7 @@ pub(crate) struct Withdrawal {
 }
 
 fn recipient(app: &str) -> bool {
-    app.strip_prefix("os.medusa.Bundle.").is_some_and(|tail| {
-        let bytes = tail.as_bytes();
-        bytes.len() == 65
-            && matches!(bytes[0], b'h' | b'f' | b'w')
-            && bytes[1..]
-                .iter()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
-    })
+    crate::DocumentScope::valid_any_recipient(app)
 }
 
 struct OnlyIds(BTreeSet<String>);

@@ -331,7 +331,8 @@ impl Policy {
             SelectionKind::ExistingRead,
         )?;
         access.portals.validate(self)?;
-        let observed = read::open_existing(&self.portal_id, id)?;
+        let recipient = self.document_binding.for_scope(crate::DocumentScope::Read);
+        let observed = read::open_existing(recipient.id(), id)?;
         let info = ReadDocumentPath::new(
             &self.app_id,
             digest,

@@ -59,6 +59,8 @@ pub use system_profile::{
     review_required_reaffirm, review_required_reduction, review_required_retry,
     revoke_optional_reduction, revoke_required_reduction,
 };
+mod document_recipient;
+use document_recipient::{DocumentBinding, DocumentScope};
 mod documents;
 pub use documents::read::{validate_exact_read_path, validate_existing_document_id};
 mod folder_source;
@@ -126,7 +128,7 @@ pub struct Policy {
     // the spelling or contents of a historical named-device marker.
     serial_devices: BTreeSet<String>,
     required: Vec<String>,
-    portal_id: String,
+    document_binding: DocumentBinding,
     system: Option<Arc<SystemProfile>>,
     profile: Option<Arc<fs::File>>,
     profile_parent: Option<Arc<fs::File>>,
@@ -210,35 +212,6 @@ fn check_private(dir: &Path, meta: fs::Metadata) -> Result<()> {
 
 fn digest_key(digest: &[u8; 32]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn document_portal_id(digest: &[u8; 32]) -> String {
-    format!("os.medusa.Bundle.h{}", digest_key(digest))
-}
-
-// Never mix old per-file grants with folder exports. Existing runtimes and
-// their portal callers continue to use the unchanged "h<digest>" identity.
-fn portal_scope(file_id: &str, permission: Permission) -> Result<(String, documents::Selection)> {
-    match permission {
-        Permission::Documents => Ok((file_id.to_owned(), documents::Selection::File)),
-        Permission::DocumentFolders | Permission::DocumentsWrite => {
-            let digest = file_id
-                .strip_prefix("os.medusa.Bundle.h")
-                .ok_or("invalid portal identity")?;
-            Ok(if permission == Permission::DocumentsWrite {
-                (
-                    format!("os.medusa.Bundle.w{digest}"),
-                    documents::Selection::WritableFile,
-                )
-            } else {
-                (
-                    format!("os.medusa.Bundle.f{digest}"),
-                    documents::Selection::Folder,
-                )
-            })
-        }
-        _ => Err("expected file or folder permission".into()),
-    }
 }
 
 impl Policy {
@@ -369,7 +342,7 @@ impl Policy {
                 .map(|(name, _, _)| format!("device={name}"))
                 .collect(),
             serial_devices: device_grants::serial_keys(manifest),
-            portal_id: document_portal_id(digest),
+            document_binding: DocumentBinding::legacy(digest),
             system: None,
             profile: None,
             profile_parent: None,
@@ -418,6 +391,7 @@ impl Policy {
     }
 
     fn checked_local_marker(&self, name: &str) -> Result<bool> {
+        let name = self.document_binding.marker_name(name);
         if let Some(proof) = &self.system {
             proof.marker(name)
         } else {
@@ -648,6 +622,7 @@ impl Policy {
     }
 
     fn marker(&self, name: &str) -> Result<bool> {
+        let name = self.document_binding.marker_name(name);
         if let Some(proof) = &self.system {
             proof.marker(name)
         } else {
@@ -656,8 +631,8 @@ impl Policy {
     }
 
     fn portal(&self, operation: &str, p: Permission) -> Result<()> {
-        let (id, selection) = portal_scope(&self.portal_id, p)?;
-        documents::portal(operation, &id, selection)
+        let recipient = self.document_binding.for_permission(p)?;
+        documents::portal(operation, recipient.id(), recipient.selection())
     }
 
     pub fn documents(&self) -> Result<Option<PathBuf>> {
@@ -680,8 +655,8 @@ impl Policy {
     // Only for an already enabled management/launch choice. No fresh grant
     // observation: actual LaunchAccess supplies its frozen recipient mode.
     fn writable_view_enabled(&self) -> Result<fs::File> {
-        let (app, _) = portal_scope(&self.portal_id, Permission::DocumentsWrite)?;
-        documents::writable_view(&app)
+        let recipient = self.document_binding.for_scope(DocumentScope::Write);
+        documents::writable_view(recipient.id())
     }
 
     /// Interactive host operation. Never wait on the chooser while holding
@@ -711,16 +686,16 @@ impl Policy {
             return Err("documents-write was not requested".into());
         }
         require_publisher(&self.app_id, publisher)?;
-        let (recipient, _) = portal_scope(&self.portal_id, p)?;
+        let recipient = self.document_binding.for_permission(p)?;
         let picker = self.private_lock_file("documents-write-picker.lock")?;
         picker
             .try_lock()
             .map_err(|_| "another writable document chooser is active")?;
-        const ACTIVE: &str = "documents-write-choosing";
+        let active = self.document_binding.choosing_marker();
         {
             let _lock = self.document_lock(p)?;
-            self.write_marker(ACTIVE, false)?;
-            self.write_marker(ACTIVE, true)?;
+            self.write_marker(active, false)?;
+            self.write_marker(active, true)?;
         }
         let result = (|| {
             let literal = self
@@ -731,11 +706,11 @@ impl Policy {
             let selected = documents::select_writable(&self.app_id, state_root, reserve)?;
             with_publisher_policy(&self.app_id, publisher, || {
                 let _lock = self.document_lock(p)?;
-                if !checked_marker(&self.base, ACTIVE)? {
+                if !checked_marker(&self.base, active)? {
                     return Err("file selection superseded by revocation".into());
                 }
-                self.write_marker(ACTIVE, false)?;
-                let entry = documents::add_writable(!self.allows(p)?, &recipient, selected)?;
+                self.write_marker(active, false)?;
+                let entry = documents::add_writable(!self.allows(p)?, recipient.id(), selected)?;
                 self.set_marker(p, true).map_err(|e| format!(
                     "portal export succeeded but the local grant was not confirmed ({e}); inspect or revoke this build's writable grants"
                 ))?;
@@ -744,7 +719,7 @@ impl Policy {
         })();
         // The picker lock prevents removing a later chooser's token. A stale
         // token cannot commit anything without a live chooser and its file fd.
-        self.write_marker(ACTIVE, false)?;
+        self.write_marker(active, false)?;
         result
     }
 
@@ -763,8 +738,10 @@ impl Policy {
         }
         self.portal("mount", p)?;
         let runtime = env::var_os("XDG_RUNTIME_DIR").ok_or("missing XDG_RUNTIME_DIR")?;
-        let (id, _) = portal_scope(&self.portal_id, p)?;
-        Ok(PathBuf::from(runtime).join("doc/by-app").join(id))
+        let recipient = self.document_binding.for_permission(p)?;
+        Ok(PathBuf::from(runtime)
+            .join("doc/by-app")
+            .join(recipient.id()))
     }
 
     /// Explicit grant of the one CUPS scope for a verified signed build.
@@ -841,30 +818,18 @@ impl Policy {
         } else {
             self.set_marker(p, false)?;
             if p == Permission::DocumentsWrite {
-                self.write_marker("documents-write-choosing", false)?;
+                self.write_marker(self.document_binding.choosing_marker(), false)?;
             }
             self.portal("revoke", p)
         }
     }
 
     fn document_lock(&self, p: Permission) -> Result<fs::File> {
-        let lock = self.private_lock_file(match p {
-            Permission::Documents => "documents.lock",
-            Permission::DocumentFolders => "document-folders.lock",
-            Permission::DocumentsWrite => "documents-write.lock",
-            _ => return Err("expected file or folder permission".into()),
-        })?;
+        let name = self.document_binding.for_permission(p)?.lock();
+        let lock = self.private_lock_file(name)?;
         lock.try_lock()
             .map_err(|e| format!("cannot lock document permissions: {e}"))?;
-        self.validate_lock(
-            match p {
-                Permission::Documents => "documents.lock",
-                Permission::DocumentFolders => "document-folders.lock",
-                Permission::DocumentsWrite => "documents-write.lock",
-                _ => return Err("expected file or folder permission".into()),
-            },
-            &lock,
-        )?;
+        self.validate_lock(name, &lock)?;
         Ok(lock)
     }
 
@@ -874,22 +839,22 @@ impl Policy {
     }
 
     pub fn revoke_portal_item(&self, p: Permission, id: &str) -> Result<()> {
-        let (app, selection) = portal_scope(&self.portal_id, p)?;
+        let recipient = self.document_binding.for_permission(p)?;
         if !self.requested.contains(&p) {
             return Err("portal permission not requested".into());
         }
         let _lock = self.document_lock(p)?;
         if p == Permission::DocumentsWrite {
-            self.write_marker("documents-write-choosing", false)?;
+            self.write_marker(self.document_binding.choosing_marker(), false)?;
         }
-        documents::revoke_one_for_build(&app, id, selection)
+        documents::revoke_one_for_build(recipient.id(), id, recipient.selection())
     }
 
     fn set_marker(&self, p: Permission, grant: bool) -> Result<()> {
         if grant && !self.requested.contains(&p) {
             return Err("permission not requested".into());
         }
-        self.record_choice(p.name(), grant)
+        self.record_choice(self.document_binding.marker_name(p.name()), grant)
     }
 
     fn record_choice(&self, key: &str, grant: bool) -> Result<()> {
@@ -1201,7 +1166,7 @@ fn checked_marker(base: &Path, name: &str) -> Result<bool> {
 pub struct PermissionView {
     app_id: String,
     digest: [u8; 32],
-    portal_id: String,
+    document_binding: DocumentBinding,
     base: Option<PathBuf>,
     requested: Vec<Permission>,
     devices: BTreeMap<String, std::result::Result<device_grants::Observation, String>>,
@@ -1281,7 +1246,7 @@ impl PermissionView {
         Ok(Self {
             app_id: manifest.id.clone(),
             digest: *digest,
-            portal_id: document_portal_id(digest),
+            document_binding: DocumentBinding::legacy(digest),
             base,
             requested: manifest.builtins().collect(),
             required: required_keys(manifest),
@@ -1302,16 +1267,16 @@ impl PermissionView {
         if !self.requested.contains(&p) {
             return Err("documents-write was not requested".into());
         }
-        let (app, _) = portal_scope(&self.portal_id, p)?;
-        documents::writable_basename(&app, id)
+        let recipient = self.document_binding.for_permission(p)?;
+        documents::writable_basename(recipient.id(), id)
     }
 
     pub fn portal_item_ids(&self, p: Permission) -> Result<Vec<String>> {
-        let (app, _) = portal_scope(&self.portal_id, p)?;
+        let recipient = self.document_binding.for_permission(p)?;
         if !self.requested.contains(&p) {
             return Err("portal permission not requested".into());
         }
-        documents::list_for_build(&app)
+        documents::list_for_build(recipient.id())
     }
 
     pub fn allows(&self, p: Permission) -> Result<bool> {
@@ -1364,6 +1329,7 @@ impl PermissionView {
     }
 
     fn marker(&self, name: &str) -> Result<bool> {
+        let name = self.document_binding.marker_name(name);
         match &self.base {
             Some(base) => checked_marker(base, name),
             None => Ok(false),

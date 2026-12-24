@@ -3,7 +3,7 @@
 //! Tokens compare a recent observation; they are neither grant authority nor
 //! a portal-side CAS, generation or protection against an ABA change.
 use super::{DOC_PATH, DOCUMENTS, activate, bus, bus_id, printable_id};
-use crate::{document_portal_id, portal_scope, session_bus::SessionBusProof};
+use crate::{document_recipient::DocumentRecipient, session_bus::SessionBusProof};
 use bundle_core::{Permission, Result, validate_id};
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -83,16 +83,15 @@ struct Target<'a> {
     app_id: &'a str,
     digest: &'a [u8; 32],
     scope: Permission,
-    recipient: String,
+    recipient: &'a DocumentRecipient,
 }
 impl<'a> Target<'a> {
-    fn new(app_id: &'a str, digest: &'a [u8; 32], scope: Permission) -> Result<Self> {
+    fn new(app_id: &'a str, recipient: &'a DocumentRecipient) -> Result<Self> {
         validate_id(app_id)?;
-        let (recipient, _) = portal_scope(&document_portal_id(digest), scope)?;
         Ok(Self {
             app_id,
-            digest,
-            scope,
+            digest: recipient.digest(),
+            scope: recipient.permission(),
             recipient,
         })
     }
@@ -285,7 +284,7 @@ impl Entry {
             target.app_id.as_bytes(),
             target.digest.as_slice(),
             target.scope.name().as_bytes(),
-            target.recipient.as_bytes(),
+            target.recipient.id().as_bytes(),
             session.server_guid.as_bytes(),
             session.bus_id.as_bytes(),
             session.owner.as_bytes(),
@@ -414,7 +413,7 @@ impl Session {
             DOC_PATH,
             DOCUMENTS,
             "List",
-            &target.recipient,
+            &target.recipient.id(),
         )
         .await?;
         let body = reply.body();
@@ -439,7 +438,7 @@ impl Session {
         if raw.len() > MAX_PATH {
             return Err(INVALID.into());
         }
-        let rights = all.0.remove(&target.recipient);
+        let rights = all.0.remove(target.recipient.id());
         drop(all);
         self.current().await?;
         Ok(Info { raw, rights })
@@ -467,12 +466,8 @@ impl Session {
     }
 }
 
-pub(crate) fn inventory(
-    app_id: &str,
-    digest: &[u8; 32],
-    scope: Permission,
-) -> Result<Vec<NamedId>> {
-    let target = Target::new(app_id, digest, scope)?;
+pub(crate) fn inventory(app_id: &str, recipient: &DocumentRecipient) -> Result<Vec<NamedId>> {
+    let target = Target::new(app_id, recipient)?;
     bus::run(TOTAL, async {
         let session = Session::open().await?;
         let rows = session.list(&target).await?;
@@ -492,11 +487,10 @@ pub(crate) fn inventory(
 
 pub(crate) fn inspect(
     app_id: &str,
-    digest: &[u8; 32],
-    scope: Permission,
+    recipient: &DocumentRecipient,
     id: &str,
 ) -> Result<Option<Observed>> {
-    let target = Target::new(app_id, digest, scope)?;
+    let target = Target::new(app_id, recipient)?;
     if !printable_id(id) {
         return Err(INVALID.into());
     }
@@ -522,14 +516,13 @@ enum Conditional {
 /// authentic ACK alone proves a durable absence.
 pub(crate) fn revoke_if(
     app_id: &str,
-    digest: &[u8; 32],
-    scope: Permission,
+    recipient: &DocumentRecipient,
     id: &str,
     expected: &str,
     before_send: impl Fn() -> Result<()>,
     after_send_guard: impl Fn() -> Result<()>,
 ) -> RevokeOutcome {
-    let Ok(target) = Target::new(app_id, digest, scope) else {
+    let Ok(target) = Target::new(app_id, recipient) else {
         return RevokeOutcome::before("blocked");
     };
     if !printable_id(id) || !hex_token(expected, 32) {
@@ -572,7 +565,7 @@ pub(crate) fn revoke_if(
                 DOC_PATH,
                 DOCUMENTS,
                 "RevokePermissions",
-                &(id, target.recipient.as_str(), &observation.rights),
+                &(id, target.recipient.id(), &observation.rights),
             ),
         )
         .await??;

@@ -409,16 +409,17 @@ pub(super) fn check_selection_marker(
     strict: bool,
 ) -> Result<()> {
     let dir = policy.profile.as_deref().ok_or(CHANGED)?;
-    let name = CString::new(scope.name())?;
+    let recipient = policy.document_binding.for_permission(scope)?;
+    let name = recipient.marker_leaf();
     let mount = DirStamp::read_launch(dir)?.id.mount;
-    let stamp = FileStamp::at(dir, &name)?.ok_or("selected document access is disabled")?;
+    let stamp = FileStamp::at(dir, name)?.ok_or("selected document access is disabled")?;
     stamp.launch_empty_marker(uid(), mount, strict)?;
     if let Some(system) = &policy.system
-        && !system.marker(scope.name())?
+        && !system.marker(recipient.marker())?
     {
         return Err(CHANGED.into());
     }
-    if FileStamp::at(dir, &name)? != Some(stamp) {
+    if FileStamp::at(dir, name)? != Some(stamp) {
         return Err(CHANGED.into());
     }
     Ok(())
@@ -443,12 +444,9 @@ impl ChoicesGuard {
         profile: Arc<Profile>,
         scope: Permission,
     ) -> Result<Self> {
-        let name = match scope {
-            Permission::Documents => c"documents.lock",
-            Permission::DocumentFolders => c"document-folders.lock",
-            Permission::DocumentsWrite => c"documents-write.lock",
-            _ => return Err("expected selected document or folder permission".into()),
-        };
+        let name = crate::DocumentScope::from_permission(scope)
+            .map_err(|_| "expected selected document or folder permission")?
+            .lock_leaf();
         Self::lock(policy, profile, name, true)
     }
 

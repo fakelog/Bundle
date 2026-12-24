@@ -5,16 +5,16 @@ use super::{
     Policy,
     launch_authority::{ChoicesGuard, Profile, check_selection_marker},
 };
-use crate::serial_state::launch_leaf::LaunchLeaf;
+use crate::{DocumentScope, serial_state::launch_leaf::LaunchLeaf};
 use bundle_core::{Manifest, Permission, Result};
 use std::{fs::File, sync::Arc};
 
 // Match withdraw::apply_portals. Always acquire all declared rows in this
 // order, including disabled ones, with try-exclusive (never a wait).
 const SCOPES: [Permission; 3] = [
-    Permission::Documents,
-    Permission::DocumentFolders,
-    Permission::DocumentsWrite,
+    DocumentScope::Read.permission(),
+    DocumentScope::Folder.permission(),
+    DocumentScope::Write.permission(),
 ];
 const CHANGED: &str = "local document permissions changed; reopen the application";
 
@@ -74,7 +74,7 @@ fn local_saved(policy: &Policy, scope: Permission, marker: &LaunchLeaf) -> Resul
     // legacy markers still have the historical plain regular/zero semantics,
     // but nested mounts, malformed nonempty or nonregular leaves never grant.
     if let Some(system) = &policy.system
-        && system.marker(scope.name())? != saved
+        && system.marker(policy.document_binding.for_permission(scope)?.marker())? != saved
     {
         return Err(CHANGED.into());
     }
@@ -162,7 +162,8 @@ impl PortalDecisions {
         // are owned. No D-Bus calls or portal/FUSE views in this transaction.
         let mut rows = Vec::new();
         for (scope, guard) in guards {
-            let marker = LaunchLeaf::capture(dir, scope.name(), 0)?;
+            let recipient = policy.document_binding.for_permission(scope)?;
+            let marker = LaunchLeaf::capture(dir, recipient.marker(), 0)?;
             let saved = local_saved(policy, scope, &marker)?;
             let mode = local_mode(policy, selection, scope, &marker, saved)?;
             rows.push(Row {

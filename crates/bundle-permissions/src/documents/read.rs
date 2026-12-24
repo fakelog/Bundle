@@ -34,14 +34,11 @@ use zbus::Connection;
 const SHORT: Duration = Duration::from_secs(12);
 
 fn check_recipient(app: &str) -> Result<()> {
-    let digest = app
-        .strip_prefix("os.medusa.Bundle.h")
-        .ok_or("expected a file recipient")?;
-    if digest.len() != 64
-        || !digest
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    let scope = crate::DocumentScope::Read;
+    if !app.starts_with(scope.prefix()) {
+        return Err("expected a file recipient".into());
+    }
+    if !scope.valid_recipient(app) {
         return Err("invalid digest-specific file recipient".into());
     }
     Ok(())

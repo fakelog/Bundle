@@ -2,7 +2,8 @@
 //! holding a POSIX snapshot lease: closing a profile fd in that same process
 //! would release its process-owned lease.
 use crate::{
-    Policy, ReviewedState, batch, check_private, checked_marker, device_grants, digest_key,
+    DocumentBinding, Policy, ReviewedState, batch, check_private, checked_marker, device_grants,
+    digest_key,
 };
 use bundle_core::Manifest;
 use std::{
@@ -207,6 +208,7 @@ fn capture(
     base: Option<&Path>,
     scopes: &BTreeMap<String, &'static str>,
     serial_keys: &BTreeSet<String>,
+    binding: &DocumentBinding,
 ) -> Result<Vec<PersistentAuditRow>> {
     let optional = |on| if on { "granted" } else { "not_granted" };
     let mut rows = Vec::with_capacity(scopes.len());
@@ -229,7 +231,8 @@ fn capture(
             (required_state(state), None)
         } else {
             let granted = match base {
-                Some(base) => checked_marker(base, key).map_err(|_| AuditError::InvalidState)?,
+                Some(base) => checked_marker(base, binding.marker_name(key))
+                    .map_err(|_| AuditError::InvalidState)?,
                 None => false,
             };
             (optional(granted), None)
@@ -251,14 +254,15 @@ fn profile_rows(
     profile: Option<&File>,
     scopes: &BTreeMap<String, &'static str>,
     serial_keys: &BTreeSet<String>,
+    binding: &DocumentBinding,
 ) -> Result<(Vec<PersistentAuditRow>, Option<File>)> {
     let base = profile.map(at);
     let path = child(profile, CHOICES);
     let mut lock = regular(path.as_deref())?;
     for attempt in 0..2 {
         try_shared(lock.as_ref())?;
-        let first = capture(base.as_deref(), scopes, serial_keys);
-        let second = capture(base.as_deref(), scopes, serial_keys);
+        let first = capture(base.as_deref(), scopes, serial_keys, binding);
+        let second = capture(base.as_deref(), scopes, serial_keys, binding);
         let again = regular(path.as_deref())?;
         if lock.is_none() && again.is_some() && attempt == 0 {
             // Keep the just-appeared inode pinned throughout recapture.
@@ -328,6 +332,7 @@ pub fn persistent_permission_snapshot(
     let root_path = Policy::state_home()
         .map_err(|_| AuditError::Unavailable)?
         .join("bundle");
+    let binding = DocumentBinding::legacy(digest);
     let digest = digest_key(digest);
     let root = directory(Some(&root_path))?;
     let publishers_path = child(root.as_ref(), "publishers");
@@ -337,7 +342,7 @@ pub fn persistent_permission_snapshot(
     let before = publisher_pin(pin_path.as_deref())?;
     let profile_path = child(root.as_ref(), &digest);
     let profile = directory(profile_path.as_deref())?;
-    let (rows, _choices_guard) = profile_rows(profile.as_ref(), &scopes, &serial_keys)?;
+    let (rows, _choices_guard) = profile_rows(profile.as_ref(), &scopes, &serial_keys, &binding)?;
     let after = publisher_pin(pin_path.as_deref())?;
     if !equal_files(
         before.as_ref().map(|(f, _)| f),

@@ -38,12 +38,7 @@ pub(in crate::documents) fn decode(uris: &[String]) -> Result<PathBuf> {
 }
 
 fn check_recipient(app: &str) -> Result<()> {
-    let valid = app.strip_prefix("os.medusa.Bundle.f").is_some_and(|d| {
-        d.len() == 64
-            && d.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    });
-    if !valid {
+    if !crate::DocumentScope::Folder.valid_recipient(app) {
         return Err("expected this build's exact folder recipient".into());
     }
     Ok(())

@@ -3,9 +3,8 @@
 //! serializable nor reusable independently of its verified Policy/Manifest.
 use super::PublisherStamp;
 use crate::{
-    Policy, digest_key,
+    DocumentScope, Policy, digest_key,
     documents::writable::{safe_basename, selected},
-    portal_scope,
     system_profile::{DirStamp, FileStamp, Identity, User, checked_lock_stamp, reopen_regular},
 };
 use bundle_core::{Manifest, Permission, Result};
@@ -21,12 +20,10 @@ use std::{
 };
 
 const SCOPE: Permission = Permission::DocumentsWrite;
-const MARKER: &CStr = c"documents-write";
 const PICKER: &str = "documents-write-picker.lock";
-const LOCK: &str = "documents-write.lock";
+const LOCK: &str = DocumentScope::Write.lock();
 const CHOICES: &str = "permission-choices.lock";
-const COPY_LOCK: &str = "documents.lock";
-const COPY_MARKER: &CStr = c"documents";
+const COPY_LOCK: &str = DocumentScope::Read.lock();
 const NOT_CONFIRMED: &str = "selected writable grant not confirmed; inspect or revoke this build's writable grants before retrying";
 
 /// Non-cloneable proof for this exact explicit write selection. The marker
@@ -63,13 +60,14 @@ impl SelectedWritable<'_> {
     // The launch transaction already proves the held profile and both exact
     // lock names. Repeat only metadata of those held objects and marker.
     pub(super) fn check_launch_local(&self, choices: &File, lock: &File) -> Result<()> {
+        let recipient = self.policy.document_binding.for_scope(DocumentScope::Write);
         check_launch_selected(
             self.policy,
             CHOICES,
             choices,
             LOCK,
             lock,
-            MARKER,
+            recipient.marker_leaf(),
             Some(&self.marker),
         )
     }
@@ -251,8 +249,14 @@ pub(super) fn lock_documents(policy: &Policy) -> Result<File> {
     strict_lock(policy, LOCK, false)
 }
 
+fn bound_marker(policy: &Policy, name: &CStr) -> bool {
+    [DocumentScope::Read, DocumentScope::Write]
+        .into_iter()
+        .any(|scope| policy.document_binding.for_scope(scope).marker_leaf() == name)
+}
+
 fn marker_pin_named(policy: &Policy, name: &CStr) -> Result<Option<File>> {
-    if name != MARKER && name != COPY_MARKER {
+    if !bound_marker(policy, name) {
         return Err("invalid selected document marker".into());
     }
     let (dir, profile_stamp) = profile(policy)?;
@@ -276,11 +280,12 @@ fn marker_pin_named(policy: &Policy, name: &CStr) -> Result<Option<File>> {
 }
 
 fn marker_pin(policy: &Policy) -> Result<Option<File>> {
-    marker_pin_named(policy, MARKER)
+    let recipient = policy.document_binding.for_scope(DocumentScope::Write);
+    marker_pin_named(policy, recipient.marker_leaf())
 }
 
 fn same_marker_named(policy: &Policy, name: &CStr, expected: Option<&File>) -> Result<()> {
-    if name != MARKER && name != COPY_MARKER {
+    if !bound_marker(policy, name) {
         return Err("invalid selected document marker".into());
     }
     // Keep the original held marker authoritative. Do not open any possibly
@@ -305,7 +310,7 @@ pub(super) fn check_launch_selected(
     marker: &CStr,
     expected: Option<&File>,
 ) -> Result<()> {
-    if marker != MARKER && marker != COPY_MARKER {
+    if !bound_marker(policy, marker) {
         return Err("invalid selected marker".into());
     }
     let dir = policy
@@ -332,19 +337,21 @@ pub(super) fn check_launch_copy(
     lock: &File,
     marker: Option<&File>,
 ) -> Result<()> {
+    let recipient = policy.document_binding.for_scope(DocumentScope::Read);
     check_launch_selected(
         policy,
         CHOICES,
         choices,
         COPY_LOCK,
         lock,
-        COPY_MARKER,
+        recipient.marker_leaf(),
         marker,
     )
 }
 
 fn same_marker(policy: &Policy, expected: Option<&File>) -> Result<()> {
-    same_marker_named(policy, MARKER, expected)
+    let recipient = policy.document_binding.for_scope(DocumentScope::Write);
+    same_marker_named(policy, recipient.marker_leaf(), expected)
 }
 
 // These narrow wrappers share the audited native leaf/lock classification
@@ -357,13 +364,15 @@ pub(super) fn lock_copy_documents(policy: &Policy) -> Result<File> {
 }
 
 pub(super) fn copy_marker_pin(policy: &Policy) -> Result<Option<File>> {
-    marker_pin_named(policy, COPY_MARKER)
+    let recipient = policy.document_binding.for_scope(DocumentScope::Read);
+    marker_pin_named(policy, recipient.marker_leaf())
         .map_err(|_| "selected document copy marker not confirmed".into())
 }
 
 pub(super) fn check_copy_marker(policy: &Policy, lock: &File, marker: Option<&File>) -> Result<()> {
+    let recipient = policy.document_binding.for_scope(DocumentScope::Read);
     validate_lock(policy, COPY_LOCK, lock)
-        .and_then(|()| same_marker_named(policy, COPY_MARKER, marker))
+        .and_then(|()| same_marker_named(policy, recipient.marker_leaf(), marker))
         .map_err(|_| "selected document copy lock or marker changed; reopen the package".into())
 }
 
@@ -523,13 +532,14 @@ impl MarkerStage {
         // overwrite a marker or retry an uncertain rename. The caller
         // must not roll back any portal rights after this attempt, even if
         // the subsequent sync or exact marker confirmation fails.
+        let recipient = policy.document_binding.for_scope(DocumentScope::Write);
         let acknowledged = unsafe {
             libc::syscall(
                 libc::SYS_renameat2,
                 dir.as_raw_fd(),
                 self.name.as_ptr(),
                 dir.as_raw_fd(),
-                MARKER.as_ptr(),
+                recipient.marker_leaf().as_ptr(),
                 libc::RENAME_NOREPLACE,
             )
         } == 0;
@@ -575,7 +585,7 @@ impl Policy {
         }
         self.revalidate_system_profile()?;
         before_commit()?;
-        let (app, _) = portal_scope(&self.portal_id, SCOPE)?;
+        let recipient = self.document_binding.for_permission(SCOPE)?;
         let literal = self
             .system
             .as_ref()
@@ -610,10 +620,13 @@ impl Policy {
         let leased = profile(self)?.0.metadata()?;
         let source = selected::select(&label, state_root, exact, (leased.dev(), leased.ino()))?;
         drop(guard.authorize(self, publisher)?);
-        let export =
-            selected::commit(&app, guard.marker.is_none(), source, &before_commit, || {
-                guard.authorize(self, publisher)
-            })?;
+        let export = selected::commit(
+            recipient.id(),
+            guard.marker.is_none(),
+            source,
+            &before_commit,
+            || guard.authorize(self, publisher),
+        )?;
         // Construct all paths and revalidate the source/portal before
         // publishing the local marker. No slow work under publisher lock.
         let mut marker_stage = None;
