@@ -293,6 +293,9 @@ pub fn launch_checked_with_serial_stdio(
         return Err("refusing root execution".into());
     }
     let runtime = format!("/run/user/{uid}");
+    // This is a structural host projection, not an app ABI/readiness test.
+    // Pin it before resource staging and retain through the outer helper.
+    let abi = super::abi_layout::HostAbiLayout::open()?;
     let manifest = access.manifest();
     let explicit = access.explicit_optional_scope();
     let selected_copies = access.selected_copies();
@@ -444,7 +447,7 @@ pub fn launch_checked_with_serial_stdio(
         None
     };
     let (path, kind) = driver;
-    let mut command = super::mount_command(bwrap, path)?;
+    let mut command = super::mount_command(bwrap, path, &abi)?;
     // This setup-only duplicate is consumed by Bubblewrap after it verifies
     // the device/inode of the read-only mount. Keep the exec pin CLOEXEC.
     let mount_fd = bwrap.mount_source()?;
@@ -758,6 +761,7 @@ pub fn launch_checked_with_serial_stdio(
     super::helper(&mut command, "run")?;
     command
         .arg(bwrap.identity().encode())
+        .arg(abi.encode())
         .arg(network.to_string())
         .arg(serial.as_ref().map_or_else(|| super::devices::identities(&nodes), |selection| selection.plan()))
         .arg(kind.key())
@@ -778,16 +782,10 @@ pub fn launch_checked_with_serial_stdio(
             "ALL",
             "--clearenv",
         ]);
-    for path in ["/usr/lib", "/usr/bin", "/usr/share", "/app"] {
-        command.args(["--ro-bind", path, path]);
-    }
-    for (source, target) in [
-        ("usr/lib", "/lib64"),
-        ("usr/lib", "/lib"),
-        ("usr/bin", "/bin"),
-    ] {
-        command.args(["--symlink", source, target]);
-    }
+    // The mount helper independently reopens the staged host ABI layout
+    // and inserts its exact read-only directory binds and aliases before
+    // these arguments. It alone supplies setup descriptors for that layout.
+    command.args(["--ro-bind", "/app", "/app"]);
     command.args([
         "--proc",
         "/proc",
@@ -1103,6 +1101,14 @@ pub fn launch_checked_with_serial_stdio(
         if let Some(home) = &private_home {
             home.recheck()?;
         }
+        // Last host ABI path/topology checkpoint BEFORE the global
+        // publisher guard. Even fixed existing /usr paths may reside on a
+        // filesystem with blocking metadata operations. The pinned /usr
+        // setup source and immutable plan, not another host pathname
+        // traversal under that guard, feed the outer helper. It reopens
+        // and compares the exact staged paths before starting the driver
+        // and again before constructing/spawning the inner sandbox.
+        abi.recheck()?;
         Ok(())
     }, || {
         bwrap.recheck()?;
@@ -1155,6 +1161,7 @@ pub fn launch_checked_with_serial_stdio(
     // Retain original private-layout pins through the supervisor lifetime;
     // only setup-only duplicates of data/config/cache reach Bubblewrap.
     drop(private_home);
+    drop(abi);
     Ok(status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))

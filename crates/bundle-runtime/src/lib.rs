@@ -20,7 +20,9 @@ pub use bundle_permissions::{
     with_existing_publisher_lock,
 };
 use bundle_sandbox::FuseKind;
-pub use bundle_sandbox::{BWRAP, CheckedBwrap, PROXY_PATH, enter_if_helper, proxy_version};
+pub use bundle_sandbox::{
+    BWRAP, CheckedBwrap, PROXY_PATH, enter_if_helper, host_abi_layout_status, proxy_version,
+};
 pub use explain::{LaunchExplanation, explain_permissions, explain_permissions_with_scratch, open_explain_input};
 pub use system_apps::diagnosis::{RequiredObservation, SystemAppExplanation, SystemRule};
 pub use system_apps::{

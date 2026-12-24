@@ -150,10 +150,26 @@ fn bwrap() -> Check {
         ),
     }
 }
+fn abi_layout() -> Check {
+    let (status, detail) = bundle_runtime::host_abi_layout_status();
+    Check::new(
+        "abi-layout",
+        match status {
+            "ok" => Status::Ok,
+            "missing" => Status::Missing,
+            "unsupported" => Status::Unsupported,
+            _ => Status::Unknown,
+        },
+        true,
+        detail,
+        "Fixed merged-/usr paths and known aliases only; no ELF interpreter, application ABI, namespace, FUSE or launch readiness checked. Check the system package layout if unsupported.",
+    )
+}
 fn checks(p: Profile) -> Vec<Check> {
     let mut rows = vec![];
     if p.includes(Profile::Run) {
         rows.push(bwrap());
+        rows.push(abi_layout());
         for (id, backend, help) in [
             (
                 "squashfuse_ll",

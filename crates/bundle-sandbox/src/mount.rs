@@ -1,6 +1,7 @@
 //! Runs as the command inside the outer Bubblewrap namespace.
 use crate::{
     FuseKind,
+    abi_layout::StagedAbiLayout,
     bwrap::{BwrapIdentity, HelperBwrap},
     filter, limits,
 };
@@ -38,19 +39,24 @@ pub fn enter_if_helper() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     // Only these supervisor-generated fields are text. The application argv is opaque.
     let code = match args.as_slice() {
-        [mode, kind, offset, size, entry] if mode == "check" => {
+        [mode, abi, kind, offset, size, entry] if mode == "check" => {
+            // The host's pins are NOT inherited by the helper. Reopen the
+            // fixed staged paths before starting the trusted FUSE driver.
+            let abi = StagedAbiLayout::open(control_text(abi)?)?;
             let _mount = Mount::start(
                 FuseKind::parse(control_text(kind)?)?,
                 control_text(offset)?.parse()?,
                 control_text(size)?.parse()?,
                 true,
             )?;
+            abi.recheck()?;
             check_entry(control_text(entry)?, true)?;
             0
         }
         [
             mode,
             identity,
+            abi,
             network,
             devices,
             kind,
@@ -63,6 +69,7 @@ pub fn enter_if_helper() -> Result<()> {
             // manifest entry or application arguments. Pin before mounting FUSE.
             let identity = BwrapIdentity::decode(control_text(identity)?)?;
             let bwrap = HelperBwrap::open(&identity)?;
+            let abi = StagedAbiLayout::open(control_text(abi)?)?;
             let network = control_text(network)?.parse::<bool>()?;
             let device_plan = control_text(devices)?;
             let access = if device_plan.starts_with("serial-v1;") {
@@ -77,12 +84,16 @@ pub fn enter_if_helper() -> Result<()> {
                     std::path::Path::new("/run/bundle-devices"),
                 )?
             };
+            // Device staging may have taken time after opening the ABI
+            // layout. Validate the same staged layout before the driver.
+            abi.recheck()?;
             let _mount = Mount::start(
                 FuseKind::parse(control_text(kind)?)?,
                 control_text(offset)?.parse()?,
                 control_text(size)?.parse()?,
                 false,
             )?;
+            abi.recheck()?;
             check_entry(control_text(entry)?, false)?;
             if access == filter::DeviceAccess::Serial {
                 // Check again after startup of the trusted host FUSE driver,
@@ -90,7 +101,7 @@ pub fn enter_if_helper() -> Result<()> {
                 // This is a checkpoint, not a boundary against a malicious driver.
                 check_serial_stage(device_plan, network)?;
             }
-            run_inner(&bwrap, rest, network, access)?
+            run_inner(&bwrap, &abi, rest, network, access)?
         }
         _ => return Err("invalid mount helper arguments".into()),
     };
@@ -238,6 +249,7 @@ fn check_entry(entry: &str, probe: bool) -> Result<()> {
 
 fn run_inner(
     bwrap: &HelperBwrap,
+    abi: &StagedAbiLayout,
     args: &[OsString],
     network: bool,
     access: filter::DeviceAccess,
@@ -246,12 +258,16 @@ fn run_inner(
     let mut command = bwrap.command()?;
     command
         .arg("--seccomp")
-        .arg(filter.as_raw_fd().to_string())
-        .args(args)
-        .stdin(Stdio::null());
+        .arg(filter.as_raw_fd().to_string());
+    // Add only exact fixed ABI directory setup dups and known aliases.
+    // The command never inherits the retained proof descriptors or a
+    // writable host directory; all real targets precede synthetic links.
+    abi.inner(&mut command)?;
+    command.args(args).stdin(Stdio::null());
     limits::restrict(&mut command, limits::Target::Application);
     inherit(&mut command, filter);
     super::bwrap::seal_exec(&mut command)?;
+    abi.recheck()?;
     let status = command.status()?;
     Ok(status
         .code()

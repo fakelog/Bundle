@@ -1,4 +1,5 @@
 //! FUSE runs in a private namespace. Applications require a second sandbox.
+mod abi_layout;
 mod audio;
 mod bus;
 mod cups;
@@ -84,7 +85,17 @@ impl FuseKind {
 /// Host binary used by both sandbox stages and the readiness report.
 pub const BWRAP: &str = "/usr/bin/bwrap";
 
-fn mount_command(bwrap: &CheckedBwrap, driver: &Path) -> Result<Command> {
+/// Passive, bounded observation of the fixed merged-/usr directory layout.
+/// This is not a loader, application-ABI or namespace-readiness test.
+pub fn host_abi_layout_status() -> (&'static str, String) {
+    abi_layout::passive_status()
+}
+
+fn mount_command(
+    bwrap: &CheckedBwrap,
+    driver: &Path,
+    abi: &abi_layout::HostAbiLayout,
+) -> Result<Command> {
     let mut command = bwrap.command()?;
     command
         .env_clear()
@@ -101,18 +112,12 @@ fn mount_command(bwrap: &CheckedBwrap, driver: &Path) -> Result<Command> {
             "--setenv",
             "PATH",
             "/usr/bin",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--symlink",
-            "usr/lib",
-            "/lib64",
-            "--symlink",
-            "usr/lib",
-            "/lib",
-            "--symlink",
-            "usr/bin",
-            "/bin",
+        ]);
+    // Preserve the same outer /usr footprint, now pinned by descriptor.
+    // Only reproduce recognized host aliases in the fresh outer root.
+    abi.outer(&mut command)?;
+    command
+        .args([
             "--proc",
             "/proc",
             "--dev",
@@ -157,9 +162,11 @@ pub fn check_fuse(
     entry: &str,
 ) -> Result<()> {
     let bwrap = CheckedBwrap::qualify()?;
-    let mut command = mount_command(&bwrap, driver)?;
+    let abi = abi_layout::HostAbiLayout::open()?;
+    let mut command = mount_command(&bwrap, driver, &abi)?;
     helper(&mut command, "check")?;
     command
+        .arg(abi.encode())
         .arg(kind.key())
         .arg(offset.to_string())
         .arg(size.to_string())
@@ -167,8 +174,13 @@ pub fn check_fuse(
         .stdin(image)
         .stdout(Stdio::null());
     bwrap::seal_exec(&mut command)?;
+    abi.recheck()?;
     bwrap.recheck()?;
+    abi.recheck_metadata()?;
     let mut child = command.spawn()?;
+    // Keep the original layout pins until the helper has finished checking
+    // its independently reopened staged paths (only setup dup was passed).
+    drop(command);
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
