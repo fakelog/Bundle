@@ -1,5 +1,6 @@
+use crate::session_bus::SessionBusProof;
 use bundle_core::Result;
-use std::time::{Duration, Instant};
+use std::{sync::Arc, time::{Duration, Instant}};
 use zbus::{Connection, DynamicType, Message, message::Type};
 
 pub(super) const DBUS: &str = "org.freedesktop.DBus";
@@ -36,24 +37,72 @@ pub(super) fn run<T>(limit: Duration, future: impl Future<Output = Result<T>>) -
     result
 }
 
-fn consent_address() -> Result<zbus::Address> {
-    Ok(match std::env::var("DBUS_SESSION_BUS_ADDRESS") {
-        Ok(address) if address.starts_with("unix:") && !address.contains(';') => address.parse()?,
-        Err(std::env::VarError::NotPresent) => zbus::Address::session()?,
-        _ => return Err("a single local D-Bus address is required".into()),
-    })
+/// Inspect the same canonical socket and identity proof as native consent,
+/// without a connection, address autolaunch, handshake or daemon query.
+pub fn consent_address_available() -> bool {
+    SessionBusProof::open().is_ok()
 }
 
-/// Resolve the same address as the actual consent transport, without connecting.
-pub fn consent_address_available() -> bool {
-    consent_address().is_ok()
+/// Metadata may involve filesystem calls. Keep it off the async runtime
+/// thread so the existing overall request deadline can still expire.
+/// A timed-out worker only holds metadata pins; it never connects.
+pub(super) async fn session_proof() -> Result<Arc<SessionBusProof>> {
+    let proof = tokio::task::spawn_blocking(SessionBusProof::open)
+        .await
+        .map_err(|_| "cannot prepare local session-bus proof")??;
+    proof.check_local()?;
+    Ok(Arc::new(proof))
+}
+
+pub(super) async fn recheck_pinned(proof: &Arc<SessionBusProof>) -> Result<()> {
+    proof.check_local()?;
+    let held = Arc::clone(proof);
+    tokio::task::spawn_blocking(move || held.recheck())
+        .await
+        .map_err(|_| "cannot recheck local session-bus proof")??;
+    proof.check_local()?;
+    Ok(())
+}
+
+/// Connect only to the authenticated held socket inode, with the existing
+/// overall bus::run deadline. No path/address resolver or fallback. The
+/// peer check precedes the D-Bus SASL exchange: same local UID and a real
+/// peer PID are required, not a claim about the daemon executable.
+pub(super) async fn connect_pinned(proof: &Arc<SessionBusProof>) -> Result<Connection> {
+    let held = Arc::clone(proof);
+    let target = tokio::task::spawn_blocking(move || held.native_connect_path())
+        .await
+        .map_err(|_| "cannot check local session-bus endpoint")??;
+    proof.check_local()?;
+    let stream = tokio::net::UnixStream::connect(target)
+        .await
+        .map_err(|_| "cannot connect to the authenticated local session-bus socket")?;
+    let peer = stream.peer_cred()
+        .map_err(|_| "cannot authenticate the local session-bus peer")?;
+    if peer.uid() != proof.uid() || !peer.pid().is_some_and(|pid| pid > 0) {
+        return Err("unexpected local session-bus peer identity".into());
+    }
+    recheck_pinned(proof).await?;
+    let stream = stream.into_std().map_err(|_| "cannot prepare local session-bus stream")?;
+    let conn = zbus::connection::Builder::unix_stream(stream)
+        .auth_mechanism(zbus::connection::AuthMechanism::External)
+        .method_timeout(Duration::from_secs(25))
+        .build()
+        .await
+        .map_err(|_| "cannot authenticate the local session-bus connection")?;
+    // The stream builder performs SASL/Hello without an address GUID
+    // parameter. Check an explicitly supplied canonical GUID before any
+    // notification or portal method can use the connection.
+    if proof.expected_guid().is_some_and(|guid| conn.server_guid().as_str() != guid) {
+        return Err("local session-bus GUID mismatch".into());
+    }
+    recheck_pinned(proof).await?;
+    Ok(conn)
 }
 
 pub(super) async fn connect() -> Result<Connection> {
-    Ok(zbus::connection::Builder::address(consent_address()?)
-        .method_timeout(Duration::from_secs(25))
-        .build()
-        .await?)
+    let proof = session_proof().await?;
+    connect_pinned(&proof).await
 }
 
 pub(super) fn token() -> Result<String> {

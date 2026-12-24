@@ -52,7 +52,7 @@ fn reject_fuse(file: &File) -> Result<()> {
     Ok(())
 }
 
-fn open_at(parent: RawFd, name: &CStr, flags: i32) -> io::Result<File> {
+pub(super) fn open_at(parent: RawFd, name: &CStr, flags: i32) -> io::Result<File> {
     // SAFETY: the directory FD is live (or AT_FDCWD), the string terminated,
     // and mode is supplied for callers which exclusively create a lock.
     let fd = unsafe {
@@ -70,7 +70,7 @@ fn open_at(parent: RawFd, name: &CStr, flags: i32) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-fn directory(parent: RawFd, name: &CStr) -> io::Result<File> {
+pub(super) fn directory(parent: RawFd, name: &CStr) -> io::Result<File> {
     open_at(
         parent,
         name,
@@ -110,11 +110,11 @@ fn at_stat(parent: &File, name: &CStr, mask: u32) -> Result<Option<libc::statx>>
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-struct Identity {
-    mount: u64,
+pub(super) struct Identity {
+    pub(super) mount: u64,
     dev: (u32, u32),
     inode: u64,
-    kind: u32,
+    pub(super) kind: u32,
 }
 impl Identity {
     fn from_stat(s: &libc::statx) -> Self {
@@ -125,14 +125,14 @@ impl Identity {
             kind: u32::from(s.stx_mode) & libc::S_IFMT,
         }
     }
-    fn read(file: &File) -> Result<Self> {
+    pub(super) fn read(file: &File) -> Result<Self> {
         Ok(Self::from_stat(&fd_stat(file, ID_MASK)?))
     }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-struct DirStamp {
-    id: Identity,
+pub(super) struct DirStamp {
+    pub(super) id: Identity,
     uid: u32,
     gid: u32,
     mode: u32,
@@ -147,7 +147,7 @@ impl DirStamp {
             mode: u32::from(s.stx_mode),
         }
     }
-    fn read(file: &File) -> Result<Self> {
+    pub(super) fn read(file: &File) -> Result<Self> {
         reject_fuse(file)?;
         Ok(Self::from_stat(&fd_stat(file, MODE_MASK)?))
     }
@@ -156,7 +156,7 @@ impl DirStamp {
             .as_ref()
             .map(Self::from_stat))
     }
-    fn require(self, uid: u32, private: bool, mount: Option<u64>) -> Result<Self> {
+    pub(super) fn require(self, uid: u32, private: bool, mount: Option<u64>) -> Result<Self> {
         if self.id.kind != libc::S_IFDIR
             || self.uid != uid
             || self.mode & 0o022 != 0
@@ -170,12 +170,12 @@ impl DirStamp {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-struct FileStamp {
-    id: Identity,
-    uid: u32,
+pub(super) struct FileStamp {
+    pub(super) id: Identity,
+    pub(super) uid: u32,
     gid: u32,
     mode: u32,
-    links: u32,
+    pub(super) links: u32,
     bytes: u64,
     modified: (i64, u32),
     changed: (i64, u32),
@@ -193,7 +193,7 @@ impl FileStamp {
             changed: (s.stx_ctime.tv_sec, s.stx_ctime.tv_nsec),
         }
     }
-    fn read(file: &File) -> Result<Self> {
+    pub(super) fn read(file: &File) -> Result<Self> {
         reject_fuse(file)?;
         Ok(Self::from_stat(&fd_stat(file, FILE_MASK)?))
     }
@@ -239,7 +239,7 @@ fn component(name: &[u8]) -> Result<CString> {
     Ok(CString::new(name)?)
 }
 
-fn read_link(link: &File) -> Result<Vec<u8>> {
+pub(super) fn read_link(link: &File) -> Result<Vec<u8>> {
     let mut bytes = vec![0; 64 * 1024];
     // SAFETY: an empty pathname selects the pinned symlink itself.
     let n = unsafe {
@@ -260,7 +260,7 @@ fn read_link(link: &File) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn require_proc(file: &File, mount: Option<u64>, kind: u32) -> Result<Identity> {
+pub(super) fn require_proc(file: &File, mount: Option<u64>, kind: u32) -> Result<Identity> {
     let mut info = MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: fstatfs initializes the record on success.
     if unsafe { libc::fstatfs(file.as_raw_fd(), info.as_mut_ptr()) } != 0 {
@@ -280,7 +280,7 @@ fn require_proc(file: &File, mount: Option<u64>, kind: u32) -> Result<Identity> 
 
 /// Authenticate the current process in the actual procfs mount. `self` may
 /// render an outer PID namespace's number; do not use a caller's numeric path.
-struct Proc {
+pub(super) struct Proc {
     _root: File,
     _proc: File,
     _self_link: File,
@@ -289,7 +289,7 @@ struct Proc {
 }
 
 impl Proc {
-    fn open() -> Result<Self> {
+    pub(super) fn open() -> Result<Self> {
         let root = directory(libc::AT_FDCWD, c"/")?;
         let proc = directory(root.as_raw_fd(), c"proc")?;
         let mount = require_proc(&proc, None, libc::S_IFDIR)?.mount;
@@ -327,7 +327,7 @@ impl Proc {
         })
     }
 
-    fn full_maps(&self) -> Result<()> {
+    pub(super) fn full_maps(&self) -> Result<()> {
         for name in [c"uid_map", c"gid_map"] {
             let pin = open_at(
                 self.process.as_raw_fd(),
@@ -353,16 +353,40 @@ impl Proc {
         Ok(())
     }
 
-    fn fd_dir(&self) -> Result<File> {
+    pub(super) fn fd_dir(&self) -> Result<File> {
         let dir = directory(self.process.as_raw_fd(), c"fd")?;
         require_proc(&dir, Some(self.mount), libc::S_IFDIR)?;
         Ok(dir)
     }
 
-    fn link(&self, dir: &File, name: &CStr) -> Result<File> {
+    pub(super) fn link(&self, dir: &File, name: &CStr) -> Result<File> {
         let link = open_at(dir.as_raw_fd(), name, libc::O_PATH | libc::O_NOFOLLOW)?;
         require_proc(&link, Some(self.mount), libc::S_IFLNK)?;
         Ok(link)
+    }
+
+    /// Compare the same genuine procfs root/self/numeric process anchors.
+    /// Shared by the native session-bus pin; no account or profile reads.
+    pub(super) fn revalidate_proc(&self) -> Result<()> {
+        let current = Self::open()?;
+        if self.mount != current.mount {
+            return Err(CHANGED.into());
+        }
+        for (old, new) in [
+            (&self._root, &current._root),
+            (&self._proc, &current._proc),
+            (&self._self_link, &current._self_link),
+            (&self.process, &current.process),
+        ] {
+            if Identity::read(old)? != Identity::read(new)? {
+                return Err(CHANGED.into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn mount_id(&self) -> u64 {
+        self.mount
     }
 
     fn verify_profile_link(&self, profile: &File, stamp: DirStamp, base: &Path) -> Result<()> {
@@ -412,12 +436,12 @@ fn reopen_regular(pin: &File, stamp: FileStamp, flags: i32) -> Result<File> {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-struct User {
-    uid: u32,
-    gid: u32,
+pub(super) struct User {
+    pub(super) uid: u32,
+    pub(super) gid: u32,
 }
 impl User {
-    fn read() -> Result<Self> {
+    pub(super) fn read() -> Result<Self> {
         let (mut u, mut e, mut s) = (0, 0, 0);
         let (mut g, mut eg, mut sg) = (0, 0, 0);
         // SAFETY: all argument pointers are live writable ID values.

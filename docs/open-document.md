@@ -238,7 +238,7 @@ ID с неподтверждённым результатом. `unknown_count: n
 
 ## Условия и отказ
 
-Нужны сеансовая шина D-Bus и [FileChooser](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html),
+Нужны [проверенная локальная сеансовая шина D-Bus](session-bus.md) и [FileChooser](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html),
 который возвращает локальные URI выбранных читаемых файлов. Файл может
 быть вне домашней папки. Bundle отклоняет символьные ссылки и неподходящие
 имена: конечное имя должно быть видимым, в UTF-8 и без управляющих символов.

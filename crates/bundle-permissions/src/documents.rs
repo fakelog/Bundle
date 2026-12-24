@@ -47,13 +47,23 @@ async fn activate(conn: &Connection, service: &str) -> Result<String> {
 }
 
 async fn register(app: &str) -> Result<(Connection, String)> {
-    let control = bus::connect().await?;
+    let proof = bus::session_proof().await?;
+    let control = bus::connect_pinned(&proof).await?;
     let owner = activate(&control, DESKTOP).await?;
     let options = HashMap::<&str, Variant<'_>>::new();
     // Registry must be the first portal call on a fresh connection. A running
     // portal may still have the old desktop database cached.
     for attempt in 0..6 {
-        let conn = bus::connect().await?;
+        // Each Registry retry needs a fresh connection but must keep the
+        // same pinned session socket, server GUID and unique desktop owner.
+        // GetNameOwner is a bus method, not a first call to the portal.
+        let conn = bus::connect_pinned(&proof).await?;
+        if conn.server_guid().as_str() != control.server_guid().as_str()
+            || bus::owner(&conn, DESKTOP).await? != owner
+        {
+            return Err("session bus or desktop portal changed before registration".into());
+        }
+        bus::recheck_pinned(&proof).await?;
         let result = conn
             .call_method(
                 Some(owner.as_str()),

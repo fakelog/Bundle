@@ -28,6 +28,7 @@ mod device_grants;
 pub use device_grants::{DeviceGrantMode, valid_device_path};
 
 mod bus;
+pub mod session_bus;
 pub use bus::consent_address_available;
 /// Canonical home directory of an OS account, independent of the process environment.
 mod account;

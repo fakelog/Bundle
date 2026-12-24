@@ -11,5 +11,5 @@ libc.workspace = true
 percent-encoding = "2"
 serde.workspace = true
 tempfile.workspace = true
-tokio = { version = "1", features = ["rt", "time"] }
+tokio = { version = "1", features = ["rt", "time", "net"] }
 zbus = { version = "6.6", default-features = false, features = ["tokio"] }
