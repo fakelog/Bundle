@@ -4,7 +4,7 @@
 //! selected metadata witness verifies package bytes or grants permissions.
 use super::{
     CHANGED, IDENTITY_MASK, NAME_MAX, SLOT_PREFIX, UNSAFE, DirectoryStamp, Identity,
-    InputKind, InputPin, InspectionInput, Kind, RootLeaf, Stamp, User,
+    InputKind, InputPin, InspectionInput, Kind, RootLeaf, RetryWitness, Stamp, User,
     checked_id, directory, full_identity_map, open_at, proc_anchors, same_anchors,
 };
 use bundle_core::Result;
@@ -86,6 +86,19 @@ impl ProcessWitness {
         let witness = Self { user, anchors };
         witness.check()?;
         Ok(witness)
+    }
+    // Short retry checkpoint only: full UID/GID maps are read by the
+    // surrounding full proof outside the global publisher guard. Here
+    // compare the same genuine proc anchors and current actual credentials.
+    fn check_retry_metadata(&self) -> Result<()> {
+        if User::read()? != self.user {
+            return Err(CHANGED.into());
+        }
+        same_anchors(&self.anchors, &proc_anchors()?)?;
+        if User::read()? != self.user {
+            return Err(CHANGED.into());
+        }
+        Ok(())
     }
     fn check(&self) -> Result<()> {
         if User::read()? != self.user {
@@ -534,6 +547,61 @@ impl ObservedSlot {
     pub(in crate::system_apps) fn bytes(&self) -> u64 {
         self.leaf.stamp.bytes
     }
+    // The exact slot content is already verified through the immutable
+    // snapshot by the caller. Frame the held source/ancestry plus the
+    // independent final slot-directory stamp, never the procfd proof's
+    // process-specific metadata. Both brackets revalidate the same pins.
+    pub(in crate::system_apps) fn retry_witness(&self) -> Result<[u8; 32]> {
+        self.revalidate()?;
+        let mut hash = RetryWitness::new(b"bundle-system-required-retry-slot/v1");
+        self.leaf.append_retry_witness(&mut hash);
+        hash.field(b"slot-directory");
+        hash.file(self.root.stamp);
+        self.revalidate()?;
+        Ok(hash.finish())
+    }
+
+    /// Positive retry's short checkpoint while holding the publisher
+    /// guard. Recheck the original authenticated procfd observation,
+    /// fixed root path and pinned stamps using O_PATH and metadata only.
+    /// No map contents, fresh regular read leaf, policy bytes, or scratch
+    /// topology. Full `revalidate` brackets this outside the guard.
+    pub(in crate::system_apps) fn retry_metadata(&self) -> Result<()> {
+        self.process.check_retry_metadata()?;
+        self.root.compare_leaf(&self.leaf)?;
+        self.leaf.stamp.trusted_leaf()?;
+        self.leaf.revalidate_metadata(&self.id)?;
+        access(&self.leaf.file, libc::R_OK | libc::X_OK)?;
+        if self.input.kind != InputKind::Reserved || self.input.id.as_deref() != Some(self.id.as_str())
+            || self.input.issue.is_some() || !self.input.slot_matched()
+        {
+            return Err(CHANGED.into());
+        }
+        let input = self.input.input.as_ref().ok_or(CHANGED)?;
+        let matched = self.input.slot.as_ref().ok_or(CHANGED)?;
+        // Compare the original independent pinned slot and its exact
+        // numeric procfd (fresh O_PATH only) with the already verified
+        // current fixed root leaf. Do not invoke the full InspectionInput
+        // revalidation here: it reads identity maps and reopens slot I/O.
+        self.root.compare_leaf(matched)?;
+        matched.current()?;
+        let fresh = InputPin::open(&self.leaf.file)?;
+        input.same(&fresh)?;
+        same_anchors(&self.process.anchors, &fresh.anchors[..4])?;
+        if input.path != canonical_slot_path(&self.id)?
+            || Stamp::read(&self.leaf.file)? != self.leaf.stamp
+            || Stamp::read(&input.actual)? != self.leaf.stamp
+            || Stamp::read(&fresh.actual)? != self.leaf.stamp
+            || matched.stamp != self.leaf.stamp
+        {
+            return Err(CHANGED.into());
+        }
+        self.leaf.revalidate_metadata(&self.id)?;
+        self.root.compare_leaf(&self.leaf)?;
+        self.process.check_retry_metadata()?;
+        self.root.current()
+    }
+
     pub(in crate::system_apps) fn revalidate(&self) -> Result<()> {
         self.process.check()?;
         self.root.check()?;

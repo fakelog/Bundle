@@ -8,6 +8,7 @@ pub(crate) use inventory::reopen_anonymous_inspection_snapshot;
 pub(super) use inventory::{ObservedSlot, SlotFailure, list_slots, open_observed_slot, validate_slot_id};
 use super::policy::MAX_POLICY_BYTES;
 use bundle_core::{Result, validate_id};
+use sha2::{Digest, Sha256};
 use std::{
     ffi::{CStr, CString},
     fs::File,
@@ -572,6 +573,52 @@ impl DirectoryStamp {
     }
 }
 
+// Private stable witness framing for the conditional required-right retry.
+// Only the final digest leaves this module; do not mix in proc/PID/FD
+// identity, raw paths, or process-dependent values. The caller binds the
+// exact requested app ID, artifact and policy hashes independently.
+struct RetryWitness(Sha256);
+impl RetryWitness {
+    fn new(domain: &[u8]) -> Self {
+        let mut hash = Self(Sha256::new());
+        hash.field(domain);
+        hash
+    }
+    fn field(&mut self, bytes: &[u8]) {
+        self.0.update((bytes.len() as u64).to_be_bytes());
+        self.0.update(bytes);
+    }
+    fn u32(&mut self, value: u32) { self.field(&value.to_be_bytes()); }
+    fn u64(&mut self, value: u64) { self.field(&value.to_be_bytes()); }
+    fn i64(&mut self, value: i64) { self.field(&value.to_be_bytes()); }
+    fn identity(&mut self, identity: Identity) {
+        self.u64(identity.mount);
+        self.u32(identity.dev.0);
+        self.u32(identity.dev.1);
+        self.u64(identity.ino);
+        self.u32(identity.kind);
+    }
+    fn directory(&mut self, stamp: DirectoryStamp) {
+        self.identity(stamp.id);
+        self.u32(stamp.uid);
+        self.u32(stamp.gid);
+        self.u32(stamp.mode);
+    }
+    fn file(&mut self, stamp: Stamp) {
+        self.identity(stamp.identity);
+        self.u32(stamp.uid);
+        self.u32(stamp.gid);
+        self.u32(stamp.mode);
+        self.u32(stamp.links);
+        self.u64(stamp.bytes);
+        self.i64(stamp.mtime.0);
+        self.u32(stamp.mtime.1);
+        self.i64(stamp.ctime.0);
+        self.u32(stamp.ctime.1);
+    }
+    fn finish(self) -> [u8; 32] { self.0.finalize().into() }
+}
+
 fn no_caps(file: &File) -> Result<()> {
     // SAFETY: the file FD is open, the xattr name is NUL-terminated and size 0
     // requests only the attribute size; any present attribute is disallowed.
@@ -649,6 +696,18 @@ struct RootLeaf {
 }
 
 impl RootLeaf {
+    // Use only the exact held leaf and the ordered verified directory
+    // stamps. The fixed path kind and framed count disambiguate chains
+    // without adding pathname strings to the witness.
+    fn append_retry_witness(&self, hash: &mut RetryWitness) {
+        hash.field(match self.kind { Kind::Slot => b"slot", Kind::Policy => b"policy" });
+        hash.u64(self.directories.len() as u64);
+        for (_, stamp) in &self.directories {
+            hash.directory(*stamp);
+        }
+        hash.file(self.stamp);
+    }
+
     fn open(id: &str, kind: Kind) -> Result<Self> {
         checked_id(id)?;
         let mut directories = Vec::new();
@@ -975,6 +1034,15 @@ pub(super) fn open_policy(id: &str) -> Result<PolicyPin> {
 }
 
 impl PolicyPin {
+    pub(super) fn retry_witness(&self, id: &str, expected: &[u8]) -> Result<[u8; 32]> {
+        self.revalidate(id, expected)?;
+        let mut hash = RetryWitness::new(b"bundle-system-required-retry-policy/v1");
+        self.leaf.append_retry_witness(&mut hash);
+        hash.field(&Sha256::digest(expected));
+        self.revalidate(id, expected)?;
+        Ok(hash.finish())
+    }
+
     pub(super) fn read_bytes(&self) -> Result<Vec<u8>> {
         self.leaf.revalidate(&self.id)?;
         let mut bytes = vec![0; self.leaf.stamp.bytes as usize];

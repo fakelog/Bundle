@@ -108,7 +108,7 @@ impl ProfileWitness {
 // A classified single leaf only. O_PATH cannot open special-file data.
 // NO_XDEV also prevents a raced bind alias of the leased digest inode from
 // producing another descriptor whose close could drop that process lease.
-fn pin_leaf(profile: &File, name: &CStr) -> Result<File> {
+pub(super) fn pin_leaf(profile: &File, name: &CStr) -> Result<File> {
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
     how.flags = (libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
     how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_XDEV
@@ -192,6 +192,22 @@ pub(crate) fn observe(profile: Option<&File>, key: &str) -> RevisionObservation 
         Ok(first)
     };
     observed().unwrap_or(RevisionObservation::Unknown)
+}
+
+// A retry holds a canonical context which performs full identity/account
+// checks outside the short publisher guard. Preserve the same procfd proof
+// for the bounded local revision observations under that guard.
+pub(super) struct RevisionReader {
+    witness: ProfileWitness,
+    name: CString,
+}
+impl RevisionReader {
+    pub(super) fn open(profile: &File, key: &str) -> Result<Self> {
+        Ok(Self { witness: ProfileWitness::read(profile)?, name: name(key)? })
+    }
+    pub(super) fn observe(&self, profile: &File) -> Result<RevisionObservation> {
+        observe_exact(profile, &self.name, &self.witness)
+    }
 }
 
 struct Authority<'a> {
@@ -435,7 +451,7 @@ fn invalidate_old(
 
 fn bump_inner(
     profile: &File, choices: &File, key: &str, expected: Option<RevisionObservation>,
-    check: impl Fn() -> Result<()>, sync_parent: impl Fn() -> Result<()>,
+    invalidate_on_failure: bool, check: impl Fn() -> Result<()>, sync_parent: impl Fn() -> Result<()>,
 ) -> Result<RevisionObservation> {
     let operation = || -> Result<RevisionObservation> {
         let name = name(key)?;
@@ -459,7 +475,9 @@ fn bump_inner(
                 // nonce and caller authority again. Even a successful
                 // invalidation is not a confirmed new revision: return the
                 // publication failure and let the caller handle it honestly.
-                let _ = invalidate_old(&authority, &name, old, &check, &sync_parent);
+                if invalidate_on_failure {
+                    let _ = invalidate_old(&authority, &name, old, &check, &sync_parent);
+                }
                 Err(error)
             }
         }
@@ -472,7 +490,7 @@ pub(crate) fn bump(
     profile: &File, choices: &File, key: &str,
     check: impl Fn() -> Result<()>, sync_parent: impl Fn() -> Result<()>,
 ) -> Result<()> {
-    bump_inner(profile, choices, key, None, check, sync_parent).map(|_| ())
+    bump_inner(profile, choices, key, None, true, check, sync_parent).map(|_| ())
 }
 
 /// Conditional canonical reduction keeps the exact review's old revision
@@ -482,5 +500,18 @@ pub(crate) fn bump_expected(
     profile: &File, choices: &File, key: &str, expected: RevisionObservation,
     check: impl Fn() -> Result<()>, sync_parent: impl Fn() -> Result<()>,
 ) -> Result<RevisionObservation> {
-    bump_inner(profile, choices, key, Some(expected), check, sync_parent)
+    bump_inner(profile, choices, key, Some(expected), true, check, sync_parent)
+}
+
+/// Positive, conditional retry requires the exact existing valid predecessor.
+/// A failed publication never invalidates or removes the old revision; the
+/// caller must withhold the retry marker and report uncertainty instead.
+pub(super) fn bump_expected_retry(
+    profile: &File, choices: &File, key: &str, expected: RevisionObservation,
+    check: impl Fn() -> Result<()>, sync_parent: impl Fn() -> Result<()>,
+) -> Result<RevisionObservation> {
+    if !matches!(expected, RevisionObservation::Valid { .. }) {
+        return Err(INVALID.into());
+    }
+    bump_inner(profile, choices, key, Some(expected), false, check, sync_parent)
 }

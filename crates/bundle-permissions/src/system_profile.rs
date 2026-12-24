@@ -6,6 +6,11 @@
 //! ancestors; all locks and marker lookups stay beneath the held descriptor.
 pub(crate) mod required_revision;
 mod reduction;
+mod required_retry;
+pub use required_retry::{
+    CanonicalRetryBinding, CanonicalRetryReceipt, CanonicalRetryReview,
+    review_required_retry, retry_required_conditionally,
+};
 pub use reduction::{
     CanonicalReductionBinding, CanonicalReductionReceipt, CanonicalReductionReview,
     review_required_reduction, revoke_required_reduction,

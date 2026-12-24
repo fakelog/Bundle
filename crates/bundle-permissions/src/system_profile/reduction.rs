@@ -110,37 +110,40 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-struct Context {
-    account: Account,
-    state: Chain,
+pub(super) struct Context {
+    pub(super) account: Account,
+    pub(super) state: Chain,
     proc: Proc,
-    digest_name: CString,
-    base: PathBuf,
+    pub(super) digest_name: CString,
+    pub(super) base: PathBuf,
 }
 impl Context {
     fn read(binding: &CanonicalReductionBinding<'_>) -> ObservationResult<Self> {
+        Self::read_digest(binding.digest)
+    }
+    pub(super) fn read_digest(digest: &[u8; 32]) -> ObservationResult<Self> {
         let account = Account::acquire().map_err(|_| ACCOUNT_UNVERIFIED)?;
         // Only an already existing exact native canonical bundle parent;
         // no call to SystemProfile::acquire, Policy::root, or publisher paths.
         let state = state_chain(&account).map_err(|_| STATE_UNVERIFIED)?;
         let proc = Proc::open().map_err(|_| ACCOUNT_UNVERIFIED)?;
         proc.full_maps().map_err(|_| ACCOUNT_UNVERIFIED)?;
-        let digest = hex(binding.digest);
+        let digest = hex(digest);
         let digest_name = component(digest.as_bytes()).map_err(|_| INVALID)?;
         let base = account.home.join(".local/state/bundle").join(digest);
         let proof = Self { account, state, proc, digest_name, base };
         proof.metadata()?;
         Ok(proof)
     }
-    fn bundle(&self) -> &DirPin {
+    pub(super) fn bundle(&self) -> &DirPin {
         self.state.end()
     }
-    fn metadata(&self) -> ObservationResult<()> {
+    pub(super) fn metadata(&self) -> ObservationResult<()> {
         self.account.revalidate_metadata().map_err(|_| OBS_CHANGED)?;
         self.state.revalidate().map_err(|_| OBS_CHANGED)?;
         self.proc.revalidate_proc().map_err(|_| OBS_CHANGED)
     }
-    fn full(&self, check_root: &impl Fn() -> Result<()>) -> ObservationResult<()> {
+    pub(super) fn full(&self, check_root: &impl Fn() -> Result<()>) -> ObservationResult<()> {
         check_root().map_err(|_| ROOT)?;
         self.metadata()?;
         self.account.revalidate().map_err(|_| OBS_CHANGED)?;
@@ -148,7 +151,7 @@ impl Context {
         self.metadata()?;
         check_root().map_err(|_| ROOT)
     }
-    fn profile_link(&self, profile: Option<&DirPin>) -> ObservationResult<()> {
+    pub(super) fn profile_link(&self, profile: Option<&DirPin>) -> ObservationResult<()> {
         if let Some(profile) = profile {
             let root = self.bundle();
             // A distinct digest directory, even if a bind alias presents
@@ -238,16 +241,18 @@ impl Observation {
 // Explicit length frames over the canonical binding and observed metadata.
 // Do not serialize paths/inodes or reuse a process-dependent FD/PID as a
 // token (review and revoke are intentionally separate invocations).
-struct Token(Sha256);
+pub(super) struct Token(Sha256);
 impl Token {
-    fn field(&mut self, bytes: &[u8]) {
+    pub(super) fn new() -> Self { Self(Sha256::new()) }
+    pub(super) fn finish(self) -> [u8; 32] { self.0.finalize().into() }
+    pub(super) fn field(&mut self, bytes: &[u8]) {
         self.0.update((bytes.len() as u64).to_be_bytes());
         self.0.update(bytes);
     }
-    fn u32(&mut self, n: u32) { self.field(&n.to_be_bytes()); }
+    pub(super) fn u32(&mut self, n: u32) { self.field(&n.to_be_bytes()); }
     fn u64(&mut self, n: u64) { self.field(&n.to_be_bytes()); }
     fn i64(&mut self, n: i64) { self.field(&n.to_be_bytes()); }
-    fn present(&mut self, present: bool) { self.field(&[u8::from(present)]); }
+    pub(super) fn present(&mut self, present: bool) { self.field(&[u8::from(present)]); }
     fn identity(&mut self, id: Identity) {
         self.u64(id.mount);
         self.u32(id.dev.0);
@@ -255,13 +260,13 @@ impl Token {
         self.u64(id.inode);
         self.u32(id.kind);
     }
-    fn dir(&mut self, dir: DirStamp) {
+    pub(super) fn dir(&mut self, dir: DirStamp) {
         self.identity(dir.id);
         self.u32(dir.uid);
         self.u32(dir.gid);
         self.u32(dir.mode);
     }
-    fn file(&mut self, file: FileStamp) {
+    pub(super) fn file(&mut self, file: FileStamp) {
         self.identity(file.id);
         self.u32(file.uid);
         self.u32(file.gid);
@@ -277,11 +282,11 @@ impl Token {
         self.present(dir.is_some());
         if let Some(dir) = dir { self.dir(dir); }
     }
-    fn maybe_file(&mut self, file: Option<FileStamp>) {
+    pub(super) fn maybe_file(&mut self, file: Option<FileStamp>) {
         self.present(file.is_some());
         if let Some(file) = file { self.file(file); }
     }
-    fn chain(&mut self, role: &[u8], chain: &Chain) {
+    pub(super) fn chain(&mut self, role: &[u8], chain: &Chain) {
         self.field(role);
         self.u64(chain.dirs.len() as u64);
         for (i, pin) in chain.dirs.iter().enumerate() {
@@ -378,11 +383,11 @@ pub fn review_required_reduction(
 }
 
 #[derive(Clone, Copy)]
-struct Failure {
+pub(super) struct Failure {
     status: &'static str,
     reason: &'static str,
 }
-type Step<T> = std::result::Result<T, Failure>;
+pub(super) type Step<T> = std::result::Result<T, Failure>;
 fn blocked(reason: &'static str) -> Failure { Failure { status: "blocked", reason } }
 fn stale(reason: &'static str) -> Failure { Failure { status: "stale", reason } }
 fn failed(reason: &'static str) -> Failure { Failure { status: "error", reason } }
@@ -392,6 +397,10 @@ fn failed(reason: &'static str) -> Failure { Failure { status: "error", reason }
 // open, rejecting all nested mounts/symlinks. No second digest open/close,
 // no path-based operation on its contents.
 fn open_profile(ctx: &Context, expected: DirStamp) -> Step<DirPin> {
+    open_profile_mode(ctx, expected, true)
+}
+
+pub(super) fn open_profile_mode(ctx: &Context, expected: DirStamp, io_open: bool) -> Step<DirPin> {
     let root = ctx.bundle();
     expected.require(ctx.account.user.uid, true, Some(root.stamp.id.mount))
         .map_err(|_| blocked(PROFILE_UNVERIFIED))?;
@@ -401,7 +410,8 @@ fn open_profile(ctx: &Context, expected: DirStamp) -> Step<DirPin> {
         return Err(stale(STALE));
     }
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags = (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
+    let access = if io_open { libc::O_RDONLY } else { libc::O_PATH };
+    how.flags = (access | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
     how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_XDEV
         | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS;
     // SAFETY: fixed digest component, live canonical parent, initialized

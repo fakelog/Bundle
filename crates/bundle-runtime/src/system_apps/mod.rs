@@ -6,6 +6,11 @@ pub(super) mod diagnosis;
 mod origin;
 mod inventory;
 mod reduction;
+mod required_retry;
+pub use required_retry::{
+    SystemRequiredRetryRequest, SystemRequiredRetryReview, SystemRequiredRetryReceipt,
+    review_system_required_retry, retry_system_required_permission,
+};
 pub use reduction::{SystemRequiredReductionRequest, SystemRequiredPermissionReview,
     SystemRequiredPermissionRevoke, review_system_required_permission,
     revoke_system_required_permission, validate_system_reduction_scope};

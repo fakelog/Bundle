@@ -39,7 +39,7 @@ pub fn validate_system_reduction_scope(key: &str) -> Result<Permission> {
 }
 
 impl SystemRequiredReductionRequest<'_> {
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         validate_system_slot_id(self.id)?;
         validate_system_reduction_scope(self.scope.name())?;
         Ok(())
@@ -51,7 +51,7 @@ fn hex(bytes: &[u8; 32]) -> String {
 }
 
 #[derive(Serialize)]
-struct RequestedIdentity {
+pub(super) struct RequestedIdentity {
     id: String,
     sha256: String,
     publisher_sha256: String,
@@ -59,7 +59,7 @@ struct RequestedIdentity {
     scope: &'static str,
 }
 impl RequestedIdentity {
-    fn new(request: &SystemRequiredReductionRequest<'_>) -> Self {
+    pub(super) fn new(request: &SystemRequiredReductionRequest<'_>) -> Self {
         Self {
             id: request.id.to_owned(), sha256: hex(request.digest),
             publisher_sha256: hex(request.publisher), policy_sha256: hex(request.policy_sha256),
@@ -69,14 +69,14 @@ impl RequestedIdentity {
 }
 
 #[derive(Clone, Copy)]
-struct Failure {
-    status: &'static str,
-    reason: &'static str,
+pub(super) struct Failure {
+    pub(super) status: &'static str,
+    pub(super) reason: &'static str,
 }
 impl Failure {
     fn unknown(reason: &'static str) -> Self { Self { status: "unknown", reason } }
     fn blocked(reason: &'static str) -> Self { Self { status: "blocked", reason } }
-    fn stale(reason: &'static str) -> Self { Self { status: "stale", reason } }
+    pub(super) fn stale(reason: &'static str) -> Self { Self { status: "stale", reason } }
 }
 
 #[derive(Serialize)]
@@ -184,14 +184,14 @@ impl SystemRequiredPermissionRevoke {
 
 /// Held exact root slot and policy witnesses. No launch object or local
 /// publisher proof can be obtained from this type.
-struct RootProof {
+pub(super) struct RootProof {
     slot: ObservedSlot,
     policy: PolicyPin,
     policy_bytes: Vec<u8>,
-    preapproved: bool,
+    pub(super) preapproved: bool,
 }
 impl RootProof {
-    fn prepare(
+    pub(super) fn prepare(
         request: &SystemRequiredReductionRequest<'_>,
         scratch: impl FnOnce() -> Option<File>,
         check_scratch: &impl Fn() -> Result<()>,
@@ -265,14 +265,41 @@ impl RootProof {
             policy_sha256: request.policy_sha256, scope: request.scope, preapproved: self.preapproved,
         }
     }
-    fn full(&self, id: &str, check_scratch: &impl Fn() -> Result<()>) -> Result<()> {
+    // The positive conditional retry is more strictly bound than reduction:
+    // exact verified root objects must survive from review to apply, not
+    // merely the same bytes. This digest carries no launch authority and is
+    // never serialized or returned on its own.
+    pub(super) fn retry_witness(&self, id: &str, check_scratch: &impl Fn() -> Result<()>) -> Result<[u8; 32]> {
+        self.full(id, check_scratch)?;
+        let slot = self.slot.retry_witness()?;
+        let policy = self.policy.retry_witness(id, &self.policy_bytes)?;
+        let mut hash = Sha256::new();
+        for field in [b"bundle-system-required-retry-root/v1".as_slice(), slot.as_slice(), policy.as_slice()] {
+            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(field);
+        }
+        self.full(id, check_scratch)?;
+        Ok(hash.finalize().into())
+    }
+
+    pub(super) fn full(&self, id: &str, check_scratch: &impl Fn() -> Result<()>) -> Result<()> {
         self.slot.revalidate()?;
         self.policy.revalidate(id, &self.policy_bytes)?;
         check_scratch()?;
         self.slot.revalidate()?;
         self.policy.revalidate_metadata(id)
     }
-    fn metadata(&self, id: &str, check_scratch: &impl Fn() -> Result<()>) -> Result<()> {
+    // Retry's shared publisher guard must remain short. Full root slot,
+    // account/maps, policy bytes and the CLI scratch/topology proof run
+    // outside that lock. Only fixed-path pinned metadata here.
+    pub(super) fn retry_metadata(&self, id: &str) -> Result<()> {
+        self.slot.retry_metadata()?;
+        self.policy.revalidate_metadata(id)?;
+        self.slot.retry_metadata()?;
+        self.policy.revalidate_metadata(id)
+    }
+
+    pub(super) fn metadata(&self, id: &str, check_scratch: &impl Fn() -> Result<()>) -> Result<()> {
         // Only held slot/proc and policy metadata here, not policy bytes or
         // a publisher guard, while the local choices lock is retained.
         self.slot.revalidate()?;
