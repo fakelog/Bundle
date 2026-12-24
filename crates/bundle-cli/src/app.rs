@@ -63,19 +63,24 @@ fn info(id: &str, e: &Entry) -> Value {
 
 // The launcher supplies registration scope and a fixed ID. The rest are
 // application arguments, including a literal "--", not Bundle options.
-pub(crate) fn open_entry(scope: &OsStr, name: &OsStr, args: &[OsString]) -> Result<i32> {
+pub(crate) fn open_entry(
+    scope: &OsStr,
+    name: &OsStr,
+    args: &[OsString],
+    input: bundle_runtime::ManagedInput,
+) -> Result<i32> {
     let name = id(name)?;
     if Path::new(scope) != store::data_home()? {
         return Err("application launcher belongs to a different XDG data directory".into());
     }
-    let (mut file, digest) = Store::with_read(|store| {
+    let (mut file, selected) = Store::with_read(|store| {
         let store = store.ok_or("no installed application registry")?;
         let active = &store.get(name)?.active;
-        let (file, _) = store.load(name, active)?;
-        Ok((file, active.digest.clone()))
+        store.load(name, active)
     })?;
-    // Hold the verified descriptor, not the registry lock, during execution.
-    bundle_runtime::run_pinned(&mut file, args, Some(&digest))
+    // Selection is point-in-time. Neither consent nor execution holds the
+    // registry lock, follows a newly active revision or executes embedded ELF.
+    bundle_runtime::run_managed_pinned(&mut file, args, &selected, input)
 }
 
 pub fn command(args: &[OsString]) -> Result<()> {

@@ -8,6 +8,9 @@ pub use device_access::{
     device_inventory_pinned, grant_device_paths, grant_device_paths_conditional,
 };
 mod explain;
+mod managed;
+#[doc(hidden)]
+pub use managed::{ManagedInput, run_managed_pinned};
 mod system_apps;
 use bundle_core::{Permission, Result};
 use bundle_format::Package;
@@ -288,6 +291,7 @@ enum Action<'a> {
 
 enum Launch<'a> {
     Run(&'a [std::ffi::OsString]),
+    Managed(managed::Managed<'a>),
     Desktop(&'a [std::ffi::OsString]),
     ChooseFile,
     OpenFile,
@@ -491,6 +495,9 @@ fn launch(
     expected: Option<&str>,
     admission: Option<&system_apps::Admission>,
 ) -> Result<i32> {
+    if admission.is_some() && matches!(&action, Action::Launch(Launch::Managed(_))) {
+        return Err("managed applications cannot use system-slot admission".into());
+    }
     // Capture genuine existing output before opening any snapshot/profile or
     // resource descriptors. Only a later actual typed serial stage uses it.
     let mut serial_stdio =
@@ -621,10 +628,15 @@ fn launch(
     // consent semantics. The legacy choose-file action is refused for a
     // nonempty system rule rather than falling into an alternate profile.
     let use_preapproval = admission.is_some()
-        && matches!(&action, Action::Launch(mode) if !matches!(mode, Launch::Run(_) | Launch::ChooseFile));
+        && matches!(&action, Action::Launch(mode) if !matches!(mode, Launch::Run(_) | Launch::Managed(_) | Launch::ChooseFile));
     let shared = shared::acquire(
         file,
         |source, package| {
+            // Called on the source before opening a profile, and on the actual
+            // immutable image before publishing its lease. No UI in either pass.
+            if let Action::Launch(Launch::Managed(selected)) = &action {
+                selected.check(package)?;
+            }
             // All origins: reject missing/unsigned write declaration before
             // acquiring a digest profile or allowing any consent. A system
             // canonical trust proof is still acquired by shared::acquire for
@@ -866,7 +878,16 @@ fn launch(
     // A read-only diagnostic can reject missing grants before qualifying the
     // host sandbox; every actual launch still goes through qualification and
     // the later authenticated launch-access check under the choices lock.
-    if shared.system.is_none()
+    let managed_ui = matches!(&action, Launch::Managed(m) if m.input.interactive());
+    if matches!(&action, Launch::Managed(_)) && !managed_ui {
+        policy.check_required().map_err(|err| {
+            format!(
+                "managed launch uses saved permissions only in this context ({} · {}): {err}",
+                package.manifest.id,
+                package.key()
+            )
+        })?;
+    } else if shared.system.is_none()
         && (matches!(&action, Launch::Run(_))
             || (matches!(&action, Launch::Desktop(_)) && !desktop_session()))
     {
@@ -915,6 +936,13 @@ fn launch(
     let mut existing = None;
     let (args, once) = match action {
         Launch::Run(args) => (args, None),
+        Launch::Managed(m) => {
+            if managed_ui && m.input.interactive() {
+                (m.args, desktop_consent()?)
+            } else {
+                (m.args, None)
+            }
+        }
         Launch::Desktop(args) => (args, desktop_consent()?),
         Launch::RequestOptional(_) => {
             let scope = optional.ok_or("missing validated optional permission")?;

@@ -40,7 +40,7 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
     );
     for (name, route) in [
         ("Direct / generic MIME", &report.entry_paths.direct),
-        ("Pinned / named", &report.entry_paths.pinned),
+        ("Pinned portable shortcut", &report.entry_paths.pinned),
     ] {
         println!("{name}: {}", route.status);
         for reason in route.blockers.iter().chain(&route.unknowns) {

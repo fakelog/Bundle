@@ -471,6 +471,11 @@ Open an application via its own executable or registered application entry.
 Only directly execute a portable .bundle from a source you trust.";
 
 fn main() -> Result<()> {
+    // Sample stdin only on the fixed managed route, before a closed 0 could
+    // be reused by registry, package or runtime descriptors.
+    let managed_cmd = Some(OsStr::new("--internal-managed-v1"));
+    let is_managed = env::args_os().nth(1).as_deref() == managed_cmd;
+    let managed_input = is_managed.then(bundle_runtime::ManagedInput::capture);
     bundle_runtime::enter_if_helper()?;
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args.first().is_some_and(|command| command == "app") {
@@ -518,7 +523,8 @@ fn main() -> Result<()> {
             )?)
         }
         [cmd, scope, id, rest @ ..] if cmd == "--internal-managed-v1" => {
-            std::process::exit(app::open_entry(scope, id, rest)?)
+            let input = managed_input.ok_or("missing managed launcher input observation")?;
+            std::process::exit(app::open_entry(scope, id, rest, input)?)
         }
         [cmd, ..] if cmd == "run" || cmd == "run-pinned" || cmd == "desktop-open" => {
             return Err("obsolete launch command; open the application's executable or a registered entry; refresh existing Bundle shortcuts".into());
