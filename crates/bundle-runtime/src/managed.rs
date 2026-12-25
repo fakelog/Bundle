@@ -75,6 +75,7 @@ pub(super) enum ManagedIntent<'a> {
     ReadFile,
     ReadFiles,
     ReadFolder,
+    EditExisting,
 }
 
 /// Retain the exact receipt cardinality contract independently of the
@@ -99,12 +100,13 @@ impl ReadSelection {
         Ok(())
     }
 }
-fn declared_optional_read(manifest: &Manifest, scope: Permission) -> bool {
+fn declared_optional_document(manifest: &Manifest, scope: Permission) -> bool {
     manifest.permission.as_ref().is_some_and(|r| {
         !manifest.required(scope)
             && match scope {
                 Permission::Documents => r.optional.documents,
                 Permission::DocumentFolders => r.optional.document_folders,
+                Permission::DocumentsWrite => r.optional.documents_write,
                 _ => false,
             }
     })
@@ -114,7 +116,8 @@ impl<'a> ManagedIntent<'a> {
     fn parse(manifest: &Manifest, args: &'a [OsString]) -> Result<Self> {
         let documents = manifest.managed_permission_documents_v1();
         let folders = manifest.managed_permission_documents_folders_v1();
-        if !manifest.managed_permission_v1() && !documents && !folders {
+        let write = manifest.managed_permission_documents_folders_write_v1();
+        if !manifest.managed_permission_v1() && !documents && !folders && !write {
             // Legacy managed launches preserve every user argv byte, even
             // a leading -- or an embedded-looking control.
             return Ok(Self::Application(args));
@@ -134,7 +137,9 @@ impl<'a> ManagedIntent<'a> {
         // Any reserved-looking raw byte prefix anywhere makes this a control
         // candidate. Each supported control must stand alone, exactly. Keep
         // the permission-v1 grammar and its diagnostic unchanged.
-        let usage = if folders {
+        let usage = if write {
+            "use exactly --bundle-request-permission=SCOPE, --bundle-open-file, --bundle-open-files, --bundle-open-folder or --bundle-edit-file, or a leading -- for literal application arguments"
+        } else if folders {
             "use exactly --bundle-request-permission=SCOPE, --bundle-open-file, --bundle-open-files or --bundle-open-folder, or a leading -- for literal application arguments"
         } else if documents {
             "use exactly --bundle-request-permission=SCOPE, --bundle-open-file or --bundle-open-files, or a leading -- for literal application arguments"
@@ -144,14 +149,16 @@ impl<'a> ManagedIntent<'a> {
         let [arg] = args else {
             return Err(usage.into());
         };
-        if documents || folders {
+        if documents || folders || write {
             match arg.as_bytes() {
                 b"--bundle-open-file" | b"--bundle-open-files" => {
-                    // Folder-only manifests are valid, but do not make the
+                    // Folder/write-only manifests are valid, but do not make the
                     // separate read-file lane meaningful. Reject undeclared
                     // files here before shared::acquire as well as on the two
                     // actual package checks.
-                    if folders && !declared_optional_read(manifest, Permission::Documents) {
+                    if (folders || write)
+                        && !declared_optional_document(manifest, Permission::Documents)
+                    {
                         return Err("managed file selection requires separately declared grouped optional documents".into());
                     }
                     return Ok(if arg.as_bytes() == b"--bundle-open-file" {
@@ -160,13 +167,22 @@ impl<'a> ManagedIntent<'a> {
                         Self::ReadFiles
                     });
                 }
-                b"--bundle-open-folder" if folders => {
+                b"--bundle-open-folder" if folders || write => {
                     if !manifest.document_recipient_profile_v2()
-                        || !declared_optional_read(manifest, Permission::DocumentFolders)
+                        || !declared_optional_document(manifest, Permission::DocumentFolders)
                     {
                         return Err("managed folder selection requires profile-v2 and grouped optional document-folders".into());
                     }
                     return Ok(Self::ReadFolder);
+                }
+                b"--bundle-edit-file" if write => {
+                    if !manifest.document_recipient_profile_v2()
+                        || !declared_optional_document(manifest, Permission::DocumentsWrite)
+                    {
+                        return Err("managed existing-file edit requires profile-v2 and grouped optional documents-write".into());
+                    }
+                    // No =PATH or URI, new filename, or other edit action.
+                    return Ok(Self::EditExisting);
                 }
                 _ => (),
             }
@@ -199,6 +215,10 @@ impl<'a> ManagedIntent<'a> {
         matches!(self, Self::ReadFolder)
     }
 
+    pub(super) fn edit_existing(self) -> bool {
+        matches!(self, Self::EditExisting)
+    }
+
     pub(super) fn explicit(self) -> bool {
         !matches!(self, Self::Application(_))
     }
@@ -215,6 +235,12 @@ impl<'a> ManagedIntent<'a> {
             Self::ReadFolder => {
                 if !input.interactive() {
                     return Err("managed folder selection requires eligible inherited stdin and a non-root graphical session".into());
+                }
+                Ok(())
+            }
+            Self::EditExisting => {
+                if !input.interactive() {
+                    return Err("managed existing-file edit requires eligible inherited stdin and a non-root graphical session".into());
                 }
                 Ok(())
             }
@@ -249,7 +275,10 @@ impl Managed<'_> {
             // unsigned launches before even acquiring the digest profile.
             if (!package.manifest.managed_permission_v1()
                 && !package.manifest.managed_permission_documents_v1()
-                && !package.manifest.managed_permission_documents_folders_v1())
+                && !package.manifest.managed_permission_documents_folders_v1()
+                && !package
+                    .manifest
+                    .managed_permission_documents_folders_write_v1())
                 || bundle_permissions::validate_optional_scope(&package.manifest, scope.name())?
                     != scope
             {
@@ -274,11 +303,16 @@ impl Managed<'_> {
             // A signed publisher is required here even though the existing
             // portable read chooser has its own older contract.
             let folders = package.manifest.managed_permission_documents_folders_v1();
-            if (!package.manifest.managed_permission_documents_v1() && !folders)
+            let write = package
+                .manifest
+                .managed_permission_documents_folders_write_v1();
+            if (!package.manifest.managed_permission_documents_v1() && !folders && !write)
                 || !package.manifest.document_recipient_profile_v2()
-                || !declared_optional_read(&package.manifest, Permission::Documents)
+                || !declared_optional_document(&package.manifest, Permission::Documents)
             {
-                let reason = if folders {
+                let reason = if write {
+                    "managed file selection requires permission-documents-folders-write-v1, profile-v2 and separately declared grouped optional documents"
+                } else if folders {
                     "managed file selection requires permission-documents-folders-v1, profile-v2 and separately declared grouped optional documents"
                 } else {
                     "managed document selection requires permission-documents-v1, profile-v2 and grouped optional documents"
@@ -296,15 +330,41 @@ impl Managed<'_> {
             // opt-in and native declared folder scope on the original source
             // and the actual snapshot. Never imply the file scope or fall
             // back to an embedded or classical recipient.
-            if !package.manifest.managed_permission_documents_folders_v1()
+            let write = package
+                .manifest
+                .managed_permission_documents_folders_write_v1();
+            if (!package.manifest.managed_permission_documents_folders_v1() && !write)
                 || !package.manifest.document_recipient_profile_v2()
-                || !declared_optional_read(&package.manifest, Permission::DocumentFolders)
+                || !declared_optional_document(&package.manifest, Permission::DocumentFolders)
             {
-                return Err("managed folder selection requires permission-documents-folders-v1, profile-v2 and grouped optional document-folders".into());
+                let reason = if write {
+                    "managed folder selection requires permission-documents-folders-write-v1, profile-v2 and separately declared grouped optional document-folders"
+                } else {
+                    "managed folder selection requires permission-documents-folders-v1, profile-v2 and grouped optional document-folders"
+                };
+                return Err(reason.into());
             }
             if package.publisher.is_none() {
                 return Err(
                     "managed folder selection requires a signed, locally trusted publisher".into(),
+                );
+            }
+        } else if self.intent.edit_existing() {
+            // A separate signed existing-file edit. Both actual source and
+            // snapshot must opt in and declare the exact native write scope;
+            // neither reads nor folders imply it, and it implies neither.
+            if !package
+                .manifest
+                .managed_permission_documents_folders_write_v1()
+                || !package.manifest.document_recipient_profile_v2()
+                || !declared_optional_document(&package.manifest, Permission::DocumentsWrite)
+            {
+                return Err("managed existing-file edit requires permission-documents-folders-write-v1, profile-v2 and grouped optional documents-write".into());
+            }
+            if package.publisher.is_none() {
+                return Err(
+                    "managed existing-file edit requires a signed, locally trusted publisher"
+                        .into(),
                 );
             }
         }

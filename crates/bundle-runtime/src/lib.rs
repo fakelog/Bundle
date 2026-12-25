@@ -953,7 +953,9 @@ fn launch(
             check_system()?;
             if let Some((input, intent)) = managed_request {
                 if shared.system.is_some() {
-                    let reason = if intent.folder_selection() {
+                    let reason = if intent.edit_existing() {
+                        "managed existing-file edit cannot use system-slot approval"
+                    } else if intent.folder_selection() {
                         "managed folder selection cannot use system-slot approval"
                     } else if intent.read_selection().is_some() {
                         "managed document selection cannot use system-slot approval"
@@ -1008,6 +1010,8 @@ fn launch(
     };
     let managed_folder_expected =
         matches!(&action, Launch::Managed(m) if m.intent.folder_selection());
+    let managed_edit_expected = matches!(&action, Launch::Managed(m) if m.intent.edit_existing());
+    let mut managed_edit = None;
     let mut managed_folder = None;
     let mut managed_selected = None;
     let mut selected = None;
@@ -1111,6 +1115,44 @@ fn launch(
                 check_system()?;
                 let virtual_path = receipt.info().sandbox_path.clone();
                 managed_folder = Some((receipt, virtual_path));
+                (&[][..], once)
+            }
+            managed::ManagedIntent::EditExisting => {
+                // Own executable, signed ordinary profile-v2 existing-file
+                // edit. Keep the exact required once token and do not route
+                // through embedded EditFile or accept a proposed host path.
+                let once = launch_consent(true, Some((&m.input, m.intent)))?;
+                m.intent.require_interactive(&m.input)?;
+                if once.is_none() {
+                    policy.check_required()?;
+                }
+                check_system()?;
+                let publisher = package
+                    .publisher
+                    .as_ref()
+                    .ok_or("managed existing-file edit requires the verified publisher")?;
+                m.intent.require_interactive(&m.input)?;
+                let receipt = policy.choose_writable_selected(
+                    &package.manifest,
+                    &package.digest,
+                    publisher,
+                    None,
+                    || {
+                        // Existing selected-write backend calls this before
+                        // each mutation outside its short publisher guard.
+                        // Never reopen raw publisher state after the lease.
+                        m.intent.require_interactive(&m.input)?;
+                        check_system()
+                    },
+                )?;
+                m.intent.require_interactive(&m.input)?;
+                check_system()?;
+                // A confirmed persistent grant may survive subsequent failure.
+                // Keep the exact opaque receipt and only its virtual identity.
+                let (id, path) = receipt.selected_identity();
+                let expected_id = id.to_owned();
+                let expected_path = path.to_owned();
+                managed_edit = Some((receipt, expected_id, expected_path));
                 (&[][..], once)
             }
         },
@@ -1316,7 +1358,56 @@ fn launch(
     // Consent might take minutes. Do not stage a sandbox from a superseded
     // slot or policy, even if every saved user permission still allows it.
     check_system()?;
-    let access = if managed_folder_expected {
+    let access = if managed_edit_expected {
+        let (receipt, expected_id, expected_path) =
+            managed_edit.ok_or("missing confirmed managed existing-file edit selection")?;
+        // Exclusive explicit *selection*, not a change to independently
+        // saved scopes. Only one concrete writable receipt can enter this
+        // path; no broad saved writable fallback, other action, or user argv.
+        if managed_folder_expected
+            || managed_folder.is_some()
+            || managed_read.is_some()
+            || managed_selected.is_some()
+            || selected.is_some()
+            || folder.is_some()
+            || chosen_document.is_some()
+            || existing.is_some()
+            || copies_selected.is_some()
+            || copy_selected.is_some()
+            || writable_selected.is_some()
+            || !args.is_empty()
+        {
+            return Err("mixed managed existing-file edit selection".into());
+        }
+        let publisher = package
+            .publisher
+            .as_ref()
+            .ok_or("managed existing-file edit requires the verified publisher")?;
+        let access = policy.launch_access_with_selected_writable(
+            &package.manifest,
+            &package.digest,
+            publisher,
+            once,
+            receipt,
+        )?;
+        // Same native marker, custody, epoch, exact writable ID-directory,
+        // and final Phase1/2 checks as the existing backend. Require the
+        // chosen virtual ID/path and a concrete selected writable view.
+        let (_, id, path) = access
+            .selected_writable()
+            .ok_or("missing confirmed managed writable view")?;
+        if !access.document_recipient_profile_v2()
+            || access.selected_document_view().is_some()
+            || access.selected_folder().is_some()
+            || id != expected_id.as_str()
+            || path != expected_path.as_path()
+        {
+            return Err("managed writable view differs from the confirmed selection".into());
+        }
+        access
+    } else if managed_edit.is_some() {
+        return Err("unexpected managed existing-file edit selection".into());
+    } else if managed_folder_expected {
         let (receipt, expected_path) =
             managed_folder.ok_or("missing confirmed managed folder selection")?;
         // A managed folder action has precisely its one concrete receipt.

@@ -46,6 +46,14 @@ impl SelectedWritable<'_> {
         &self.sandbox_path
     }
 
+    /// Compare the exact selected managed receipt with its final staged
+    /// view. Only the opaque portal ID and existing virtual path are exposed,
+    /// never a host path, source descriptor, or authority to construct one.
+    #[doc(hidden)]
+    pub fn selected_identity(&self) -> (&str, &Path) {
+        (self.export.id(), self.sandbox_path())
+    }
+
     pub(super) fn check_receipt(&self) -> Result<()> {
         if self.policy.document_binding.is_profile_v2() {
             self.native_marker

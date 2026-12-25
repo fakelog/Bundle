@@ -67,6 +67,8 @@ pub enum ManagedLaunchActions {
     PermissionDocumentsV1,
     #[serde(rename = "permission-documents-folders-v1")]
     PermissionDocumentsFoldersV1,
+    #[serde(rename = "permission-documents-folders-write-v1")]
+    PermissionDocumentsFoldersWriteV1,
 }
 
 fn deserialize_managed_launch_actions<'de, D>(
@@ -83,12 +85,16 @@ where
         "permission-documents-folders-v1" => {
             Ok(Some(ManagedLaunchActions::PermissionDocumentsFoldersV1))
         }
+        "permission-documents-folders-write-v1" => Ok(Some(
+            ManagedLaunchActions::PermissionDocumentsFoldersWriteV1,
+        )),
         _ => Err(serde::de::Error::unknown_variant(
             &value,
             &[
                 "permission-v1",
                 "permission-documents-v1",
                 "permission-documents-folders-v1",
+                "permission-documents-folders-write-v1",
             ],
         )),
     }
@@ -195,6 +201,16 @@ impl Manifest {
         )
     }
 
+    /// Separately opted-in native edit-existing selection. It does not grant
+    /// documents-write, folder-write, or an export for an arbitrary name.
+    #[doc(hidden)]
+    pub const fn managed_permission_documents_folders_write_v1(&self) -> bool {
+        matches!(
+            self.managed_launch_actions,
+            Some(ManagedLaunchActions::PermissionDocumentsFoldersWriteV1)
+        )
+    }
+
     pub fn builtins(&self) -> impl Iterator<Item = Permission> {
         self.permissions.iter().copied().chain(
             self.permission
@@ -289,6 +305,14 @@ impl Manifest {
                 }))
         {
             return Err("managed_launch_actions = permission-documents-folders-v1 requires document_recipient = profile-v2 and grouped optional document-folders".into());
+        }
+        if self.managed_permission_documents_folders_write_v1()
+            && (!self.document_recipient_profile_v2()
+                || !self.permission.as_ref().is_some_and(|r| {
+                    r.optional.documents_write && !self.required(Permission::DocumentsWrite)
+                }))
+        {
+            return Err("managed_launch_actions = permission-documents-folders-write-v1 requires document_recipient = profile-v2 and grouped optional documents-write".into());
         }
         if self.entrypoint.len() > 4095
             || self.entrypoint.chars().any(char::is_control)
