@@ -21,6 +21,7 @@ bundle app path ID [--null]
 bundle app launcher-path ID [--null]
 bundle app update ID FILE [--allow-unsigned] [--from CURRENT_DIGEST]
 bundle app rollback ID
+bundle app rollback ID --from DIGEST --to DIGEST [--json]
 bundle app repair ID FILE --slot active|previous --expected-digest DIGEST [--json]
 bundle app migrate-data ID
 bundle app backup-data ID NEW_DIRECTORY [--previous] [--allow-unsigned]
@@ -147,6 +148,83 @@ fn read_command(cmd: &str, args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
+fn conditional_rollback(args: &[OsString]) -> Result<()> {
+    const USAGE: &str = "bundle app rollback ID --from DIGEST --to DIGEST [--json]";
+    let [name, flags @ ..] = args else {
+        return Err(USAGE.into());
+    };
+    let name = id(name)?;
+    let mut from = None;
+    let mut to = None;
+    let mut json = false;
+    let mut flags = flags.iter();
+    // Both digests and every flag are validated before opening the Store.
+    while let Some(flag) = flags.next() {
+        if flag == "--from" && from.is_none() {
+            from = Some(
+                flags
+                    .next()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| store::is_digest(s))
+                    .ok_or(USAGE)?,
+            );
+        } else if flag == "--to" && to.is_none() {
+            to = Some(
+                flags
+                    .next()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| store::is_digest(s))
+                    .ok_or(USAGE)?,
+            );
+        } else if flag == "--json" && !json {
+            json = true;
+        } else {
+            return Err(USAGE.into());
+        }
+    }
+    let from = from.ok_or(USAGE)?;
+    let to = to.ok_or(USAGE)?;
+    if from == to {
+        return Err("conditional rollback requires distinct Bundle digests".into());
+    }
+    let (changed, entry) = {
+        let mut store = Store::open_existing()?;
+        store.rollback_conditional(name, from, to)?
+    };
+    // The exact committed or confirmed pair is now owned independently of
+    // its Store. Never hold the exclusive flock while writing to stdout.
+    let active = entry.active.digest;
+    let previous = entry
+        .previous
+        .ok_or("missing confirmed rollback previous slot")?
+        .digest;
+    let status = if changed {
+        "rolled_back"
+    } else {
+        "already_at_target"
+    };
+    if json {
+        let value = serde_json::json!({
+            "schema": 1,
+            "status": status,
+            "id": name,
+            "from": from,
+            "to": to,
+            "active": active,
+            "previous": previous,
+            "registry_changed": changed,
+            "durability": "synced",
+        });
+        let mut out = io::stdout().lock();
+        serde_json::to_writer(&mut out, &value)?;
+        writeln!(out)?;
+        out.flush()?;
+    } else {
+        println!("{status} {name} active {active} previous {previous}; durability synced");
+    }
+    Ok(())
+}
+
 pub fn command(args: &[OsString]) -> Result<()> {
     let Some((cmd, args)) = args.split_first() else {
         println!("{HELP}");
@@ -206,6 +284,15 @@ pub fn command(args: &[OsString]) -> Result<()> {
     }
     if cmd == "repair" {
         return store::repair::command(args);
+    }
+    if cmd == "rollback" {
+        if let [name] = args {
+            // A valid plain ID keeps the legacy toggle/output. Even malformed
+            // single-argument invocations must not reach Store open.
+            id(name)?;
+        } else {
+            return conditional_rollback(args);
+        }
     }
     if cmd == "gc" {
         if !args.is_empty() {

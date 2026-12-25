@@ -902,6 +902,52 @@ impl Store {
         self.commit_inner(prepared, false, || Ok(()))
     }
 
+    /// Conditional rollback binds an ordered pair in the existing locked
+    /// registry. Replaying the same pair confirms rather than toggles it.
+    /// Like plain rollback, only the rescue target needs to be healthy.
+    pub(super) fn rollback_conditional(
+        &mut self,
+        id: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<(bool, Entry)> {
+        validate_id(id)?;
+        if !is_digest(from) || !is_digest(to) || from == to {
+            return Err("conditional rollback requires distinct Bundle digests".into());
+        }
+        let mutation = self.mutation()?;
+        mutation.authority.check_full(&self.directory)?;
+        mutation.registry.full(&self.directory)?;
+        let stale = "stale conditional rollback pair; inspect 'bundle app info ID --json'";
+        let entry = self.registry.apps.get(id).ok_or(stale)?.clone();
+        let previous = entry.previous.as_ref().ok_or(stale)?;
+        let (changed, target, changes) = if entry.active.digest == from && previous.digest == to {
+            let target = previous.clone();
+            let next = Entry {
+                active: target.clone(),
+                previous: Some(entry.active),
+            };
+            (true, target, vec![(id.to_owned(), next)])
+        } else if entry.active.digest == to && previous.digest == from {
+            (false, entry.active, Vec::new())
+        } else {
+            // Reject stale state before verifying/syncing any object or
+            // preparing a registry write. No fallback to plain rollback.
+            return Err(stale.into());
+        };
+        // Do not load the outgoing/from object, even on a replay: rescue
+        // rollback must work when that copy is missing or corrupt. The exact
+        // original verified to object and registry are retained by commit.
+        let witness = self.durable_revision(id, &target)?;
+        let signed = witness.package().publisher.is_some();
+        let prepared = self.prepare_activation(changes, vec![witness])?;
+        // Signed conditional rollback uses the existing shared publisher lock
+        // under the exclusive Store. Unsigned replay/swap keeps direct trust
+        // semantics without provisioning trust state.
+        self.commit_inner(prepared, signed, || Ok(()))?;
+        Ok((changed, self.get(id)?.clone()))
+    }
+
     pub fn remove(&mut self, id: &str) -> Result<()> {
         self.get(id)?;
         let mut next = self.registry.clone();
