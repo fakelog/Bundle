@@ -355,6 +355,134 @@ fn verify_object_inner(
     mark.check_named(parent, leaf, object)?;
     Ok(mark)
 }
+/// Passive custody of the exact installed package and code-root directory.
+/// This is not an installation nor authority to activate it. The enclosing
+/// InstalledAuthority retains the same store lock and object FD throughout.
+pub(super) struct StoredObject {
+    object_stamp: Stamp,
+    artifact: File,
+    artifact_stamp: Stamp,
+    root: File,
+    root_stamp: Stamp,
+    snapshot: VerifiedServiceSnapshot,
+    raw_sha: [u8; 32],
+}
+impl StoredObject {
+    fn object_names(object: &File) -> Result<()> {
+        require_names(
+            object,
+            ["package.bundle".to_owned(), "root".to_owned()]
+                .into_iter()
+                .collect(),
+            2,
+        )
+    }
+    pub(super) fn capture(
+        admin: &Admin,
+        parent: &File,
+        leaf: &std::ffi::CStr,
+        object: &File,
+    ) -> Result<Self> {
+        let object_stamp =
+            Stamp::fd(object)?.dir(0, Some(0), Some(0o555), Some(Stamp::fd(parent)?.id.mount))?;
+        object_stamp.check_named(parent, leaf, object)?;
+        native::no_acl(object, true)?;
+        Self::object_names(object)?;
+        let (mut artifact, artifact_stamp) = native::held_regular(
+            admin,
+            object,
+            c"package.bundle",
+            0,
+            Some(0),
+            Some(0o400),
+            MAX_PACKAGE_BYTES,
+        )?;
+        let snapshot = VerifiedServiceSnapshot::load(&mut artifact)?;
+        snapshot.require_signed()?;
+        if artifact_stamp.bytes != snapshot.len() {
+            return Err(CHANGED.into());
+        }
+        let raw_sha = source_sha(&snapshot)?;
+        artifact_stamp.check_named(object, c"package.bundle", &artifact)?;
+        let (root, root_stamp) = native::child_dir(object, c"root", 0, Some(0), Some(0o555), true)?;
+        let proof = Self {
+            object_stamp,
+            artifact,
+            artifact_stamp,
+            root,
+            root_stamp,
+            snapshot,
+            raw_sha,
+        };
+        proof.check_custody(parent, leaf, object)?;
+        Ok(proof)
+    }
+    pub(super) fn snapshot(&self) -> &VerifiedServiceSnapshot {
+        &self.snapshot
+    }
+    pub(super) fn raw_sha(&self) -> &[u8; 32] {
+        &self.raw_sha
+    }
+    pub(super) fn stamps(&self) -> [Stamp; 3] {
+        [self.object_stamp, self.artifact_stamp, self.root_stamp]
+    }
+    pub(super) fn check_custody(
+        &self,
+        parent: &File,
+        leaf: &std::ffi::CStr,
+        object: &File,
+    ) -> Result<()> {
+        self.object_stamp.check_named(parent, leaf, object)?;
+        native::native(object)?;
+        native::no_acl(object, true)?;
+        Self::object_names(object)?;
+        self.artifact_stamp
+            .check_named(object, c"package.bundle", &self.artifact)?;
+        native::native(&self.artifact)?;
+        native::no_acl(&self.artifact, false)?;
+        self.root_stamp.check_named(object, c"root", &self.root)?;
+        native::native(&self.root)?;
+        native::no_acl(&self.root, true)?;
+        self.artifact_stamp
+            .check_named(object, c"package.bundle", &self.artifact)?;
+        self.root_stamp.check_named(object, c"root", &self.root)?;
+        self.object_stamp.check_named(parent, leaf, object)
+    }
+    /// Compare the actual held original and every materialized file with the
+    /// same sealed Plan. No filesystem mutation or durability barrier.
+    pub(super) fn current(
+        &self,
+        admin: &Admin,
+        parent: &File,
+        leaf: &std::ffi::CStr,
+        object: &File,
+    ) -> Result<()> {
+        self.check_custody(parent, leaf, object)?;
+        self.snapshot.require_signed()?;
+        if native::digest_file(&self.artifact, self.artifact_stamp.bytes)? != self.raw_sha {
+            return Err("stored service artifact differs from the exact signed snapshot".into());
+        }
+        self.artifact_stamp
+            .check_named(object, c"package.bundle", &self.artifact)?;
+        let plan = self.snapshot.package().plan();
+        let mut seen = 0;
+        verify_dir(
+            admin,
+            &self.root,
+            "",
+            self.root_stamp,
+            self.root_stamp,
+            plan,
+            &mut seen,
+            false,
+        )?;
+        if seen != plan.entries().len() {
+            return Err(CHANGED.into());
+        }
+        self.check_custody(parent, leaf, object)
+    }
+}
+
 pub(super) struct Stage {
     pub(super) leaf: CString,
     pub(super) file: File,

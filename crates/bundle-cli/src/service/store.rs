@@ -2,12 +2,19 @@
 //! publication; an orphan is not an installation and is never auto-adopted.
 //! No unit, daemon reload, start, enable, service account creation or data I/O.
 mod account;
+mod installed;
 mod materialize;
 mod native;
 mod policy;
 use account::{Account, AccountPin};
 use bundle_core::{Result, service::Manifest};
 use bundle_format::service::VerifiedServiceSnapshot;
+// The positive installed-authority adapter is dormant until a separately
+// reviewed activation transaction composes this held proof with manager state.
+#[allow(unused_imports)]
+pub(super) use installed::{
+    AccountEvidence, CurrentPolicyEvidence, InstalledAuthority, InstalledEvidence,
+};
 use native::{Admin, CHANGED, Route, Stamp};
 use policy::{Effective, PolicyPin, hex, token, valid_sha};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -380,8 +387,11 @@ impl Inventory {
 struct Witness(Sha256);
 impl Witness {
     fn new() -> Self {
+        Self::with_domain(b"Bundle.ServiceInstallAuthority.v1\0")
+    }
+    fn with_domain(domain: &[u8]) -> Self {
         let mut h = Self(Sha256::new());
-        h.field(b"Bundle.ServiceInstallAuthority.v1\0");
+        h.field(domain);
         h
     }
     fn field(&mut self, b: &[u8]) {
@@ -414,7 +424,10 @@ impl Witness {
         self.u64(u64::from(s.changed.1));
     }
     fn finish(self) -> String {
-        hex(&self.0.finalize())
+        hex(&self.finish_bytes())
+    }
+    fn finish_bytes(self) -> [u8; 32] {
+        self.0.finalize().into()
     }
 }
 #[derive(Clone, Serialize)]

@@ -3,7 +3,7 @@
 use super::native::{self, Admin, CHANGED, Stamp};
 use bundle_core::{
     Result,
-    service::{self, Network, Resources},
+    service::{self, Manifest, Network, Resources},
 };
 use bundle_format::service::VerifiedServiceSnapshot;
 use serde::{
@@ -191,18 +191,34 @@ impl Policy {
         Ok(())
     }
     pub(super) fn authorize(&self, verified: &VerifiedServiceSnapshot) -> Result<Effective> {
+        Ok(self.authorize_with_approval(verified)?.effective)
+    }
+    /// Return the exact approved row from the captured policy, not an assumed
+    /// key/digest. Installation uses the same effective result and error order.
+    pub(super) fn authorize_with_approval(
+        &self,
+        verified: &VerifiedServiceSnapshot,
+    ) -> Result<Authorization<'_>> {
         let key = hex(verified.require_signed()?);
         let package = verified.package();
         let digest = hex(package.digest());
-        let manifest = package.manifest();
-        if self.id != manifest.id
-            || !self
-                .approved
-                .iter()
-                .any(|a| a.sha256 == digest && a.publisher == key)
-        {
+        self.authorize_claims(package.manifest(), &digest, &key)
+    }
+    // Sealed-snapshot authorization above is the only production caller.
+    fn authorize_claims(
+        &self,
+        manifest: &Manifest,
+        digest: &str,
+        key: &str,
+    ) -> Result<Authorization<'_>> {
+        if self.id != manifest.id {
             return Err("service artifact digest and publisher are not explicitly approved".into());
         }
+        let approval = self
+            .approved
+            .iter()
+            .find(|a| a.sha256 == digest && a.publisher == key)
+            .ok_or("service artifact digest and publisher are not explicitly approved")?;
         let r = &manifest.resources;
         if r.network != Network::None
             || r.cpu_quota_percent > self.limits.cpu_quota_percent
@@ -211,11 +227,20 @@ impl Policy {
         {
             return Err("signed service resources exceed the administrator ceiling".into());
         }
-        Ok(Effective {
-            resources: r.clone(),
-            limit_nofile: self.limits.limit_nofile,
+        Ok(Authorization {
+            sha256: &approval.sha256,
+            publisher: &approval.publisher,
+            effective: Effective {
+                resources: r.clone(),
+                limit_nofile: self.limits.limit_nofile,
+            },
         })
     }
+}
+pub(super) struct Authorization<'a> {
+    pub(super) sha256: &'a str,
+    pub(super) publisher: &'a str,
+    pub(super) effective: Effective,
 }
 pub(super) struct PolicyPin {
     file: File,
@@ -277,6 +302,31 @@ mod tests {
                 .validate(&t)
                 .is_err()
         );
+    }
+    #[test]
+    fn selected_current_approval_and_limits_are_exact() {
+        let id = "org.example.worker";
+        let t = token(id).unwrap();
+        let d = "a".repeat(64);
+        let k = "b".repeat(64);
+        let m: Manifest=serde_json::from_value(serde_json::json!({"version":1,"profile":"service","id":id,"entrypoint":"bin/worker","resources":{"network":"none","cpu_quota_percent":50,"memory_max_bytes":16777216,"tasks_max":12}})).unwrap();
+        let mut p:Policy=serde_json::from_value(serde_json::json!({"version":1,"id":id,"account":account_name(&t).unwrap(),"uid":995,"gid":995,"limits":{"memory_max_bytes":268435456,"cpu_quota_percent":100,"tasks_max":32,"limit_nofile":256},"approved":[{"sha256":"c".repeat(64),"publisher":"d".repeat(64)},{"sha256":d,"publisher":k}]})).unwrap();
+        p.validate(&t).unwrap();
+        let a = p.authorize_claims(&m, &d, &k).unwrap();
+        assert_eq!(a.sha256, d);
+        assert_eq!(a.publisher, k);
+        assert_eq!(a.effective.resources, m.resources);
+        assert!(p.authorize_claims(&m, &d, &"0".repeat(64)).is_err());
+        p.limits.limit_nofile = 1024;
+        assert_eq!(
+            p.authorize_claims(&m, &d, &k)
+                .unwrap()
+                .effective
+                .limit_nofile,
+            1024
+        );
+        p.limits.tasks_max = 8;
+        assert!(p.authorize_claims(&m, &d, &k).is_err());
     }
     #[test]
     fn reject_reserved_ids_and_noncanonical_hashes() {

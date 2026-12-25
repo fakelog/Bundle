@@ -6,6 +6,7 @@ use super::{
 };
 use bundle_core::Result;
 use serde::{Deserialize, Deserializer, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     ffi::{CStr, CString},
     fs::File,
@@ -288,6 +289,17 @@ impl AccountPin {
         };
         p.current()?;
         Ok(p)
+    }
+    /// Append an opaque exact account-source witness, never the private
+    /// account-database bytes. The existing install witness is unchanged.
+    pub(super) fn installed_witness(&self, witness: &mut super::Witness) {
+        for stamp in self.route.stamps() {
+            witness.dir(stamp);
+        }
+        witness.file(self.passwd_stamp);
+        witness.field(&Sha256::digest(&self.passwd_bytes));
+        witness.file(self.group_stamp);
+        witness.field(&Sha256::digest(&self.group_bytes));
     }
     pub(super) fn current(&self) -> Result<()> {
         let local = || -> Result<()> {

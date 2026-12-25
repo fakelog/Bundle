@@ -1,0 +1,470 @@
+//! Positive, passive authority for one already installed service revision.
+//! This adapter retains actual native custody and the exact sealed artifact.
+//! It is *not* an activation approval, manager observation or reduction path.
+//! When activation is added it must reacquire the actual store exclusively,
+//! recompute this proof and the entire guard/unit/activation-target composite,
+//! and compare the exact user-approved H; never upgrade this shared lock.
+#![allow(dead_code)] // Dormant until the separate activation integration.
+
+use super::{
+    Administrator, Inventory, Leaf, Record, RecordPin, Root, Witness,
+    account::{Account, AccountPin},
+    materialize::StoredObject,
+    native::CHANGED,
+    policy::{PolicyPin, hex, token},
+};
+use bundle_core::{
+    Result,
+    service::{Manifest, Resources},
+};
+use bundle_format::service::VerifiedServiceSnapshot;
+use bundle_fs::tree;
+use sha2::{Digest, Sha256};
+
+const READ_FD_RESERVE: usize = 128;
+const DOMAIN: &[u8] = b"Bundle.ServiceInstalledAuthority.v1\0";
+
+/// Read-only borrowed projections matching the pure activation generator.
+/// These projections are obtained only from the held InstalledAuthority;
+/// they do not themselves establish a lease or authorize a manager action.
+#[derive(Clone, Copy)]
+pub(in crate::service) struct AccountEvidence<'a> {
+    pub name: &'a str,
+    pub uid: u32,
+    pub gid: u32,
+}
+impl<'a> From<&'a Account> for AccountEvidence<'a> {
+    fn from(account: &'a Account) -> Self {
+        Self {
+            name: &account.name,
+            uid: account.uid,
+            gid: account.gid,
+        }
+    }
+}
+#[derive(Clone, Copy)]
+pub(in crate::service) struct InstalledEvidence<'a> {
+    pub id: &'a str,
+    pub token: &'a str,
+    pub sha256: &'a str,
+    pub publisher: &'a str,
+    pub manifest_sha256: &'a str,
+    pub artifact_sha256: &'a str,
+    pub record_sha256: &'a str,
+    pub installed_policy_sha256: &'a str,
+    pub install_plan_sha256: &'a str,
+    pub account: AccountEvidence<'a>,
+    pub resources: &'a Resources,
+    pub limit_nofile: u32,
+}
+#[derive(Clone, Copy)]
+pub(in crate::service) struct CurrentPolicyEvidence<'a> {
+    pub id: &'a str,
+    pub policy_sha256: &'a str,
+    pub account: AccountEvidence<'a>,
+    pub approved_sha256: &'a str,
+    pub approved_publisher: &'a str,
+    pub cpu_quota_percent: u32,
+    pub memory_max_bytes: u64,
+    pub tasks_max: u32,
+    pub limit_nofile: u32,
+}
+
+/// All positive activation store evidence from a single shared lock. The
+/// owning descriptors, raw record and policy bytes and actual account proof
+/// cannot be exchanged independently; no path reopen is accepted as evidence.
+pub(in crate::service) struct InstalledAuthority<'a> {
+    admin: &'a Administrator,
+    root: Root,
+    inventory: Inventory,
+    policy: PolicyPin,
+    account: AccountPin,
+    token: String,
+    stored: StoredObject,
+    record_sha256: String,
+    authority_sha256: [u8; 32],
+}
+impl<'a> InstalledAuthority<'a> {
+    /// A passive plan may only acquire the shared lock. Invalid IDs are
+    /// rejected before looking up any store paths. Nothing is provisioned.
+    pub(in crate::service) fn open(admin: &'a Administrator, id: &str) -> Result<Self> {
+        let token = token(id)?;
+        let root = Root::open(&admin.0, false)?;
+        let inventory = Inventory::open(&admin.0, &root, &token, READ_FD_RESERVE)?;
+        admin.0.fd_headroom(READ_FD_RESERVE)?;
+        let record_pin = inventory
+            .records
+            .get(&token)
+            .ok_or("no canonical service installation record; positive activation unavailable")?;
+        let record = &record_pin.record;
+        if record.id != id {
+            return Err(CHANGED.into());
+        }
+        let object = inventory.objects.get(&record.sha256).ok_or(CHANGED)?;
+        let stored =
+            StoredObject::capture(&admin.0, &root.objects.file, &object.leaf, &object.file)?;
+        verify_record(record, &token, stored.snapshot(), stored.raw_sha())?;
+        let policy = PolicyPin::open(&admin.0, &root.policy.file, &token)?;
+        policy.policy.authorize_with_approval(stored.snapshot())?;
+        let account = AccountPin::open(&admin.0, &policy.policy)?;
+        if account.account != record.account {
+            return Err(
+                "current service policy account differs from installed dedicated account".into(),
+            );
+        }
+        inventory.account_available(&token, &account.account)?;
+        // Establish full actual tree/byte identity before computing the
+        // store witness, then revalidate the retained proof after framing.
+        stored.current(&admin.0, &root.objects.file, &object.leaf, &object.file)?;
+        let record_sha256 = hex(&Sha256::digest(&record_pin.bytes));
+        let authority_sha256 = witness(
+            &root,
+            &inventory,
+            &policy,
+            &account,
+            &stored,
+            &token,
+            &record_sha256,
+        )?;
+        let proof = Self {
+            admin,
+            root,
+            inventory,
+            policy,
+            account,
+            token,
+            stored,
+            record_sha256,
+            authority_sha256,
+        };
+        proof.revalidate()?;
+        Ok(proof)
+    }
+
+    fn record_pin(&self) -> Result<&RecordPin> {
+        self.inventory
+            .records
+            .get(&self.token)
+            .ok_or_else(|| CHANGED.into())
+    }
+    fn object(&self) -> Result<&Leaf> {
+        self.inventory
+            .objects
+            .get(&self.record_pin()?.record.sha256)
+            .ok_or_else(|| CHANGED.into())
+    }
+    pub(in crate::service) fn snapshot(&self) -> &VerifiedServiceSnapshot {
+        self.stored.snapshot()
+    }
+    pub(in crate::service) fn artifact_sha256(&self) -> &[u8; 32] {
+        self.stored.raw_sha()
+    }
+    /// A component of the future composite. NOT a usable activation-plan H.
+    pub(in crate::service) fn store_authority_sha256(&self) -> &[u8; 32] {
+        &self.authority_sha256
+    }
+    pub(in crate::service) fn entry(&self) -> Result<&tree::FileRange> {
+        let package = self.snapshot().package();
+        package
+            .plan()
+            .require_entry(&package.manifest().entrypoint)?
+            .file()
+            .ok_or_else(|| CHANGED.into())
+    }
+    pub(in crate::service) fn installed_evidence(&self) -> Result<InstalledEvidence<'_>> {
+        let r = &self.record_pin()?.record;
+        Ok(InstalledEvidence {
+            id: &r.id,
+            token: &r.token,
+            sha256: &r.sha256,
+            publisher: &r.publisher,
+            manifest_sha256: &r.manifest_sha256,
+            artifact_sha256: &r.artifact_sha256,
+            record_sha256: &self.record_sha256,
+            installed_policy_sha256: &r.policy_sha256,
+            install_plan_sha256: &r.install_plan_sha256,
+            account: (&r.account).into(),
+            resources: &r.effective.resources,
+            limit_nofile: r.effective.limit_nofile,
+        })
+    }
+    pub(in crate::service) fn current_policy_evidence(&self) -> Result<CurrentPolicyEvidence<'_>> {
+        let p = &self.policy.policy;
+        let approved = p.authorize_with_approval(self.snapshot())?;
+        Ok(CurrentPolicyEvidence {
+            id: &p.id,
+            policy_sha256: &self.policy.sha256,
+            account: (&self.account.account).into(),
+            approved_sha256: approved.sha256,
+            approved_publisher: approved.publisher,
+            cpu_quota_percent: p.limits.cpu_quota_percent,
+            memory_max_bytes: p.limits.memory_max_bytes,
+            tasks_max: p.limits.tasks_max,
+            limit_nofile: approved.effective.limit_nofile,
+        })
+    }
+
+    /// Recheck the same descriptors, exact account/record/approval and
+    /// original+materialized code after the passive plan's external work.
+    /// Never use this method as a substitute for the future exclusive proof.
+    pub(in crate::service) fn revalidate(&self) -> Result<()> {
+        let admin = &self.admin.0;
+        let stable = || -> Result<()> {
+            self.root.current(admin)?;
+            self.policy.current(&self.root.policy.file)?;
+            self.inventory.current(&self.root, None, None, None)?;
+            self.account.current()?;
+            self.inventory
+                .account_available(&self.token, &self.account.account)?;
+            self.policy.current(&self.root.policy.file)?;
+            self.root.current(admin)
+        };
+        stable()?;
+        let r = self.record_pin()?;
+        let o = self.object()?;
+        self.stored
+            .current(admin, &self.root.objects.file, &o.leaf, &o.file)?;
+        verify_record(
+            &r.record,
+            &self.token,
+            self.snapshot(),
+            self.artifact_sha256(),
+        )?;
+        if self.account.account != r.record.account
+            || self.record_sha256 != hex(&Sha256::digest(&r.bytes))
+        {
+            return Err(CHANGED.into());
+        }
+        self.policy
+            .policy
+            .authorize_with_approval(self.snapshot())?;
+        stable()?;
+        self.stored
+            .check_custody(&self.root.objects.file, &o.leaf, &o.file)?;
+        if witness(
+            &self.root,
+            &self.inventory,
+            &self.policy,
+            &self.account,
+            &self.stored,
+            &self.token,
+            &self.record_sha256,
+        )? != self.authority_sha256
+        {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+}
+
+/// Compare historical installed code identity, not the old current-policy
+/// nofile limit. Current policy authorization is checked independently.
+fn verify_record(
+    record: &Record,
+    target: &str,
+    snapshot: &VerifiedServiceSnapshot,
+    artifact_sha256: &[u8; 32],
+) -> Result<()> {
+    let signed = snapshot.require_signed()?;
+    let p = snapshot.package();
+    verify_record_claims(
+        record,
+        target,
+        p.manifest(),
+        &hex(p.digest()),
+        &hex(signed),
+        &hex(&Sha256::digest(p.manifest_bytes())),
+        &hex(artifact_sha256),
+    )
+}
+
+// The sealed-snapshot wrapper above is the only production caller. This
+// pure identity comparison carries no positive authority on its own.
+fn verify_record_claims(
+    record: &Record,
+    target: &str,
+    manifest: &Manifest,
+    digest: &str,
+    signer: &str,
+    manifest_sha: &str,
+    artifact_sha: &str,
+) -> Result<()> {
+    record.validate(target)?;
+    if record.id != manifest.id
+        || token(&manifest.id)? != target
+        || record.sha256 != digest
+        || record.publisher != signer
+        || record.manifest_sha256 != manifest_sha
+        || record.artifact_sha256 != artifact_sha
+        || record.effective.resources != manifest.resources
+    {
+        return Err(
+            "installed service record does not match the verified materialized artifact".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Stable, opaque *store-only* hash. Bind physical native root and target
+/// identity, exact raw evidence and the reconciled account claims. A different
+/// unrelated live data mode/content/timestamp must not change this hash.
+fn witness(
+    root: &Root,
+    inventory: &Inventory,
+    policy: &PolicyPin,
+    account: &AccountPin,
+    stored: &StoredObject,
+    target: &str,
+    record_sha: &str,
+) -> Result<[u8; 32]> {
+    let mut h = Witness::with_domain(DOMAIN);
+    h.u64(root.var.mount_flags()?);
+    h.u64(root.etc.mount_flags()?);
+    for s in root.var.stamps().chain(root.etc.stamps()) {
+        h.dir(s);
+    }
+    for l in [
+        &root.objects,
+        &root.records,
+        &root.data,
+        &root.config,
+        &root.policy,
+    ] {
+        h.dir(l.stamp);
+    }
+    h.field(target.as_bytes());
+    h.field(record_sha.as_bytes());
+    h.file(policy.stamp);
+    h.field(policy.sha256.as_bytes());
+    account.installed_witness(&mut h);
+    h.u64(u64::try_from(inventory.records.len())?);
+    for (t, r) in &inventory.records {
+        h.field(t.as_bytes());
+        h.file(r.stamp);
+        h.field(&Sha256::digest(&r.bytes));
+        let data = inventory.data.get(t).ok_or(CHANGED)?;
+        if data.data_metadata_only {
+            h.identity(data.stamp);
+        } else {
+            h.dir(data.stamp);
+        }
+        h.dir(inventory.config.get(t).ok_or(CHANGED)?.stamp);
+        h.dir(
+            inventory
+                .objects
+                .get(&r.record.sha256)
+                .ok_or(CHANGED)?
+                .stamp,
+        );
+    }
+    let [object, artifact, root_dir] = stored.stamps();
+    h.dir(object);
+    h.file(artifact);
+    h.dir(root_dir);
+    h.field(stored.raw_sha());
+    Ok(h.finish_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        native::{Identity, Stamp},
+        policy::{self, Effective},
+    };
+    use super::*;
+    fn manifest() -> Manifest {
+        serde_json::from_value(serde_json::json!({
+            "version":1,"profile":"service","id":"org.example.worker","entrypoint":"bin/worker",
+            "resources":{"network":"none","cpu_quota_percent":50,"memory_max_bytes":67108864,"tasks_max":16}
+        })).unwrap()
+    }
+    fn record(m: &Manifest) -> Record {
+        let t = token(&m.id).unwrap();
+        Record {
+            schema: 1,
+            id: m.id.clone(),
+            token: t.clone(),
+            sha256: "a".repeat(64),
+            publisher: "b".repeat(64),
+            manifest_sha256: "c".repeat(64),
+            artifact_sha256: "d".repeat(64),
+            policy_sha256: "e".repeat(64),
+            install_plan_sha256: "f".repeat(64),
+            account: Account {
+                name: policy::account_name(&t).unwrap(),
+                uid: 995,
+                gid: 995,
+            },
+            effective: Effective {
+                resources: m.resources.clone(),
+                limit_nofile: 256,
+            },
+        }
+    }
+    #[test]
+    fn historical_install_limits_are_not_current_activation_identity() {
+        let m = manifest();
+        let mut r = record(&m);
+        let (t, d, p, msha, asha) = (
+            r.token.clone(),
+            r.sha256.clone(),
+            r.publisher.clone(),
+            r.manifest_sha256.clone(),
+            r.artifact_sha256.clone(),
+        );
+        let check = |r: &Record| verify_record_claims(r, &t, &m, &d, &p, &msha, &asha);
+        check(&r).unwrap();
+        r.effective.limit_nofile = 512;
+        r.policy_sha256 = "1".repeat(64);
+        r.install_plan_sha256 = "2".repeat(64);
+        check(&r).unwrap();
+        r.effective.resources.tasks_max += 1;
+        assert!(check(&r).is_err());
+        r.effective.resources = m.resources.clone();
+        r.artifact_sha256 = "0".repeat(64);
+        assert!(check(&r).is_err());
+        r.artifact_sha256 = asha.clone();
+        r.publisher = "0".repeat(64);
+        assert!(check(&r).is_err());
+    }
+    #[test]
+    fn witness_domain_and_unrelated_data_identity_are_separate() {
+        let s = Stamp {
+            id: Identity {
+                mount: 9,
+                dev: (8, 1),
+                ino: 12,
+                kind: libc::S_IFDIR,
+            },
+            mode: 0o700,
+            uid: 995,
+            gid: 995,
+            links: 2,
+            bytes: 4096,
+            modified: (1, 0),
+            changed: (1, 0),
+        };
+        let mut mutated = s;
+        mutated.mode = 0o755;
+        mutated.modified = (2, 0);
+        mutated.changed = (2, 0);
+        mutated.bytes = 8192;
+        let digest = |mark: Stamp, strict: bool| {
+            let mut h = Witness::with_domain(DOMAIN);
+            if strict {
+                h.dir(mark)
+            } else {
+                h.identity(mark)
+            };
+            h.finish_bytes()
+        };
+        assert_eq!(digest(s, false), digest(mutated, false));
+        assert_ne!(digest(s, true), digest(mutated, true));
+        let mut replaced = mutated;
+        replaced.id.ino += 1;
+        assert_ne!(digest(s, false), digest(replaced, false));
+        let mut install = Witness::new();
+        install.identity(s);
+        assert_ne!(install.finish_bytes(), digest(s, false));
+    }
+}
