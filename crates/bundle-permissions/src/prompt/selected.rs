@@ -599,7 +599,7 @@ impl PermissionView {
             return Err("documents was not requested".into());
         }
         let recipient = self.document_binding.for_scope(DocumentScope::Read);
-        if self.document_host.is_some() {
+        if self.document_binding.is_profile_v2() {
             return self.document_scope_operation(p, |current| {
                 let relative = read::path_guarded(recipient.id(), id, current)?;
                 current()?;

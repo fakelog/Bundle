@@ -262,13 +262,16 @@ fn capture(
             (required_state(state), None)
         } else {
             let name = binding.marker_name(key);
+            let doc_leaf = binding.contains_marker(name);
             let granted = match (base, profile) {
-                (_, Some(dir)) if binding.is_profile_v2() && binding.contains_marker(name) => {
+                (_, Some(dir)) if binding.is_profile_v2() && doc_leaf => {
                     crate::document_markers::observe_at(dir, name)
                         .map_err(|_| AuditError::InvalidState)?
                 }
-                (_, Some(dir)) if records.is_some() => crate::native_choice::marker_at(dir, name)
-                    .map_err(|_| AuditError::InvalidState)?,
+                (_, Some(dir)) if records.is_some() && (binding.is_profile_v2() || !doc_leaf) => {
+                    crate::native_choice::marker_at(dir, name)
+                        .map_err(|_| AuditError::InvalidState)?
+                }
                 (Some(base), _) => {
                     checked_marker(base, name).map_err(|_| AuditError::InvalidState)?
                 }
@@ -669,8 +672,11 @@ fn native_snapshot(
 ) -> Result<PersistentAuditSnapshot> {
     let host = crate::withdraw::NativeDocumentChain::passive(digest)
         .map_err(|_| AuditError::Unavailable)?;
-    let binding =
-        DocumentBinding::profile_v2(host.proof(), digest).map_err(|_| AuditError::Unavailable)?;
+    let binding = if manifest.profile_contract().uses_scoped_documents() {
+        DocumentBinding::profile_v2(host.proof(), digest).map_err(|_| AuditError::Unavailable)?
+    } else {
+        DocumentBinding::legacy(digest)
+    };
     let publisher_pin = NativePublisherPin::prepare(&host, &manifest.id)?;
     // Prepare all exact lock descriptors outside the global publisher guard.
     let mut prepared = vec![
@@ -678,7 +684,7 @@ fn native_snapshot(
             .map_err(|_| AuditError::InvalidState)?,
     ];
     for scope in crate::DocumentScope::ALL {
-        if scopes.contains_key(scope.permission().name()) {
+        if binding.is_profile_v2() && scopes.contains_key(scope.permission().name()) {
             prepared.push(
                 host.prepare_read_guard(scope.lock())
                     .map_err(|_| AuditError::InvalidState)?,
@@ -739,8 +745,12 @@ pub fn persistent_permission_snapshot(
     manifest.validate().map_err(|_| AuditError::InvalidState)?;
     let scopes = declarations(manifest);
     let serial_keys = device_grants::serial_keys(manifest);
-    if manifest.document_recipient_profile_v2() {
+    let contract = manifest.profile_contract();
+    if contract.requires_native_local() {
         return native_snapshot(digest, manifest, publisher, &scopes, &serial_keys);
+    }
+    if contract.uses_scoped_documents() {
+        return Err(AuditError::Unavailable);
     }
     let binding = DocumentBinding::legacy(digest);
     let root_path = Policy::state_home()
