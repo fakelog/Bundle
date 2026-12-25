@@ -48,6 +48,7 @@ dependencies = [
  "bundle-format",
  "bundle-fs",
  "bundle-fs-erofs",
+ "bundle-fs-tree",
  "bundle-permissions",
  "bundle-runtime",
  "bundle-xdg",
@@ -86,6 +87,7 @@ name = "bundle-fs"
 version = "0.4.0-rc2"
 dependencies = [
  "bundle-core",
+ "sha2",
 ]
 
 [[package]]
@@ -117,6 +119,17 @@ dependencies = [
  "bundle-fs",
  "bundle-sandbox",
  "tempfile",
+]
+
+[[package]]
+name = "bundle-fs-tree"
+version = "0.4.0-rc2"
+dependencies = [
+ "bundle-core",
+ "bundle-fs",
+ "bundle-sandbox",
+ "libc",
+ "sha2",
 ]
 
 [[package]]
@@ -156,6 +169,7 @@ dependencies = [
  "bundle-fs-dwarfs",
  "bundle-fs-erofs",
  "bundle-fs-squashfs",
+ "bundle-fs-tree",
  "bundle-permissions",
  "bundle-sandbox",
  "libc",
@@ -170,6 +184,7 @@ name = "bundle-sandbox"
 version = "0.4.0-rc2"
 dependencies = [
  "bundle-core",
+ "bundle-fs",
  "bundle-permissions",
  "libc",
  "sha2",

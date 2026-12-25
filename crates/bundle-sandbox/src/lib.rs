@@ -39,9 +39,14 @@ mod launch;
 mod limits;
 mod mount;
 mod supervisor;
+mod tree_mount;
+mod tree_payload;
 mod x11;
 use bundle_core::Result;
-pub use launch::{SerialStdio, launch, launch_checked, launch_checked_with_serial_stdio};
+pub use launch::{
+    SerialStdio, launch, launch_checked, launch_checked_with_serial_stdio,
+    launch_tree_checked_with_serial_stdio,
+};
 pub use mount::enter_if_helper;
 use std::{
     fs::File,
@@ -49,6 +54,7 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
+pub use tree_payload::TreePreflight;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FuseKind {
@@ -155,6 +161,36 @@ fn mount_command(
     Ok(command)
 }
 
+// The explicit small-tree backend does not need a driver, FUSE, an
+// additional capability, or a writable host extraction destination.
+fn tree_mount_command(
+    bwrap: &CheckedBwrap,
+    abi: &abi_layout::HostAbiLayout,
+    preflight: &TreePreflight<'_>,
+    prepared: tree_payload::PreparedTree,
+) -> Result<(Command, File)> {
+    bwrap.require_tree()?;
+    let mut command = bwrap.command()?;
+    command.env_clear().args([
+        "--unshare-all",
+        "--unshare-user",
+        "--uid",
+        "0",
+        "--gid",
+        "0",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--setenv",
+        "PATH",
+        "/usr/bin",
+    ]);
+    abi.outer(&mut command)?;
+    command.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
+    let metadata = prepared.append(&mut command, preflight)?;
+    Ok((command, metadata))
+}
+
 // Re-exec the already running CLI or trusted embedded loader by descriptor.
 // No pathname lookup after a rename and no copying of the appended image.
 fn helper(command: &mut Command, mode: &str) -> Result<()> {
@@ -206,6 +242,47 @@ pub fn check_fuse(kind: FuseKind, image: File, offset: u64, size: u64, entry: &s
             let _ = child.kill();
             child.wait()?;
             return Err(format!("isolated {} check timed out", kind.name()).into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Explicit tree-v1 checker. Requires the original verified anonymous
+/// runtime snapshot, not a path or an arbitrary mutable caller file.
+/// Independently prove the fully staged read-only payload without
+/// executing any application program or preparing a permission profile.
+pub fn check_tree(image: File, offset: u64, size: u64, entry: &str) -> Result<()> {
+    let preflight = TreePreflight::open(&image, (offset, size), entry)?;
+    let bwrap = CheckedBwrap::qualify_tree()?;
+    let abi = abi_layout::HostAbiLayout::open()?;
+    let prepared = preflight.prepare()?;
+    let (mut command, metadata) = tree_mount_command(&bwrap, &abi, &preflight, prepared)?;
+    helper(&mut command, "check-tree-v1")?;
+    command
+        .arg(abi.encode())
+        .arg(preflight.entry())
+        .stdin(metadata)
+        .stdout(Stdio::null());
+    tree_payload::check_command_budget(&command)?;
+    bwrap::seal_exec(&mut command)?;
+    abi.recheck()?;
+    bwrap.recheck()?;
+    abi.recheck_metadata()?;
+    preflight.current(&image)?;
+    let mut child = command.spawn()?;
+    drop(command);
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                return Err(format!("isolated tree-v1 check failed ({status})").into());
+            }
+            return Ok(());
+        }
+        if start.elapsed() >= Duration::from_secs(30) {
+            let _ = child.kill();
+            child.wait()?;
+            return Err("isolated tree-v1 check timed out".into());
         }
         std::thread::sleep(Duration::from_millis(20));
     }

@@ -1,6 +1,7 @@
 //! Ed25519 via OpenSSL 3. All untrusted key bytes must match the fixed
 //! RFC 8410 SubjectPublicKeyInfo encoding before invoking the verifier.
-use super::{Digest, Package, Result, SIGNED, Sha256};
+use super::{Digest, HEADER, Package, Result, SIGNED, Sha256};
+use bundle_fs::tree;
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
@@ -225,8 +226,79 @@ pub(super) fn sign(file: &mut File, package: &Package, private: &Path) -> Result
     let end = file.seek(SeekFrom::End(-64))?;
     file.read_exact(&mut footer)?;
     footer[..12].copy_from_slice(SIGNED);
-    let mut hash = super::prefix_hash(file, end)?;
-    hash.update(&key);
+    let hash = super::prefix_hash(file, end)?;
+    finish_signing(file, private, end, &key, footer, hash).map(|_| ())
+}
+
+/// Sign the exact verified unsigned tree, not a different stage observation.
+/// Trigger on the fully verified format even if a mutable source evaded the
+/// cheap footer preflight. The previous checksum binds the same actual
+/// prefix bytes whose hash will be extended for the Ed25519 signature.
+pub(super) fn sign_tree(
+    file: &mut File,
+    package: &Package,
+    private: &Path,
+    sampled_footer: Option<&[u8; 64]>,
+) -> Result<([u8; 32], [u8; 32])> {
+    if package.publisher.is_some() {
+        return Err("package is already signed".into());
+    }
+    if package.filesystem != tree::NAME {
+        return Err("expected verified unsigned tree-v1 package".into());
+    }
+    let end = file.seek(SeekFrom::End(-64))?;
+    let mut original = [0; 64];
+    file.read_exact(&mut original)?;
+    if &original[..12] != HEADER
+        || u16::from_le_bytes(original[12..14].try_into()?) != tree::ID
+        || original[14..16] != [0; 2]
+        || original[28..32] != [0; 4]
+        || &original[32..] != package.digest.as_slice()
+        || sampled_footer.is_some_and(|sample| sample != &original)
+    {
+        return Err("unsigned tree-v1 signing footer differs from verified package".into());
+    }
+    let len = u32::from_le_bytes(original[16..20].try_into()?);
+    let size = u64::from_le_bytes(original[20..28].try_into()?);
+    let (_, offset) = super::section_geometry(end, false, len, size)?;
+    tree::check_layout(
+        offset,
+        size,
+        end.checked_add(64)
+            .ok_or("tree-v1 signing layout overflow")?,
+    )?;
+    if offset != package.offset || size != package.size {
+        return Err("tree-v1 signing section layout differs from verified package".into());
+    }
+
+    // One actual re-read of the bounded unsigned prefix. Check its original
+    // digest using the exact unsigned footer before changing its magic or
+    // obtaining a signature. Reuse that hash, never hash a second prefix.
+    let hash = super::prefix_hash(file, end)?;
+    let actual_unsigned: [u8; 32] = hash.clone().chain_update(&original[..32]).finalize().into();
+    if actual_unsigned != package.digest {
+        return Err("unsigned tree-v1 signing contents differ from verified package".into());
+    }
+    let key = public_key(private, false)?;
+    let publisher = fingerprint(&key)?;
+    let mut footer: [u8; 32] = original[..32].try_into()?;
+    footer[..12].copy_from_slice(SIGNED);
+    let digest = finish_signing(file, private, end, &key, footer, hash)?;
+    Ok((digest, publisher))
+}
+
+// Shared existing signature-domain and append operation. Legacy signing
+// retains its original key/seek/hash order; only the tree caller adds an
+// exact unsigned checksum witness and requires the returned signed digest.
+fn finish_signing(
+    file: &mut File,
+    private: &Path,
+    end: u64,
+    key: &[u8],
+    footer: [u8; 32],
+    mut hash: Sha256,
+) -> Result<[u8; 32]> {
+    hash.update(key);
     let mut input = tempfile::NamedTempFile::new()?;
     input.write_all(&message(&hash, &footer))?;
     let output = openssl("pkeyutl")
@@ -239,11 +311,12 @@ pub(super) fn sign(file: &mut File, package: &Package, private: &Path) -> Result
         return Err("Ed25519 signing failed".into());
     }
     file.seek(SeekFrom::Start(end))?;
-    file.write_all(&key)?;
+    file.write_all(key)?;
     file.write_all(&output.stdout)?;
     file.write_all(&footer)?;
     hash.update(&output.stdout);
     hash.update(footer);
-    file.write_all(&hash.finalize())?;
-    Ok(())
+    let digest: [u8; 32] = hash.finalize().into();
+    file.write_all(&digest)?;
+    Ok(digest)
 }

@@ -1,0 +1,11 @@
+[package]
+name = "bundle-fs-tree"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bundle-core.workspace = true
+bundle-fs.workspace = true
+bundle-sandbox.workspace = true
+libc.workspace = true
+sha2.workspace = true

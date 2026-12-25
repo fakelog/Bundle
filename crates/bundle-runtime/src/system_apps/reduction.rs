@@ -8,7 +8,7 @@ use super::{
     origin::{self, ObservedSlot, PolicyPin},
     policy,
 };
-use crate::snapshot::{self, MEMFD_THRESHOLD, SYSTEM_INSPECT_MAX_BYTES};
+use crate::snapshot::{self, SYSTEM_INSPECT_MAX_BYTES};
 use bundle_core::{Permission, Result};
 use bundle_permissions::{
     CanonicalReductionBinding, CanonicalReductionReceipt, CanonicalReductionReview,
@@ -316,7 +316,14 @@ impl RootProof {
                 "system_slot_size_outside_diagnostic_limit",
             ));
         }
-        let scratch_fd = if len > MEMFD_THRESHOLD {
+        let preparation = snapshot::prepare(slot.file_mut()).and_then(|preparation| {
+            preparation.check_slot_length(len)?;
+            Ok(preparation)
+        });
+        check_slot(&slot)?;
+        let preparation =
+            preparation.map_err(|_| Failure::blocked("system_slot_verification_failed"))?;
+        let scratch_fd = if preparation.needs_disk_scratch() {
             Some(scratch().ok_or(Failure::unknown("system_slot_scratch_unavailable"))?)
         } else {
             None
@@ -325,11 +332,13 @@ impl RootProof {
         check_slot(&slot)?;
         // Exactly the phase-one bounded immutable slot snapshot and common
         // format/checksum/signature verifier. No generic outside-file route.
-        let verified =
-            snapshot::snapshot_pinned_scratch_for_slot(slot.file_mut(), scratch_fd.as_ref(), len)
-                .and_then(|mut snapshot| {
-                    bundle_format::verify_memory_signature(&mut snapshot, crate::BACKENDS)
-                });
+        let verified = snapshot::snapshot_pinned_scratch_for_slot(
+            slot.file_mut(),
+            scratch_fd.as_ref(),
+            len,
+            preparation,
+        )
+        .and_then(|mut snapshot| crate::verify_immutable_image(&mut snapshot, true));
         check_slot(&slot)?;
         check_scratch().map_err(|_| Failure::unknown("system_reduction_scratch_changed"))?;
         let package = verified.map_err(|_| Failure::blocked("system_slot_verification_failed"))?;

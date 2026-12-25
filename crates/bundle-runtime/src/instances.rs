@@ -1,6 +1,7 @@
-use crate::{shared, verify, verify_snapshot};
+use crate::{shared, snapshot, verify, verify_snapshot};
 use bundle_core::Result;
 use bundle_format::Package;
+use bundle_fs::tree;
 use bundle_permissions::{Policy, instances as leases};
 use serde::Serialize;
 use std::{
@@ -123,12 +124,86 @@ impl From<Metadata> for Identity {
     }
 }
 
+/// Extra immutable-metadata witness for the actual peer executable, kept
+/// separately from the unchanged legacy candidate identity.
+#[derive(Eq, PartialEq)]
+struct TreeExecutableStamp {
+    identity: Identity,
+    gid: u32,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+impl TreeExecutableStamp {
+    fn read(file: &File) -> Result<Self> {
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err("tree supervisor executable not regular".into());
+        }
+        Ok(Self {
+            gid: meta.gid(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+            identity: Identity::from(meta),
+        })
+    }
+}
+
+/// Retain the original peer pin and authenticated read descriptor for the
+/// actual verified sealed tree. Neither a pathname nor a metadata-only
+/// observation may stand in for these held bytes at the stop cutover.
+struct TreePeerImage {
+    pin: File,
+    image: File,
+    stamp: snapshot::TreeSnapshotStamp,
+    proof: leases::TreePeerProof,
+    executable: TreeExecutableStamp,
+}
+impl TreePeerImage {
+    fn current(&self, peer: &leases::Peer) -> Result<()> {
+        self.proof.current(peer)?;
+        if snapshot::TreeSnapshotStamp::read(&self.image)? != self.stamp
+            || !self.stamp.matches_pin(&self.pin)?
+            || !self.stamp.matches_pin(self.proof.snapshot())?
+            || TreeExecutableStamp::read(self.proof.executable())? != self.executable
+        {
+            return Err("supervisor tree snapshot changed".into());
+        }
+        self.proof.current(peer)
+    }
+}
+
+/// Select the new provisional sealed lane only for a bounded anonymous
+/// native shmem candidate. If it fails, the exact preexisting legacy
+/// verifier remains available, but cannot accept an actual tree package.
+/// A successful provisional lane also cannot broaden legacy large policy.
+fn tree_candidate(pin: &File) -> Option<(File, snapshot::TreeSnapshotStamp)> {
+    let meta = pin.metadata().ok()?;
+    if !meta.is_file()
+        || meta.nlink() != 0
+        || meta.uid() != leases::uid()
+        || !(64..=tree::MAX_PACKAGE_BYTES).contains(&meta.len())
+    {
+        return None;
+    }
+    let mut fs = std::mem::MaybeUninit::uninit();
+    // SAFETY: fstatfs on the exact held O_PATH pin.
+    if unsafe { libc::fstatfs(pin.as_raw_fd(), fs.as_mut_ptr()) } != 0
+        || unsafe { fs.assume_init() }.f_type as libc::c_long != libc::TMPFS_MAGIC
+    {
+        return None;
+    }
+    let image = crate::system_apps::reopen_anonymous_inspection_snapshot(pin).ok()?;
+    let stamp = snapshot::TreeSnapshotStamp::read(&image).ok()?;
+    stamp.matches_pin(pin).ok()?.then_some((image, stamp))
+}
+
 struct Candidate {
     file: File,
     lock: leases::Owner,
     peer: leases::Peer,
     lease: Identity,
     snapshot: Identity,
+    tree_image: Option<TreePeerImage>,
     exe: Identity,
 }
 
@@ -139,33 +214,92 @@ impl Candidate {
         if leases::supervisor(&file)? != Some(lock) {
             return Err("supervisor lease changed".into());
         }
-        let snapshot = peer.snapshot(lock.offset)?;
-        let mut image =
-            shared::validated_snapshot(&snapshot, None)?.ok_or("invalid immutable snapshot")?;
-        if !target.matches(&verify(&mut image)?) {
+        let pin = peer.snapshot(lock.offset)?;
+        let original = Identity::from(pin.metadata()?);
+        let (mut image, tree_stamp) = match tree_candidate(&pin) {
+            Some((image, stamp)) => (image, Some(stamp)),
+            None => (
+                shared::validated_snapshot(&pin, None)?.ok_or("invalid immutable snapshot")?,
+                None,
+            ),
+        };
+        let package = verify(&mut image)?;
+        if !target.matches(&package) {
             return Err("supervisor snapshot digest differs".into());
         }
-        let snapshot = Identity::from(snapshot.metadata()?);
-        let exe = peer.executable()?;
-        let metadata = exe.metadata()?;
-        if !metadata.is_file() {
-            return Err("supervisor executable not regular".into());
-        }
-        let self_exe = fs::metadata("/proc/self/exe")?;
-        // Old/replaced system CLIs are deliberately unknown. Only the
-        // current CLI inode or the exact verified embedded artifact qualifies.
-        if metadata.dev() != self_exe.dev() || metadata.ino() != self_exe.ino() {
-            let mut image = File::open(format!("/proc/self/fd/{}", exe.as_raw_fd()))?;
-            if !target.matches(&verify(&mut image)?) {
-                return Err("supervisor executable differs".into());
+        let tree_image = if package.filesystem == tree::NAME {
+            let stamp = tree_stamp.ok_or("invalid immutable tree-v1 snapshot")?;
+            stamp.require_package(&package)?;
+            if package.publisher.is_none() {
+                return Err("unsigned tree-v1 supervisor".into());
             }
-        }
+            let proof = peer.tree_proof(lock.offset)?;
+            let executable = TreeExecutableStamp::read(proof.executable())?;
+            let held = TreePeerImage {
+                pin,
+                image,
+                stamp,
+                proof,
+                executable,
+            };
+            held.current(&peer)?;
+            Some(held)
+        } else {
+            // Fully sealed large memfds are an exception ONLY for actual
+            // tree packages. Keep the legacy >64 MiB mode requirement
+            // even where this provisional reader happened to work.
+            if tree_stamp.is_some()
+                && original.len > snapshot::MEMFD_THRESHOLD
+                && original.mode & 0o777 != 0o400
+            {
+                return Err("invalid legacy immutable snapshot".into());
+            }
+            None
+        };
+        let metadata = if let Some(tree_image) = &tree_image {
+            // The actual peer and self executable pins come from the same
+            // genuine proc custody as the snapshot. No raw alias can make
+            // a different supervisor look like the current CLI inode.
+            let pinned = tree_image.proof.executable();
+            let meta = pinned.metadata()?;
+            if !meta.is_file() {
+                return Err("supervisor executable not regular".into());
+            }
+            if !tree_image.proof.current_cli_executable() {
+                let mut executable = crate::system_apps::reopen_inspection_input(pinned)?;
+                if TreeExecutableStamp::read(&executable)? != tree_image.executable
+                    || !target.matches(&verify(&mut executable)?)
+                    || TreeExecutableStamp::read(&executable)? != tree_image.executable
+                    || TreeExecutableStamp::read(pinned)? != tree_image.executable
+                {
+                    return Err("supervisor executable differs".into());
+                }
+            }
+            tree_image.current(&peer)?;
+            meta
+        } else {
+            let exe = peer.executable()?;
+            let metadata = exe.metadata()?;
+            if !metadata.is_file() {
+                return Err("supervisor executable not regular".into());
+            }
+            let self_exe = fs::metadata("/proc/self/exe")?;
+            // Legacy exact current CLI inode or verified embedded artifact.
+            if metadata.dev() != self_exe.dev() || metadata.ino() != self_exe.ino() {
+                let mut image = File::open(format!("/proc/self/fd/{}", exe.as_raw_fd()))?;
+                if !target.matches(&verify(&mut image)?) {
+                    return Err("supervisor executable differs".into());
+                }
+            }
+            metadata
+        };
         let candidate = Self {
             file,
             lock,
             peer,
             lease,
-            snapshot,
+            snapshot: original,
+            tree_image,
             exe: Identity::from(metadata),
         };
         candidate.recheck()?;
@@ -178,13 +312,22 @@ impl Candidate {
         {
             return Err("supervisor lease changed".into());
         }
-        self.peer.validate()?;
-        if Identity::from(self.peer.snapshot(self.lock.offset)?.metadata()?) != self.snapshot
-            || Identity::from(self.peer.executable()?.metadata()?) != self.exe
-        {
-            return Err("supervisor identity changed".into());
+        if let Some(tree_image) = &self.tree_image {
+            // No fresh proc target opens at all while byte-zero request
+            // locks may exist in this process.
+            tree_image.current(&self.peer)?;
+            if Identity::from(tree_image.proof.executable().metadata()?) != self.exe {
+                return Err("supervisor executable changed".into());
+            }
+        } else {
+            self.peer.validate()?;
+            if Identity::from(self.peer.snapshot(self.lock.offset)?.metadata()?) != self.snapshot
+                || Identity::from(self.peer.executable()?.metadata()?) != self.exe
+            {
+                return Err("supervisor identity changed".into());
+            }
+            self.peer.validate()?;
         }
-        self.peer.validate()?;
         if leases::supervisor(&self.file)? != Some(self.lock) {
             return Err("supervisor lease changed".into());
         }

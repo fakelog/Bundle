@@ -685,6 +685,12 @@ impl Proc {
         self.mount
     }
 
+    /// Borrow the exact genuine proc root and numeric self anchors for the
+    /// independent host-side tree supervisor proof. No new path selection.
+    pub(super) fn peer_anchors(&self) -> (&File, &File, &CStr) {
+        (&self._proc, &self.process, &self.pid)
+    }
+
     // Canonical launch retains these anchors before the profile lease.
     // Under publisher custody compare exact current metadata only; avoid
     // walking a fresh /proc path or re-reading account maps/passwd.

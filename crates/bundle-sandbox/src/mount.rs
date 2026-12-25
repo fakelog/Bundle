@@ -112,6 +112,42 @@ pub fn enter_if_helper() -> Result<()> {
             }
             run_inner(&bwrap, &abi, rest, network, access)?
         }
+        [mode, abi, entry] if mode == "check-tree-v1" => {
+            let abi = StagedAbiLayout::open(control_text(abi)?)?;
+            abi.recheck()?;
+            let tree = super::tree_mount::MountedTree::open(&abi, control_text(entry)?)?;
+            abi.recheck()?;
+            tree.recheck(&abi)?;
+            0
+        }
+        [mode, identity, abi, network, devices, entry, rest @ ..] if mode == "run-tree-v1" => {
+            // The tree mode omits every FUSE driver control field. Verify
+            // exactly the same ABI, hardware and inner-sandbox prerequisites.
+            let identity = BwrapIdentity::decode(control_text(identity)?)?;
+            let bwrap = HelperBwrap::open(&identity)?;
+            let abi = StagedAbiLayout::open(control_text(abi)?)?;
+            let network = control_text(network)?.parse::<bool>()?;
+            let device_plan = control_text(devices)?;
+            let access = if device_plan.starts_with("serial-v1;") {
+                check_serial_stage(device_plan, network)?;
+                filter::DeviceAccess::Serial
+            } else {
+                if !absent("/run/bundle-serial")? {
+                    return Err("unexpected typed serial stage without typed plan".into());
+                }
+                super::devices::verify_staged(
+                    device_plan,
+                    std::path::Path::new("/run/bundle-devices"),
+                )?
+            };
+            abi.recheck()?;
+            let tree = super::tree_mount::MountedTree::open(&abi, control_text(entry)?)?;
+            abi.recheck()?;
+            if access == filter::DeviceAccess::Serial {
+                check_serial_stage(device_plan, network)?;
+            }
+            run_tree_inner(&bwrap, &abi, &tree, rest, network, access)?
+        }
         _ => return Err("invalid mount helper arguments".into()),
     };
     process::exit(code)
@@ -288,6 +324,35 @@ fn run_inner(
     inherit(&mut command, filter);
     super::bwrap::seal_exec(&mut command)?;
     abi.recheck()?;
+    let status = command.status()?;
+    Ok(status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))
+}
+
+fn run_tree_inner(
+    bwrap: &HelperBwrap,
+    abi: &StagedAbiLayout,
+    tree: &super::tree_mount::MountedTree,
+    args: &[OsString],
+    network: bool,
+    access: filter::DeviceAccess,
+) -> Result<i32> {
+    let filter = filter::application(network, access)?;
+    let mut command = bwrap.command()?;
+    command.arg("--seccomp").arg(filter.as_raw_fd().to_string());
+    abi.inner(&mut command)?;
+    // A raw /app bind or a later conflicting target would destroy the
+    // verified payload identity. The tree helper alone supplies the final
+    // exact read-only bind of its actual held, independently checked root.
+    tree.append_inner(abi, &mut command, args)?;
+    command.stdin(Stdio::null());
+    limits::restrict(&mut command, limits::Target::Application);
+    inherit(&mut command, filter);
+    super::tree_payload::check_command_budget(&command)?;
+    super::bwrap::seal_exec(&mut command)?;
+    abi.recheck()?;
+    tree.recheck(abi)?;
     let status = command.status()?;
     Ok(status
         .code()

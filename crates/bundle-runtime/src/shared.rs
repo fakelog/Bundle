@@ -2,9 +2,10 @@
 //! POSIX read lock at byte fd of the private per-digest directory. Linux flock
 //! is independent of these record locks and serializes lookup and publication.
 //! Neither mechanism leaves stale records after SIGKILL.
-use super::{snapshot, verify};
+use super::{require_tree_execution, snapshot, verify, verify_immutable_image};
 use bundle_core::{Permission, Result};
 use bundle_format::Package;
+use bundle_fs::tree;
 use bundle_permissions::{OrdinaryProfile, Policy, SystemProfile};
 use std::{
     fs::{File, OpenOptions},
@@ -102,45 +103,85 @@ pub(super) fn acquire(
     source: &mut File,
     check: impl Fn(&File, &Package) -> Result<Vec<Permission>>,
     use_preapproval: bool,
+    launching: bool,
 ) -> Result<Shared> {
     let meta = source.metadata()?;
     if !meta.is_file() {
         return Err("expected regular bundle".into());
     }
     // Never select a running image by an unverified footer or pathname.
-    let (digest, signer, preapproved, system, mut ordinary) = {
-        let observed = verify(source)?;
-        let preapproved = check(source, &observed)?;
-        let system = if use_preapproval && !preapproved.is_empty() {
-            let publisher = observed
-                .publisher
-                .as_ref()
-                .ok_or("system application must be signed")?;
-            // Validate canonical account and existing publisher pin before
-            // creating only this actual launch's digest directory.
-            Some(Arc::new(SystemProfile::acquire(
-                &observed.manifest.id,
-                &observed.digest,
-                publisher,
-            )?))
-        } else {
-            None
-        };
-        let ordinary = if system.is_none() {
-            Some(Policy::acquire_ordinary(
-                &observed.digest,
-                &observed.manifest,
-            )?)
-        } else {
-            None
-        };
-        (
-            observed.digest,
-            observed.publisher,
-            preapproved,
-            system,
-            ordinary,
+    let observed = verify(source)?;
+    let preapproved = check(source, &observed)?;
+    let canonical_system = use_preapproval && !preapproved.is_empty();
+    let tree = observed.filesystem == tree::NAME;
+    // Actual tree launch must be signed before profile acquisition. The
+    // canonical system and native v2 ordinary lanes check the exact actual
+    // publisher root, never substitute the legacy path's pin for it.
+    if tree && launching {
+        if observed.publisher.is_none() {
+            return Err("tree-v1 execution requires a signed, locally trusted publisher".into());
+        }
+        if !canonical_system && !observed.manifest.document_recipient_profile_v2() {
+            require_tree_execution(&observed)?;
+        }
+    }
+    // A new backend uses an independent, fully verified, sealed image
+    // before profile creation and does not initially reuse peer snapshots.
+    // Legacy profile-then-copy/reuse ordering and leases stay unchanged.
+    let tree_image = if tree {
+        let mut image = snapshot::verified_tree(source, meta.len(), &observed)?;
+        let package = verify_immutable_image(&mut image, false)?;
+        if package.digest != observed.digest
+            || package.publisher != observed.publisher
+            || package.manifest.id != observed.manifest.id
+            || package.filesystem != observed.filesystem
+            || package.offset != observed.offset
+            || package.size != observed.size
+        {
+            return Err("tree-v1 bundle or publisher changed during snapshot".into());
+        }
+        if check(source, &package)? != preapproved {
+            return Err("system application preapproval changed during snapshot".into());
+        }
+        Some((image, package))
+    } else {
+        None
+    };
+    let system = if canonical_system {
+        let publisher = observed
+            .publisher
+            .as_ref()
+            .ok_or("system application must be signed")?;
+        // Validate canonical account and existing publisher pin before
+        // creating only this actual launch's digest directory.
+        Some(Arc::new(SystemProfile::acquire(
+            &observed.manifest.id,
+            &observed.digest,
+            publisher,
+        )?))
+    } else {
+        None
+    };
+    let mut ordinary = if system.is_none() {
+        Some(
+            if tree && launching && observed.manifest.document_recipient_profile_v2() {
+                Policy::acquire_trusted_tree_ordinary(
+                    &observed.digest,
+                    &observed.manifest,
+                    observed
+                        .publisher
+                        .as_ref()
+                        .ok_or("tree-v1 signer missing")?,
+                )?
+            } else {
+                if tree && launching {
+                    require_tree_execution(&observed)?;
+                }
+                Policy::acquire_ordinary(&observed.digest, &observed.manifest)?
+            },
         )
+    } else {
+        None
     };
     // Arc clones share the *same* descriptor; no dup/open/close of this
     // directory after publishing its POSIX snapshot lease.
@@ -150,18 +191,27 @@ pub(super) fn acquire(
         _ => return Err("missing or inconsistent profile acquisition".into()),
     };
     profile.lock()?;
-    let mut image = match existing(&profile, meta.len())? {
-        Some(image) => image,
-        None => snapshot::snapshot(source)?,
+    let (mut image, package) = match tree_image {
+        Some(verified) => verified,
+        None => {
+            let mut image = match existing(&profile, meta.len())? {
+                Some(image) => image,
+                None => snapshot::snapshot(source)?,
+            };
+            // Parse permissions and entry only from the pinned, verified image.
+            let package = verify_immutable_image(&mut image, false)?;
+            if package.digest != observed.digest
+                || package.publisher != observed.publisher
+                || package.filesystem == tree::NAME
+            {
+                return Err("bundle or publisher changed during snapshot".into());
+            }
+            if check(source, &package)? != preapproved {
+                return Err("system application preapproval changed during snapshot".into());
+            }
+            (image, package)
+        }
     };
-    // Parse permissions and entry only from the pinned, verified image.
-    let package = verify(&mut image)?;
-    if package.digest != digest || package.publisher != signer {
-        return Err("bundle or publisher changed during snapshot".into());
-    }
-    if check(source, &package)? != preapproved {
-        return Err("system application preapproval changed during snapshot".into());
-    }
     if let Some(proof) = &system {
         proof.revalidate()?;
     }

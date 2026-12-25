@@ -24,6 +24,10 @@ fn open_package(path: &Path) -> Result<i32> {
     }
     let mut file = open_regular(path)?;
     let package = bundle_runtime::verify_snapshot(&mut file)?;
+    let tree = package.filesystem == "tree-v1";
+    if tree && package.publisher.is_none() {
+        return Err("tree-v1 execution requires a signed package".into());
+    }
     if let Some(publisher) = package.publisher.as_ref()
         && bundle_runtime::publisher_status(&package)? == "untrusted"
         && bundle_permissions::publisher_status(&package.manifest.id, None)? == "unsigned_allowed"
@@ -31,9 +35,29 @@ fn open_package(path: &Path) -> Result<i32> {
         if !bundle_permissions::confirm_publisher(&package.manifest.id, publisher)? {
             return Err("publisher enrollment cancelled; no trust recorded".into());
         }
+        if tree {
+            // Confirmation concerns the original actual verified build,
+            // not whatever currently occupies a pathname. Reverify a fresh
+            // sealed snapshot from this same held FD after the dialog and
+            // before the no-replace enrollment. No permission UI/grants.
+            let reviewed = bundle_runtime::verify_snapshot(&mut file)?;
+            if reviewed.filesystem != package.filesystem
+                || reviewed.digest != package.digest
+                || reviewed.publisher != package.publisher
+                || reviewed.manifest.id != package.manifest.id
+                || reviewed.offset != package.offset
+                || reviewed.size != package.size
+            {
+                return Err(
+                    "tree-v1 package changed during publisher confirmation; no trust recorded"
+                        .into(),
+                );
+            }
+        }
         bundle_permissions::enroll_publisher_if_absent(&package.manifest.id, publisher)?;
     }
     bundle_runtime::require_trust(&package)?;
+    bundle_runtime::require_tree_execution(&package)?;
     bundle_runtime::run_desktop_expected(&mut file, &package.key())
 }
 

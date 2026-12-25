@@ -5,7 +5,7 @@ use super::{
     diagnosis::{self, SystemAppExplanation},
     origin::{self, ObservedSlot, SlotFailure, SlotList},
 };
-use crate::snapshot::{self, MEMFD_THRESHOLD, SYSTEM_INSPECT_MAX_BYTES};
+use crate::snapshot::{self, SYSTEM_INSPECT_MAX_BYTES};
 use bundle_core::Result;
 use bundle_format::Package;
 use serde::Serialize;
@@ -155,7 +155,23 @@ pub fn inspect_system_slot_with_scratch(
     if slot.revalidate().is_err() {
         return Ok(SystemSlotInspection::changed(id));
     }
-    let scratch = if bytes > MEMFD_THRESHOLD {
+    let preparation = match snapshot::prepare(slot.file_mut()).and_then(|preparation| {
+        preparation.check_slot_length(bytes)?;
+        Ok(preparation)
+    }) {
+        Ok(preparation) => preparation,
+        Err(_) => {
+            if slot.revalidate().is_err() {
+                return Ok(SystemSlotInspection::changed(id));
+            }
+            return Ok(failed_snapshot(
+                id,
+                &slot,
+                "system_slot_verification_failed",
+            ));
+        }
+    };
+    let scratch = if preparation.needs_disk_scratch() {
         let Some(dir) = scratch() else {
             return Ok(failed_snapshot(
                 id,
@@ -170,11 +186,13 @@ pub fn inspect_system_slot_with_scratch(
     if slot.revalidate().is_err() {
         return Ok(SystemSlotInspection::changed(id));
     }
-    let verified =
-        snapshot::snapshot_pinned_scratch_for_slot(slot.file_mut(), scratch.as_ref(), bytes)
-            .and_then(|mut snapshot| {
-                bundle_format::verify_memory_signature(&mut snapshot, crate::BACKENDS)
-            });
+    let verified = snapshot::snapshot_pinned_scratch_for_slot(
+        slot.file_mut(),
+        scratch.as_ref(),
+        bytes,
+        preparation,
+    )
+    .and_then(|mut snapshot| crate::verify_immutable_image(&mut snapshot, true));
     // Always recheck the exact original file/chain/proc/user witness even
     // when verification failed. A superseded file must not be reported as
     // a failed/observed artifact of the current slot.

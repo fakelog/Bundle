@@ -16,6 +16,10 @@ use std::{
     path::Path,
 };
 
+mod tree_peer;
+#[doc(hidden)]
+pub use tree_peer::TreePeerProof;
+
 const DIR: &str = ".instances-v1";
 
 pub fn uid() -> u32 {
@@ -146,6 +150,7 @@ pub fn request_stop(file: &File) -> io::Result<()> {
 pub struct Peer {
     pub pidfd: File,
     proc: File,
+    pid: i32,
 }
 
 impl Peer {
@@ -160,7 +165,7 @@ impl Peer {
             .read(true)
             .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(format!("/proc/{pid}"))?;
-        let peer = Self { pidfd, proc };
+        let peer = Self { pidfd, proc, pid };
         peer.validate()?;
         Ok(peer)
     }
@@ -216,6 +221,11 @@ impl Peer {
             return Err("peer is not in this PID namespace".into());
         }
         Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn tree_proof(&self, fd: RawFd) -> Result<TreePeerProof> {
+        TreePeerProof::prepare(self, fd)
     }
 
     pub fn snapshot(&self, fd: RawFd) -> Result<File> {

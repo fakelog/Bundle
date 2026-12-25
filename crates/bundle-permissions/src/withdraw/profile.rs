@@ -417,50 +417,57 @@ impl NativeDocumentChain {
         Ok(result)
     }
 
-    /// Retain the exact passive authority for a verified host grant.
-    /// The caller already checked the old root+publisher and empty digest
-    /// observation. If missing, create only this digest on this held root;
-    /// never retarget to a newly selected XDG spelling or accept EEXIST.
+    /// After the caller checks the original authority and absent digest,
+    /// create only that digest on this held root. No fresh XDG selection,
+    /// no EEXIST fallback. The caller syncs the parent outside any short
+    /// publisher guard.
+    fn bind_missing_profile(&mut self) -> Result<bool> {
+        use crate::system_profile::{DirStamp, open_at, route_directory_at};
+        self.held_current()?;
+        if self.chain.profile.is_some() {
+            return Ok(false);
+        }
+        let root = self.root_fd()?;
+        let name = CString::new(self.chain.key.as_bytes())?;
+        if DirStamp::at(root, &name)?.is_some() {
+            return Err("native digest profile appeared".into());
+        }
+        self.held_current()?;
+        // SAFETY: original checked native root and literal digest leaf.
+        if unsafe { libc::mkdirat(root.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // Do not accept EEXIST or reopen a newly selected state path.
+        let pinned = route_directory_at(root.as_raw_fd(), &name, None)?;
+        let root_mark = DirStamp::read_profile_route(root)?;
+        let mark = DirStamp::read_profile_route(&pinned)?
+            .launch_private(unsafe { libc::geteuid() }, Some(root_mark.id.mount))?;
+        if mark.id.same_inode(root_mark.id) || DirStamp::at(root, &name)? != Some(mark) {
+            return Err("native digest profile changed".into());
+        }
+        let profile = open_at(
+            pinned.as_raw_fd(),
+            c".",
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )?;
+        if DirStamp::read_profile_route(&profile)? != mark {
+            return Err("native digest profile changed".into());
+        }
+        let root = self.chain.root.as_ref().ok_or("missing held native root")?;
+        self.proof.bind_created_profile(root, &profile)?;
+        self.chain.profile = Some(profile);
+        self.held_current()?;
+        Ok(true)
+    }
+
     pub(crate) fn into_host_policy(
         mut self,
         digest: &[u8; 32],
         manifest: &bundle_core::Manifest,
     ) -> Result<Policy> {
-        use crate::system_profile::{DirStamp, open_at, route_directory_at};
         self.proof.identity(digest)?;
-        self.held_current()?;
-        if self.chain.profile.is_none() {
-            let root = self.root_fd()?;
-            let name = CString::new(self.chain.key.as_bytes())?;
-            if DirStamp::at(root, &name)?.is_some() {
-                return Err("native serial profile appeared".into());
-            }
-            self.held_current()?;
-            // SAFETY: original checked native root and literal digest leaf.
-            if unsafe { libc::mkdirat(root.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            // mkdir success is not itself proof against a same-UID rename;
-            // require the same retained native named child from now on.
-            let pinned = route_directory_at(root.as_raw_fd(), &name, None)?;
-            let root_mark = DirStamp::read_profile_route(root)?;
-            let mark = DirStamp::read_profile_route(&pinned)?
-                .launch_private(unsafe { libc::geteuid() }, Some(root_mark.id.mount))?;
-            if mark.id.same_inode(root_mark.id) || DirStamp::at(root, &name)? != Some(mark) {
-                return Err("native serial profile changed".into());
-            }
-            let profile = open_at(
-                pinned.as_raw_fd(),
-                c".",
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
-            )?;
-            if DirStamp::read_profile_route(&profile)? != mark {
-                return Err("native serial profile changed".into());
-            }
-            root.sync_all()?;
-            let root = self.chain.root.as_ref().ok_or("missing held native root")?;
-            self.proof.bind_created_profile(root, &profile)?;
-            self.chain.profile = Some(profile);
+        if self.bind_missing_profile()? {
+            self.root_fd()?.sync_all()?;
             self.held_current()?;
         }
         let Self { chain, proof } = self;
@@ -471,6 +478,59 @@ impl NativeDocumentChain {
             document_root: Some(proof),
         };
         Policy::open_acquired_inner(digest, manifest, acquired, false)
+    }
+
+    /// Tree execution needs an already-trusted signer in the actual native
+    /// state root *before* creating any digest directory. A legacy-path pin
+    /// observation is not this authority; missing root/pin fails closed.
+    pub(crate) fn acquire_trusted_tree_ordinary(
+        digest: &[u8; 32],
+        app: &str,
+        publisher: &[u8; 32],
+    ) -> Result<crate::OrdinaryProfile> {
+        use crate::audit::{AuditError, NativePublisherPin};
+        let mut opened = Self::passive(digest)?;
+        let pin =
+            NativePublisherPin::prepare_on(opened.root_fd()?, opened.profile_fd(), app, &|| {
+                opened.held_current().map_err(|_| AuditError::Changed)
+            })?;
+        let sample = |opened: &Self| -> Result<()> {
+            if pin
+                .sample_on(opened.root_fd()?, &|| {
+                    opened.held_current().map_err(|_| AuditError::Changed)
+                })?
+                .as_deref()
+                != Some(publisher.as_slice())
+            {
+                return Err("tree-v1 requires the exact trusted native publisher".into());
+            }
+            Ok(())
+        };
+        sample(&opened)?;
+        let guard = pin.prepare_lock(opened.root_fd()?, &|| {
+            opened.held_current().map_err(|_| AuditError::Changed)
+        })?;
+        guard
+            .try_lock_shared()
+            .map_err(|_| "native publisher busy")?;
+        let check_lock = |opened: &Self| -> Result<()> {
+            pin.validate_lock(&guard, opened.root_fd()?, &|| {
+                opened.held_current().map_err(|_| AuditError::Changed)
+            })?;
+            sample(opened)
+        };
+        check_lock(&opened)?;
+        let created = opened.bind_missing_profile()?;
+        check_lock(&opened)?;
+        // No parent sync, full route walk, or proc scan under the short
+        // publisher guard. Revalidate the same native authority afterward.
+        drop(guard);
+        if created {
+            opened.root_fd()?.sync_all()?;
+        }
+        opened.current()?;
+        sample(&opened)?;
+        opened.into_ordinary()
     }
 
     pub(crate) fn provision_reduction(digest: &[u8; 32]) -> Result<Self> {
@@ -486,8 +546,12 @@ impl NativeDocumentChain {
         allow_existing_alias: bool,
     ) -> Result<crate::OrdinaryProfile> {
         let opened = Self::inspect_inner(digest, true, allow_existing_alias, &mut false)?;
-        opened.current()?;
-        let Self { chain, proof } = opened;
+        opened.into_ordinary()
+    }
+
+    fn into_ordinary(self) -> Result<crate::OrdinaryProfile> {
+        self.current()?;
+        let Self { chain, proof } = self;
         let Chain { root, profile, .. } = chain;
         let root = root.ok_or("document profile root unavailable")?;
         let profile = profile.ok_or("document profile unavailable")?;

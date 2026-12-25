@@ -462,9 +462,16 @@ pub(crate) fn open_inspection_input(path: &Path) -> Result<File> {
         .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
         .open(path)
         .map_err(|_| "cannot open bundle input")?;
-    let input = InputPin::open(&pin).map_err(|_| "cannot authenticate regular bundle input")?;
+    reopen_inspection_input(&pin)
+}
+
+/// Reopen the already pinned regular input, with the same authenticated
+/// numeric procfd proof. Tree supervisor executable verification must not
+/// select another pathname or follow an unauthenticated proc alias.
+pub(crate) fn reopen_inspection_input(pin: &File) -> Result<File> {
+    let input = InputPin::open(pin).map_err(|_| "cannot authenticate regular bundle input")?;
     input
-        .reopen(&pin)
+        .reopen(pin)
         .map_err(|_| "cannot safely read authenticated bundle input".into())
 }
 

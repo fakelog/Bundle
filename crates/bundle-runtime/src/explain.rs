@@ -47,11 +47,11 @@ pub struct EntryPaths {
 
 #[derive(Serialize)]
 pub struct Host {
-    pub filesystem_driver: bool,
+    pub filesystem_driver: Option<bool>,
     // Legacy candidate flag, not an active check of the version or CLI flags.
     pub bwrap_executable: bool,
     pub bwrap_metadata_status: &'static str,
-    pub fuse_character_device: bool,
+    pub fuse_character_device: Option<bool>,
     pub graphical_session_cue: bool,
     pub consent_address_resolved: Option<bool>,
     pub proxy_version_and_startup: &'static str,
@@ -122,25 +122,29 @@ pub fn explain_permissions_with_scratch(
         diagnosis::check_outside(&input, file)?;
         package
     } else {
-        let dir = if diagnosis::authenticated(&input)
-            && file.metadata()?.len() > super::snapshot::MEMFD_THRESHOLD
-        {
+        let preparation = super::prepare_snapshot(file)
+            .map_err(|_| "cannot verify package snapshot with safe anonymous scratch")?;
+        let dir = if diagnosis::authenticated(&input) && preparation.needs_disk_scratch() {
             scratch()
         } else {
             // If procfd itself was unverifiable, do not trust a directory
             // obtained through a topology helper. Small memfd remains usable.
             None
         };
-        super::verify_snapshot_pinned_scratch(file, dir.as_ref())
+        super::verify_snapshot_pinned_scratch_prepared(file, dir.as_ref(), preparation)
             .map_err(|_| "cannot verify package snapshot with safe anonymous scratch")?
     };
     let system_app = diagnosis::observe(&input, file, &package);
+    let tree = package.filesystem == bundle_fs::tree::NAME;
     let manifest = &package.manifest;
     let legacy = manifest.permission.is_none();
     let unsigned_required_x11 = package.publisher.is_none() && manifest.required(Permission::X11);
     let unsigned_required_cups = package.publisher.is_none() && manifest.required(Permission::Cups);
     let unsigned_required_pcsc = package.publisher.is_none() && manifest.required(Permission::Pcsc);
     let mut blockers = BTreeSet::new();
+    if tree && package.publisher.is_none() {
+        blockers.insert("tree_v1_signed_publisher_required");
+    }
     if unsigned_required_x11 {
         // Runtime refuses this before asking for any permissions.
         blockers.insert("x11_signed_publisher_required");
@@ -158,7 +162,15 @@ pub fn explain_permissions_with_scratch(
     // follow a second (possibly alternate HOME/XDG) ordinary state path for
     // a possible system input, even if its matched root rule is empty.
     let publisher_status = if outside {
-        super::publisher_status(&package).unwrap_or("state_error")
+        if tree && manifest.document_recipient_profile_v2() {
+            // For the new native tree launch, use the noncreating rooted
+            // audit, not a legacy pin observed through another path.
+            super::audit_persistent_permissions(&package)
+                .map(|audit| audit.trust)
+                .unwrap_or("state_error")
+        } else {
+            super::publisher_status(&package).unwrap_or("state_error")
+        }
     } else {
         "unchecked"
     };
@@ -183,6 +195,9 @@ pub fn explain_permissions_with_scratch(
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } == 0 {
         blockers.insert("root_execution_refused");
+    }
+    if tree && super::require_tree_launch_credentials().is_err() {
+        blockers.insert("tree_v1_user_credentials_unsupported");
     }
     // The direct path checks publisher trust and qualifies the host bwrap
     // before consent. Explain checks only the passive part of qualification.
@@ -307,14 +322,28 @@ pub fn explain_permissions_with_scratch(
     // readiness. Keep them separate from unreadable policy and hard blockers.
     let mut runtime_unchecked = BTreeSet::from([
         "bwrap_version_and_options",
-        "driver_abi_and_mount",
+        if tree {
+            "tree_payload_materialization_and_read_only_mount"
+        } else {
+            "driver_abi_and_mount"
+        },
         "namespace_setup",
         "application_startup",
         "file_manager_routing",
         "embedded_runtime_version",
         "managed_registration_and_pin",
     ]);
-    let resources = if outside {
+    let resources = if outside
+        && tree
+        && (package.publisher.is_none()
+            || publisher_status != "trusted"
+            || super::require_tree_launch_credentials().is_err())
+    {
+        // In particular, do not resolve a consent or filtered-session-bus
+        // address for a tree that cannot currently pass execution trust.
+        runtime_unchecked.insert("tree_resources_unchecked_without_execution_trust");
+        explain::Resources::default()
+    } else if outside {
         let publisher_trusted = match publisher_status {
             "trusted" => Some(true),
             "revoked" | "untrusted" | "signature_required" | "unsigned_allowed" => Some(false),
@@ -409,11 +438,11 @@ pub fn explain_permissions_with_scratch(
         },
     };
     let mut host = Host {
-        filesystem_driver: super::driver(package.filesystem).is_ok(),
+        filesystem_driver: (!tree).then(|| super::driver(package.filesystem).is_ok()),
         bwrap_executable: bwrap_metadata_status == "ok",
         bwrap_metadata_status,
-        fuse_character_device: fs::metadata("/dev/fuse")
-            .is_ok_and(|m| m.file_type().is_char_device()),
+        fuse_character_device: (!tree)
+            .then(|| fs::metadata("/dev/fuse").is_ok_and(|m| m.file_type().is_char_device())),
         graphical_session_cue: super::desktop_session(),
         consent_address_resolved: None,
         proxy_version_and_startup: if !outside
@@ -435,7 +464,7 @@ pub fn explain_permissions_with_scratch(
             "fuse_character_device_unavailable",
         ),
     ] {
-        if !candidate {
+        if candidate == Some(false) {
             blockers.insert(why);
         }
     }
@@ -450,7 +479,13 @@ pub fn explain_permissions_with_scratch(
             && !unsigned_required_pcsc
             && consent_state_readable
             && host.bwrap_executable
-            && matches!(publisher_status, "trusted" | "unsigned_allowed")
+            && if tree {
+                package.publisher.is_some()
+                    && publisher_status == "trusted"
+                    && super::require_tree_launch_credentials().is_ok()
+            } else {
+                matches!(publisher_status, "trusted" | "unsigned_allowed")
+            }
         {
             if !host.graphical_session_cue {
                 direct.insert("required_pending_no_graphical_session");
@@ -483,7 +518,11 @@ pub fn explain_permissions_with_scratch(
         },
         permissions: rows,
         runtime_unchecked,
-        limitations: "Ordinary runtime rules, not launch readiness. System application slot admission, desktop routing, managed registration/pin identity, historical embedded runtime, bwrap version and advertised options, service responses, open handles, namespace creation, driver ABI, mount and application startup are not verified.",
+        limitations: if tree {
+            "Ordinary runtime rules, not launch readiness. Tree payload does not use a FUSE filesystem driver; separate Documents Portal resources may still require FUSE. System slot admission, desktop routing, managed registration/pin identity, historical embedded runtime, bwrap tree options, service responses, open handles, namespace creation, bounded tree materialization, read-only mount and application startup are not verified."
+        } else {
+            "Ordinary runtime rules, not launch readiness. System application slot admission, desktop routing, managed registration/pin identity, historical embedded runtime, bwrap version and advertised options, service responses, open handles, namespace creation, driver ABI, mount and application startup are not verified."
+        },
         system_app,
     })
 }

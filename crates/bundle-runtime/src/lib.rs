@@ -14,10 +14,11 @@ pub use managed::{ManagedInput, run_managed_pinned};
 mod system_apps;
 use bundle_core::{Permission, Result};
 use bundle_format::Package;
-use bundle_fs::FilesystemBackend;
+use bundle_fs::{FilesystemBackend, tree};
 use bundle_fs_dwarfs::Dwarfs;
 use bundle_fs_erofs::Erofs;
 use bundle_fs_squashfs::Squashfs;
+use bundle_fs_tree::Tree;
 pub use bundle_permissions::{
     BatchFailure, BatchOutcome, ReviewedState, ReviewedStates, batch_scope_allowed, set_publisher,
     with_existing_publisher_lock,
@@ -56,7 +57,7 @@ pub fn open_system_policy_candidate_input(path: &std::path::Path) -> Result<std:
 
 use std::io::{Read, Seek};
 
-const BACKENDS: &[&dyn FilesystemBackend] = &[&Erofs, &Squashfs, &Dwarfs];
+const BACKENDS: &[&dyn FilesystemBackend] = &[&Erofs, &Squashfs, &Dwarfs, &Tree];
 
 pub fn filesystem(name: &str) -> Result<&'static dyn FilesystemBackend> {
     BACKENDS
@@ -105,21 +106,54 @@ pub fn verify_memory_signature(file: &mut (impl Read + Seek)) -> Result<Package>
 
 /// Verify an immutable snapshot without opening permission or publisher state.
 pub fn verify_snapshot(file: &mut std::fs::File) -> Result<Package> {
-    verify(&mut snapshot::snapshot(file)?)
+    verify_immutable_image(&mut snapshot::snapshot(file)?, false)
+}
+
+/// Verification of an actual immutable image, not a generic input reader.
+/// Keep structural verification independent of execution trust.
+fn verify_immutable_image(image: &mut std::fs::File, memory_signature: bool) -> Result<Package> {
+    let package = if memory_signature {
+        verify_memory_signature(image)?
+    } else {
+        verify(image)?
+    };
+    snapshot::require_actual_custody(image, &package)?;
+    Ok(package)
+}
+
+/// Capture a single bounded footer observation before selecting disk scratch.
+/// The prepared verifier consumes it on the same exact source, so a
+/// recognized tree cannot fall back to a legacy copy.
+#[doc(hidden)]
+pub use snapshot::SnapshotPreparation;
+
+#[doc(hidden)]
+pub fn prepare_snapshot(file: &mut std::fs::File) -> Result<SnapshotPreparation> {
+    snapshot::prepare(file)
+}
+
+#[doc(hidden)]
+pub fn verify_snapshot_pinned_scratch_prepared(
+    file: &mut std::fs::File,
+    scratch: Option<&std::fs::File>,
+    preparation: SnapshotPreparation,
+) -> Result<Package> {
+    verify_immutable_image(
+        &mut snapshot::snapshot_pinned_scratch_prepared(file, scratch, Some(preparation))?,
+        true,
+    )
 }
 
 /// Verify a package without choosing a disk scratch path implicitly.
-/// Snapshots up to 64 MiB use a sealed memfd. Larger snapshots require an
-/// already pinned, caller-validated disk directory; there is no fallback.
+/// Snapshots up to 64 MiB and all recognized bounded tree-v1 snapshots
+/// use a sealed memfd. Larger non-tree snapshots require an already pinned,
+/// caller-validated disk directory; there is no fallback.
 /// Signature verification itself does not create temporary files.
 pub fn verify_snapshot_pinned_scratch(
     file: &mut std::fs::File,
     scratch: Option<&std::fs::File>,
 ) -> Result<Package> {
-    bundle_format::verify_memory_signature(
-        &mut snapshot::snapshot_pinned_scratch(file, scratch)?,
-        BACKENDS,
-    )
+    verify_immutable_image(&mut snapshot::snapshot_pinned_scratch(file, scratch)?, true)
 }
 
 /// Without an expected digest, this operation is strictly plan-only. A caller
@@ -166,10 +200,41 @@ pub fn require_trust(package: &Package) -> Result<()> {
     bundle_permissions::require_publisher(&package.manifest.id, package.publisher.as_ref())
 }
 
+/// Executable activation of the explicit tree backend requires an already
+/// trusted signing key. This does not enroll publishers or change the
+/// structural verify/sign/inspect contract, nor legacy activation policy.
+#[doc(hidden)]
+pub fn require_tree_execution(package: &Package) -> Result<()> {
+    if package.filesystem == tree::NAME {
+        if package.publisher.is_none() {
+            return Err("tree-v1 execution requires a signed, locally trusted publisher".into());
+        }
+        require_trust(package)?;
+    }
+    Ok(())
+}
+
+fn require_tree_launch_credentials() -> Result<()> {
+    let (mut uid, mut euid, mut suid) = (0, 0, 0);
+    let (mut gid, mut egid, mut sgid) = (0, 0, 0);
+    // SAFETY: distinct initialized live output pointers.
+    if unsafe { libc::getresuid(&mut uid, &mut euid, &mut suid) } != 0
+        || unsafe { libc::getresgid(&mut gid, &mut egid, &mut sgid) } != 0
+        || uid == 0
+        || uid != euid
+        || uid != suid
+        || gid != egid
+        || gid != sgid
+    {
+        return Err("tree-v1 execution requires unchanged non-root user credentials".into());
+    }
+    Ok(())
+}
+
 pub fn inspect_permissions(
     file: &mut std::fs::File,
 ) -> Result<(Package, bundle_permissions::PermissionView)> {
-    let package = verify(&mut snapshot::snapshot(file)?)?;
+    let package = verify_snapshot(file)?;
     let view = bundle_permissions::PermissionView::open(&package.digest, &package.manifest)?;
     Ok((package, view))
 }
@@ -227,7 +292,7 @@ pub fn policy_pinned(
     file: &mut std::fs::File,
     expected: Option<&str>,
 ) -> Result<(Package, bundle_permissions::Policy)> {
-    let package = verify(&mut snapshot::snapshot(file)?)?;
+    let package = verify_snapshot(file)?;
     if expected.is_some_and(|key| key != package.key()) {
         return Err("package SHA-256 does not match expected digest".into());
     }
@@ -670,6 +735,17 @@ fn launch(
             if let Action::Launch(Launch::Managed(selected)) = &action {
                 selected.check(package)?;
             }
+            if package.filesystem == tree::NAME && matches!(&action, Action::Launch(_)) {
+                require_tree_launch_credentials()?;
+                if package.publisher.is_none() {
+                    return Err(
+                        "tree-v1 execution requires a signed, locally trusted publisher".into(),
+                    );
+                }
+                if expected.is_some_and(|key| key != package.key()) {
+                    return Err("desktop package changed".into());
+                }
+            }
             // All origins: reject missing/unsigned write declaration before
             // acquiring a digest profile or allowing any consent. A system
             // canonical trust proof is still acquired by shared::acquire for
@@ -783,6 +859,7 @@ fn launch(
             }
         },
         use_preapproval,
+        matches!(&action, Action::Launch(_)),
     )?;
     let package = &shared.package;
     if !package
@@ -898,7 +975,14 @@ fn launch(
                 .ok_or("missing ordinary profile acquisition")?,
         )?
     };
+    let launching_tree = package.filesystem == tree::NAME && matches!(&action, Action::Launch(_));
     let check_system = || -> Result<()> {
+        if launching_tree {
+            require_tree_launch_credentials()?;
+            if shared.system.is_none() && !package.manifest.document_recipient_profile_v2() {
+                require_tree_execution(package)?;
+            }
+        }
         if let Some(admission) = admission {
             admission.revalidate(file)?;
             if let Some(proof) = &shared.system {
@@ -954,7 +1038,21 @@ fn launch(
     }
     // Keep this exact executable pinned across desktop interaction; never
     // request permissions or open a picker for an unsupported sandbox.
-    let bwrap = CheckedBwrap::qualify()?;
+    let (bwrap, tree_preflight) = if package.filesystem == tree::NAME {
+        // No FUSE qualification, extraction, or fallback for tree-v1.
+        // Retain this exact verified original Shared.image borrow until
+        // the common launch transaction consumes it.
+        require_tree_launch_credentials()?;
+        let bwrap = CheckedBwrap::qualify_tree()?;
+        let preflight = bundle_sandbox::TreePreflight::open(
+            &shared.image,
+            (package.offset, package.size),
+            &package.manifest.entrypoint,
+        )?;
+        (bwrap, Some(preflight))
+    } else {
+        (CheckedBwrap::qualify()?, None)
+    };
     let launch_consent =
         |interactive: bool,
          managed_request: Option<(&managed::ManagedInput, managed::ManagedIntent<'_>)>|
@@ -1718,8 +1816,7 @@ fn launch(
         }
     };
     check_system()?;
-    let kind = driver_kind(package.filesystem)?;
-    let required_signer = if admission.is_some() {
+    let required_signer = if admission.is_some() || tree_preflight.is_some() {
         Some(
             package
                 .publisher
@@ -1729,9 +1826,28 @@ fn launch(
     } else {
         None
     };
+    if let Some(tree) = tree_preflight {
+        return bundle_sandbox::launch_tree_checked_with_serial_stdio(
+            &bwrap,
+            tree,
+            (shared.profile.as_ref(), &shared.image),
+            access,
+            args,
+            required_signer,
+            serial_stdio,
+            check_system,
+            || {
+                require_tree_launch_credentials()?;
+                if let Some(admission) = admission {
+                    admission.revalidate_metadata(file)?;
+                }
+                Ok(())
+            },
+        );
+    }
     bundle_sandbox::launch_checked_with_serial_stdio(
         &bwrap,
-        kind,
+        driver_kind(package.filesystem)?,
         shared.image.try_clone()?,
         (shared.profile.as_ref(), &shared.image),
         (package.offset, package.size),
@@ -1803,9 +1919,19 @@ pub use instances::{InstanceReport, InstanceTarget, StopReport, instances, stop_
 
 pub fn check(file: &mut std::fs::File) -> Result<&'static str> {
     let mut image = snapshot::snapshot(file)?;
-    let package = verify(&mut image)?;
+    let package = verify_immutable_image(&mut image, false)?;
     require_trust(&package)?;
     image.rewind()?;
+    if package.filesystem == tree::NAME {
+        require_tree_execution(&package)?;
+        bundle_sandbox::check_tree(
+            image,
+            package.offset,
+            package.size,
+            &package.manifest.entrypoint,
+        )?;
+        return Ok(package.filesystem);
+    }
     filesystem(package.filesystem)?.check_entry(
         image,
         package.offset,

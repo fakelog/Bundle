@@ -19,9 +19,53 @@
 
 По модели распространения Bundle близок к AppImage: приложение можно передать одним файлом. Изоляция и явные разрешения ближе к задаче Flatpak, но Bundle использует собственный формат и runtime. Это не совместимый загрузчик AppImage или Flatpak и не замена их экосистем.
 
-## Быстрый старт
+## Быстрый старт (версия разработки)
 
-Опубликованная версия **0.3.0** доступна для Linux x86_64. На странице релиза скачайте архив `bundle-0.3.0-linux-x86_64.tar.gz` и соответствующий файл `.sha256`. Для графического менеджера выберите архив `bundle-desktop` и установите необходимые Qt 6.12 Widgets и Wayland-плагин.
+Соберите доверенные CLI и runtime из одного checkout по
+[инструкции ниже](#установка-bundle). Для первого примера используем EROFS
+по умолчанию и собственное консольное приложение:
+
+```sh
+bundle doctor --for pack
+bundle doctor --for run
+mkdir AppDir
+printf '#!/bin/bash\necho "Hello from Bundle"\n' > AppDir/AppRun
+chmod +x AppDir/AppRun
+bundle pack AppDir -o org.example.Hello.bundle
+bundle inspect org.example.Hello.bundle
+bundle verify org.example.Hello.bundle
+./org.example.Hello.bundle
+```
+
+Приложение запускается **своим исполняемым файлом**, а не отдельной
+командой запуска Bundle. Для подписанной, проверенной и доверенной сборки
+(см. [подпись и доверие](#подписи-издателей)) можно использовать
+управляемую установку, затем открыть ярлык самого
+приложения или его собственный исполняемый вход:
+
+```sh
+bundle app install org.example.Hello-signed.bundle
+bundle app shortcut org.example.Hello
+entry=$(bundle app launcher-path org.example.Hello) && "$entry"
+```
+
+Если настроен системный обработчик, файловый менеджер предлагает
+«Открыть с помощью Bundle»: он передаёт пакет доверенному
+[Bundle Portal](docs/bundle-portal.md), не исполняя вложенный ELF.
+Выбор обработчика и обновление MIME-кэшей остаются за ОС/пользователем.
+В версии разработки также доступен явный [tree-v1](docs/tree-v1.md)
+для небольших нативных деревьев Linux x86_64 без FUSE-драйвера образа; EROFS остаётся
+форматом по умолчанию. Для tree-v1 необходима действительная подпись и
+локально доверенный подписант до проверки запуска и исполнения.
+
+> **Безопасность:** встроенный загрузчик автономного файла выполняется до создания песочницы. Не запускайте неизвестные файлы напрямую. Используйте доверенный установленный клиент, проверяйте содержимое, подпись и ключ издателя. Изоляция ещё не проходила независимый аудит.
+
+### Опубликованный v0.3.0 (прежний интерфейс)
+
+Архивы [v0.3.0 для Linux x86_64](https://github.com/fakelog/Bundle/releases/tag/v0.3.0)
+содержат прежний CLI/runtime, а не описанную здесь разрабатываемую версию.
+Для графического менеджера выберите архив `bundle-desktop` с Qt 6.12 Widgets
+и Wayland-плагином. Проверьте соответствующий SHA-256:
 
 ```sh
 sha256sum -c bundle-0.3.0-linux-x86_64.tar.gz.sha256
@@ -31,21 +75,10 @@ export PATH="$PWD:$PATH"
 bundle doctor
 ```
 
-Для простого примера с собственным консольным приложением:
-
-```sh
-mkdir AppDir
-printf '#!/bin/bash\necho "Hello from Bundle"\n' > AppDir/AppRun
-chmod +x AppDir/AppRun
-bundle pack AppDir -o org.example.Hello.bundle
-bundle inspect org.example.Hello.bundle
-bundle verify org.example.Hello.bundle
-bundle run org.example.Hello.bundle
-```
-
-Для упаковки нужен `mkfs.erofs`, для запуска — совместимый Bubblewrap, FUSE и `erofsfuse`. См. [требования опубликованной версии](https://github.com/fakelog/Bundle/blob/v0.3.0/README.md#установка-bundle).
-
-> **Безопасность:** встроенный загрузчик автономного файла выполняется до создания песочницы. Не запускайте неизвестные файлы напрямую. Используйте доверенный установленный клиент, проверяйте содержимое, подпись и ключ издателя. Изоляция ещё не проходила независимый аудит.
+Для старого архива, в том числе его прежнего интерфейса запуска, следуйте
+[руководству именно v0.3.0](https://github.com/fakelog/Bundle/blob/v0.3.0/README.md).
+Текущие tree-v1, управляемая установка и согласие через Bundle Portal
+не входят в опубликованный v0.3.0.
 
 ## Состояние проекта
 
@@ -193,15 +226,18 @@ bundle permissions diff reader.bundle reader-new.bundle --json
 
 | Задача | Что потребуется |
 | --- | --- |
-| Запуск | системный [Bubblewrap ≥ 0.12.0 без setuid и файловых capabilities](docs/host-setup.md#bubblewrap), [проверенный системный FUSE-драйвер](docs/host-setup.md#проверка-системных-fuse-драйверов) (EROFS: `erofsfuse` с `--offset`), libfuse и доступ к `/dev/fuse` |
-| Упаковка | `mkfs.erofs` из erofs-utils |
+| Запуск EROFS/SquashFS/DwarFS | системный [Bubblewrap ≥ 0.12.0 без setuid и файловых capabilities](docs/host-setup.md#bubblewrap), [проверенный системный FUSE-драйвер](docs/host-setup.md#проверка-системных-fuse-драйверов) (EROFS: `erofsfuse` с `--offset`), libfuse и доступ к `/dev/fuse` |
+| Упаковка EROFS (по умолчанию) | `mkfs.erofs` из erofs-utils |
+| [tree-v1](docs/tree-v1.md), явно | Нативная упаковка без mkfs; при запуске — квалифицированный Bubblewrap, приватный tmpfs и подпись/доверие; FUSE образа не нужен |
 | Подписанные пакеты | OpenSSL 3 с Ed25519 в `/usr/bin/openssl` |
 | Меню приложений | shared-mime-info и desktop-file-utils |
 
 Для уже выпущенного автономного файла обновление CLI не заменяет встроенный загрузчик: перепакуйте приложение с новым `bundle-runtime`.
 
 Ядро должно поддерживать непривилегированные пространства имён пользователей,
-FUSE, seccomp, `close_range` и `openat2`. Для фактического запуска новым
+seccomp, `close_range` и `openat2`. Для форматов с FUSE нужен также рабочий
+FUSE; tree-v1 использует ограниченный нативный tmpfs вместо FUSE образа.
+Для фактического запуска новым
 встроенным загрузчиком, **включая обычный переносимый Bundle**, необходимы
 подлинный procfs со ссылками на свой процесс и `statx` с `STATX_MNT_ID`.
 Если происхождение исполняемого файла не удаётся подтвердить, запуск
@@ -327,7 +363,7 @@ MIME-обработчик). Управляемый вход также подд�
 
 Сборка с явным `managed_launch_actions = "permission-v1"` может так же
 запросить одно поддерживаемое необязательное право через свой установленный
-исполняемый вход (`bundle app launcher-path ID`), без `bundle run`:
+исполняемый вход (`bundle app launcher-path ID`), без отдельной команды запуска:
 
 ```sh
 entry=$(bundle app launcher-path org.example.Reader)

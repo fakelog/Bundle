@@ -251,10 +251,15 @@ fn verified_review_package(path: &Path, digest: &str) -> Result<bundle_format::P
     }
     let mut source = bundle_runtime::open_explain_input(path)
         .map_err(|_| "cannot open an authenticated regular Bundle input")?;
-    // Use anonymous, immutable verification only. Keep the reviewed native
-    // scratch descriptor for large inputs, with no implicit TMPDIR or HOME
-    // fallback. Scratch topology checks confer no profile or portal rights.
-    let scratch = if source.metadata()?.len() > 64 * 1024 * 1024 {
+    // Retain the exact original source observation through immutable copying.
+    // Recognized trees must pass sealed verification without disk scratch,
+    // including inputs within the legacy memfd limit. Keep reviewed native
+    // scratch for large legacy inputs, with no implicit TMPDIR or HOME
+    // fallback. Neither path confers profile or portal rights.
+    let preparation = bundle_runtime::prepare_snapshot(&mut source)
+        .map_err(|_| "cannot verify immutable Bundle snapshot")?;
+    let tree = preparation.recognized_tree();
+    let scratch = if preparation.needs_disk_scratch() {
         Some(
             crate::ops::DiagnosticScratch::prepare()
                 .map_err(|_| "safe anonymous verification scratch unavailable")?,
@@ -262,11 +267,15 @@ fn verified_review_package(path: &Path, digest: &str) -> Result<bundle_format::P
     } else {
         None
     };
-    let package = bundle_runtime::verify_snapshot_pinned_scratch(
+    let package = bundle_runtime::verify_snapshot_pinned_scratch_prepared(
         &mut source,
         scratch.as_ref().map(crate::ops::DiagnosticScratch::file),
+        preparation,
     )
     .map_err(|_| "cannot verify immutable Bundle snapshot")?;
+    if tree && package.filesystem != bundle_fs::tree::NAME {
+        return Err("cannot verify immutable Bundle snapshot".into());
+    }
     if let Some(scratch) = &scratch {
         scratch
             .check()

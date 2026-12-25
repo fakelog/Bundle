@@ -422,7 +422,8 @@ SystemArtifact systemArtifact(const QVariant &v) {
                      u32(m["named_device_requests"])};
     need(a.bytes >= 64 && a.bytes <= 4ULL * 1024 * 1024 * 1024
         && a.namedDeviceRequests <= 65536
-        && oneOf(a.filesystem, {"erofs", "squashfs", "dwarfs"}));
+        && oneOf(a.filesystem, {"erofs", "squashfs", "dwarfs", "tree-v1"})
+        && (a.filesystem != "tree-v1" || a.bytes <= 167919820ULL));
     QString last;
     QStringList all, required;
     for (const auto &row : array(m["declared_builtins"], 15)) {

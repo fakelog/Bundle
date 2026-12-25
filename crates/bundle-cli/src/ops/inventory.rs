@@ -104,7 +104,13 @@ fn examine(
             // Recognize only deterministic malformed input outcomes from the
             // existing format reader. An unavailable verifier or I/O failure
             // must not be misreported as a definitely damaged package.
-            if let Some(io_error) = e.downcast_ref::<io::Error>() {
+            if let Some(tree_error) = e.downcast_ref::<bundle_fs::tree::TreeError>() {
+                // Codec structural/range/path/hash failures are deterministic;
+                // unavailable/unreadable input is not evidence of corruption.
+                if *tree_error == bundle_fs::tree::TreeError::Unreadable {
+                    report.integrity = "verification_failed";
+                }
+            } else if let Some(io_error) = e.downcast_ref::<io::Error>() {
                 if io_error.kind() != io::ErrorKind::UnexpectedEof {
                     report.integrity = "verification_failed";
                 }

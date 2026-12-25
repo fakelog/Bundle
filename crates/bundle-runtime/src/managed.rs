@@ -464,7 +464,18 @@ impl Managed<'_> {
         if self.intent.explicit() {
             self.intent.require_interactive(&self.input)?;
         }
-        require_trust(package)
+        if package.filesystem == bundle_fs::tree::NAME
+            && package.manifest.document_recipient_profile_v2()
+        {
+            // Actual tree's ordinary native publisher is checked against
+            // the same rooted profile before digest provisioning in Shared.
+            // A legacy path observation cannot replace that authority.
+            // Managed identity/opt-in checks above still run on both source
+            // and exact sealed snapshot and no enrollment is permitted.
+            Ok(())
+        } else {
+            require_trust(package)
+        }
     }
 }
 

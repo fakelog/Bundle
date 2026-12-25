@@ -12,6 +12,7 @@ mod permission_explain;
 mod permission_withdraw;
 mod sdk;
 mod system_apps;
+mod tree_author;
 use bundle_core::{Manifest, Permission, Result};
 use bundle_format::assemble;
 use bundle_fs::FilesystemBackend;
@@ -103,6 +104,19 @@ fn integrate(path: &Path, expected: Option<&str>, install: bool) -> Result<()> {
     }
     if install {
         bundle_runtime::require_trust(&package)?;
+        if package.filesystem == bundle_fs::tree::NAME {
+            let actual = bundle_runtime::verify_snapshot(&mut file)?;
+            if actual.filesystem != package.filesystem
+                || actual.digest != package.digest
+                || actual.publisher != package.publisher
+                || actual.manifest.id != package.manifest.id
+                || actual.offset != package.offset
+                || actual.size != package.size
+            {
+                return Err("tree-v1 package changed before registration".into());
+            }
+            bundle_runtime::require_tree_execution(&actual)?;
+        }
     }
     let source = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
     bundle_xdg::integrate(&source, &package.manifest, &key, install)?;
@@ -257,7 +271,8 @@ fn serial_access_observation(
 
 fn report_permissions(path: &Path) -> Result<()> {
     let (package, policy) = bundle_runtime::inspect_permissions(&mut File::open(path)?)?;
-    let allowed = bundle_runtime::require_trust(&package).is_ok();
+    let allowed = bundle_runtime::require_trust(&package).is_ok()
+        && bundle_runtime::require_tree_execution(&package).is_ok();
     // Desktop metadata is independent of the permissions policy. A damaged
     // shortcut receipt must not hide grants or prevent the UI from revoking them.
     let key = package.key();
@@ -368,9 +383,12 @@ fn authored_pack_options(
         if arg == "-o" && output.is_none() {
             output = Some(Path::new(args.next().ok_or("missing output")?));
         } else if arg == "--filesystem" && backend.is_none() {
-            backend = Some(bundle_runtime::filesystem(text(
-                args.next().ok_or("missing filesystem")?,
-            )?)?);
+            let name = text(args.next().ok_or("missing filesystem")?)?;
+            backend = Some(if name == bundle_fs::tree::NAME {
+                &bundle_fs_tree::Tree as &'static dyn FilesystemBackend
+            } else {
+                bundle_runtime::filesystem(name)?
+            });
         } else if arg == "--reproducible" && !reproducible {
             reproducible = true;
         } else if arg == "--source-date-epoch" && epoch.is_none() {
@@ -413,6 +431,15 @@ fn pack_with(
     backend: &dyn FilesystemBackend,
     repro: Option<&Reproducible>,
 ) -> Result<()> {
+    if backend.id() == bundle_fs::tree::ID {
+        if backend.name() != bundle_fs::tree::NAME || repro.is_some() {
+            return Err("tree-v1 requires the explicit manifest authoring route without EROFS reproducible options".into());
+        }
+        // Never use payload_root or create the old path-based tempdir:
+        // strict authoring proves raw source and actual final-parent overlap
+        // before any staging write, including interior bind aliases.
+        return tree_author::pack(root, manifest, dest);
+    }
     if repro.is_some() && !root.symlink_metadata()?.is_dir() {
         return Err("reproducible pack requires a non-symlink payload directory".into());
     }
@@ -454,12 +481,12 @@ const HELP: &str = "Bundle — Linux application containers
   bundle ops --help
   bundle system-apps list --json
   bundle system-apps inspect ID --json
-  bundle doctor [--for run|pack|desktop] [--json]
+  bundle doctor [--for run|pack|desktop] [--filesystem tree-v1] [--json]
   bundle sdk inspect APPDIR [--id ID | --manifest FILE] [--json]
   bundle sdk migrate --help
   bundle lint APPDIR [--id ID]
   bundle pack APPDIR -o OUTPUT [network] [wayland] [--device=dri] [audio] [documents] [notifications]
-  bundle pack PAYLOAD --manifest FILE [--filesystem erofs|squashfs|dwarfs] -o OUTPUT [--reproducible --source-date-epoch SECONDS --mkfs-sha256 DIGEST]
+  bundle pack PAYLOAD --manifest FILE [--filesystem erofs|squashfs|dwarfs|tree-v1] -o OUTPUT [--reproducible --source-date-epoch SECONDS --mkfs-sha256 DIGEST]
   bundle pack PAYLOAD ID ENTRY OUTPUT [network] [wayland] [--device=dri] [audio] [documents] [notifications]
   bundle sign FILE PRIVATE.pem -o OUTPUT
   bundle trust ID PUBLIC.pem
@@ -500,6 +527,9 @@ Raw serial data and hardware control can be exposed; see bundle devices --help.
 notifications and desktop-settings use a filtered local session bus.
 The addressed service calls are restricted; outgoing destinationless broadcast
 signals may pass. This is not a read-only or all-message D-Bus filter.
+tree-v1 is manifest-only pack; it does not support AppImage import or EROFS reproducible options.
+Tree-v1 execution and positive activation require a signed, locally trusted publisher.
+An unsigned authored tree-v1 package can be inspected, signed and verified subject to local trust policy.
 Open an application via its own executable or registered application entry.
 Only directly execute a portable .bundle from a source you trust.";
 
@@ -696,6 +726,12 @@ fn main() -> Result<()> {
             && fs_flag == "--filesystem"
             && flag == "-o" =>
         {
+            if text(name)? == bundle_fs::tree::NAME {
+                return Err(
+                    "tree-v1 is supported only for explicit manifest packing, not AppImage import"
+                        .into(),
+                );
+            }
             let manifest = read_manifest(manifest.as_ref())?;
             appimage::convert(
                 input.as_ref(),

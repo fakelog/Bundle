@@ -84,6 +84,7 @@ pub(crate) fn open_entry(
     })?;
     // Selection is point-in-time. Neither consent nor execution holds the
     // registry lock, follows a newly active revision or executes embedded ELF.
+    bundle_runtime::require_tree_execution(&selected)?;
     bundle_runtime::run_managed_pinned(&mut file, args, &selected, input)
 }
 
@@ -275,7 +276,8 @@ pub fn command(args: &[OsString]) -> Result<()> {
         return Store::with_read(|store| {
             let store = store.ok_or("no installed application registry")?;
             let entry = store.get(name)?;
-            store.load(name, &entry.active)?;
+            let (_, package) = store.load(name, &entry.active)?;
+            bundle_runtime::require_tree_execution(&package)?;
             if bundle_xdg::managed_shortcut_refresh(name)? {
                 println!("updated managed shortcut for {name} to this CLI");
             } else {
@@ -406,7 +408,8 @@ pub fn command(args: &[OsString]) -> Result<()> {
         (Some("shortcut"), [name]) => {
             let name = id(name)?;
             let entry = store.get(name)?;
-            store.load(name, &entry.active)?;
+            let (_, package) = store.load(name, &entry.active)?;
+            bundle_runtime::require_tree_execution(&package)?;
             bundle_xdg::managed_shortcut(name, true)?;
         }
         (Some("unshortcut"), [name]) => {

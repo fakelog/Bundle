@@ -17,16 +17,58 @@ Bundle packages an application, its resources, a manifest and an executable runt
 
 Bundle is AppImage-like in the way it distributes a single application file. Its explicit permission model addresses some of the same goals as Flatpak. It is a separate format and runtime, not a compatible AppImage or Flatpak loader, and does not replace their repositories or SDKs.
 
-## Get started
+## Get started (development version)
 
-The published release is [**v0.3.0** for Linux x86_64](https://github.com/fakelog/Bundle/releases/tag/v0.3.0). Download the archive and its matching `.sha256` file from the release page.
+Build the trusted CLI and runtime together from the same checkout using
+the [instructions below](#build-the-development-version). This example
+creates your own small console application, using the default EROFS format.
+
+```sh
+bundle doctor --for pack
+bundle doctor --for run
+mkdir AppDir
+printf '#!/bin/bash\necho "Hello from Bundle"\n' > AppDir/AppRun
+chmod +x AppDir/AppRun
+bundle pack AppDir -o org.example.Hello.bundle
+bundle inspect org.example.Hello.bundle
+bundle verify org.example.Hello.bundle
+./org.example.Hello.bundle
+```
+
+The application is its own executable. For a signed, verified and trusted
+package (see [signing and trust below](#permissions-and-signing)), install it
+as a managed application and open its own menu shortcut
+or executable launcher:
+
+```sh
+bundle app install org.example.Hello-signed.bundle
+bundle app shortcut org.example.Hello
+entry=$(bundle app launcher-path org.example.Hello) && "$entry"
+```
+
+A configured desktop handler offers “Open with Bundle”, dispatching the
+file as data to the trusted [Bundle Portal](docs/bundle-portal.md). MIME
+cache refresh and handler choice remain the distributor's/user's responsibility.
+For small native Linux x86_64 payloads there is also the explicit [tree-v1](docs/tree-v1.md)
+format without a payload FUSE driver. EROFS remains the default. A tree-v1
+package must have a valid signature and an already trusted local publisher
+before checking its sandbox or launching.
+
+Bundle does not automatically resolve or bundle dependencies;
+for tree-v1, supported entries and modes are normalized as described in its specification. Package required shared libraries and resources where
+appropriate. Never directly execute an unknown download: its embedded ELF
+runs before the sandbox exists.
+
+### Published v0.3.0 (legacy interface)
+
+The separate published [v0.3.0 release for Linux x86_64](https://github.com/fakelog/Bundle/releases/tag/v0.3.0)
+contains the older CLI and runtime. It does not contain tree-v1 or the
+development-version managed and Portal launch features.
 
 | Archive | Includes |
 | --- | --- |
 | `bundle-0.3.0-linux-x86_64.tar.gz` | CLI and runtime |
 | `bundle-desktop-0.3.0-linux-x86_64.tar.gz` | CLI, runtime and Qt permission manager; requires Qt 6.12 Widgets and a Wayland plugin |
-
-For the CLI archive:
 
 ```sh
 sha256sum -c bundle-0.3.0-linux-x86_64.tar.gz.sha256
@@ -36,23 +78,10 @@ export PATH="$PWD:$PATH"
 bundle doctor
 ```
 
-Keep the CLI and runtime from the same release. Packing an EROFS bundle requires `mkfs.erofs`; running it requires a compatible Bubblewrap, FUSE and `erofsfuse`. Kernel and host ABI requirements still apply. See the [v0.3.0 installation guide](https://github.com/fakelog/Bundle/blob/v0.3.0/README.md#установка-bundle) (Russian) and the [current host requirements](docs/host-setup.md) for source builds.
-
-### Create your first bundle
-
-Run this example with a trusted local installation of the tools. It creates a small application that prints a message.
-
-```sh
-mkdir AppDir
-printf '#!/bin/bash\necho "Hello from Bundle"\n' > AppDir/AppRun
-chmod +x AppDir/AppRun
-bundle pack AppDir -o org.example.Hello.bundle
-bundle inspect org.example.Hello.bundle
-bundle verify org.example.Hello.bundle
-bundle run org.example.Hello.bundle
-```
-
-Bundle preserves the prepared payload tree; it does not automatically resolve or bundle dependencies. Package required shared libraries and resources where appropriate.
+For the older interface and its launch command, follow the
+[version-pinned v0.3.0 guide](https://github.com/fakelog/Bundle/blob/v0.3.0/README.md).
+It requires `mkfs.erofs`, Bubblewrap, FUSE and `erofsfuse`. Keep the CLI and
+runtime from the same release.
 
 ### Package a graphical app
 
@@ -145,7 +174,7 @@ See [CI and release acceptance](docs/release-acceptance.md) for validation and i
 - [Permission comparison](docs/permissions-diff.md) and [launch diagnostics](docs/permissions-explain.md)
 - [Publisher SDK and dependency inspection](docs/publisher-sdk.md)
 - [AppImage Type 2 import](README.md#импорт-appimage-type-2) (supported x86-64 SquashFS inputs only; does not execute the original ELF)
-- [EROFS](docs/erofs.md), [SquashFS](README.md#squashfs-и-dwarfs-вместо-erofs) and [DwarFS](docs/dwarfs.md) filesystem support
+- [EROFS](docs/erofs.md), [SquashFS](README.md#squashfs-и-dwarfs-вместо-erofs), [DwarFS](docs/dwarfs.md) and explicit [tree-v1](docs/tree-v1.md) filesystem support
 - [System applications](docs/system-apps.md), [OS image integration](docs/os-app-seed.md) and [offline deployment](docs/offline-deployment.md)
 - [Profile backup and data recovery](docs/data-recovery.md)
 - [Reproducible builds](docs/build-inputs.md) and [supply-chain verification](docs/supply-chain.md)

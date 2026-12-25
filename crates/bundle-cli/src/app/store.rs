@@ -528,8 +528,17 @@ impl Store {
         } else {
             meta.len()
         };
+        // Recognized tree-v1 geometry is bounded on the same held FD and
+        // original length before staging. The full staged verification and
+        // existing repair/trust/registry witnesses remain authoritative.
+        let tree_layout = bundle_format::preflight_tree_copy(source, &meta)?;
         let mut out = Stage::create(Arc::clone(&mutation.authority.objects), ".incoming-")?;
-        if io::copy(
+        if let Some(layout) = &tree_layout {
+            if layout.observed_len() != source_len {
+                return Err("tree-v1 source length changed before staging".into());
+            }
+            layout.copy_bounded(source, out.file_mut())?;
+        } else if io::copy(
             &mut (&mut *source).take(source_len.saturating_add(1)),
             out.file_mut(),
         )? != source_len
@@ -543,6 +552,9 @@ impl Store {
         }
         let mark = out.mark()?;
         let package = bundle_runtime::verify(out.file_mut())?;
+        if let Some(layout) = tree_layout {
+            layout.check_verified(&package)?;
+        }
         out.check(mark)?;
         bundle_runtime::require_trust(&package)?;
         mutation.authority.check_full(&self.directory)?;
@@ -826,6 +838,16 @@ impl Store {
         Ok(())
     }
 
+    // Do not extend this gate to generic Store::load, durable_revision,
+    // repair or historical/data/withdrawal operations. The verified active
+    // target alone must be executable under the tree policy. Its exact
+    // retained package and named stamp are checked again by commit_inner;
+    // for tree targets use the shared publisher lock for that cutover.
+    fn activation_target(witness: &DurableRevision) -> Result<bool> {
+        bundle_runtime::require_tree_execution(witness.package())?;
+        Ok(witness.package().filesystem == bundle_fs::tree::NAME)
+    }
+
     pub fn install(
         &mut self,
         path: &Path,
@@ -842,6 +864,10 @@ impl Store {
             outgoing = Some(self.durable_revision(id, &existing.active)?);
         }
         let (tmp, p, verified) = self.stage(path)?;
+        // --allow-unsigned applies only to the legacy update contract.
+        // Signing changes the Bundle digest; an unsigned tree intermediate
+        // is never an active revision.
+        bundle_runtime::require_tree_execution(&p)?;
         let id = p.manifest.id.clone();
         if target.is_some_and(|expected| expected != id) {
             return Err("update has a different application ID".into());
@@ -854,8 +880,9 @@ impl Store {
                     Some(witness) => witness,
                     None => self.durable_revision(&id, &next)?,
                 };
+                let tree_target = Self::activation_target(&witness)?;
                 let prepared = self.prepare_activation(Vec::new(), vec![witness])?;
-                self.commit_inner(prepared, false, || Ok(()))?;
+                self.commit_inner(prepared, tree_target, || Ok(()))?;
                 return Ok(id);
             }
             if target.is_none() {
@@ -869,6 +896,7 @@ impl Store {
             }
         }
         let target = self.publish(&id, &next, tmp, p, verified)?;
+        let tree_target = Self::activation_target(&target)?;
         let revisions = std::iter::once(target).chain(outgoing).collect();
         let prepared = self.prepare_activation(
             vec![(
@@ -880,7 +908,7 @@ impl Store {
             )],
             revisions,
         )?;
-        self.commit_inner(prepared, false, || Ok(()))?;
+        self.commit_inner(prepared, tree_target, || Ok(()))?;
         Ok(id)
     }
 
@@ -890,6 +918,7 @@ impl Store {
         // The rescue target must be verified and durable. Do not require the
         // possibly broken outgoing package to become readable/syncable.
         let target = self.durable_revision(id, &prev)?;
+        let tree_target = Self::activation_target(&target)?;
         let prepared = self.prepare_activation(
             vec![(
                 id.to_owned(),
@@ -900,7 +929,7 @@ impl Store {
             )],
             vec![target],
         )?;
-        self.commit_inner(prepared, false, || Ok(()))
+        self.commit_inner(prepared, tree_target, || Ok(()))
     }
 
     /// Conditional rollback binds an ordered pair in the existing locked
@@ -940,12 +969,13 @@ impl Store {
         // rollback must work when that copy is missing or corrupt. The exact
         // original verified to object and registry are retained by commit.
         let witness = self.durable_revision(id, &target)?;
+        let tree_target = Self::activation_target(&witness)?;
         let signed = witness.package().publisher.is_some();
         let prepared = self.prepare_activation(changes, vec![witness])?;
         // Signed conditional rollback uses the existing shared publisher lock
         // under the exclusive Store. Unsigned replay/swap keeps direct trust
         // semantics without provisioning trust state.
-        self.commit_inner(prepared, signed, || Ok(()))?;
+        self.commit_inner(prepared, signed || tree_target, || Ok(()))?;
         Ok((changed, self.get(id)?.clone()))
     }
 

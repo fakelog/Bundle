@@ -14,6 +14,7 @@ bundle-fs.workspace = true
 bundle-runtime.workspace = true
 bundle-permissions.workspace = true
 bundle-fs-erofs.workspace = true
+bundle-fs-tree.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 toml = "0.8"

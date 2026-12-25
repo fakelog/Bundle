@@ -1,5 +1,12 @@
 # SDK для издателей Bundle
 
+[tree-v1](tree-v1.md) доступен только как явная нативная упаковка
+ограниченного дерева обычных файлов/каталогов. Статический SDK-отчёт
+о библиотеках не является проверкой пригодности к tree-v1, проверки
+его ограничений, поддержки встроенного loader note или готовности
+к запуску. Импорт AppImage и воспроизводимый EROFS-профиль не расширены
+на tree-v1.
+
 ```sh
 bundle sdk inspect ./AppDir --id org.example.Reader --json > reader.dependencies.json
 bundle sdk inspect ./AppDir --manifest ./reader.toml --json > reader.dependencies.json

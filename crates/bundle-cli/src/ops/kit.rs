@@ -399,8 +399,23 @@ pub(super) fn prepare_member(
     directory: &Path,
     policy: &Policy,
 ) -> Result<(tempfile::NamedTempFile, bundle_format::Package)> {
+    // Apply the same recognized tree-only geometry bound before any
+    // member staging, including catalog callers. Retain the existing kit
+    // stamp and full private staged verification for every format.
+    let observed = source.metadata()?;
+    let tree_layout = bundle_format::preflight_tree_copy(source, &observed)?;
+    if let Some(layout) = &tree_layout
+        && (layout.observed_len() != stamp.len() || FileStamp::read(source)? != stamp)
+    {
+        return Err("tree-v1 kit source changed before copying".into());
+    }
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-    if io::copy(
+    if let Some(layout) = &tree_layout {
+        layout.copy_bounded(source, temporary.as_file_mut())?;
+        if FileStamp::read(source)? != stamp {
+            return Err("package source changed during copying".into());
+        }
+    } else if io::copy(
         &mut (&mut *source).take(stamp.len() + 1),
         temporary.as_file_mut(),
     )? != stamp.len()
@@ -409,6 +424,9 @@ pub(super) fn prepare_member(
         return Err("package source changed during copying".into());
     }
     let p = bundle_runtime::verify(temporary.as_file_mut())?;
+    if let Some(layout) = tree_layout {
+        layout.check_verified(&p)?;
+    }
     check_package(policy, &p.manifest.id, &p)?;
     Ok((temporary, p))
 }

@@ -229,9 +229,31 @@ pub(in crate::ops) fn command(args: &[OsString]) -> Result<()> {
     let Ok(topology) = Topology::read() else {
         return report.fail("mount_topology_unavailable_or_unsafe");
     };
-    // A missing/unsafe pinned directory disables disk snapshots; small
-    // sealed memfd snapshots and in-memory signatures require no scratch.
-    let scratch = Scratch::prepare(&topology).ok();
+    // Retain the exact regular input FDs used for bounded classification
+    // through immutable verification. Only an all-recognized-tree input
+    // set can skip the optional legacy scratch/destination exclusion proof.
+    // A legacy-looking or failed classification is not a tree authority.
+    let sources: Vec<_> = choose
+        .files
+        .iter()
+        .map(|path| {
+            let mut file =
+                open_regular(Path::new(path)).map_err(|_| "file_unreadable_or_not_regular")?;
+            let preparation =
+                bundle_runtime::prepare_snapshot(&mut file).map_err(|_| "verification_failed")?;
+            Ok((file, preparation))
+        })
+        .collect::<Vec<std::result::Result<_, &'static str>>>();
+    let all_tree = sources
+        .iter()
+        .all(|input| matches!(input, Ok((_, preparation)) if preparation.recognized_tree()));
+    // A missing/unsafe scratch directory still disables disk snapshots.
+    // No scratch root is introduced when every held input is a tree.
+    let scratch = if all_tree {
+        None
+    } else {
+        Scratch::prepare(&topology).ok()
+    };
     if topology.check_current().is_err() {
         return report.fail("mount_topology_unavailable_or_unsafe");
     }
@@ -248,31 +270,39 @@ pub(in crate::ops) fn command(args: &[OsString]) -> Result<()> {
     }
     let mut identities = BTreeSet::new();
     let mut admitted = BTreeMap::new();
-    for (i, path) in choose.files.iter().enumerate() {
+    for (i, input) in sources.into_iter().enumerate() {
         let problem = |code| InputError {
             ordinal: Some(i + 1),
             code,
         };
-        let Ok(mut file) = open_regular(Path::new(path)) else {
-            report
-                .input_errors
-                .push(problem("file_unreadable_or_not_regular"));
-            continue;
+        let (mut file, preparation) = match input {
+            Ok(input) => input,
+            Err(code) => {
+                report.input_errors.push(problem(code));
+                continue;
+            }
         };
+        let tree = preparation.recognized_tree();
+        let selected = if tree { None } else { scratch.as_ref() };
         if topology.check_current().is_err()
-            || scratch
-                .as_ref()
-                .is_some_and(|scratch| scratch.check(&topology).is_err())
+            || selected.is_some_and(|scratch| scratch.check(&topology).is_err())
         {
             return report.fail("verification_scratch_unavailable_or_unsafe");
         }
-        let Ok(package) = bundle_runtime::verify_snapshot_pinned_scratch(
+        let Ok(package) = bundle_runtime::verify_snapshot_pinned_scratch_prepared(
             &mut file,
-            scratch.as_ref().map(Scratch::file),
+            selected.map(Scratch::file),
+            preparation,
         ) else {
             report.input_errors.push(problem("verification_failed"));
             continue;
         };
+        // A mutable tree-looking source must not switch to a legacy
+        // snapshot to escape the original destination scratch exclusion.
+        if tree && package.filesystem != bundle_fs::tree::NAME {
+            report.input_errors.push(problem("verification_failed"));
+            continue;
+        }
         let identity = Identity::from_package(&package);
         if !identities.insert(identity.clone()) {
             report.input_errors.push(problem("duplicate_artifact"));

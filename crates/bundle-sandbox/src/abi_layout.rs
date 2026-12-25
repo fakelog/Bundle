@@ -1380,6 +1380,13 @@ impl StagedAbiLayout {
     pub(super) fn recheck(&self) -> Result<()> {
         Ok(self.0.check_full(true)?)
     }
+    /// Only inside the freshly execed staged helper, after its descriptor
+    /// boundary. Reuse the already authenticated actual task procfs/root
+    /// witness rather than trust a textual /proc/self/mountinfo path.
+    pub(super) fn mountinfo(&self) -> Result<Vec<u8>> {
+        Ok(current_task_mountinfo(&self.0.common.root)?)
+    }
+
     pub(super) fn inner(&self, command: &mut Command) -> Result<()> {
         self.recheck()?;
         let common = &self.0.common;

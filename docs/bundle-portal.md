@@ -1,5 +1,15 @@
 # Bundle Portal: нативный диалог согласия
 
+Явный [tree-v1](tree-v1.md) использует тот же нейтральный обработчик.
+Portal читает подписанный пакет как данные, не запускает встроенный
+ELF, подтверждает первый допустимый ключ только явным решением.
+Без подписи положительное исполнение tree-v1 невозможно; новое
+доверие не создаётся автоматически. Отсутствие payload FUSE не
+отменяет требования к отдельным XDG FileChooser/Documents и
+AccessDialog backend. Подтверждение FileChooser в Cutefish не
+доказывает нативное согласие GTK вне KDE, файловую ассоциацию или окно
+Wayland; эти шаги проверяются отдельно.
+
 `bundle-portal` — доверенный пользовательский компонент хоста. Он не
 является новым backend для всего XDG Desktop Portal, не заменяет
 `xdg-desktop-portal` и не меняет формат `.bundle` или выбранные пользователем
@@ -55,8 +65,11 @@ make -C packaging/bundle-portal install DESTDIR=/absolute/staging/path
 опубликованные ELF не обновляются при установке нового компонента.
 Не запускайте произвольные скачанные ELF напрямую.
 
-Кроме актуального Bubblewrap, FUSE-драйвера формата, защищённых системных
-путей и других [требований хоста](host-setup.md) нужен XDG Portal backend
+Кроме актуального Bubblewrap, защищённых системных путей и других
+[требований хоста](host-setup.md) нужен соответствующий драйвер образа
+для форматов с FUSE; явному [tree-v1](tree-v1.md) payload FUSE не нужен.
+Отдельные возможности Documents Portal могут по-прежнему потребовать
+FUSE. Для интерактивного согласия нужен XDG Portal backend
 с `org.freedesktop.impl.portal.Access`. Для KDE сначала используется
 `org.freedesktop.impl.portal.desktop.kde`, с GTK как запасным вариантом
 при недоступной службе до показа диалога. Для GNOME и других DE без
@@ -144,8 +157,11 @@ make -C packaging/bundle-portal install DESTDIR=/absolute/staging/path
 
 Для Arch Linux системный пакет поддержки может зависеть от
 [`bubblewrap`](https://archlinux.org/packages/extra/x86_64/bubblewrap/),
-[`erofsfuse`](https://archlinux.org/packages/extra/x86_64/erofsfuse/),
 OpenSSL, XDG Desktop Portal и GTK AccessDialog backend; KDE backend
-используется, если поставлен окружением. `erofs-utils` для упаковки
+используется, если поставлен окружением. Для EROFS дополнительно нужен
+[`erofsfuse`](https://archlinux.org/packages/extra/x86_64/erofsfuse/);
+для других FUSE-форматов — их соответствующие драйверы. Tree-v1 не
+требует FUSE-драйвера образа, хотя отдельный Documents Portal workload
+может нуждаться в FUSE. `erofs-utils` для упаковки
 (`mkfs.erofs`) не требуется пользователю пакета поддержки. Сам
 `bundle-portal` пока не опубликован отдельным стабильным пакетом Arch.

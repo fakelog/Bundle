@@ -1,3 +1,5 @@
+pub mod tree;
+
 use bundle_core::Result;
 use std::{io::Read, path::Path};
 

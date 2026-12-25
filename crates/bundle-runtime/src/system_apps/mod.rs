@@ -20,7 +20,9 @@ pub use optional_reduction::{
     validate_system_optional_reduction_scope,
 };
 pub use origin::{SlotList, SlotRow};
-pub(crate) use origin::{open_inspection_input, reopen_anonymous_inspection_snapshot};
+pub(crate) use origin::{
+    open_inspection_input, reopen_anonymous_inspection_snapshot, reopen_inspection_input,
+};
 pub use reduction::{
     SystemRequiredPermissionReview, SystemRequiredPermissionRevoke, SystemRequiredReductionRequest,
     review_system_required_permission, revoke_system_required_permission,

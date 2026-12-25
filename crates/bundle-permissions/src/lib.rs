@@ -325,6 +325,26 @@ impl Policy {
         })
     }
 
+    /// Pre-profile authority for an actual signed tree launch. Native
+    /// profile-v2 trust is tied to the exact existing held root, not a
+    /// separately selected legacy publisher pathname.
+    #[doc(hidden)]
+    pub fn acquire_trusted_tree_ordinary(
+        digest: &[u8; 32],
+        manifest: &Manifest,
+        publisher: &[u8; 32],
+    ) -> Result<OrdinaryProfile> {
+        manifest.validate()?;
+        if !manifest.document_recipient_profile_v2() {
+            return Err("expected native profile-v2 tree launch".into());
+        }
+        withdraw::NativeDocumentChain::acquire_trusted_tree_ordinary(
+            digest,
+            &manifest.id,
+            publisher,
+        )
+    }
+
     pub fn open(digest: &[u8; 32], manifest: &Manifest) -> Result<Self> {
         let acquired = if manifest.document_recipient_profile_v2() {
             manifest.validate()?;

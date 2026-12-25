@@ -1,5 +1,13 @@
 # What the headless CLI ships and what it still needs
 
+The explicit tree-v1 role checklists describe the small native encoder
+and FUSE-less *payload* staging (`packing_tree_v1`, `app_runtime_tree_v1`).
+They do not replace the default EROFS checklist or actual Debian Depends,
+and are design requirements, not observed installation or readiness.
+Tree-v1 needs a trusted matching capable sibling loader, valid signed
+locally trusted packages, compatible Bubblewrap/namespace/tmpfs and app ABI;
+individual portal workloads may still need FUSE. See [tree-v1](tree-v1.md).
+
 The companion inventory answers a narrow purchasing/operations question: “What can I
 verify in these CLI bytes, and what must I provide separately?” It is **not** an
 SBOM, a vulnerability scan, a deployment decision, or a claim of parity with

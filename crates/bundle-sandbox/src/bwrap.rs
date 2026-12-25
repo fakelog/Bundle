@@ -31,6 +31,7 @@ const OPTIONS: [&str; 7] = [
     "--bind-fd",
     "--ro-bind-data",
 ];
+const TREE_OPTIONS: [&str; 3] = ["--size", "--file", "--remount-ro"];
 const PATH_FLAGS: i32 = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
 #[derive(Debug)]
@@ -440,10 +441,21 @@ fn elf_header(mut file: File) -> Check<()> {
 pub struct CheckedBwrap {
     pin: Pin,
     version: String,
+    tree: bool,
 }
 
 impl CheckedBwrap {
     pub fn qualify() -> Check<Self> {
+        Self::qualify_for(false)
+    }
+
+    /// Tree staging needs three additional setup operations on the same
+    /// qualified/pinned Bubblewrap; never impose them on legacy FUSE.
+    pub fn qualify_tree() -> Check<Self> {
+        Self::qualify_for(true)
+    }
+
+    fn qualify_for(tree: bool) -> Check<Self> {
         let (pin, read) = open_host()?;
         elf_header(read)?;
         let version = parse_version(&probe(&pin, "--version", 256)?)?;
@@ -453,13 +465,31 @@ impl CheckedBwrap {
         let help = std::str::from_utf8(&help).map_err(|_| {
             BwrapError::unknown(format!("version {version}: malformed help output"))
         })?;
-        if let Some(flag) = missing_option(help) {
+        let missing = missing_option(help).or_else(|| {
+            if tree {
+                TREE_OPTIONS.into_iter().find(|needed| {
+                    !help
+                        .lines()
+                        .any(|line| line.split_ascii_whitespace().next() == Some(*needed))
+                })
+            } else {
+                None
+            }
+        });
+        if let Some(flag) = missing {
             return Err(BwrapError::unsupported(format!(
                 "version {version} does not advertise {flag}"
             )));
         }
         pin.check()?;
-        Ok(Self { pin, version })
+        Ok(Self { pin, version, tree })
+    }
+
+    pub(super) fn require_tree(&self) -> Result<()> {
+        if !self.tree {
+            return Err("Bubblewrap was not qualified for tree-v1 setup".into());
+        }
+        self.recheck()
     }
 
     pub fn version(&self) -> &str {

@@ -350,6 +350,73 @@ pub fn launch_checked_with_serial_stdio(
     before_publisher: impl FnOnce() -> Result<()>,
     before_spawn: impl FnOnce() -> Result<()>,
 ) -> Result<i32> {
+    launch_payload(
+        bwrap,
+        LaunchPayload::Fuse {
+            kind,
+            image,
+            bounds,
+        },
+        original,
+        access,
+        args,
+        required_signer,
+        serial_stdio,
+        before_publisher,
+        before_spawn,
+    )
+}
+
+/// Explicit small tree-v1 backend. This shares the complete existing
+/// permission, receipt, resource staging and guarded launch path.
+pub fn launch_tree_checked_with_serial_stdio(
+    bwrap: &super::CheckedBwrap,
+    tree: super::TreePreflight<'_>,
+    original: (&File, &File),
+    access: LaunchAccess<'_>,
+    args: &[std::ffi::OsString],
+    required_signer: Option<&[u8; 32]>,
+    serial_stdio: Option<SerialStdio>,
+    before_publisher: impl FnOnce() -> Result<()>,
+    before_spawn: impl FnOnce() -> Result<()>,
+) -> Result<i32> {
+    // This new backend never runs without an exact locally trusted signer.
+    // Keep the same callback ABI as the legacy common launch, but fail
+    // before any resource or payload staging if the caller omitted it.
+    let signer = required_signer.ok_or("tree-v1 launch requires an exact trusted signer")?;
+    launch_payload(
+        bwrap,
+        LaunchPayload::Tree(tree),
+        original,
+        access,
+        args,
+        Some(signer),
+        serial_stdio,
+        before_publisher,
+        before_spawn,
+    )
+}
+
+enum LaunchPayload<'a> {
+    Fuse {
+        kind: super::FuseKind,
+        image: File,
+        bounds: (u64, u64),
+    },
+    Tree(super::TreePreflight<'a>),
+}
+
+fn launch_payload(
+    bwrap: &super::CheckedBwrap,
+    payload: LaunchPayload<'_>,
+    original: (&File, &File),
+    access: LaunchAccess<'_>,
+    args: &[std::ffi::OsString],
+    required_signer: Option<&[u8; 32]>,
+    serial_stdio: Option<SerialStdio>,
+    before_publisher: impl FnOnce() -> Result<()>,
+    before_spawn: impl FnOnce() -> Result<()>,
+) -> Result<i32> {
     // SAFETY: identity queries have no preconditions. Map these IDs in a
     // fresh user namespace so D-Bus EXTERNAL uses the actual peer identity.
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
@@ -361,7 +428,26 @@ pub fn launch_checked_with_serial_stdio(
     // snapshot lease. Borrow that exact original descriptor, never reopen
     // or duplicate the leased directory. All new driver opens are checked
     // against its inode, including authenticated procfs reopens.
-    let driver = super::fuse_driver::CheckedFuseDriver::open(kind, Some(original.0))?;
+    let (driver, image, bounds, tree) = match payload {
+        LaunchPayload::Fuse {
+            kind,
+            image,
+            bounds,
+        } => (
+            Some(super::fuse_driver::CheckedFuseDriver::open(
+                kind,
+                Some(original.0),
+            )?),
+            Some(image),
+            Some(bounds),
+            None,
+        ),
+        LaunchPayload::Tree(tree) => {
+            bwrap.require_tree()?;
+            tree.current(original.1)?;
+            (None, None, None, Some(tree))
+        }
+    };
     // This is a structural host projection, not an app ABI/readiness test.
     // Pin it before resource staging and retain through the outer helper.
     let abi = super::abi_layout::HostAbiLayout::open()?;
@@ -370,6 +456,17 @@ pub fn launch_checked_with_serial_stdio(
     // The exact explicit selection and local portal choices must be valid
     // even before staging the first setup-only sealed-copy duplicate.
     access.validate_portal_local()?;
+    // No payload copy or setup descriptor preparation until the common
+    // consent/selection path has returned with the exact entry authority.
+    let prepared_tree = match tree.as_ref() {
+        Some(tree) => {
+            if tree.entry() != manifest.entrypoint.as_str() {
+                return Err("tree-v1 exact entry binding changed".into());
+            }
+            Some(tree.prepare()?)
+        }
+        None => None,
+    };
     let selected_copies = access.selected_copies();
     let copy_setup = if let Some(copies) = selected_copies.as_deref() {
         if explicit.is_some()
@@ -549,7 +646,16 @@ pub fn launch_checked_with_serial_stdio(
     } else {
         None
     };
-    let mut command = super::mount_command(bwrap, &driver, &abi)?;
+    let (mut command, payload_stdin) = match (driver.as_ref(), image, tree.as_ref(), prepared_tree)
+    {
+        (Some(driver), Some(image), None, None) => {
+            (super::mount_command(bwrap, driver, &abi)?, image)
+        }
+        (None, None, Some(tree), Some(prepared)) => {
+            super::tree_mount_command(bwrap, &abi, tree, prepared)?
+        }
+        _ => return Err("invalid payload setup".into()),
+    };
     // This setup-only duplicate is consumed by Bubblewrap after it verifies
     // the device/inode of the read-only mount. Keep the exec pin CLOEXEC.
     let mount_fd = bwrap.mount_source()?;
@@ -961,20 +1067,37 @@ pub fn launch_checked_with_serial_stdio(
             command.arg("--bind").arg(access.directory(name)?).arg(path);
         }
     }
-    super::helper(&mut command, "run")?;
+    let device_plan = serial.as_ref().map_or_else(
+        || super::devices::identities(&nodes),
+        |selection| selection.plan(),
+    );
+    match (driver.as_ref(), bounds, tree.as_ref()) {
+        (Some(driver), Some(bounds), None) => {
+            // Preserve the legacy control field ordering exactly.
+            super::helper(&mut command, "run")?;
+            command
+                .arg(bwrap.identity().encode())
+                .arg(abi.encode())
+                .arg(driver.encode())
+                .arg(network.to_string())
+                .arg(device_plan)
+                .arg(driver.kind().key())
+                .arg(bounds.0.to_string())
+                .arg(bounds.1.to_string())
+                .arg(&manifest.entrypoint);
+        }
+        (None, None, Some(tree)) => {
+            super::helper(&mut command, "run-tree-v1")?;
+            command
+                .arg(bwrap.identity().encode())
+                .arg(abi.encode())
+                .arg(network.to_string())
+                .arg(device_plan)
+                .arg(tree.entry());
+        }
+        _ => return Err("invalid payload helper binding".into()),
+    }
     command
-        .arg(bwrap.identity().encode())
-        .arg(abi.encode())
-        .arg(driver.encode())
-        .arg(network.to_string())
-        .arg(serial.as_ref().map_or_else(
-            || super::devices::identities(&nodes),
-            |selection| selection.plan(),
-        ))
-        .arg(driver.kind().key())
-        .arg(bounds.0.to_string())
-        .arg(bounds.1.to_string())
-        .arg(&manifest.entrypoint)
         .args(["--unshare-user", "--disable-userns", "--uid"])
         .arg(uid.to_string())
         .arg("--gid")
@@ -992,7 +1115,9 @@ pub fn launch_checked_with_serial_stdio(
     // The mount helper independently reopens the staged host ABI layout
     // and inserts its exact read-only directory binds and aliases before
     // these arguments. It alone supplies setup descriptors for that layout.
-    command.args(["--ro-bind", "/app", "/app"]);
+    if driver.is_some() {
+        command.args(["--ro-bind", "/app", "/app"]);
+    } // the tree helper inserts the actual held verified root itself
     command.args([
         "--proc",
         "/proc",
@@ -1319,7 +1444,10 @@ pub fn launch_checked_with_serial_stdio(
     // The command now owns its argv and setup duplicates. End the borrow
     // of the receipt before consuming access in its final guarded spawn.
     drop(selected_copies);
-    command.stdin(image);
+    command.stdin(payload_stdin);
+    if tree.is_some() {
+        super::tree_payload::check_command_budget(&command)?;
+    }
     super::bwrap::seal_exec(&mut command)?;
     let signals = super::supervisor::Signals::install()?;
     let mut child = access.start_checked(
@@ -1358,7 +1486,12 @@ pub fn launch_checked_with_serial_stdio(
             // The selected exact driver, higher-priority absence proofs and
             // authenticated regular ELF/capability observations can involve
             // filesystem I/O. Keep that out of the global publisher guard.
-            driver.recheck()?;
+            if let Some(driver) = &driver {
+                driver.recheck()?;
+            }
+            if let Some(tree) = &tree {
+                tree.current(original.1)?;
+            }
             Ok(())
         },
         || {
@@ -1381,6 +1514,9 @@ pub fn launch_checked_with_serial_stdio(
             }
             if let Some(home) = &private_home {
                 home.recheck_metadata()?;
+            }
+            if let Some(tree) = &tree {
+                tree.current_metadata(original.1)?;
             }
             Ok(command.spawn()?)
         },

@@ -1,9 +1,12 @@
 mod signature;
+mod tree_copy;
 use bundle_core::{Manifest, Result};
-use bundle_fs::FilesystemBackend;
+use bundle_fs::{FilesystemBackend, tree};
 use sha2::{Digest, Sha256};
 pub use signature::publisher;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+#[doc(hidden)]
+pub use tree_copy::{TreeCopyLayout, preflight_tree_copy};
 const HEADER: &[u8; 12] = b"BUNDLE01\x01\0\x3e\0";
 const SIGNED: &[u8; 12] = b"BUNDLE01\x02\0\x3e\0";
 pub const MAX_JSON: u32 = 65536;
@@ -34,6 +37,44 @@ fn prefix_hash(file: &mut (impl Read + Seek), len: u64) -> Result<Sha256> {
     Ok(hash)
 }
 
+fn check_elf_header(elf: &[u8; 20]) -> Result<()> {
+    if &elf[..7] != b"\x7fELF\x02\x01\x01" || elf[18..] != [62, 0] {
+        return Err("expected x86_64 ELF".into());
+    }
+    Ok(())
+}
+
+// Tree-v1 binds the verified ELF header and exact codec plan/data to the
+// same byte stream as the outer package hash. Legacy verification below
+// keeps its original order and backend checks.
+fn tree_prefix_hash(file: &mut (impl Read + Seek), len: u64) -> Result<Sha256> {
+    file.rewind()?;
+    let mut elf = [0; 20];
+    file.read_exact(&mut elf)?;
+    check_elf_header(&elf)?;
+    let remaining = len
+        .checked_sub(elf.len() as u64)
+        .ok_or("missing tree-v1 ELF prefix")?;
+    let mut hash = Sha256::new();
+    hash.update(elf);
+    if io::copy(&mut file.take(remaining), &mut hash)? != remaining {
+        return Err("truncated package".into());
+    }
+    Ok(hash)
+}
+
+struct HashReader<'a, R> {
+    input: R,
+    hash: &'a mut Sha256,
+}
+impl<R: Read> Read for HashReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.input.read(buf)?;
+        self.hash.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
 pub fn verify(
     file: &mut (impl Read + Seek),
     backends: &[&dyn FilesystemBackend],
@@ -53,6 +94,21 @@ pub fn verify_memory_signature(
 }
 
 type SignatureVerifier = fn(&Sha256, &[u8], &[u8], &[u8]) -> Result<[u8; 32]>;
+
+// Exact existing footer section arithmetic. Tree copy preflight reuses it
+// only for a recognized tree-v1 footer, without conferring any authority.
+fn section_geometry(base: u64, signed: bool, len: u32, size: u64) -> Result<(u64, u64)> {
+    let json = base
+        .checked_sub(if signed { signature::SIZE } else { 0 })
+        .ok_or("missing signature block")?
+        .checked_sub(u64::from(len))
+        .ok_or("manifest out of bounds")?;
+    let offset = json.checked_sub(size).ok_or("image out of bounds")?;
+    if len > MAX_JSON || offset < 64 || size == 0 {
+        return Err("invalid section length".into());
+    }
+    Ok((json, offset))
+}
 
 fn verify_using(
     file: &mut (impl Read + Seek),
@@ -80,18 +136,39 @@ fn verify_using(
         .ok_or("unsupported filesystem")?;
     let len = u32::from_le_bytes(footer[16..20].try_into()?);
     let size = u64::from_le_bytes(footer[20..28].try_into()?);
-    let json = base
-        .checked_sub(if signed { signature::SIZE } else { 0 })
-        .ok_or("missing signature block")?
-        .checked_sub(u64::from(len))
-        .ok_or("manifest out of bounds")?;
-    let offset = json.checked_sub(size).ok_or("image out of bounds")?;
-    if len > MAX_JSON || offset < 64 || size == 0 {
-        return Err("invalid section length".into());
+    let (json, offset) = section_geometry(base, signed, len, size)?;
+    if id == tree::ID {
+        // ID4 is only recognized if the caller supplied that backend above.
+        // Limit the *actual* exact section geometry before prefix hashing,
+        // even for an unsigned build intended for later explicit signing.
+        if backend.name() != tree::NAME {
+            return Err("inconsistent tree-v1 backend".into());
+        }
+        tree::check_layout(offset, size, end)?;
     }
+    // For tree-v1 hash only the ELF prefix first. Feed the exact same image
+    // bytes into both the outer package SHA and the codec's per-file/EOF
+    // verification; its retained Plan is necessarily the index just hashed.
+    // Never read a second potentially inconsistent index for entry authority.
+    let (mut hash, verified_tree) = if id == tree::ID {
+        let mut hash = tree_prefix_hash(file, offset)?;
+        let verified = {
+            let mut section = HashReader {
+                input: (&mut *file).take(size),
+                hash: &mut hash,
+            };
+            let verified = tree::check_image(&mut section, size)?;
+            if section.input.limit() != 0 {
+                return Err("truncated tree-v1 image section".into());
+            }
+            verified
+        };
+        (hash, Some(verified))
+    } else {
+        (prefix_hash(file, json)?, None)
+    };
     // Parse exactly the metadata bytes included in the checksum, even if
     // the input pathname is concurrently being updated.
-    let mut hash = prefix_hash(file, json)?;
     let mut bytes = vec![0; usize::try_from(len)?];
     file.read_exact(&mut bytes)?;
     hash.update(&bytes);
@@ -110,20 +187,23 @@ fn verify_using(
     if checksum.finalize()[..] != footer[32..] {
         return Err("SHA-256 mismatch".into());
     }
-    file.rewind()?;
-    let mut elf = [0; 20];
-    file.read_exact(&mut elf)?;
-    if &elf[..7] != b"\x7fELF\x02\x01\x01" || elf[18..] != [62, 0] {
-        return Err("expected x86_64 ELF".into());
+    if id != tree::ID {
+        file.rewind()?;
+        let mut elf = [0; 20];
+        file.read_exact(&mut elf)?;
+        check_elf_header(&elf)?;
+        file.seek(SeekFrom::Start(offset))?;
+        backend.check_image(&mut file.take(size), size)?;
     }
-    file.seek(SeekFrom::Start(offset))?;
-    backend.check_image(&mut file.take(size), size)?;
     let publisher = if signed {
         Some(verify_signature(&hash, &footer[..32], &key, &sig)?)
     } else {
         None
     };
     let manifest = parse_manifest(&bytes, true)?;
+    if let Some(verified) = verified_tree {
+        verified.plan().require_entry(&manifest.entrypoint)?;
+    }
     Ok(Package {
         publisher,
         digest: footer[32..].try_into()?,
@@ -187,6 +267,17 @@ impl<W: Write> Write for HashWriter<W> {
     }
 }
 
+// Tree-only streaming guard: never write an excess byte. At the exact
+// limit read at most one further byte to distinguish EOF from overflow.
+// Callers still verify the complete actual output before publication.
+fn copy_tree_section(input: &mut impl Read, out: &mut impl Write, limit: u64) -> Result<u64> {
+    let copied = io::copy(&mut (&mut *input).take(limit), out)?;
+    if copied == limit && io::copy(&mut input.take(1), &mut io::sink())? != 0 {
+        return Err("tree-v1 source exceeds section byte bound".into());
+    }
+    Ok(copied)
+}
+
 pub fn assemble(
     out: &mut (impl Read + Write + Seek),
     elf: &mut impl Read,
@@ -200,16 +291,32 @@ pub fn assemble(
     if len > MAX_JSON {
         return Err("manifest too large".into());
     }
+    let id = backend.id();
     let mut writer = HashWriter {
         output: &mut *out,
         hash: Sha256::new(),
         remaining: MAX_HASH_BYTES,
     };
-    io::copy(elf, &mut writer)?;
-    let size = io::copy(image, &mut writer)?;
+    let size = if id == tree::ID {
+        if backend.name() != tree::NAME {
+            return Err("inconsistent tree-v1 backend".into());
+        }
+        let prefix = copy_tree_section(elf, &mut writer, tree::MAX_PREFIX_BYTES)?;
+        let size = copy_tree_section(image, &mut writer, tree::MAX_IMAGE_BYTES)?;
+        let total = prefix
+            .checked_add(size)
+            .and_then(|n| n.checked_add(u64::from(len)))
+            .and_then(|n| n.checked_add(64))
+            .ok_or("tree-v1 package layout overflow")?;
+        tree::check_layout(prefix, size, total)?;
+        size
+    } else {
+        io::copy(elf, &mut writer)?;
+        io::copy(image, &mut writer)?
+    };
     writer.write_all(&json)?;
     writer.write_all(HEADER)?;
-    writer.write_all(&backend.id().to_le_bytes())?;
+    writer.write_all(&id.to_le_bytes())?;
     writer.write_all(&[0; 2])?;
     writer.write_all(&len.to_le_bytes())?;
     writer.write_all(&size.to_le_bytes())?;
@@ -227,16 +334,48 @@ pub fn sign(
     backends: &[&dyn FilesystemBackend],
 ) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
+    let observed = source.metadata()?;
+    // Refuse recognized oversized or malformed tree geometry before creating
+    // the signing staging file, never treat this observation as verified.
+    let tree_layout = preflight_tree_copy(source, &observed)?;
     let dir = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."));
     let mut out = tempfile::NamedTempFile::new_in(dir)?;
     source.rewind()?;
-    io::copy(source, out.as_file_mut())?;
+    if let Some(layout) = &tree_layout {
+        // The original unsigned footer must still match the actual staging
+        // file before generic verification and any signing mutation.
+        layout.copy_bounded(source, out.as_file_mut())?;
+    } else {
+        io::copy(source, out.as_file_mut())?;
+    }
     let package = verify(out.as_file_mut(), backends)?;
-    signature::sign(out.as_file_mut(), &package, private)?;
-    verify(out.as_file_mut(), backends)?;
+    if let Some(layout) = &tree_layout {
+        layout.check_verified(&package)?;
+    }
+    let expected_tree = if package.filesystem == tree::NAME {
+        Some(signature::sign_tree(
+            out.as_file_mut(),
+            &package,
+            private,
+            tree_layout.as_ref().map(TreeCopyLayout::sampled_footer),
+        )?)
+    } else {
+        signature::sign(out.as_file_mut(), &package, private)?;
+        None
+    };
+    let signed = verify(out.as_file_mut(), backends)?;
+    if let Some((digest, publisher)) = expected_tree
+        && (signed.filesystem != tree::NAME
+            || signed.publisher != Some(publisher)
+            || signed.digest != digest
+            || signed.offset != package.offset
+            || signed.size != package.size)
+    {
+        return Err("signed copy differs from exact verified tree-v1 signing result".into());
+    }
     out.as_file()
         .set_permissions(std::fs::Permissions::from_mode(0o700))?;
     out.persist_noclobber(output)?;

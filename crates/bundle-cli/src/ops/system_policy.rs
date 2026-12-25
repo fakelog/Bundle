@@ -12,7 +12,7 @@ use bundle_format::Package;
 use bundle_runtime::{
     MAX_SYSTEM_POLICY_BYTES, SystemPolicy, SystemPolicyBuild, batch_scope_allowed,
     check_candidate_publisher, check_system_policy, open_system_policy_candidate_input,
-    parse_system_policy, verify_snapshot_pinned_scratch,
+    parse_system_policy, prepare_snapshot, verify_snapshot_pinned_scratch_prepared,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,7 +22,6 @@ use std::{
 };
 
 const MAX_FILES: usize = 32;
-const MEMFD_LIMIT: u64 = 64 * 1024 * 1024;
 const USAGE: &str = "bundle ops system-policy candidate [--base-policy FILE --expected-base-sha256 SHA] [--preapprove DIGEST:SCOPE ...] --json -- FILE...";
 const REDUCE_USAGE: &str = "bundle ops system-policy reduce --base-policy FILE --expected-base-sha256 SHA [--retire DIGEST ...] [--unapprove DIGEST:SCOPE ...] --json";
 const MAX_UNAPPROVALS: usize = MAX_FILES * 5;
@@ -371,22 +370,34 @@ fn reduce(args: &[OsString]) -> Result<()> {
 fn package(path: &Path, scratch: &mut Option<DiagnosticScratch>) -> Result<Package> {
     let mut file = open_system_policy_candidate_input(path)
         .map_err(|_| "cannot safely open explicit Bundle input")?;
-    let size = file.metadata()?.len();
-    if size > MEMFD_LIMIT && scratch.is_none() {
+    // Bind scratch selection and the copy to the same held FD and its
+    // sampled footer/length. Classification confers no authority: runtime
+    // still verifies the actual immutable snapshot and requires sealed trees.
+    let preparation =
+        prepare_snapshot(&mut file).map_err(|_| "immutable Bundle verification failed")?;
+    let tree = preparation.recognized_tree();
+    if preparation.needs_disk_scratch() && scratch.is_none() {
         *scratch = Some(
             DiagnosticScratch::prepare()
                 .map_err(|_| "large verification snapshot requires safe pinned disk scratch")?,
         );
     }
-    if let Some(guard) = scratch.as_ref() {
+    // Preserve the existing legacy scratch checks, but do not acquire or
+    // consult a stale disk-scratch witness for a recognized tree input.
+    let selected = if tree { None } else { scratch.as_ref() };
+    if let Some(guard) = selected {
         guard.check().map_err(|_| "verification scratch changed")?;
     }
-    // No named signature temporaries or HOME/TMPDIR fallback. A small
-    // input that grows across the threshold fails closed if no pin exists.
-    let package =
-        verify_snapshot_pinned_scratch(&mut file, scratch.as_ref().map(DiagnosticScratch::file))
-            .map_err(|_| "immutable Bundle verification failed")?;
-    if let Some(guard) = scratch.as_ref() {
+    let package = verify_snapshot_pinned_scratch_prepared(
+        &mut file,
+        selected.map(DiagnosticScratch::file),
+        preparation,
+    )
+    .map_err(|_| "immutable Bundle verification failed")?;
+    if tree && package.filesystem != bundle_fs::tree::NAME {
+        return Err("immutable Bundle verification failed".into());
+    }
+    if let Some(guard) = selected {
         guard.check().map_err(|_| "verification scratch changed")?;
     }
     Ok(package)

@@ -17,6 +17,7 @@ bundle-format = { path = "crates/bundle-format" }
 bundle-fs-dwarfs = { path = "crates/bundle-fs-dwarfs" }
 bundle-fs-erofs = { path = "crates/bundle-fs-erofs" }
 bundle-fs-squashfs = { path = "crates/bundle-fs-squashfs" }
+bundle-fs-tree = { path = "crates/bundle-fs-tree" }
 bundle-runtime = { path = "crates/bundle-runtime" }
 
 serde = { version = "1", features = ["derive"] }

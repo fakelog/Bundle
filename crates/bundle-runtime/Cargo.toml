@@ -12,6 +12,7 @@ bundle-fs.workspace = true
 bundle-fs-dwarfs.workspace = true
 bundle-fs-erofs.workspace = true
 bundle-fs-squashfs.workspace = true
+bundle-fs-tree.workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true

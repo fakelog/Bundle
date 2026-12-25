@@ -1,5 +1,18 @@
 # Доставка Bundle CLI на хост: версионное дерево и Debian-кандидат
 
+Для явно упакованного [tree-v1](tree-v1.md) не нужны FUSE-устройство,
+пользовательский драйвер образа или внешний mkfs. Это не меняет
+требования EROFS, SquashFS и DwarFS ниже. Нужен поддерживаемый Bubblewrap
+с `--size`, `--file`, `--remount-ro`, рабочие user namespaces,
+seccomp, нативный procfs, `statx`, `openat2` и рабочий tmpfs,
+совместимая ABI-раскладка/программа. Порталы документов могут независимо
+потребовать FUSE. `doctor --for run --filesystem tree-v1` не создаёт
+пространства имён или mount и не проверяет запуск. Отдельно проверяйте
+диспетчеризацию файлового менеджера, Bundle Portal, нативный
+GTK AccessDialog вне KDE или KDE AccessDialog и реальное окно Wayland;
+Cutefish FileChooser не подтверждает AccessDialog.
+В headless среде графические этапы не подтверждены.
+
 Эта процедура относится к **проверяемой доставке CLI**, а не к установке
 приложений, доказанной совместимости с Debian runtime или статусу production.
 Профиль сборки — CLI Linux x86_64 musl. Qt, системный сервис, udev и политики
