@@ -549,7 +549,7 @@ impl Policy {
     }
 
     fn bus_exclusion(&self) -> Result<Option<session_bus::LeaseExclusion>> {
-        if !self.document_runtime || !self.document_binding.is_profile_v2() {
+        if !self.document_runtime || !self.profile_contract.requires_native_local() {
             return Ok(None);
         }
         self.validate_document_root()?;
@@ -766,7 +766,7 @@ impl Policy {
     }
 
     pub fn directory(&self, name: Directory) -> Result<PathBuf> {
-        if self.document_binding.is_profile_v2() {
+        if self.profile_contract.requires_native_local() {
             return Err("profile-v2 private storage requires its held launch pins".into());
         }
         let name = match name {

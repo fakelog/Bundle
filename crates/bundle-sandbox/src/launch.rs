@@ -1038,7 +1038,7 @@ fn launch_payload(
     // Profile-v2 always uses retained pins; XDG aliases are an independent
     // opt-in. Legacy unset keeps its existing directory/path bind contract.
     let private_home = access.private_home()?;
-    let storage_exclusion = if access.document_recipient_profile_v2() {
+    let storage_exclusion = if access.requires_native_local_profile() {
         if private_home.is_none() {
             return Err("missing profile-v2 private storage pins".into());
         }

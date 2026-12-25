@@ -856,12 +856,12 @@ impl<'p> LaunchAccess<'p> {
             None => false,
             Some(bundle_core::HomeLayout::XdgV1) => true,
         };
-        let profile_v2 = self.policy.document_binding.is_profile_v2();
-        if !profile_v2 && !xdg_aliases {
+        let native_local = self.policy.profile_contract.requires_native_local();
+        if !native_local && !xdg_aliases {
             return Ok(None);
         }
         self.manifest.validate()?;
-        if profile_v2 {
+        if native_local {
             self.policy.validate_document_root()?;
         } else {
             crate::private_home::preflight(self.policy)?;
@@ -873,6 +873,13 @@ impl<'p> LaunchAccess<'p> {
     pub fn directory(&self, which: Directory) -> Result<PathBuf> {
         self.policy.directory(which)
     }
+    /// Local storage requirements come from the captured Policy contract,
+    /// independently of the Documents Portal recipient scheme.
+    #[doc(hidden)]
+    pub fn requires_native_local_profile(&self) -> bool {
+        self.policy.profile_contract.requires_native_local()
+    }
+
     // These return only the external backend outcome for a frozen
     // Aggregate mode. Local witness changes abort via validate_portal_local,
     // never through the sandbox's optional-resource failure handling.

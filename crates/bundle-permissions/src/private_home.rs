@@ -159,7 +159,7 @@ fn route_preflight(policy: &Policy, leased: Inode) -> Result<()> {
 /// system consent verification may reopen native ancestors, but not a
 /// stable bind alias of this already held digest.
 pub(crate) fn preflight(policy: &Policy) -> Result<()> {
-    if policy.document_binding.is_profile_v2() {
+    if policy.profile_contract.requires_native_local() {
         return policy.validate_document_root();
     }
     let profile = policy.profile.as_deref().ok_or(UNSAFE)?;
@@ -193,7 +193,7 @@ fn native_stamp(file: &File, strict: bool) -> Result<DirStamp> {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct ProfileWitness {
-    profile_v2: bool,
+    native_local: bool,
     user: User,
     profile: Location,
     profile_stamp: DirStamp,
@@ -202,7 +202,7 @@ struct ProfileWitness {
 }
 impl ProfileWitness {
     fn read(policy: &Policy, profile: &File) -> Result<Self> {
-        if policy.document_binding.is_profile_v2() {
+        if policy.profile_contract.requires_native_local() {
             return Self::read_v2(policy, profile);
         }
         let user = User::read()?;
@@ -259,7 +259,7 @@ impl ProfileWitness {
             return Err(CHANGED.into());
         }
         Ok(Self {
-            profile_v2: false,
+            native_local: false,
             user,
             profile: held,
             profile_stamp,
@@ -302,7 +302,7 @@ impl ProfileWitness {
             return Err(CHANGED.into());
         }
         Ok(Self {
-            profile_v2: true,
+            native_local: true,
             user,
             profile: held,
             profile_stamp,
@@ -384,7 +384,7 @@ impl Pin {
             pin_directory(parent, OsStr::from_bytes(name.to_bytes()))?,
             witness.profile.inode,
         )?;
-        let stamp = native_stamp(&file, witness.profile_v2)?.require(uid, true, mount)?;
+        let stamp = native_stamp(&file, witness.native_local)?.require(uid, true, mount)?;
         if after != before || stamp != stamp_before || forbidden.contains(&after.inode) {
             return Err(CHANGED.into());
         }
@@ -392,7 +392,7 @@ impl Pin {
             file,
             location: before,
             stamp,
-            strict_native: witness.profile_v2,
+            strict_native: witness.native_local,
         };
         pin.check(parent, name)?;
         Ok(pin)
@@ -453,7 +453,7 @@ impl<'p> PrivateHome<'p> {
     pub(crate) fn prepare(policy: &'p Policy, xdg_aliases: bool) -> Result<Self> {
         let profile = policy.profile.as_deref().ok_or(UNSAFE)?;
         let leased = Location::fd(profile)?.inode;
-        if policy.document_binding.is_profile_v2() {
+        if policy.profile_contract.requires_native_local() {
             if !policy.document_runtime {
                 return Err(UNSAFE.into());
             }
@@ -512,7 +512,7 @@ impl<'p> PrivateHome<'p> {
         result.config.sync(profile, c"config", leased)?;
         result.cache.sync(profile, c"cache", leased)?;
         result.recheck_metadata()?;
-        if witness.profile_v2 {
+        if witness.native_local {
             result.sync_v2_profile()?;
         } else {
             policy
@@ -570,7 +570,7 @@ impl<'p> PrivateHome<'p> {
     /// their existing bounded records only in this outer phase.
     pub fn recheck(&self) -> Result<()> {
         self.recheck_metadata()?;
-        if self.witness.profile_v2 {
+        if self.witness.native_local {
             self.policy.revalidate_document_root()?;
         }
         self.policy.revalidate_system_profile()?;
