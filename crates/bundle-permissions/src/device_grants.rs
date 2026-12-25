@@ -233,7 +233,7 @@ pub fn revoke_serial_paths(digest: &[u8; 32], manifest: &Manifest, key: &str) ->
     if !serial_keys(manifest).contains(key) {
         return Err("expected a declared typed serial scope".into());
     }
-    if manifest.document_recipient_profile_v2() {
+    if manifest.profile_contract().requires_native_local() {
         return serial_state::native_profile::revoke(digest, manifest, key);
     }
     let (policy, legacy) = serial_state::open_reduction_policy(digest, manifest)?;
@@ -478,7 +478,7 @@ impl Policy {
         recheck: impl FnOnce() -> Result<()>,
         recheck_metadata: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        if self.document_binding.is_profile_v2() {
+        if self.profile_contract.requires_native_local() {
             return Err(
                 "native typed serial requires the retained verified preflight transaction".into(),
             );
@@ -657,7 +657,7 @@ impl Policy {
     /// profile may use only its already existing authentic choices lock;
     /// such a route is never authority for grant or conditional mutation.
     fn revoke_serial_device(&self, key: &str, legacy: bool) -> Result<()> {
-        if self.document_binding.is_profile_v2() {
+        if self.profile_contract.requires_native_local() {
             return serial_state::native_profile::revoke_policy(self, key);
         }
         if self.system.is_some() || !self.serial_devices.contains(key) {

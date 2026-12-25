@@ -28,7 +28,7 @@ use std::{
 fn declaration<'m>(manifest: &'m Manifest, key: &str) -> Result<&'m bundle_core::Device> {
     manifest.validate()?;
     scope(key)?;
-    if !manifest.document_recipient_profile_v2() {
+    if !manifest.profile_contract().requires_native_local() {
         return Err(INVALID.into());
     }
     manifest
@@ -53,7 +53,7 @@ impl<'a> Authority<'a> {
                 if !policy.host_administration
                     || policy.document_runtime
                     || policy.system.is_some()
-                    || !policy.document_binding.is_profile_v2()
+                    || !policy.profile_contract.requires_native_local()
                 {
                     return Err(INVALID.into());
                 }

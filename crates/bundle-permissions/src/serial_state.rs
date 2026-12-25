@@ -970,7 +970,7 @@ pub fn observe(
     publisher: &[u8; 32],
     key: &str,
 ) -> Result<SerialObservation> {
-    if manifest.document_recipient_profile_v2() {
+    if manifest.profile_contract().requires_native_local() {
         return native_profile::observe(digest, manifest, publisher, key)?
             .ok_or_else(|| INVALID.into());
     }

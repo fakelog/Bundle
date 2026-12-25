@@ -60,7 +60,7 @@ pub fn device_inventory_pinned(
             .publisher
             .as_ref()
             .ok_or("typed serial inventory requires a signed, locally trusted publisher")?;
-        let state = if package.manifest.document_recipient_profile_v2() {
+        let state = if package.manifest.profile_contract().requires_native_local() {
             let (state, candidates) = bundle_permissions::observe_native_serial_state_with(
                 &package.digest,
                 &package.manifest,
@@ -192,7 +192,7 @@ pub fn grant_device_paths_conditional(
         if uid == 0 || uid != euid {
             return Err("typed serial grants require the target non-root user".into());
         }
-        if package.manifest.document_recipient_profile_v2() {
+        if package.manifest.profile_contract().requires_native_local() {
             // Verify exact original native root/key/state BEFORE opening
             // hardware or provisioning a profile. The opaque transaction
             // retains that same publisher across hardware selection.
@@ -277,7 +277,7 @@ pub fn change_named_device(
     }
     let key = format!("device={name}");
     if selector.is_serial() {
-        if package.manifest.document_recipient_profile_v2() {
+        if package.manifest.profile_contract().requires_native_local() {
             return bundle_permissions::revoke_native_serial_paths(
                 &package.digest,
                 &package.manifest,
