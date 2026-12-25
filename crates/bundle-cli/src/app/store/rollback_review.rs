@@ -329,7 +329,10 @@ impl SlotPin {
         let mut report = SlotReport::unknown(&self.revision, "verified");
         report.trust = seen.trust;
         report.audit_error = seen.error;
-        report.recipient_scheme = Some(if package.manifest.document_recipient_profile_v2() {
+        let contract = package.manifest.profile_contract();
+        report.recipient_scheme = Some(if contract.documents_disabled() {
+            "none"
+        } else if contract.uses_scoped_documents() {
             "profile-v2"
         } else {
             "legacy"

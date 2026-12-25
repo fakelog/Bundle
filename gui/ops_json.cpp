@@ -1373,7 +1373,7 @@ std::optional<ManagedPermissions> managedPermissions(
                 && !out.recipientScheme && !m["scopes"].isValid() && out.requiredSummary == "unknown");
             return out;
         }
-        need(out.recipientScheme && oneOf(*out.recipientScheme, {"legacy", "profile-v2"}));
+        need(out.recipientScheme && oneOf(*out.recipientScheme, {"legacy", "profile-v2", "none"}));
         const bool known = !out.auditError;
         if (known) {
             need(out.status == "observed" && out.trust != "unknown");
@@ -1427,6 +1427,7 @@ std::optional<ManagedPermissions> managedPermissions(
             if (required)
                 need(requiredScope(row.scope) || named);
             if (document) {
+                need(*out.recipientScheme != "none");
                 need(row.savedStateSource == "local_marker" && row.portalRemote == QString("not_checked"));
                 hasProfileDocument |= row.kind == "optional";
             } else {
@@ -1492,6 +1493,8 @@ std::optional<ManagedPermissions> managedPermissions(
         }
         if (*out.recipientScheme == "profile-v2")
             need(grouped && !legacy && hasProfileDocument);
+        else if (*out.recipientScheme == "none")
+            need(!legacy);
         if (known)
             need(out.requiredSummary == (!hasRequired ? "no_required_scopes" : denied ? "explicit_local_denial"
                 : pending ? "pending_local_consent" : "all_required_locally_saved"));

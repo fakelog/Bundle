@@ -139,7 +139,8 @@ QString reportText(const Ops::ManagedPermissions &report) {
         << QString("Обязательные запросы: ") + summaryText(report.requiredSummary);
     if (report.recipientScheme) {
         lines << QString("Схема получателя документов по манифесту: ")
-            + (*report.recipientScheme == "profile-v2" ? "profile-v2" : "legacy");
+            + (*report.recipientScheme == "none" ? "без получателей документов"
+                : *report.recipientScheme == "profile-v2" ? "profile-v2" : "legacy");
     }
     if (report.auditError)
         lines << QString("Обзор неполон: ") + auditText(*report.auditError) + ".";
