@@ -198,21 +198,33 @@ pub(super) const CHOOSING: &str = "documents-write-choosing";
 /// Held by both managing policies and passive views. Each recipient
 /// scheme selects *all* scoped IDs and marker names together.
 pub(super) struct DocumentBinding {
+    state: BindingState,
+}
+
+enum BindingState {
+    Legacy(Recipients),
+    Scoped(Recipients),
+    // Dormant until all document operations have explicit absence guards.
+    #[allow(dead_code)]
+    NoDocuments,
+}
+
+struct Recipients {
     read: DocumentRecipient,
     folder: DocumentRecipient,
     write: DocumentRecipient,
     choosing: String,
-    profile_v2: bool,
 }
 
 impl DocumentBinding {
     pub(super) fn legacy(digest: &[u8; 32]) -> Self {
         Self {
-            read: DocumentScope::Read.legacy_recipient(digest),
-            folder: DocumentScope::Folder.legacy_recipient(digest),
-            write: DocumentScope::Write.legacy_recipient(digest),
-            choosing: CHOOSING.to_owned(),
-            profile_v2: false,
+            state: BindingState::Legacy(Recipients {
+                read: DocumentScope::Read.legacy_recipient(digest),
+                folder: DocumentScope::Folder.legacy_recipient(digest),
+                write: DocumentScope::Write.legacy_recipient(digest),
+                choosing: CHOOSING.to_owned(),
+            }),
         }
     }
 
@@ -229,16 +241,36 @@ impl DocumentBinding {
         hash.update(path);
         let hash = digest_key(&hash.finalize().into());
         Ok(Self {
-            read: DocumentScope::Read.profile_v2_recipient(digest, &hash)?,
-            folder: DocumentScope::Folder.profile_v2_recipient(digest, &hash)?,
-            write: DocumentScope::Write.profile_v2_recipient(digest, &hash)?,
-            choosing: format!("{CHOOSING}-v2-{hash}"),
-            profile_v2: true,
+            state: BindingState::Scoped(Recipients {
+                read: DocumentScope::Read.profile_v2_recipient(digest, &hash)?,
+                folder: DocumentScope::Folder.profile_v2_recipient(digest, &hash)?,
+                write: DocumentScope::Write.profile_v2_recipient(digest, &hash)?,
+                choosing: format!("{CHOOSING}-v2-{hash}"),
+            }),
         })
     }
 
+    // Not yet selected by any manifest or policy constructor.
+    #[allow(dead_code)]
+    pub(super) fn no_documents() -> Self {
+        Self {
+            state: BindingState::NoDocuments,
+        }
+    }
+
     pub(super) fn is_profile_v2(&self) -> bool {
-        self.profile_v2
+        matches!(&self.state, BindingState::Scoped(_))
+    }
+
+    pub(super) fn is_no_documents(&self) -> bool {
+        matches!(&self.state, BindingState::NoDocuments)
+    }
+
+    fn recipients(&self) -> Result<&Recipients> {
+        match &self.state {
+            BindingState::Legacy(recipients) | BindingState::Scoped(recipients) => Ok(recipients),
+            BindingState::NoDocuments => Err("document recipient unavailable".into()),
+        }
     }
 
     pub(super) fn for_permission(&self, p: Permission) -> Result<&DocumentRecipient> {
@@ -246,14 +278,32 @@ impl DocumentBinding {
     }
 
     pub(super) fn for_scope(&self, scope: DocumentScope) -> Result<&DocumentRecipient> {
+        let recipients = self.recipients()?;
         Ok(match scope {
-            DocumentScope::Read => &self.read,
-            DocumentScope::Folder => &self.folder,
-            DocumentScope::Write => &self.write,
+            DocumentScope::Read => &recipients.read,
+            DocumentScope::Folder => &recipients.folder,
+            DocumentScope::Write => &recipients.write,
         })
     }
 
     pub(super) fn marker_name<'a>(&'a self, key: &'a str) -> Result<&'a str> {
+        // Without recipients, neither a legacy marker nor any spelling in
+        // its reserved scoped family may fall through to local choices.
+        if self.is_no_documents() {
+            let reserved = std::iter::once(CHOOSING)
+                .chain(DocumentScope::ALL.into_iter().map(DocumentScope::marker))
+                .any(|base| {
+                    key == base
+                        || key
+                            .strip_prefix(base)
+                            .is_some_and(|tail| tail.starts_with("-v2-"))
+                });
+            return if reserved {
+                Err("document recipient unavailable".into())
+            } else {
+                Ok(key)
+            };
+        }
         if let Some(scope) = DocumentScope::ALL
             .into_iter()
             .find(|scope| scope.permission().name() == key)
@@ -265,10 +315,13 @@ impl DocumentBinding {
     }
 
     pub(super) fn choosing_marker(&self) -> Result<&str> {
-        Ok(&self.choosing)
+        Ok(&self.recipients()?.choosing)
     }
 
     pub(super) fn contains_marker(&self, name: &str) -> bool {
+        if self.is_no_documents() {
+            return false;
+        }
         self.choosing_marker().is_ok_and(|marker| name == marker)
             || DocumentScope::ALL
                 .into_iter()
