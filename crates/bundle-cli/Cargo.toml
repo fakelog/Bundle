@@ -19,6 +19,9 @@ serde_json.workspace = true
 tempfile.workspace = true
 toml = "0.8"
 roxmltree = "=0.21.3"
+zbus = { version = "6.6", default-features = false, features = ["tokio"] }
+tokio = { version = "1", features = ["rt", "time", "net", "sync"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [[bin]]
 name = "bundle"

@@ -12,7 +12,7 @@ use std::{
     fs::File,
     mem::MaybeUninit,
 };
-const MAX_ACCOUNT_FILE: u64 = 1024 * 1024;
+pub(super) const MAX_ACCOUNT_FILE: u64 = 1024 * 1024;
 const NSS_BUF: usize = 65536;
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub(super) struct Account {
@@ -61,7 +61,7 @@ fn lines(bytes: &[u8]) -> Result<impl Iterator<Item = &str>> {
         .split('\n')
         .filter(|l| !l.is_empty() && !l.starts_with('#')))
 }
-fn local_accounts(passwd: &[u8], group: &[u8], account: &Account) -> Result<()> {
+pub(super) fn local_accounts(passwd: &[u8], group: &[u8], account: &Account) -> Result<()> {
     let mut users = 0;
     for line in lines(passwd)? {
         let fields: Vec<_> = line.split(':').collect();

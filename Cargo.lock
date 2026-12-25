@@ -52,13 +52,16 @@ dependencies = [
  "bundle-permissions",
  "bundle-runtime",
  "bundle-xdg",
+ "futures-util",
  "libc",
  "roxmltree",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "tokio",
  "toml",
+ "zbus",
 ]
 
 [[package]]
