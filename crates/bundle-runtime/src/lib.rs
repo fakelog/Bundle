@@ -953,7 +953,9 @@ fn launch(
             check_system()?;
             if let Some((input, intent)) = managed_request {
                 if shared.system.is_some() {
-                    let reason = if intent.read_selection().is_some() {
+                    let reason = if intent.folder_selection() {
+                        "managed folder selection cannot use system-slot approval"
+                    } else if intent.read_selection().is_some() {
                         "managed document selection cannot use system-slot approval"
                     } else {
                         "managed optional request cannot use system-slot approval"
@@ -1004,6 +1006,9 @@ fn launch(
         Launch::Managed(m) => m.intent.read_selection(),
         _ => None,
     };
+    let managed_folder_expected =
+        matches!(&action, Launch::Managed(m) if m.intent.folder_selection());
+    let mut managed_folder = None;
     let mut managed_selected = None;
     let mut selected = None;
     let mut chosen_document = None;
@@ -1078,6 +1083,34 @@ fn launch(
                 check_system()?;
                 count.check_count(batch.documents().len())?;
                 managed_selected = Some(batch);
+                (&[][..], once)
+            }
+            managed::ManagedIntent::ReadFolder => {
+                // Separate signed ordinary profile-v2 folder action, never
+                // an embedded OpenFolder or an ordinary saved-folder launch.
+                let once = launch_consent(true, Some((&m.input, m.intent)))?;
+                m.intent.require_interactive(&m.input)?;
+                if once.is_none() {
+                    policy.check_required()?;
+                }
+                check_system()?;
+                let publisher = package
+                    .publisher
+                    .as_ref()
+                    .ok_or("managed folder selection requires the verified publisher")?;
+                m.intent.require_interactive(&m.input)?;
+                let receipt = policy.choose_read_folder(
+                    &package.manifest,
+                    &package.digest,
+                    Some(publisher),
+                )?;
+                // Read rights already confirmed by the chooser can survive a
+                // later failed launch. Keep its actual opaque receipt and
+                // record only its confirmed virtual path, never a host path.
+                m.intent.require_interactive(&m.input)?;
+                check_system()?;
+                let virtual_path = receipt.info().sandbox_path.clone();
+                managed_folder = Some((receipt, virtual_path));
                 (&[][..], once)
             }
         },
@@ -1283,7 +1316,51 @@ fn launch(
     // Consent might take minutes. Do not stage a sandbox from a superseded
     // slot or policy, even if every saved user permission still allows it.
     check_system()?;
-    let access = if let Some(expected) = managed_read {
+    let access = if managed_folder_expected {
+        let (receipt, expected_path) =
+            managed_folder.ok_or("missing confirmed managed folder selection")?;
+        // A managed folder action has precisely its one concrete receipt.
+        // Refuse any accidental mixing or fallback to ordinary launches.
+        if managed_read.is_some()
+            || managed_selected.is_some()
+            || selected.is_some()
+            || folder.is_some()
+            || chosen_document.is_some()
+            || existing.is_some()
+            || copies_selected.is_some()
+            || copy_selected.is_some()
+            || writable_selected.is_some()
+            || !args.is_empty()
+        {
+            return Err("mixed managed folder selection".into());
+        }
+        let publisher = package
+            .publisher
+            .as_ref()
+            .ok_or("managed folder selection requires the verified publisher")?;
+        let access = policy.launch_access_with_folder(
+            &package.manifest,
+            &package.digest,
+            Some(publisher),
+            once,
+            receipt,
+        )?;
+        // Existing LaunchAccess verifies receipt/marker/root/publisher and
+        // the authenticated FUSE view and phase guards. Explicitly require
+        // that exact selected virtual folder, not an aggregate fallback.
+        let (_, path) = access
+            .selected_folder()
+            .ok_or("missing confirmed managed folder view")?;
+        if !access.document_recipient_profile_v2()
+            || access.selected_document_view().is_some()
+            || path != std::path::Path::new(&expected_path)
+        {
+            return Err("managed folder view differs from the confirmed selection".into());
+        }
+        access
+    } else if managed_folder.is_some() {
+        return Err("unexpected managed folder selection".into());
+    } else if let Some(expected) = managed_read {
         let receipt = managed_selected.ok_or("missing confirmed managed document selection")?;
         expected.check_count(receipt.documents().len())?;
         let publisher = package

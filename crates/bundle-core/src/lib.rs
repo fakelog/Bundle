@@ -65,6 +65,8 @@ pub enum ManagedLaunchActions {
     PermissionV1,
     #[serde(rename = "permission-documents-v1")]
     PermissionDocumentsV1,
+    #[serde(rename = "permission-documents-folders-v1")]
+    PermissionDocumentsFoldersV1,
 }
 
 fn deserialize_managed_launch_actions<'de, D>(
@@ -78,9 +80,16 @@ where
     match value.as_str() {
         "permission-v1" => Ok(Some(ManagedLaunchActions::PermissionV1)),
         "permission-documents-v1" => Ok(Some(ManagedLaunchActions::PermissionDocumentsV1)),
+        "permission-documents-folders-v1" => {
+            Ok(Some(ManagedLaunchActions::PermissionDocumentsFoldersV1))
+        }
         _ => Err(serde::de::Error::unknown_variant(
             &value,
-            &["permission-v1", "permission-documents-v1"],
+            &[
+                "permission-v1",
+                "permission-documents-v1",
+                "permission-documents-folders-v1",
+            ],
         )),
     }
 }
@@ -176,6 +185,16 @@ impl Manifest {
         )
     }
 
+    /// Separately opted-in native read-only folder selection. Earlier
+    /// managed actions remain limited to their own exact modes.
+    #[doc(hidden)]
+    pub const fn managed_permission_documents_folders_v1(&self) -> bool {
+        matches!(
+            self.managed_launch_actions,
+            Some(ManagedLaunchActions::PermissionDocumentsFoldersV1)
+        )
+    }
+
     pub fn builtins(&self) -> impl Iterator<Item = Permission> {
         self.permissions.iter().copied().chain(
             self.permission
@@ -262,6 +281,14 @@ impl Manifest {
                     .is_some_and(|r| r.optional.documents && !self.required(Permission::Documents)))
         {
             return Err("managed_launch_actions = permission-documents-v1 requires document_recipient = profile-v2 and grouped optional documents".into());
+        }
+        if self.managed_permission_documents_folders_v1()
+            && (!self.document_recipient_profile_v2()
+                || !self.permission.as_ref().is_some_and(|r| {
+                    r.optional.document_folders && !self.required(Permission::DocumentFolders)
+                }))
+        {
+            return Err("managed_launch_actions = permission-documents-folders-v1 requires document_recipient = profile-v2 and grouped optional document-folders".into());
         }
         if self.entrypoint.len() > 4095
             || self.entrypoint.chars().any(char::is_control)

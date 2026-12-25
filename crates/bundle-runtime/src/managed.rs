@@ -74,6 +74,7 @@ pub(super) enum ManagedIntent<'a> {
     RequestOptional(Permission),
     ReadFile,
     ReadFiles,
+    ReadFolder,
 }
 
 /// Retain the exact receipt cardinality contract independently of the
@@ -98,10 +99,22 @@ impl ReadSelection {
         Ok(())
     }
 }
+fn declared_optional_read(manifest: &Manifest, scope: Permission) -> bool {
+    manifest.permission.as_ref().is_some_and(|r| {
+        !manifest.required(scope)
+            && match scope {
+                Permission::Documents => r.optional.documents,
+                Permission::DocumentFolders => r.optional.document_folders,
+                _ => false,
+            }
+    })
+}
+
 impl<'a> ManagedIntent<'a> {
     fn parse(manifest: &Manifest, args: &'a [OsString]) -> Result<Self> {
         let documents = manifest.managed_permission_documents_v1();
-        if !manifest.managed_permission_v1() && !documents {
+        let folders = manifest.managed_permission_documents_folders_v1();
+        if !manifest.managed_permission_v1() && !documents && !folders {
             // Legacy managed launches preserve every user argv byte, even
             // a leading -- or an embedded-looking control.
             return Ok(Self::Application(args));
@@ -121,7 +134,9 @@ impl<'a> ManagedIntent<'a> {
         // Any reserved-looking raw byte prefix anywhere makes this a control
         // candidate. Each supported control must stand alone, exactly. Keep
         // the permission-v1 grammar and its diagnostic unchanged.
-        let usage = if documents {
+        let usage = if folders {
+            "use exactly --bundle-request-permission=SCOPE, --bundle-open-file, --bundle-open-files or --bundle-open-folder, or a leading -- for literal application arguments"
+        } else if documents {
             "use exactly --bundle-request-permission=SCOPE, --bundle-open-file or --bundle-open-files, or a leading -- for literal application arguments"
         } else {
             "use exactly --bundle-request-permission=SCOPE, or a leading -- for literal application arguments"
@@ -129,10 +144,30 @@ impl<'a> ManagedIntent<'a> {
         let [arg] = args else {
             return Err(usage.into());
         };
-        if documents {
+        if documents || folders {
             match arg.as_bytes() {
-                b"--bundle-open-file" => return Ok(Self::ReadFile),
-                b"--bundle-open-files" => return Ok(Self::ReadFiles),
+                b"--bundle-open-file" | b"--bundle-open-files" => {
+                    // Folder-only manifests are valid, but do not make the
+                    // separate read-file lane meaningful. Reject undeclared
+                    // files here before shared::acquire as well as on the two
+                    // actual package checks.
+                    if folders && !declared_optional_read(manifest, Permission::Documents) {
+                        return Err("managed file selection requires separately declared grouped optional documents".into());
+                    }
+                    return Ok(if arg.as_bytes() == b"--bundle-open-file" {
+                        Self::ReadFile
+                    } else {
+                        Self::ReadFiles
+                    });
+                }
+                b"--bundle-open-folder" if folders => {
+                    if !manifest.document_recipient_profile_v2()
+                        || !declared_optional_read(manifest, Permission::DocumentFolders)
+                    {
+                        return Err("managed folder selection requires profile-v2 and grouped optional document-folders".into());
+                    }
+                    return Ok(Self::ReadFolder);
+                }
                 _ => (),
             }
         }
@@ -160,6 +195,10 @@ impl<'a> ManagedIntent<'a> {
         }
     }
 
+    pub(super) fn folder_selection(self) -> bool {
+        matches!(self, Self::ReadFolder)
+    }
+
     pub(super) fn explicit(self) -> bool {
         !matches!(self, Self::Application(_))
     }
@@ -170,6 +209,12 @@ impl<'a> ManagedIntent<'a> {
             Self::ReadFile | Self::ReadFiles => {
                 if !input.interactive() {
                     return Err("managed document selection requires eligible inherited stdin and a non-root graphical session".into());
+                }
+                Ok(())
+            }
+            Self::ReadFolder => {
+                if !input.interactive() {
+                    return Err("managed folder selection requires eligible inherited stdin and a non-root graphical session".into());
                 }
                 Ok(())
             }
@@ -203,7 +248,8 @@ impl Managed<'_> {
             // Reject missing opt-in, undeclared/invalid scopes, or impossible
             // unsigned launches before even acquiring the digest profile.
             if (!package.manifest.managed_permission_v1()
-                && !package.manifest.managed_permission_documents_v1())
+                && !package.manifest.managed_permission_documents_v1()
+                && !package.manifest.managed_permission_documents_folders_v1())
                 || bundle_permissions::validate_optional_scope(&package.manifest, scope.name())?
                     != scope
             {
@@ -227,18 +273,38 @@ impl Managed<'_> {
             // source and snapshot must have this exact native declaration.
             // A signed publisher is required here even though the existing
             // portable read chooser has its own older contract.
-            if !package.manifest.managed_permission_documents_v1()
+            let folders = package.manifest.managed_permission_documents_folders_v1();
+            if (!package.manifest.managed_permission_documents_v1() && !folders)
                 || !package.manifest.document_recipient_profile_v2()
-                || !package.manifest.permission.as_ref().is_some_and(|r| {
-                    r.optional.documents && !package.manifest.required(Permission::Documents)
-                })
+                || !declared_optional_read(&package.manifest, Permission::Documents)
             {
-                return Err("managed document selection requires permission-documents-v1, profile-v2 and grouped optional documents".into());
+                let reason = if folders {
+                    "managed file selection requires permission-documents-folders-v1, profile-v2 and separately declared grouped optional documents"
+                } else {
+                    "managed document selection requires permission-documents-v1, profile-v2 and grouped optional documents"
+                };
+                return Err(reason.into());
             }
             if package.publisher.is_none() {
                 return Err(
                     "managed document selection requires a signed, locally trusted publisher"
                         .into(),
+                );
+            }
+        } else if self.intent.folder_selection() {
+            // The signed managed folder lane must retain exactly the new
+            // opt-in and native declared folder scope on the original source
+            // and the actual snapshot. Never imply the file scope or fall
+            // back to an embedded or classical recipient.
+            if !package.manifest.managed_permission_documents_folders_v1()
+                || !package.manifest.document_recipient_profile_v2()
+                || !declared_optional_read(&package.manifest, Permission::DocumentFolders)
+            {
+                return Err("managed folder selection requires permission-documents-folders-v1, profile-v2 and grouped optional document-folders".into());
+            }
+            if package.publisher.is_none() {
+                return Err(
+                    "managed folder selection requires a signed, locally trusted publisher".into(),
                 );
             }
         }
