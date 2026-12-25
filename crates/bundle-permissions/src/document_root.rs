@@ -1,4 +1,4 @@
-//! Proof of the actual native logical Documents Portal profile root.
+//! Proof of the actual native local profile route and its held descriptors.
 //! The root name participates in recipient identity, never in a grant decision.
 //! No new opening of the digest directory, even through an alias.
 use crate::{

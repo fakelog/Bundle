@@ -1,5 +1,5 @@
 //! Per-content grants and separate publisher pins for validated application IDs.
-use bundle_core::{Manifest, Permission, Result};
+use bundle_core::{Manifest, Permission, ProfileContract, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
@@ -159,6 +159,7 @@ pub struct Policy {
     // the spelling or contents of a historical named-device marker.
     serial_devices: BTreeSet<String>,
     required: Vec<String>,
+    profile_contract: ProfileContract,
     document_binding: DocumentBinding,
     document_root: Option<document_root::DocumentRootProof>,
     document_runtime: bool,
@@ -319,7 +320,7 @@ impl Policy {
 
     #[doc(hidden)]
     pub fn acquire_ordinary(digest: &[u8; 32], manifest: &Manifest) -> Result<OrdinaryProfile> {
-        if manifest.document_recipient_profile_v2() {
+        if manifest.profile_contract().requires_native_local() {
             manifest.validate()?;
             return withdraw::acquire_document_profile(digest, true);
         }
@@ -341,7 +342,7 @@ impl Policy {
         publisher: &[u8; 32],
     ) -> Result<OrdinaryProfile> {
         manifest.validate()?;
-        if !manifest.document_recipient_profile_v2() {
+        if !manifest.profile_contract().requires_native_local() {
             return Err("expected native profile-v2 tree launch".into());
         }
         withdraw::NativeDocumentChain::acquire_trusted_tree_ordinary(
@@ -352,7 +353,7 @@ impl Policy {
     }
 
     pub fn open(digest: &[u8; 32], manifest: &Manifest) -> Result<Self> {
-        let acquired = if manifest.document_recipient_profile_v2() {
+        let acquired = if manifest.profile_contract().requires_native_local() {
             manifest.validate()?;
             // Host reduction must never invent a profile under an alias.
             withdraw::acquire_document_profile(digest, false)?
@@ -384,7 +385,7 @@ impl Policy {
             root,
             document_root,
         } = acquired;
-        if !manifest.document_recipient_profile_v2() {
+        if !manifest.profile_contract().requires_native_local() {
             if document_root.is_some() {
                 return Err("unexpected document profile proof".into());
             }
@@ -394,7 +395,7 @@ impl Policy {
         }
         manifest.validate()?;
         let proof = document_root.ok_or("missing document profile proof")?;
-        let binding = DocumentBinding::profile_v2(&proof, digest)?;
+        let binding = Self::bind_scoped_documents(manifest, &proof, digest)?;
         let mut policy = Self::from_profile(proof.base(), digest, manifest);
         policy.profile = Some(profile);
         policy.profile_parent = Some(root);
@@ -414,7 +415,7 @@ impl Policy {
         profile: Arc<fs::File>,
         root: Arc<fs::File>,
     ) -> Result<Self> {
-        if manifest.document_recipient_profile_v2() {
+        if manifest.profile_contract().requires_native_local() {
             return Err("profile-v2 requires the original native profile acquisition".into());
         }
         // The typed variant must never be interpreted as an ordinary named
@@ -464,6 +465,7 @@ impl Policy {
                 .map(|(name, _, _)| format!("device={name}"))
                 .collect(),
             serial_devices: device_grants::serial_keys(manifest),
+            profile_contract: manifest.profile_contract(),
             document_binding: DocumentBinding::legacy(digest),
             document_root: None,
             document_runtime: false,
@@ -492,10 +494,10 @@ impl Policy {
         let mut policy = Self::from_profile(proof.fd_path().to_owned(), digest, manifest);
         policy.profile = Some(Arc::clone(proof.profile()));
         policy.system = Some(proof);
-        if manifest.document_recipient_profile_v2() {
+        if manifest.profile_contract().requires_native_local() {
             manifest.validate()?;
             let root = document_root::DocumentRootProof::for_policy(&policy)?;
-            policy.document_binding = DocumentBinding::profile_v2(&root, digest)?;
+            policy.document_binding = Self::bind_scoped_documents(manifest, &root, digest)?;
             policy.document_root = Some(root);
             policy.document_runtime = true;
             policy.revalidate_document_root()?;
@@ -503,20 +505,41 @@ impl Policy {
         Ok(policy)
     }
 
-    fn validate_document_root(&self) -> Result<()> {
-        match (&self.document_root, self.document_binding.is_profile_v2()) {
-            (Some(proof), true) => proof.validate_policy(self),
-            (None, false) => Ok(()),
-            _ => Err("document profile proof missing or unexpected".into()),
+    // Both native constructors already checked the local requirement. The
+    // held proof is an input to the declared recipient scheme, not its selector.
+    fn bind_scoped_documents(
+        manifest: &Manifest,
+        proof: &document_root::DocumentRootProof,
+        digest: &[u8; 32],
+    ) -> Result<DocumentBinding> {
+        if !manifest.document_recipient_profile_v2() {
+            return Err("unexpected document profile proof".into());
         }
+        DocumentBinding::profile_v2(proof, digest)
+    }
+
+    fn held_profile_root(&self) -> Result<Option<&document_root::DocumentRootProof>> {
+        if self.profile_contract.requires_native_local() != self.document_root.is_some()
+            || self.profile_contract.uses_scoped_documents()
+                != self.document_binding.is_profile_v2()
+        {
+            return Err("document profile proof missing or unexpected".into());
+        }
+        Ok(self.document_root.as_ref())
+    }
+
+    fn validate_document_root(&self) -> Result<()> {
+        if let Some(proof) = self.held_profile_root()? {
+            proof.validate_policy(self)?;
+        }
+        Ok(())
     }
 
     fn revalidate_document_root(&self) -> Result<()> {
-        match (&self.document_root, self.document_binding.is_profile_v2()) {
-            (Some(proof), true) => proof.revalidate_policy(self),
-            (None, false) => Ok(()),
-            _ => Err("document profile proof missing or unexpected".into()),
+        if let Some(proof) = self.held_profile_root()? {
+            proof.revalidate_policy(self)?;
         }
+        Ok(())
     }
 
     fn document_logical_root(&self) -> Option<PathBuf> {

@@ -21,7 +21,7 @@ pub(super) struct Shared {
     // Closing this fd releases our record before the image fd can be reused.
     pub profile: Arc<File>,
     pub ordinary: Option<OrdinaryProfile>,
-    pub profile_v2_policy: Option<Policy>,
+    pub native_local_policy: Option<Policy>,
     pub system: Option<Arc<SystemProfile>>,
     pub preapproved: Vec<Permission>,
     pub image: File,
@@ -114,14 +114,15 @@ pub(super) fn acquire(
     let preapproved = check(source, &observed)?;
     let canonical_system = use_preapproval && !preapproved.is_empty();
     let tree = observed.filesystem == tree::NAME;
+    let native_local = observed.manifest.profile_contract().requires_native_local();
     // Actual tree launch must be signed before profile acquisition. The
-    // canonical system and native v2 ordinary lanes check the exact actual
+    // canonical system and native ordinary lanes check the exact actual
     // publisher root, never substitute the legacy path's pin for it.
     if tree && launching {
         if observed.publisher.is_none() {
             return Err("tree-v1 execution requires a signed, locally trusted publisher".into());
         }
-        if !canonical_system && !observed.manifest.document_recipient_profile_v2() {
+        if !canonical_system && !native_local {
             require_tree_execution(&observed)?;
         }
     }
@@ -163,23 +164,21 @@ pub(super) fn acquire(
         None
     };
     let mut ordinary = if system.is_none() {
-        Some(
-            if tree && launching && observed.manifest.document_recipient_profile_v2() {
-                Policy::acquire_trusted_tree_ordinary(
-                    &observed.digest,
-                    &observed.manifest,
-                    observed
-                        .publisher
-                        .as_ref()
-                        .ok_or("tree-v1 signer missing")?,
-                )?
-            } else {
-                if tree && launching {
-                    require_tree_execution(&observed)?;
-                }
-                Policy::acquire_ordinary(&observed.digest, &observed.manifest)?
-            },
-        )
+        Some(if tree && launching && native_local {
+            Policy::acquire_trusted_tree_ordinary(
+                &observed.digest,
+                &observed.manifest,
+                observed
+                    .publisher
+                    .as_ref()
+                    .ok_or("tree-v1 signer missing")?,
+            )?
+        } else {
+            if tree && launching {
+                require_tree_execution(&observed)?;
+            }
+            Policy::acquire_ordinary(&observed.digest, &observed.manifest)?
+        })
     } else {
         None
     };
@@ -215,11 +214,11 @@ pub(super) fn acquire(
     if let Some(proof) = &system {
         proof.revalidate()?;
     }
-    // Source and immutable image agree. Profile-v2 publisher trust is
+    // Source and immutable image agree. Native local publisher trust is
     // selected from the actual acquired native profile, before the POSIX
     // lease; preserve the same witness rather than re-open HOME/XDG after
     // the lease or silently accept a replaced publisher directory.
-    let profile_v2_policy = if package.manifest.document_recipient_profile_v2() {
+    let native_local_policy = if package.manifest.profile_contract().requires_native_local() {
         let mut policy = if let Some(proof) = &system {
             Policy::open_system(
                 &package.digest,
@@ -256,7 +255,7 @@ pub(super) fn acquire(
     Ok(Shared {
         profile,
         ordinary,
-        profile_v2_policy,
+        native_local_policy,
         system,
         preapproved,
         image,

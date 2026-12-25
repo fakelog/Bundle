@@ -777,6 +777,7 @@ fn launch(
         |source, package| {
             // Called on the source before opening a profile, and on the actual
             // immutable image before publishing its lease. No UI in either pass.
+            let native_local = package.manifest.profile_contract().requires_native_local();
             if let Action::Launch(Launch::Managed(selected)) = &action {
                 selected.check(package)?;
             }
@@ -819,7 +820,7 @@ fn launch(
                         "explicit document editing requires optional documents-write".into(),
                     );
                 }
-                if admission.is_none() && !package.manifest.document_recipient_profile_v2() {
+                if admission.is_none() && !native_local {
                     require_trust(package)?;
                 }
             }
@@ -846,7 +847,7 @@ fn launch(
                 {
                     return Err("explicit file copy requires optional documents".into());
                 }
-                if admission.is_none() && !package.manifest.document_recipient_profile_v2() {
+                if admission.is_none() && !native_local {
                     require_trust(package)?;
                 }
             }
@@ -856,7 +857,7 @@ fn launch(
                     return Err("legacy --bundle-choose-file is unavailable with system preapproval; use --bundle-open-file or an empty administrator preapproval rule".into());
                 }
                 if !use_preapproval || scopes.is_empty() {
-                    if !package.manifest.document_recipient_profile_v2() {
+                    if !native_local {
                         require_trust(package)?;
                     }
                 } else {
@@ -907,6 +908,7 @@ fn launch(
         matches!(&action, Action::Launch(_)),
     )?;
     let package = &shared.package;
+    let native_local = package.manifest.profile_contract().requires_native_local();
     if !package
         .manifest
         .devices()
@@ -916,7 +918,7 @@ fn launch(
     }
     if let Some(proof) = &shared.system {
         proof.revalidate()?;
-    } else if !package.manifest.document_recipient_profile_v2() {
+    } else if !native_local {
         require_trust(package)?;
     }
     if expected.is_some_and(|key| key != package.key()) {
@@ -985,9 +987,7 @@ fn launch(
     }
     // The actual image has passed the same root ceiling as the source.
     // Check again before any user consent or resource preparation.
-    if !package.manifest.document_recipient_profile_v2()
-        && let Some(admission) = admission
-    {
+    if !native_local && let Some(admission) = admission {
         admission.revalidate(file)?;
         if let Some(proof) = &shared.system {
             proof.revalidate()?;
@@ -995,9 +995,9 @@ fn launch(
             require_trust(package)?;
         }
     }
-    let policy = if package.manifest.document_recipient_profile_v2() {
+    let policy = if native_local {
         shared
-            .profile_v2_policy
+            .native_local_policy
             .take()
             .ok_or("missing pre-lease profile-v2 policy")?
     } else if let Some(proof) = &shared.system {
@@ -1024,7 +1024,7 @@ fn launch(
     let check_system = || -> Result<()> {
         if launching_tree {
             require_tree_launch_credentials()?;
-            if shared.system.is_none() && !package.manifest.document_recipient_profile_v2() {
+            if shared.system.is_none() && !native_local {
                 require_tree_execution(package)?;
             }
         }
@@ -1032,16 +1032,16 @@ fn launch(
             admission.revalidate(file)?;
             if let Some(proof) = &shared.system {
                 proof.revalidate()?;
-            } else if !package.manifest.document_recipient_profile_v2() {
+            } else if !native_local {
                 require_trust(package)?;
             }
         }
-        if package.manifest.document_recipient_profile_v2() {
+        if native_local {
             policy.recheck_runtime_trust(package.publisher.as_ref())?;
         }
         Ok(())
     };
-    if package.manifest.document_recipient_profile_v2() {
+    if native_local {
         check_system()?;
     }
     let action = match action {
@@ -1142,7 +1142,7 @@ fn launch(
                     &package.digest,
                     package.publisher.as_ref(),
                 )?;
-                if !package.manifest.document_recipient_profile_v2() {
+                if !native_local {
                     require_trust(package)?;
                 }
                 once

@@ -76,7 +76,7 @@ pub(super) struct Profile {
     parent: Option<DirStamp>,
     route: Option<Route>,
     canonical: Option<Route>,
-    profile_v2: bool,
+    native_local: bool,
 }
 
 impl Profile {
@@ -87,8 +87,8 @@ impl Profile {
             .as_deref()
             .ok_or("missing held launch profile")?;
         let stamp = DirStamp::read_launch(held)?;
-        let profile_v2 = policy.document_binding.is_profile_v2();
-        let (digest, parent, route, canonical) = if profile_v2 && policy.system.is_none() {
+        let native_local = policy.profile_contract.requires_native_local();
+        let (digest, parent, route, canonical) = if native_local && policy.system.is_none() {
             policy.validate_document_root()?;
             let digest = stamp.launch_private(user, None)?;
             let root = policy.profile_parent.as_deref().ok_or(CHANGED)?;
@@ -130,7 +130,7 @@ impl Profile {
             parent,
             route,
             canonical,
-            profile_v2,
+            native_local,
         };
         profile.validate(policy)?;
         Ok(profile)
@@ -142,11 +142,11 @@ impl Profile {
         let held = policy.profile.as_deref().ok_or(CHANGED)?;
         if uid() != self.user
             || DirStamp::read_launch(held)? != self.digest
-            || self.profile_v2 != policy.document_binding.is_profile_v2()
+            || self.native_local != policy.profile_contract.requires_native_local()
         {
             return Err(CHANGED.into());
         }
-        if self.profile_v2 {
+        if self.native_local {
             return policy.validate_document_root();
         }
         match (&policy.system, self.parent, &self.route) {
@@ -412,7 +412,7 @@ impl Ordinary {
     /// directory and exact key pin through user input. Build that witness
     /// outside the short global guard and never resolve another XDG root.
     pub(super) fn capture_bound(policy: &Policy, key: Option<&[u8; 32]>) -> Result<Self> {
-        if !policy.document_binding.is_profile_v2() || policy.system.is_some() {
+        if !policy.profile_contract.requires_native_local() || policy.system.is_some() {
             return Err(CHANGED.into());
         }
         policy.revalidate_document_root()?;
@@ -431,7 +431,7 @@ impl Ordinary {
 
     /// The same pinned publisher is validated *under its own* short lock.
     pub(super) fn validate_bound(&self, policy: &Policy, key: Option<&[u8; 32]>) -> Result<()> {
-        if !self.profile.profile_v2 || self.key.as_ref() != key || policy.system.is_some() {
+        if !self.profile.native_local || self.key.as_ref() != key || policy.system.is_some() {
             return Err(CHANGED.into());
         }
         self.validate(policy, &[])
@@ -541,11 +541,11 @@ impl Ordinary {
         }
         for prior in previous {
             match (prior, stamp) {
-                (PublisherStamp::Ordinary(None), None) if !self.profile.profile_v2 => {}
+                (PublisherStamp::Ordinary(None), None) if !self.profile.native_local => {}
                 (PublisherStamp::Ordinary(Some(fd)), Some(s))
-                    if !self.profile.profile_v2 && FileStamp::read(fd)? == s => {}
+                    if !self.profile.native_local && FileStamp::read(fd)? == s => {}
                 (PublisherStamp::ProfileBound(original), _)
-                    if self.profile.profile_v2
+                    if self.profile.native_local
                         && original.dir_stamp == self.dir_stamp
                         && original.name == self.name
                         && original.key == self.key

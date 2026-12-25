@@ -43,6 +43,37 @@ pub enum DocumentRecipientMode {
     ProfileV2,
 }
 
+// Internal interpretation, not a serializable part of a bundle. Only
+// Manifest can derive the pair, from the two existing wire states.
+#[derive(Clone, Copy)]
+enum LocalProfileMode {
+    LegacyLocal,
+    NativeLocalRequired,
+}
+
+#[derive(Clone, Copy)]
+enum DocumentScheme {
+    LegacyDigest,
+    ScopedRootV2,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct ProfileContract {
+    local: LocalProfileMode,
+    documents: DocumentScheme,
+}
+
+impl ProfileContract {
+    pub const fn requires_native_local(self) -> bool {
+        matches!(self.local, LocalProfileMode::NativeLocalRequired)
+    }
+
+    pub const fn uses_scoped_documents(self) -> bool {
+        matches!(self.documents, DocumentScheme::ScopedRootV2)
+    }
+}
+
 fn deserialize_document_recipient<'de, D>(
     deserializer: D,
 ) -> std::result::Result<Option<DocumentRecipientMode>, D::Error>
@@ -170,13 +201,26 @@ impl Manifest {
         }
     }
 
+    /// Requirements for acquiring a local profile and naming its Documents
+    /// Portal recipients. Neither the declaration nor this value grants access.
+    #[doc(hidden)]
+    pub const fn profile_contract(&self) -> ProfileContract {
+        match self.document_recipient {
+            None => ProfileContract {
+                local: LocalProfileMode::LegacyLocal,
+                documents: DocumentScheme::LegacyDigest,
+            },
+            Some(DocumentRecipientMode::ProfileV2) => ProfileContract {
+                local: LocalProfileMode::NativeLocalRequired,
+                documents: DocumentScheme::ScopedRootV2,
+            },
+        }
+    }
+
     /// The absent field deliberately retains the legacy recipient contract.
     #[doc(hidden)]
     pub const fn document_recipient_profile_v2(&self) -> bool {
-        matches!(
-            self.document_recipient,
-            Some(DocumentRecipientMode::ProfileV2)
-        )
+        self.profile_contract().uses_scoped_documents()
     }
 
     /// Absent mode never interprets any managed user arguments.

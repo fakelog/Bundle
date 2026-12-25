@@ -584,7 +584,7 @@ impl Policy {
     #[doc(hidden)]
     pub fn prepare_runtime_trust(&mut self, publisher: Option<&[u8; 32]>) -> Result<()> {
         if !self.document_runtime
-            || !self.document_binding.is_profile_v2()
+            || !self.profile_contract.requires_native_local()
             || self.runtime_publisher.is_some()
         {
             return Err("expected fresh profile-v2 runtime trust authority".into());
@@ -602,7 +602,7 @@ impl Policy {
 
     #[doc(hidden)]
     pub fn recheck_runtime_trust(&self, publisher: Option<&[u8; 32]>) -> Result<()> {
-        if !self.document_runtime || !self.document_binding.is_profile_v2() {
+        if !self.document_runtime || !self.profile_contract.requires_native_local() {
             return Err("expected profile-v2 runtime trust authority".into());
         }
         self.with_captured_publisher(publisher, |_| Ok(()))
@@ -613,7 +613,7 @@ impl Policy {
         publisher: Option<&[u8; 32]>,
         commit: impl FnOnce(PublisherStamp) -> Result<T>,
     ) -> Result<T> {
-        if self.document_binding.is_profile_v2() && self.system.is_none() {
+        if self.profile_contract.requires_native_local() && self.system.is_none() {
             let bound = if self.document_runtime {
                 Arc::clone(
                     self.runtime_publisher
