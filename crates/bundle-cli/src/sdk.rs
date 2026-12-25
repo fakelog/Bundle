@@ -114,6 +114,9 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
         if let Some(bundle_core::HomeLayout::XdgV1) = manifest.home_layout {
             println!("  home_layout: xdg-v1 (declared; runtime not checked)");
         }
+        if let Some(bundle_core::LocalProfile::NativeV1) = manifest.local_profile {
+            println!("  local_profile: native-v1 (declared; runtime not checked)");
+        }
         if let Some(bundle_core::DocumentRecipientMode::ProfileV2) = manifest.document_recipient {
             println!("  document_recipient: profile-v2 (declared; runtime not checked)");
         }
@@ -202,6 +205,9 @@ fn report(
     });
     if let Some(layout) = m.home_layout {
         result["home_layout"] = json!(layout);
+    }
+    if let Some(profile) = m.local_profile {
+        result["local_profile"] = json!(profile);
     }
     if let Some(recipient) = m.document_recipient {
         result["document_recipient"] = json!(recipient);

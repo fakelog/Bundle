@@ -167,7 +167,10 @@ bundle app rollback-review org.example.Reader --json
 зарегистрированный publisher, `integrity` (`verified`, `missing`,
 `unavailable`, `verification_failed` или `identity_mismatch`), trust из
 той же локальной выборки прав либо `unknown`, `audit_error` с кодом причины,
-`recipient_scheme` (`legacy`, `profile-v2` либо null) и `scopes`. Даже
+`recipient_scheme` (декларация проверенного пакета: `legacy`, `profile-v2`
+либо `none` для `local_profile = "native-v1"` без получателей документов;
+null при неподтверждённом пакете, не результат проверки удалённого портала)
+и `scopes`. Даже
 недоверенный проверенный пакет может быть описан; сбой проверки образа
 не обязательно означает повреждение (может отсутствовать поддержка хоста).
 Отсутствующий или повреждённый active не скрывает доступное ревью previous.

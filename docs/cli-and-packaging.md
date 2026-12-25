@@ -149,8 +149,10 @@ bundle app permissions org.example.Reader --sha256 '<ожидаемый digest B
   При неудавшейся локальной выборке все сохранённые состояния
   и доверие неизвестны, а не отсутствуют. При неподтверждённом пакете
   аудит не выполняется и код `audit_error` равен `null`.
-- `recipient_scheme`: `legacy`, `profile-v2` либо `null` при
-  неподтверждённом пакете. `required_summary`: `unknown` при
+- `recipient_scheme`: объявленная схема проверенного пакета — `legacy`,
+  `profile-v2` либо `none` для `local_profile = "native-v1"` без получателей
+  документов; `null` при неподтверждённом пакете. Это не результат проверки
+  удалённого портала. `required_summary`: `unknown` при
   неподтверждённом пакете или ошибке выборки; иначе `no_required_scopes`,
   `all_required_locally_saved`, `pending_local_consent`
   (нерешённое или ожидающее повторного согласия обязательное право),

@@ -63,6 +63,10 @@ sh examples/sdk/build.sh shared "$work/shared"
   `home_layout: "xdg-v1"` отражает эту декларацию. При отсутствии поля
   формат отчёта не меняется. Это не проверка подготовки частных каталогов,
   доступа к хостовому HOME или совместимости запуска.
+- Только при явном `local_profile = "native-v1"` присутствует поле
+  `local_profile: "native-v1"`. Оно отражает декларацию строгого локального
+  профиля без получателей документов, не выдачу прав, проверку профиля
+  хоста или успешный запуск. При отсутствии поля формат отчёта не меняется.
 - Только при явном `managed_launch_actions = "permission-v1"` или
   `"permission-documents-v1"`, `"permission-documents-folders-v1"` или
   `"permission-documents-folders-write-v1"` или

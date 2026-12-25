@@ -248,7 +248,6 @@ impl DocumentBinding {
         })
     }
 
-    // No current manifest selects this state.
     pub(super) fn no_documents() -> Self {
         Self {
             state: BindingState::NoDocuments,

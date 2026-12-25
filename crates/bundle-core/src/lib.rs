@@ -35,6 +35,29 @@ where
     }
 }
 
+/// Require an authenticated local profile without Documents Portal recipients.
+/// This declaration does not grant access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LocalProfile {
+    #[serde(rename = "native-v1")]
+    NativeV1,
+}
+
+// Absence retains the pre-existing contract. Explicit input must be the
+// literal string, not null, another type or an externally tagged object.
+fn deserialize_local_profile<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<LocalProfile>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    match value.as_str() {
+        "native-v1" => Ok(Some(LocalProfile::NativeV1)),
+        _ => Err(serde::de::Error::unknown_variant(&value, &["native-v1"])),
+    }
+}
+
 /// Opt-in Documents Portal recipient identity. This is a scheme for
 /// already declared optional rights, never a permission or trust grant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,7 +67,7 @@ pub enum DocumentRecipientMode {
 }
 
 // Internal interpretation, not a serializable part of a bundle. Only
-// Manifest can derive the pair, from the two existing wire states.
+// Manifest can derive the pair, from the supported declarations.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum LocalProfileMode {
     LegacyLocal,
@@ -55,8 +78,6 @@ enum LocalProfileMode {
 enum DocumentScheme {
     LegacyDigest,
     ScopedRootV2,
-    // No current manifest maps to this internal scheme.
-    #[allow(dead_code)]
     NoDocuments,
 }
 
@@ -170,6 +191,12 @@ pub struct Manifest {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_local_profile"
+    )]
+    pub local_profile: Option<LocalProfile>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_document_recipient"
     )]
     pub document_recipient: Option<DocumentRecipientMode>,
@@ -204,6 +231,7 @@ impl Manifest {
             environment: BTreeMap::new(),
             desktop: None,
             home_layout: None,
+            local_profile: None,
             document_recipient: None,
             managed_launch_actions: None,
         }
@@ -213,6 +241,12 @@ impl Manifest {
     /// Portal recipients. Neither the declaration nor this value grants access.
     #[doc(hidden)]
     pub const fn profile_contract(&self) -> ProfileContract {
+        if matches!(self.local_profile, Some(LocalProfile::NativeV1)) {
+            return ProfileContract {
+                local: LocalProfileMode::NativeLocalRequired,
+                documents: DocumentScheme::NoDocuments,
+            };
+        }
         match self.document_recipient {
             None => ProfileContract {
                 local: LocalProfileMode::LegacyLocal,
@@ -225,7 +259,7 @@ impl Manifest {
         }
     }
 
-    /// The absent field deliberately retains the legacy recipient contract.
+    /// Whether the declared contract uses profile-scoped document recipients.
     #[doc(hidden)]
     pub const fn document_recipient_profile_v2(&self) -> bool {
         self.profile_contract().uses_scoped_documents()
@@ -336,6 +370,24 @@ impl Manifest {
             r.validate()?;
             if !self.permissions.is_empty() || r.optional.builtins().any(|p| self.required(p)) {
                 return Err("conflicting permission declarations".into());
+            }
+        }
+        if self.profile_contract().documents_disabled() {
+            if self.permission.is_none() || !self.permissions.is_empty() {
+                return Err("local_profile = native-v1 requires grouped permissions".into());
+            }
+            if self.document_recipient.is_some() {
+                return Err("local_profile = native-v1 conflicts with document_recipient".into());
+            }
+            if self.builtins().any(|p| {
+                matches!(
+                    p,
+                    Permission::Documents
+                        | Permission::DocumentFolders
+                        | Permission::DocumentsWrite
+                )
+            }) {
+                return Err("local_profile = native-v1 does not allow document permissions".into());
             }
         }
         if self.document_recipient_profile_v2()
