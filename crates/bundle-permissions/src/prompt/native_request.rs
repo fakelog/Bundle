@@ -185,8 +185,8 @@ pub(super) struct NativeConsent {
 impl NativeConsent {
     pub(super) fn open(policy: &Policy) -> Result<Option<Self>> {
         policy
-            .document_binding
-            .is_profile_v2()
+            .profile_contract
+            .requires_native_local()
             .then(|| -> Result<Self> {
                 Ok(Self {
                     choices: Choices::open(policy)?,

@@ -252,7 +252,7 @@ impl ChoicesGuard {
         profile: Arc<Profile>,
         once: Option<&super::OnceConsent<'_>>,
     ) -> Result<Self> {
-        let Some(token) = once.filter(|_| policy.document_binding.is_profile_v2()) else {
+        let Some(token) = once.filter(|_| policy.profile_contract.requires_native_local()) else {
             return Self::acquire(policy, profile);
         };
         let native = token.native.as_ref().ok_or(CHANGED)?;

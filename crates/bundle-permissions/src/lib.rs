@@ -588,7 +588,7 @@ impl Policy {
             .profile
             .as_deref()
             .ok_or("missing acquired consent profile")?;
-        let exclusion = if self.system.is_some() || self.document_binding.is_profile_v2() {
+        let exclusion = if self.system.is_some() || self.profile_contract.requires_native_local() {
             session_bus::LeaseExclusion::from_profile(profile)?
         } else {
             session_bus::LeaseExclusion::from_legacy_consent_profile(self)?
@@ -667,7 +667,7 @@ impl Policy {
     }
 
     fn current_required_decision(&self, key: &str) -> Result<RequiredDecision> {
-        if !self.document_binding.is_profile_v2() {
+        if !self.profile_contract.requires_native_local() {
             return required_decision(&self.base, key);
         }
         Ok(match self.reviewed_launch_state(key)? {
@@ -694,7 +694,7 @@ impl Policy {
     }
 
     fn reviewed_launch_state(&self, scope: &str) -> Result<ReviewedState> {
-        let ordinary = if self.document_binding.is_profile_v2() {
+        let ordinary = if self.profile_contract.requires_native_local() {
             if device_grants::named(scope) {
                 batch::device_state(&self.observe_device_choice(scope)?)
             } else {

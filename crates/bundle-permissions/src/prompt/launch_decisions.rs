@@ -18,7 +18,7 @@ fn profile(policy: &Policy) -> Result<&File> {
 struct Markers {
     grant: LaunchLeaf,
     details: Option<(LaunchLeaf, LaunchLeaf)>, // retry, decided
-    profile_v2: bool,
+    native_local: bool,
 }
 impl Markers {
     fn capture(
@@ -26,7 +26,7 @@ impl Markers {
         key: &str,
         named: bool,
         details: bool,
-        profile_v2: bool,
+        native_local: bool,
     ) -> Result<Self> {
         let grant = LaunchLeaf::capture(dir, key, if named { 64 * 1024 } else { 0 })?;
         let details = if details {
@@ -40,7 +40,7 @@ impl Markers {
         let m = Self {
             grant,
             details,
-            profile_v2,
+            native_local,
         };
         m.validate(dir)?;
         Ok(m)
@@ -54,11 +54,11 @@ impl Markers {
         Ok(())
     }
 
-    // A v2 marker is an exact private zero-byte regular file on this
+    // A native marker is an exact private zero-byte regular file on this
     // profile's mount, with one link and this account's ownership. The
     // LaunchLeaf limit is zero for markers, not for named device records.
     fn empty_marker(&self, leaf: &LaunchLeaf) -> bool {
-        if self.profile_v2 {
+        if self.native_local {
             leaf.strict_regular()
         } else {
             leaf.empty_regular()
@@ -233,7 +233,7 @@ impl Decisions {
                 super::validate_optional_scope(manifest, optional.scope().name())?;
             }
         }
-        let profile_v2 = policy.document_binding.is_profile_v2();
+        let native_local = policy.profile_contract.requires_native_local();
         let mut builtins = BTreeMap::new();
         for p in manifest.builtins() {
             if !optional_request_key(p.name()) {
@@ -244,9 +244,9 @@ impl Decisions {
             }
             let required = manifest.required(p);
             let markers =
-                Markers::capture(dir, p.name(), false, required || profile_v2, profile_v2)?;
+                Markers::capture(dir, p.name(), false, required || native_local, native_local)?;
             let marker_granted = markers.empty_marker(&markers.grant);
-            let malformed = profile_v2
+            let malformed = native_local
                 && ((markers.grant.exists() && !marker_granted) || !markers.valid_details());
             // A malformed optional marker is not permission to fall back
             // to a once-grant. It is disabled for this launch, and its
@@ -296,7 +296,7 @@ impl Decisions {
         let mut named = BTreeMap::new();
         for (name, selector, required) in manifest.devices() {
             let key = format!("device={name}");
-            let markers = Markers::capture(dir, &key, true, true, profile_v2)?;
+            let markers = Markers::capture(dir, &key, true, true, native_local)?;
             let serial = selector.is_serial();
             let known = observe_named(&markers, dir, &key, serial, required, once)?;
             if required && known.is_none() {
@@ -351,7 +351,7 @@ impl Decisions {
             }
         }
         for (key, b) in &self.builtins {
-            if b.markers.profile_v2 != policy.document_binding.is_profile_v2() {
+            if b.markers.native_local != policy.profile_contract.requires_native_local() {
                 return Err(CHANGED.into());
             }
             b.markers.validate(dir)?;
@@ -367,7 +367,7 @@ impl Decisions {
             }
         }
         for n in self.named.values() {
-            if n.markers.profile_v2 != policy.document_binding.is_profile_v2() {
+            if n.markers.native_local != policy.profile_contract.requires_native_local() {
                 return Err(CHANGED.into());
             }
             n.markers.validate(dir)?;

@@ -94,7 +94,7 @@ impl LeaseExclusion {
     pub(super) fn from_legacy_consent_profile(policy: &super::Policy) -> InternalResult<Self> {
         if policy.host_administration
             || policy.system.is_some()
-            || policy.document_binding.is_profile_v2()
+            || policy.profile_contract.requires_native_local()
             || policy.document_root.is_some()
             || policy.profile_parent.is_none()
         {

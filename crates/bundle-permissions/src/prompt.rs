@@ -201,7 +201,7 @@ impl Policy {
             .as_deref()
             .ok_or("missing held permission profile")?;
         self.validate_held_profile(profile)?;
-        if self.system.is_some() || self.document_binding.is_profile_v2() {
+        if self.system.is_some() || self.profile_contract.requires_native_local() {
             self.validate_lock(name, lock)?;
         } else {
             let held = lock.metadata()?;
@@ -794,7 +794,10 @@ pub struct OnceConsent<'p> {
 
 impl OnceConsent<'_> {
     pub(super) fn validate_native_choices(&self, policy: &Policy) -> Result<()> {
-        match (&self.native, policy.document_binding.is_profile_v2()) {
+        match (
+            &self.native,
+            policy.profile_contract.requires_native_local(),
+        ) {
             (Some(n), true) => {
                 let system_keys = self.system.iter().flat_map(|s| s.scopes.keys());
                 if self

@@ -135,17 +135,17 @@ fn matches_pin(original: &File, path: &Path) -> Result<bool> {
     Ok(true)
 }
 
-// Dispatch through the exact held profile only for profile-v2. Preserve
+// Dispatch through the exact held profile for the native local contract. Preserve
 // legacy marker spelling/behavior and error reporting for old bundles.
 fn pin_for(policy: &Policy, name: &str) -> Result<Option<File>> {
-    if policy.document_binding.is_profile_v2() {
+    if policy.profile_contract.requires_native_local() {
         crate::native_choice::pin_marker(policy, name)
     } else {
         pin(&policy.base.join(name))
     }
 }
 fn create_for(policy: &Policy, name: &str) -> Result<File> {
-    if policy.document_binding.is_profile_v2() {
+    if policy.profile_contract.requires_native_local() {
         crate::native_choice::create_marker(policy, name)
     } else {
         create(&policy.base.join(name))
@@ -167,7 +167,7 @@ impl ChoicePin {
 
 struct Pending {
     scope: Permission,
-    profile_v2: bool,
+    native_local: bool,
     active: ChoicePin,
     native_choices: Option<std::sync::Arc<super::native_request::Choices>>,
 }
@@ -178,7 +178,7 @@ impl Pending {
         let same = match (
             &self.active,
             &self.native_choices,
-            policy.document_binding.is_profile_v2(),
+            policy.profile_contract.requires_native_local(),
         ) {
             (ChoicePin::Native(saved), Some(choices), true) => {
                 choices.current(policy)?;
@@ -199,7 +199,7 @@ impl Pending {
     // Used after a negative/unanswered consent request. The prompt lock is held,
     // but a concurrent host writer may already have removed this marker.
     fn cleanup(&self, policy: &Policy) {
-        if policy.document_binding.is_profile_v2() {
+        if policy.profile_contract.requires_native_local() {
             if let Some(choices) = &self.native_choices {
                 let _ = choices.locked(policy, |_| {
                     self.validate(policy)?;
@@ -256,7 +256,7 @@ impl Consent {
                     let fd = pin.file();
                     checked(fd)?;
                     let stamp = FileStamp::read(fd)?;
-                    match (self.pending.profile_v2, pin) {
+                    match (self.pending.native_local, pin) {
                         (true, ChoicePin::Native(saved)) if saved.original() == stamp => {
                             stamp.launch_empty_marker(uid, mount, true)?;
                         }
@@ -294,7 +294,7 @@ impl Consent {
         if unsafe { libc::unlinkat(profile.as_raw_fd(), name.as_ptr(), 0) } != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        if self.pending.profile_v2 && crate::native_choice::marker_at(profile, name.to_str()?)? {
+        if self.pending.native_local && crate::native_choice::marker_at(profile, name.to_str()?)? {
             return Err("optional request consumption unconfirmed".into());
         }
         Ok(())
@@ -397,7 +397,7 @@ impl Policy {
                     Pending {
                         scope,
                         active: ChoicePin::Native(active),
-                        profile_v2: true,
+                        native_local: true,
                         native_choices: Some(std::sync::Arc::clone(&native.choices)),
                     },
                     previous.map(ChoicePin::Native),
@@ -424,7 +424,7 @@ impl Policy {
                     Pending {
                         scope,
                         active: ChoicePin::Legacy(active),
-                        profile_v2: false,
+                        native_local: false,
                         native_choices: None,
                     },
                     previous.map(ChoicePin::Legacy),
