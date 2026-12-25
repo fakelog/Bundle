@@ -2,8 +2,8 @@
 //! No root flock is cloned; the exact original root identity is held by the
 //! caller's StoreIdentity. Here only objects and literal leaves are pinned.
 use super::{
-    DirStamp, FileStamp, MountStamp, at, directory_at, open_at, reopen_repair, stat,
-    verify_observed, verify_observed_memory_signature,
+    DirStamp, FileStamp, MountStamp, at, directory_at, managed_review, open_at, reopen_repair,
+    stat, verify_observed, verify_observed_memory_signature,
 };
 use bundle_core::Result;
 use bundle_format::Package;
@@ -183,6 +183,17 @@ impl ReviewObjects {
         };
         Ok(Self { observed: value })
     }
+    /// Strict managed lane: O_PATH only, native mount and owner checked
+    /// before any leaf observation. The passive classifier above is unchanged.
+    pub(in crate::app::store) fn capture_managed(root: &File) -> Result<Self> {
+        let (file, mark, _) =
+            managed_review::pin_directory(root, c"objects", true)?.ok_or(STALE)?;
+        let value = Self {
+            observed: ObjectObservation::Directory { file, mark },
+        };
+        value.check(root)?;
+        Ok(value)
+    }
     pub(in crate::app::store) fn directory(&self) -> Option<&File> {
         match &self.observed {
             ObjectObservation::Directory { file, .. } => Some(file),
@@ -287,6 +298,52 @@ impl ReviewLeaf {
             data,
         })
     }
+    /// Unlike the passive view, qualify the actual private regular object
+    /// and its same-native-objects mount BEFORE any data descriptor reopen.
+    /// A foreign owner, wrong mode, hard link, alias mount, special/missing
+    /// name or changed stamp never reaches the authenticated procfd reopen.
+    pub(in crate::app::store) fn capture_managed(parent: &File, digest: &str) -> Result<Self> {
+        managed_review::native(parent)?;
+        let name = CString::new(digest.as_bytes())?;
+        let mark = FileStamp::named(parent, &name)?.ok_or(STALE)?;
+        mark.repair_private()?;
+        let location = MountStamp::named(parent, &name)?.ok_or(STALE)?;
+        if location.kind != libc::S_IFREG || !location.on(MountStamp::read(parent)?) {
+            return Err(stale());
+        }
+        let pin = open_at(parent, &name, libc::O_PATH, 0)?;
+        mark.check(parent, &name, &pin)?;
+        if MountStamp::read(&pin)? != location
+            || MountStamp::named(parent, &name)? != Some(location)
+        {
+            return Err(stale());
+        }
+        managed_review::native(&pin)?;
+        let stamp = NodeStamp::read(&pin)?;
+        let observed = NameObservation::Held { pin, stamp };
+        observed.check(parent, &name)?;
+        let original = observed.regular_pin().ok_or(STALE)?;
+        // Recheck the original stamp and exact retained pin immediately
+        // before following our qualified regular procfd link.
+        mark.check(parent, &name, original)?;
+        if MountStamp::read(original)? != location
+            || MountStamp::named(parent, &name)? != Some(location)
+        {
+            return Err(stale());
+        }
+        let file = reopen_repair(original, mark, location)?;
+        let value = Self {
+            name,
+            observed,
+            data: Some(Readable {
+                file,
+                mark,
+                location,
+            }),
+        };
+        value.managed_marks(parent)?;
+        Ok(value)
+    }
     pub(in crate::app::store) fn missing(&self) -> bool {
         matches!(self.observed, NameObservation::Absent)
     }
@@ -308,6 +365,21 @@ impl ReviewLeaf {
             return Err(stale());
         }
         self.observed.check(parent, &self.name)
+    }
+    /// New reduction authority only: the original readable object must be
+    /// a private 0400 regular file with one link on the actual objects mount.
+    /// Unlike the passive view, an unavailable leaf never participates.
+    pub(in crate::app::store) fn managed_marks(
+        &self,
+        parent: &File,
+    ) -> Result<(FileStamp, MountStamp)> {
+        let data = self.data.as_ref().ok_or(STALE)?;
+        data.mark.repair_private()?;
+        if !data.location.on(MountStamp::read(parent)?) {
+            return Err(stale());
+        }
+        self.check(parent)?;
+        Ok((data.mark, data.location))
     }
     // Called only after release of the Store shared flock. Keep a verification
     // failure separate from stale/identity failure; check even after an error.

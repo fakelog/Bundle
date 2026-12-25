@@ -1499,6 +1499,148 @@ std::optional<ManagedPermissions> managedPermissions(
     } catch (const Invalid &) { return {}; }
 }
 
+bool managedRequiredRevokeScope(const QString &scope) {
+    return requiredScope(scope);
+}
+
+namespace {
+void managedRequiredAuthority(const QVariantMap &m, const char *operation,
+                              const QString &expectedId, const Revision &expectedActive,
+                              const QString &expectedScope) {
+    need(validId(expectedId) && isSha(expectedActive.digest)
+        && (expectedActive.publisher.isEmpty() || isSha(expectedActive.publisher))
+        && managedRequiredRevokeScope(expectedScope));
+    const Revision active{sha(m["active_digest"]),
+        nullableSha(m["registered_publisher"]).value_or(QString())};
+    need(number(m["schema"]) == 1 && str(m["operation"]) == QLatin1String(operation)
+        && idAfter(m["id"], {}) == expectedId && active == expectedActive
+        && str(m["scope"]) == expectedScope && str(m["kind"]) == "required");
+}
+std::optional<QString> managedRequiredReason(const QVariant &v) {
+    if (!v.isValid())
+        return {};
+    const auto value = str(v);
+    need(oneOf(value, {"unsupported_scope", "profile_missing", "choices_unavailable",
+        "choices_busy", "state_not_granted", "state_unavailable", "authority_changed",
+        "active_changed", "token_mismatch", "revision_unconfirmed", "tombstone_unconfirmed",
+        "grant_unconfirmed", "durability_unconfirmed", "registry_unavailable",
+        "object_unavailable", "verification_failed", "identity_mismatch"}));
+    return value;
+}
+QString managedRequiredStep(const QVariant &v) {
+    const auto value = str(v);
+    need(oneOf(value, {"confirmed", "unconfirmed", "not_attempted"}));
+    return value;
+}
+std::optional<QString> managedRequiredDecision(const QVariant &v, const char *known) {
+    if (!v.isValid())
+        return {};
+    const auto value = str(v);
+    need(value == QLatin1String(known));
+    return value;
+}
+} // namespace
+
+std::optional<ManagedRequiredReview> managedRequiredReview(
+    const QByteArray &wire, const QString &expectedId, const Revision &expectedActive,
+    const QString &expectedScope, int exitCode)
+{
+    try {
+        const auto m = fields(Reader(wire, managedRequiredActionLimit, 16).read(),
+            {"schema", "operation", "id", "active_digest", "registered_publisher", "scope", "kind",
+             "status", "saved_state", "state_sha256", "reason_code"});
+        managedRequiredAuthority(m, "app_permission_review", expectedId, expectedActive, expectedScope);
+        ManagedRequiredReview out{str(m["status"]), str(m["saved_state"]),
+            nullableSha(m["state_sha256"]), managedRequiredReason(m["reason_code"])};
+        if (out.status == "reviewed") {
+            need(exitCode == 0 && out.savedState == "granted" && out.stateSha && !out.reason);
+        } else {
+            need(!out.stateSha && out.reason);
+            if (out.status == "not_revocable") {
+                need(exitCode == 0 && ((*out.reason == "profile_missing" && out.savedState == "undecided")
+                    || (*out.reason == "state_not_granted"
+                        && oneOf(out.savedState, {"denied", "undecided", "retry_pending"}))));
+            } else if (out.status == "blocked") {
+                need(exitCode == 1 && out.savedState == "unknown"
+                    && oneOf(*out.reason, {"unsupported_scope", "choices_unavailable", "choices_busy",
+                                           "active_changed", "identity_mismatch"}));
+            } else {
+                need(out.status == "unknown" && exitCode == 1 && out.savedState == "unknown"
+                    && oneOf(*out.reason, {"state_unavailable", "authority_changed",
+                        "registry_unavailable", "object_unavailable", "verification_failed"}));
+            }
+        }
+        return out;
+    } catch (const Invalid &) { return {}; }
+}
+
+std::optional<ManagedRequiredReceipt> managedRequiredReceipt(
+    const QByteArray &wire, const QString &expectedId, const Revision &expectedActive,
+    const QString &expectedScope, int exitCode)
+{
+    try {
+        const auto m = fields(Reader(wire, managedRequiredActionLimit, 16).read(),
+            {"schema", "operation", "id", "active_digest", "registered_publisher", "scope", "kind",
+             "status", "before", "after", "mutation_attempted", "steps", "reason_code"});
+        managedRequiredAuthority(m, "app_permission_revoke", expectedId, expectedActive, expectedScope);
+        const auto steps = fields(m["steps"], {"revision", "denial", "retry_removal", "grant_removal"});
+        ManagedRequiredReceipt out{str(m["status"]), managedRequiredDecision(m["before"], "granted"),
+            managedRequiredDecision(m["after"], "denied"), boolean(m["mutation_attempted"]),
+            managedRequiredStep(steps["revision"]), managedRequiredStep(steps["denial"]),
+            managedRequiredStep(steps["retry_removal"]), managedRequiredStep(steps["grant_removal"]),
+            managedRequiredReason(m["reason_code"])};
+        // This action reviews only a genuine granted state with an absent
+        // retry marker; it never removes a retry or acts on other states.
+        need(out.retryRemoval == "not_attempted");
+        if (out.status == "complete") {
+            need(exitCode == 0 && out.attempted && out.before && out.after && !out.reason
+                && out.revision == "confirmed" && out.denial == "confirmed" && out.grantRemoval == "confirmed");
+            return out;
+        }
+        need(!out.after && out.reason);
+        if (!out.attempted) {
+            need(exitCode == 1 && !out.before && out.revision == "not_attempted"
+                && out.denial == "not_attempted" && out.grantRemoval == "not_attempted"
+                && oneOf(out.status, {"stale", "blocked", "unknown"}));
+            // The exact per-status reasons are checked before a result may
+            // be presented as a non-attempt. No arbitrary reason text.
+            if (out.status == "stale")
+                need(oneOf(*out.reason, {"active_changed", "token_mismatch", "state_not_granted", "profile_missing", "authority_changed"}));
+            else if (out.status == "blocked")
+                need(oneOf(*out.reason, {"unsupported_scope", "choices_unavailable", "choices_busy", "identity_mismatch"}));
+            else
+                need(oneOf(*out.reason, {"state_unavailable", "authority_changed",
+                    "registry_unavailable", "object_unavailable", "verification_failed"}));
+            return out;
+        }
+        need(exitCode == 2 && out.before && out.revision != "not_attempted"
+            && oneOf(out.status, {"partial", "unknown"}));
+        int confirmed = 0;
+        bool stopped = false;
+        for (const auto &step : {out.revision, out.denial, out.grantRemoval}) {
+            if (step == "confirmed") {
+                need(!stopped);
+                ++confirmed;
+            } else {
+                // At most the next ordered step can be unconfirmed; later
+                // steps are not attempted. Never accept a hole in the prefix.
+                if (step == "unconfirmed")
+                    need(!stopped);
+                stopped = true;
+            }
+        }
+        need(confirmed < 3 && (out.status == "partial") == (confirmed > 0)
+            && oneOf(*out.reason, {"authority_changed", "active_changed", "revision_unconfirmed",
+                "tombstone_unconfirmed", "grant_unconfirmed", "durability_unconfirmed"}));
+        if (*out.reason == "revision_unconfirmed") need(out.revision == "unconfirmed");
+        if (*out.reason == "tombstone_unconfirmed") need(out.denial == "unconfirmed");
+        if (*out.reason == "grant_unconfirmed") need(out.grantRemoval == "unconfirmed");
+        if (*out.reason == "durability_unconfirmed")
+            need(out.revision == "unconfirmed" || out.denial == "unconfirmed" || out.grantRemoval == "unconfirmed");
+        return out;
+    } catch (const Invalid &) { return {}; }
+}
+
 std::optional<Plan> plan(const QByteArray &wire) {
     try {
         const auto m = fields(Reader(wire, planLimit).read(), {"schema","kit_sha256","policy_sha256","actions","staging_bytes_upper_bound"});

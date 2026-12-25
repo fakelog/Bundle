@@ -3,6 +3,11 @@ pub use bundle_permissions::{
     AuditError, DeviceGrantMode, PersistentAuditRow, PersistentAuditSnapshot, WithdrawalReport,
     check_candidate_publisher, valid_device_path,
 };
+#[doc(hidden)]
+pub use bundle_permissions::{
+    ManagedRequiredReason, ManagedRequiredReview, ManagedRequiredReviewStatus,
+    ManagedRequiredRevoke, ManagedRequiredRevokeStatus, ManagedRequiredState, ManagedRequiredStep,
+};
 pub use device_access::{
     DeviceCandidate, DeviceInventory, change_named_device, device_inventory,
     device_inventory_pinned, grant_device_paths, grant_device_paths_conditional,
@@ -177,6 +182,46 @@ pub fn withdraw_permissions(
         &package.manifest,
         &package.digest,
         expected.is_some(),
+    )
+}
+
+/// Private managed-store bridge. The host CLI retains and rechecks the
+/// exact active revision and original registry; this function observes only
+/// the corresponding local saved required choice, never publisher trust.
+#[doc(hidden)]
+pub fn managed_required_review(
+    package: &Package,
+    scope: &str,
+    store_context: &[u8; 32],
+) -> ManagedRequiredReview {
+    bundle_permissions::managed_required_review(
+        &package.manifest,
+        &package.digest,
+        package.publisher.as_ref(),
+        scope,
+        store_context,
+    )
+}
+
+/// Apply only a separately reviewed exact local row. The host CLI owns the
+/// original shared Store lock and rechecks its exact retained authority
+/// before each mutation and final confirmation via the supplied callback.
+#[doc(hidden)]
+pub fn managed_required_revoke(
+    package: &Package,
+    scope: &str,
+    store_context: &[u8; 32],
+    expected_token: &[u8; 32],
+    current: impl Fn() -> Result<()>,
+) -> ManagedRequiredRevoke {
+    bundle_permissions::managed_required_revoke(
+        &package.manifest,
+        &package.digest,
+        package.publisher.as_ref(),
+        scope,
+        store_context,
+        expected_token,
+        current,
     )
 }
 

@@ -23,6 +23,13 @@ use std::{
     path::PathBuf,
 };
 
+mod managed;
+pub use managed::{
+    ManagedRequiredReason, ManagedRequiredReview, ManagedRequiredReviewStatus,
+    ManagedRequiredRevoke, ManagedRequiredRevokeStatus, ManagedRequiredState, ManagedRequiredStep,
+    managed_required_review, managed_required_revoke,
+};
+
 const INVALID: &str = "invalid, unsafe or unavailable required revision";
 const CHANGED: &str = "required revision or its held authority changed";
 const FAILED: &str =

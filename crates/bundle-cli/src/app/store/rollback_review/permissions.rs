@@ -2,6 +2,9 @@
 //! verifier, sanitized audit rows and exact leaf observation. Only the active
 //! revision is relevant; a change solely to the previous slot is not authority
 //! to invalidate the actual selected active build.
+mod required;
+pub(in crate::app) use required::command as required_command;
+
 use super::{
     ReviewObjects, ReviewVerifier, Revision, ScopeRow, SlotPin, SlotReport, SlotSample, Store,
     StoreIdentity, declarations, selector_type,

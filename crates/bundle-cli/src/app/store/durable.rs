@@ -1,9 +1,13 @@
 //! Held directory and file authority for explicit, durable store mutations.
 //! Reading/listing a store deliberately does not acquire this proof or sync it.
+mod managed_review;
 mod review;
 use super::{MAX_REGISTRY, Registry, Revision, parse_registry};
 use bundle_core::Result;
 use bundle_format::Package;
+pub(super) use managed_review::{
+    ManagedStoreWitness, account as managed_account, with_managed_read,
+};
 pub(super) use review::{ReviewLeaf, ReviewObjects, ReviewVerifier};
 use std::{
     ffi::{CStr, CString},

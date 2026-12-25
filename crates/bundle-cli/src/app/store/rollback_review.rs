@@ -2,7 +2,7 @@
 //! identity in short shared phases, verify packages and inspect independent
 //! saved local snapshots in between. Neither launch nor mutate anything.
 mod permissions;
-pub(in crate::app) use permissions::command as permissions_command;
+pub(in crate::app) use permissions::{command as permissions_command, required_command};
 
 use super::{
     Entry, Revision, Store, StoreIdentity,
@@ -279,41 +279,49 @@ impl SlotPin {
     fn sample(&mut self, id: &str, objects: &ReviewObjects) -> Result<SlotSample> {
         self.sample_with(id, objects, ReviewVerifier::Legacy)
     }
+    // Verified actual held leaf and registered identity only; no trust,
+    // independent permission observation, host discovery or portal IO.
+    fn verified_package(
+        &mut self,
+        id: &str,
+        objects: &ReviewObjects,
+        verifier: ReviewVerifier,
+    ) -> Result<std::result::Result<Package, &'static str>> {
+        let Some(leaf) = &mut self.leaf else {
+            return Ok(Err(if objects.missing() {
+                "missing"
+            } else {
+                "unavailable"
+            }));
+        };
+        let Some(verified) = leaf.verify(objects.directory().ok_or(STALE)?, verifier)? else {
+            return Ok(Err(if leaf.missing() {
+                "missing"
+            } else {
+                "unavailable"
+            }));
+        };
+        let package = match verified {
+            Ok(package) => package,
+            // Verification may also fail because host support is unavailable.
+            // Never call all such failures confirmed corruption or denial.
+            Err(_) => return Ok(Err("verification_failed")),
+        };
+        if package.manifest.id != id || Revision::from_package(&package) != self.revision {
+            return Ok(Err("identity_mismatch"));
+        }
+        Ok(Ok(package))
+    }
     fn sample_with(
         &mut self,
         id: &str,
         objects: &ReviewObjects,
         verifier: ReviewVerifier,
     ) -> Result<SlotSample> {
-        let Some(leaf) = &mut self.leaf else {
-            return Ok(SlotSample::unknown(
-                &self.revision,
-                if objects.missing() {
-                    "missing"
-                } else {
-                    "unavailable"
-                },
-            ));
-        };
-        let Some(verified) = leaf.verify(objects.directory().ok_or(STALE)?, verifier)? else {
-            return Ok(SlotSample::unknown(
-                &self.revision,
-                if leaf.missing() {
-                    "missing"
-                } else {
-                    "unavailable"
-                },
-            ));
-        };
-        let package = match verified {
+        let package = match self.verified_package(id, objects, verifier)? {
             Ok(package) => package,
-            // Verification may also fail because host support is unavailable.
-            // Never call all such failures confirmed corruption or denial.
-            Err(_) => return Ok(SlotSample::unknown(&self.revision, "verification_failed")),
+            Err(integrity) => return Ok(SlotSample::unknown(&self.revision, integrity)),
         };
-        if package.manifest.id != id || Revision::from_package(&package) != self.revision {
-            return Ok(SlotSample::unknown(&self.revision, "identity_mismatch"));
-        }
         // No require_trust, launch policy, effective discovery or portal IO.
         // Each exact package receives its independent passive local sample;
         // same-snapshot trust and rows may be unknown, even for a valid image.

@@ -51,6 +51,27 @@ struct ManagedPermissions {
 };
 std::optional<ManagedPermissions> managedPermissions(
     const QByteArray &wire, const QString &expectedId, const Revision &expectedActive);
+// Separate exact reduction-only wire profiles. The read-only dashboard
+// above never carries action tokens, and cannot itself authorize a write.
+constexpr qsizetype managedRequiredActionLimit = 32 * 1024;
+bool managedRequiredRevokeScope(const QString &scope);
+struct ManagedRequiredReview {
+    QString status, savedState;
+    std::optional<QString> stateSha, reason;
+};
+struct ManagedRequiredReceipt {
+    QString status;
+    std::optional<QString> before, after;
+    bool attempted;
+    QString revision, denial, retryRemoval, grantRemoval;
+    std::optional<QString> reason;
+};
+std::optional<ManagedRequiredReview> managedRequiredReview(
+    const QByteArray &wire, const QString &expectedId, const Revision &expectedActive,
+    const QString &expectedScope, int exitCode);
+std::optional<ManagedRequiredReceipt> managedRequiredReceipt(
+    const QByteArray &wire, const QString &expectedId, const Revision &expectedActive,
+    const QString &expectedScope, int exitCode);
 struct Entry {
     Revision active;
     std::optional<Revision> previous;

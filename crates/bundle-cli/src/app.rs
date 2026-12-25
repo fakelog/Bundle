@@ -18,6 +18,8 @@ bundle app list [--json]
 bundle app audit --json
 bundle app info ID [--json]
 bundle app permissions ID [--sha256 EXPECTED] [--json]
+bundle app permission-review ID SCOPE --sha256 DIGEST --expected-publisher FINGERPRINT|unsigned [--json]
+bundle app permission-revoke ID SCOPE --sha256 DIGEST --expected-publisher FINGERPRINT|unsigned --expected-state-sha256 TOKEN --confirm [--json]
 bundle app path ID [--null]
 bundle app launcher-path ID [--null]
 bundle app update ID FILE [--allow-unsigned] [--from CURRENT_DIGEST]
@@ -294,6 +296,9 @@ pub fn command(args: &[OsString]) -> Result<()> {
     }
     if cmd == "permissions" {
         return store::rollback_review::permissions_command(args);
+    }
+    if cmd == "permission-review" || cmd == "permission-revoke" {
+        return store::rollback_review::required_command(args, cmd == "permission-revoke");
     }
     if cmd == "rollback" {
         if let [name] = args {

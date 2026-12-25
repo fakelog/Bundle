@@ -52,6 +52,12 @@ pub use bus::consent_address_available;
 /// Canonical home directory of an OS account, independent of the process environment.
 mod account;
 mod private_home;
+#[doc(hidden)]
+pub use system_profile::required_revision::{
+    ManagedRequiredReason, ManagedRequiredReview, ManagedRequiredReviewStatus,
+    ManagedRequiredRevoke, ManagedRequiredRevokeStatus, ManagedRequiredState, ManagedRequiredStep,
+    managed_required_review, managed_required_revoke,
+};
 mod system_profile;
 pub use private_home::PrivateHome;
 pub use system_profile::{
