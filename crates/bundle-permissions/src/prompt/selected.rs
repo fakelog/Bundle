@@ -118,7 +118,10 @@ impl ReadDocumentBatch<'_> {
             return Err("incomplete document selection".into());
         }
         let sha = digest_key(&self.policy.digest);
-        let recipient = self.policy.document_binding.for_scope(DocumentScope::Read);
+        let recipient = self
+            .policy
+            .document_binding
+            .for_scope(DocumentScope::Read)?;
         for (info, export) in self.info.iter().zip(&self.exports) {
             if info.id != self.policy.app_id
                 || info.sha256 != sha
@@ -368,6 +371,7 @@ impl Policy {
     ) -> Result<SelectedDocument<'p>> {
         let mut guard =
             self.prepare_read_selection(Permission::Documents, manifest, digest, publisher)?;
+        let recipient = self.document_binding.for_scope(DocumentScope::Read)?;
         let ctx = self.bus_context()?;
         let source = read::select(
             &guard.label,
@@ -377,7 +381,6 @@ impl Policy {
             self.document_host_source(ctx)?,
         )?;
         drop(guard.authorize(self, publisher)?);
-        let recipient = self.document_binding.for_scope(DocumentScope::Read);
         let export = if self.document_binding.is_profile_v2() {
             // One-file chooser, but use the exact batch preimage/delta and
             // pinned view confirmation. Never fall back to the v1 single
@@ -481,6 +484,16 @@ impl Policy {
                     None,
                 ))
             })?;
+        let recipient = self
+            .document_binding
+            .for_scope(DocumentScope::Read)
+            .map_err(|_| {
+                observe(BatchFailure::new(
+                    "failed",
+                    "package, publisher or documents permission not ready for selection",
+                    None,
+                ))
+            })?;
         let leased = self.document_source_lease().map_err(|_| {
             observe(BatchFailure::new(
                 "failed",
@@ -529,7 +542,6 @@ impl Policy {
                 n,
             ))
         })?);
-        let recipient = self.document_binding.for_scope(DocumentScope::Read);
         let exports = read::commit_many(
             recipient.id(),
             guard.first,
@@ -598,7 +610,7 @@ impl PermissionView {
         if !self.requested.contains(&p) {
             return Err("documents was not requested".into());
         }
-        let recipient = self.document_binding.for_scope(DocumentScope::Read);
+        let recipient = self.document_binding.for_scope(DocumentScope::Read)?;
         if self.document_binding.is_profile_v2() {
             return self.document_scope_operation(p, |current| {
                 let relative = read::path_guarded(recipient.id(), id, current)?;

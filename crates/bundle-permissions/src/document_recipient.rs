@@ -242,22 +242,26 @@ impl DocumentBinding {
     }
 
     pub(super) fn for_permission(&self, p: Permission) -> Result<&DocumentRecipient> {
-        Ok(self.for_scope(DocumentScope::from_permission(p)?))
+        self.for_scope(DocumentScope::from_permission(p)?)
     }
 
-    pub(super) fn for_scope(&self, scope: DocumentScope) -> &DocumentRecipient {
-        match scope {
+    pub(super) fn for_scope(&self, scope: DocumentScope) -> Result<&DocumentRecipient> {
+        Ok(match scope {
             DocumentScope::Read => &self.read,
             DocumentScope::Folder => &self.folder,
             DocumentScope::Write => &self.write,
-        }
+        })
     }
 
-    pub(super) fn marker_name<'a>(&'a self, key: &'a str) -> &'a str {
-        DocumentScope::ALL
+    pub(super) fn marker_name<'a>(&'a self, key: &'a str) -> Result<&'a str> {
+        if let Some(scope) = DocumentScope::ALL
             .into_iter()
             .find(|scope| scope.permission().name() == key)
-            .map_or(key, |scope| self.for_scope(scope).marker())
+        {
+            Ok(self.for_scope(scope)?.marker())
+        } else {
+            Ok(key)
+        }
     }
 
     pub(super) fn choosing_marker(&self) -> &str {
@@ -268,7 +272,7 @@ impl DocumentBinding {
         name == self.choosing_marker()
             || DocumentScope::ALL
                 .into_iter()
-                .any(|scope| self.for_scope(scope).marker() == name)
+                .any(|scope| self.for_scope(scope).is_ok_and(|r| r.marker() == name))
     }
 }
 

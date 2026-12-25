@@ -678,7 +678,7 @@ impl Policy {
     }
 
     fn checked_local_marker(&self, name: &str) -> Result<bool> {
-        let name = self.document_binding.marker_name(name);
+        let name = self.document_binding.marker_name(name)?;
         let doc_leaf = self.document_binding.contains_marker(name);
         if doc_leaf && self.document_binding.is_profile_v2() {
             return document_markers::observe(self, name);
@@ -1060,7 +1060,7 @@ impl Policy {
     }
 
     fn marker(&self, name: &str) -> Result<bool> {
-        let name = self.document_binding.marker_name(name);
+        let name = self.document_binding.marker_name(name)?;
         let doc_leaf = self.document_binding.contains_marker(name);
         if doc_leaf && self.document_binding.is_profile_v2() {
             return document_markers::observe(self, name);
@@ -1103,7 +1103,7 @@ impl Policy {
     // Only for an already enabled management/launch choice. No fresh grant
     // observation: actual LaunchAccess supplies its frozen recipient mode.
     fn writable_view_enabled(&self) -> Result<fs::File> {
-        let recipient = self.document_binding.for_scope(DocumentScope::Write);
+        let recipient = self.document_binding.for_scope(DocumentScope::Write)?;
         if self.document_binding.is_profile_v2() {
             return self.pinned_document_view_enabled(Permission::DocumentsWrite);
         }
@@ -1595,7 +1595,7 @@ impl Policy {
         if grant && !self.requested.contains(&p) {
             return Err("permission not requested".into());
         }
-        self.record_choice(self.document_binding.marker_name(p.name()), grant)
+        self.record_choice(self.document_binding.marker_name(p.name())?, grant)
     }
 
     fn record_choice(&self, key: &str, grant: bool) -> Result<()> {
@@ -2126,7 +2126,7 @@ impl PermissionView {
             .document_host
             .as_ref()
             .ok_or("native document profile unavailable")?;
-        let recipient = self.document_binding.for_scope(scope);
+        let recipient = self.document_binding.for_scope(scope)?;
         host.profile_fd()
             .map(|dir| document_markers::observe_at(dir, recipient.marker()))
             .transpose()
@@ -2301,7 +2301,7 @@ impl PermissionView {
                 });
             }
         }
-        let name = self.document_binding.marker_name(name);
+        let name = self.document_binding.marker_name(name)?;
         if let Some(host) = &self.document_host
             && (self.document_binding.is_profile_v2()
                 || !self.document_binding.contains_marker(name))

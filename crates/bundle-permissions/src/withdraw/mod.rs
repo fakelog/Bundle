@@ -161,7 +161,7 @@ fn observe(
         Some(h) => host::strict_marker(h, binding, name),
         None => local::marker_present(base, name),
     };
-    let granted = present(binding.marker_name(&row.scope))?;
+    let granted = present(binding.marker_name(&row.scope)?)?;
     let choosing =
         row.scope == Permission::DocumentsWrite.name() && present(binding.choosing_marker())?;
     Ok(match (granted, choosing) {
@@ -416,7 +416,7 @@ fn apply_portals(
             Some(h) => host::disable(h, &guard, binding, name, touched),
             None => local::disable_marker(base, name, touched),
         };
-        let marker = disable(binding.marker_name(p.name()));
+        let marker = binding.marker_name(p.name()).and_then(|name| disable(name));
         let cancel = if p == Permission::DocumentsWrite {
             disable(binding.choosing_marker())
         } else {

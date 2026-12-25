@@ -261,7 +261,9 @@ fn capture(
             .map_err(|_| AuditError::InvalidState)?;
             (required_state(state), None)
         } else {
-            let name = binding.marker_name(key);
+            let name = binding
+                .marker_name(key)
+                .map_err(|_| AuditError::InvalidState)?;
             let doc_leaf = binding.contains_marker(name);
             let granted = match (base, profile) {
                 (_, Some(dir)) if binding.is_profile_v2() && doc_leaf => {

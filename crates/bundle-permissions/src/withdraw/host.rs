@@ -226,7 +226,7 @@ pub(super) fn disable(
     } else {
         crate::DocumentScope::ALL
             .into_iter()
-            .find(|scope| binding.for_scope(*scope).marker() == name)
+            .find(|scope| binding.for_scope(*scope).is_ok_and(|r| r.marker() == name))
     };
     let scope = scope.ok_or("unbound document marker")?;
     if !binding.is_profile_v2()

@@ -67,7 +67,7 @@ impl SelectedWritable<'_> {
                 != self
                     .policy
                     .document_binding
-                    .for_scope(DocumentScope::Write)
+                    .for_scope(DocumentScope::Write)?
                     .id()
             || virtual_path(&self.export)? != self.sandbox_path
         {
@@ -81,7 +81,10 @@ impl SelectedWritable<'_> {
     // The launch transaction already proves the held profile and both exact
     // lock names. Repeat only metadata of those held objects and marker.
     pub(super) fn check_launch_local(&self, choices: &File, lock: &File) -> Result<()> {
-        let recipient = self.policy.document_binding.for_scope(DocumentScope::Write);
+        let recipient = self
+            .policy
+            .document_binding
+            .for_scope(DocumentScope::Write)?;
         check_launch_selected(
             self.policy,
             CHOICES,
@@ -284,7 +287,12 @@ pub(super) fn lock_documents(policy: &Policy) -> Result<File> {
 fn bound_marker(policy: &Policy, name: &CStr) -> bool {
     [DocumentScope::Read, DocumentScope::Write]
         .into_iter()
-        .any(|scope| policy.document_binding.for_scope(scope).marker_leaf() == name)
+        .any(|scope| {
+            policy
+                .document_binding
+                .for_scope(scope)
+                .is_ok_and(|r| r.marker_leaf() == name)
+        })
 }
 
 fn marker_pin_named(policy: &Policy, name: &CStr) -> Result<Option<File>> {
@@ -315,7 +323,7 @@ fn marker_pin_named(policy: &Policy, name: &CStr) -> Result<Option<File>> {
 }
 
 fn marker_pin(policy: &Policy) -> Result<Option<File>> {
-    let recipient = policy.document_binding.for_scope(DocumentScope::Write);
+    let recipient = policy.document_binding.for_scope(DocumentScope::Write)?;
     marker_pin_named(policy, recipient.marker_leaf())
 }
 
@@ -372,7 +380,7 @@ pub(super) fn check_launch_copy(
     lock: &File,
     marker: Option<&File>,
 ) -> Result<()> {
-    let recipient = policy.document_binding.for_scope(DocumentScope::Read);
+    let recipient = policy.document_binding.for_scope(DocumentScope::Read)?;
     check_launch_selected(
         policy,
         CHOICES,
@@ -385,7 +393,7 @@ pub(super) fn check_launch_copy(
 }
 
 fn same_marker(policy: &Policy, expected: Option<&File>) -> Result<()> {
-    let recipient = policy.document_binding.for_scope(DocumentScope::Write);
+    let recipient = policy.document_binding.for_scope(DocumentScope::Write)?;
     same_marker_named(policy, recipient.marker_leaf(), expected)
 }
 
@@ -399,13 +407,13 @@ pub(super) fn lock_copy_documents(policy: &Policy) -> Result<File> {
 }
 
 pub(super) fn copy_marker_pin(policy: &Policy) -> Result<Option<File>> {
-    let recipient = policy.document_binding.for_scope(DocumentScope::Read);
+    let recipient = policy.document_binding.for_scope(DocumentScope::Read)?;
     marker_pin_named(policy, recipient.marker_leaf())
         .map_err(|_| "selected document copy marker not confirmed".into())
 }
 
 pub(super) fn check_copy_marker(policy: &Policy, lock: &File, marker: Option<&File>) -> Result<()> {
-    let recipient = policy.document_binding.for_scope(DocumentScope::Read);
+    let recipient = policy.document_binding.for_scope(DocumentScope::Read)?;
     validate_lock(policy, COPY_LOCK, lock)
         .and_then(|()| same_marker_named(policy, recipient.marker_leaf(), marker))
         .map_err(|_| "selected document copy lock or marker changed; reopen the package".into())
@@ -571,13 +579,15 @@ impl MarkerStage {
         guard: &SelectionGuard,
         attempted: &mut bool,
     ) -> Result<(File, bool)> {
-        let checked = (|| -> Result<&File> {
+        let checked = (|| -> Result<_> {
             guard.check_local(policy)?;
             self.check(policy)?;
-            Ok(profile(policy)?.0)
+            let dir = profile(policy)?.0;
+            let recipient = policy.document_binding.for_scope(DocumentScope::Write)?;
+            Ok((dir, recipient))
         })();
-        let dir = match checked {
-            Ok(dir) => dir,
+        let (dir, recipient) = match checked {
+            Ok(checked) => checked,
             Err(error) => {
                 self.discard(policy, guard);
                 return Err(error);
@@ -588,7 +598,6 @@ impl MarkerStage {
         // overwrite a marker or retry an uncertain rename. The caller
         // must not roll back any portal rights after this attempt, even if
         // the subsequent sync or exact marker confirmation fails.
-        let recipient = policy.document_binding.for_scope(DocumentScope::Write);
         let acknowledged = unsafe {
             libc::syscall(
                 libc::SYS_renameat2,

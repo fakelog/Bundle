@@ -134,7 +134,10 @@ impl<'a> HostWritableProfile<'a> {
         self.witness.check(self.user)
     }
     fn bind(&self, recipient: &DocumentRecipient) -> Result<()> {
-        let expected = self.policy.document_binding.for_scope(DocumentScope::Write);
+        let expected = self
+            .policy
+            .document_binding
+            .for_scope(DocumentScope::Write)?;
         if recipient.permission() != DocumentScope::Write.permission()
             || recipient.digest() != expected.digest()
             || recipient.id() != expected.id()
@@ -165,8 +168,8 @@ impl HostSourceWitness {
             return Err("ordinary host source selection requires an explicit host policy".into());
         }
         let host = HostWritableProfile::new(policy)?;
-        let read = policy.document_binding.for_scope(DocumentScope::Read);
-        let folder = policy.document_binding.for_scope(DocumentScope::Folder);
+        let read = policy.document_binding.for_scope(DocumentScope::Read)?;
+        let folder = policy.document_binding.for_scope(DocumentScope::Folder)?;
         if !read.is_profile_v2()
             || !folder.is_profile_v2()
             || !DocumentScope::Read.valid_profile_v2_recipient(read.id())
