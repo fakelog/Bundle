@@ -299,7 +299,7 @@ pub fn grant_reviewed_required(
     if package.key() != digest || package.publisher.as_ref() != Some(publisher) {
         return Err("verified build or signing key changed; review a fresh plan".into());
     }
-    if package.manifest.document_recipient_profile_v2() {
+    if package.manifest.profile_contract().requires_native_local() {
         // No host-route acquisitions beneath a publisher lock. A reviewed
         // no-op can use the same exact rooted read-only audit, without
         // provisioning any digest profile or mutating any marker.
@@ -364,7 +364,7 @@ pub fn grant_pcsc_pinned(file: &mut std::fs::File, expected: Option<&str>) -> Re
         .publisher
         .as_ref()
         .ok_or("pcsc requires a signed, locally trusted publisher")?;
-    if !package.manifest.document_recipient_profile_v2() {
+    if !package.manifest.profile_contract().requires_native_local() {
         require_trust(&package)?;
     }
     let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
@@ -392,11 +392,11 @@ pub fn retry_permission(
         if !package.manifest.required(Permission::Pcsc) || package.publisher.is_none() {
             return Err("PC/SC retry requires a declared required scope and a signed, locally trusted publisher".into());
         }
-        if !package.manifest.document_recipient_profile_v2() {
+        if !package.manifest.profile_contract().requires_native_local() {
             require_trust(&package)?;
         }
         let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
-        if package.manifest.document_recipient_profile_v2() {
+        if package.manifest.profile_contract().requires_native_local() {
             return policy.retry_required_verified(scope, package.publisher.as_ref());
         }
         return bundle_permissions::with_publisher_policy(
@@ -406,7 +406,7 @@ pub fn retry_permission(
         );
     }
     let (package, policy) = policy_pinned(file, expected)?;
-    if package.manifest.document_recipient_profile_v2() {
+    if package.manifest.profile_contract().requires_native_local() {
         return policy.retry_required_verified(scope, package.publisher.as_ref());
     }
     bundle_permissions::with_publisher_policy(

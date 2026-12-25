@@ -212,15 +212,17 @@ fn change_permissions(path: &Path, expected: Option<&str>, name: &str, grant: bo
         );
         return Ok(());
     }
+    let native_local_grant = !matches!(name, "documents" | "document-folders" | "documents-write")
+        && package.manifest.profile_contract().requires_native_local();
     if grant {
-        if !package.manifest.document_recipient_profile_v2() {
+        if !native_local_grant {
             bundle_runtime::require_trust(&package)?;
         }
         if name == "x11" && package.publisher.is_none() {
             return Err("x11 requires a signed, locally trusted publisher".into());
         }
     }
-    if grant && package.manifest.document_recipient_profile_v2() {
+    if grant && native_local_grant {
         policy.change_verified(name, package.publisher.as_ref())?;
     } else {
         policy.change(name, grant)?;

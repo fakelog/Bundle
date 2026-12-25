@@ -140,7 +140,7 @@ impl Policy {
         expected: &ReviewedStates,
         publisher: &[u8; 32],
     ) -> Result<BatchOutcome> {
-        if self.document_binding.is_profile_v2() {
+        if self.profile_contract.requires_native_local() {
             let stamp = self.with_captured_publisher(Some(publisher), Ok)?;
             return self.grant_reviewed_inner(expected, Some((&stamp, publisher)));
         }
@@ -150,7 +150,7 @@ impl Policy {
     }
 
     pub fn grant_reviewed_required(&self, expected: &ReviewedStates) -> Result<BatchOutcome> {
-        if self.document_binding.is_profile_v2() {
+        if self.profile_contract.requires_native_local() {
             return Err(
                 "profile-v2 requires the exact verified publisher for reviewed grants".into(),
             );
@@ -163,7 +163,7 @@ impl Policy {
         expected: &ReviewedStates,
         native: Option<(&super::prompt::PublisherStamp, &[u8; 32])>,
     ) -> Result<BatchOutcome> {
-        let choices = if self.document_binding.is_profile_v2() {
+        let choices = if self.profile_contract.requires_native_local() {
             let file = self.private_lock_file("permission-choices.lock")?;
             file.try_lock().map_err(|_| "permission choices busy")?;
             self.validate_lock("permission-choices.lock", &file)?;
@@ -171,7 +171,7 @@ impl Policy {
         } else {
             self.choices_lock()?
         };
-        let now = if self.document_binding.is_profile_v2() {
+        let now = if self.profile_contract.requires_native_local() {
             self.required
                 .iter()
                 .map(|key| Ok((key.clone(), self.reviewed_launch_state(key)?)))
@@ -230,7 +230,7 @@ impl Policy {
         // Report the observed result, including the failed key. A failed write
         // is not evidence that a grant was created, nor that it was rolled back.
         for (key, before) in now {
-            match if self.document_binding.is_profile_v2() {
+            match if self.profile_contract.requires_native_local() {
                 self.reviewed_launch_state(&key)
             } else {
                 inspect(Some(&self.base), &key)

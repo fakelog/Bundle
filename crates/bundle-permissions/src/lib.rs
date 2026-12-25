@@ -822,7 +822,7 @@ impl Policy {
 
     #[doc(hidden)]
     pub fn grant_required_defaults_verified(&self, publisher: Option<&[u8; 32]>) -> Result<()> {
-        if self.document_binding.is_profile_v2() {
+        if self.profile_contract.requires_native_local() {
             let stamp = self.with_captured_publisher(publisher, Ok)?;
             return self.grant_required_defaults_inner(Some((&stamp, publisher)));
         }
@@ -832,7 +832,7 @@ impl Policy {
     // Only the embedded launcher opts into manifest defaults. Serialize with
     // explicit changes so a concurrent revoke always wins over a default.
     pub fn grant_required_defaults(&self) -> Result<()> {
-        if self.document_binding.is_profile_v2() {
+        if self.profile_contract.requires_native_local() {
             return Err("profile-v2 requires the verified publisher for required grants".into());
         }
         self.grant_required_defaults_inner(None)
@@ -884,7 +884,7 @@ impl Policy {
         if self.required.is_empty() {
             return Ok(());
         }
-        let choices = if self.document_binding.is_profile_v2() {
+        let choices = if self.profile_contract.requires_native_local() {
             let file = self.private_lock_file("permission-choices.lock")?;
             file.try_lock().map_err(|_| "permission choices busy")?;
             self.validate_lock("permission-choices.lock", &file)?;
@@ -913,12 +913,12 @@ impl Policy {
             }
             // A pending retry must never re-enable bulk/default grants. Old
             // runtimes see the preserved tombstone; reject orphan retry state.
-            let decided = if self.document_binding.is_profile_v2() {
+            let decided = if self.profile_contract.requires_native_local() {
                 self.checked_local_marker(&format!("decided-{key}"))?
             } else {
                 checked_marker(&self.base, &format!("decided-{key}"))?
             };
-            let retry = if self.document_binding.is_profile_v2() {
+            let retry = if self.profile_contract.requires_native_local() {
                 self.checked_local_marker(&format!("retry-{key}"))?
             } else {
                 checked_marker(&self.base, &format!("retry-{key}"))?
@@ -953,7 +953,7 @@ impl Policy {
     /// lock; this does not enter the separate document chooser lane.
     #[doc(hidden)]
     pub fn change_verified(&self, name: &str, publisher: Option<&[u8; 32]>) -> Result<()> {
-        if !self.document_binding.is_profile_v2() {
+        if !self.profile_contract.requires_native_local() {
             return self.change(name, true);
         }
         let key = name.strip_prefix("--").unwrap_or(name);
@@ -994,7 +994,7 @@ impl Policy {
 
     #[doc(hidden)]
     pub fn retry_required_verified(&self, scope: &str, publisher: Option<&[u8; 32]>) -> Result<()> {
-        if !self.document_binding.is_profile_v2() {
+        if !self.profile_contract.requires_native_local() {
             return self.retry_required(scope);
         }
         let key = self.retry_key(scope)?;
@@ -1008,7 +1008,7 @@ impl Policy {
     /// Re-arm only the interactive prompt for one exact required scope. Keep
     /// the original denial in place for older embedded and non-interactive paths.
     pub fn retry_required(&self, scope: &str) -> Result<()> {
-        if self.document_binding.is_profile_v2() {
+        if self.profile_contract.requires_native_local() {
             return Err("profile-v2 retry requires verified publisher".into());
         }
         self.retry_key(scope)?;
@@ -1028,7 +1028,7 @@ impl Policy {
     }
 
     fn retry_required_locked(&self, scope: &str, choices: &fs::File) -> Result<()> {
-        if self.document_binding.is_profile_v2() {
+        if self.profile_contract.requires_native_local() {
             self.validate_lock("permission-choices.lock", choices)?;
         }
         let key = self.retry_key(scope)?;
@@ -1051,7 +1051,7 @@ impl Policy {
                 }
                 self.validate_lock("permission-prompt.lock", &prompt)?;
                 self.bump_required_revision(key, choices)?;
-                if self.document_binding.is_profile_v2() {
+                if self.profile_contract.requires_native_local() {
                     self.validate_lock("permission-prompt.lock", &prompt)?;
                 }
                 self.write_required_choice(choices, &format!("retry-{key}"), true)
@@ -1419,7 +1419,7 @@ impl Policy {
         self.revalidate_system_profile()?;
         let choices = self.choices_lock()?;
         let key = Permission::Cups.name();
-        if self.document_binding.is_profile_v2() {
+        if self.profile_contract.requires_native_local() {
             let stamp = self.with_captured_publisher(Some(publisher), Ok)?;
             return native_choice::grant(self, key, || {
                 self.native_choice_guard(&stamp, Some(publisher), &choices)
@@ -1449,7 +1449,7 @@ impl Policy {
         self.revalidate_system_profile()?;
         let choices = self.choices_lock()?;
         let key = Permission::Pcsc.name();
-        if self.document_binding.is_profile_v2() {
+        if self.profile_contract.requires_native_local() {
             let stamp = self.with_captured_publisher(Some(publisher), Ok)?;
             return native_choice::grant(self, key, || {
                 self.native_choice_guard(&stamp, Some(publisher), &choices)
@@ -1723,7 +1723,7 @@ impl Policy {
         if !required_revision::eligible(key) || !self.required.iter().any(|name| name == key) {
             return Ok(());
         }
-        if self.document_binding.is_profile_v2() {
+        if self.profile_contract.requires_native_local() {
             return Err("profile-v2 requires staged native revision publication".into());
         }
         // Ambiguous/unavailable revision authority must not permit a
@@ -1754,7 +1754,7 @@ impl Policy {
     // grant. A process interruption therefore leaves a valid old/new choice.
     // All callers already hold the exact exclusive choices lock.
     fn write_required_choice(&self, choices: &fs::File, name: &str, grant: bool) -> Result<()> {
-        if self.document_binding.is_profile_v2() {
+        if self.profile_contract.requires_native_local() {
             self.validate_lock("permission-choices.lock", choices)?;
             let result = self.write_marker(name, grant);
             self.validate_lock("permission-choices.lock", choices)
@@ -1766,7 +1766,7 @@ impl Policy {
     }
 
     fn store_required(&self, key: &str, grant: bool, choices: &fs::File) -> Result<()> {
-        if self.document_binding.is_profile_v2() {
+        if self.profile_contract.requires_native_local() {
             self.validate_lock("permission-choices.lock", choices)?;
             if grant {
                 return Err("profile-v2 requires a publisher-checked staged grant".into());
