@@ -456,7 +456,10 @@ fn token(
     }
     hash.field(key.as_bytes());
     hash.field(b"grouped-required");
-    hash.field(if manifest.document_recipient_profile_v2() {
+    let contract = manifest.profile_contract();
+    hash.field(if contract.documents_disabled() {
+        b"native-v1"
+    } else if contract.uses_scoped_documents() {
         b"profile-v2"
     } else {
         b"legacy"

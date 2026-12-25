@@ -3,7 +3,9 @@
 //! manifest reserves the managed control prefix; all other argv stay opaque.
 
 use crate::{Action, Launch, desktop_session, launch, require_trust};
-use bundle_core::{DocumentRecipientMode, ManagedLaunchActions, Manifest, Permission, Result};
+use bundle_core::{
+    DocumentRecipientMode, ManagedLaunchActions, Manifest, Permission, ProfileContract, Result,
+};
 use bundle_format::Package;
 use std::{ffi::OsString, fs::File, io, mem::MaybeUninit, os::unix::ffi::OsStrExt};
 
@@ -310,6 +312,7 @@ pub(super) struct Managed<'a> {
     publisher: Option<[u8; 32]>,
     launch_actions: Option<ManagedLaunchActions>,
     document_recipient: Option<DocumentRecipientMode>,
+    profile_contract: ProfileContract,
 }
 
 impl Managed<'_> {
@@ -319,6 +322,7 @@ impl Managed<'_> {
             || package.publisher != self.publisher
             || package.manifest.managed_launch_actions != self.launch_actions
             || package.manifest.document_recipient != self.document_recipient
+            || package.manifest.profile_contract() != self.profile_contract
         {
             return Err("installed revision identity changed; reopen the application".into());
         }
@@ -504,6 +508,7 @@ pub fn run_managed_pinned(
         publisher: selected.publisher,
         launch_actions: selected.manifest.managed_launch_actions,
         document_recipient: selected.manifest.document_recipient,
+        profile_contract: selected.manifest.profile_contract(),
     };
     launch(file, Action::Launch(Launch::Managed(managed)), None, None)
 }
