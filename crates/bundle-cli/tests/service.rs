@@ -1,0 +1,149 @@
+//! Narrow service authoring CLI integration. No payload execution,
+//! installation, service manager, permissions state, or host changes.
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::{Command, Output},
+};
+
+fn run(args: &[&Path]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_bundle"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn okay(args: &[&Path]) -> Output {
+    let out = run(args);
+    assert!(
+        out.status.success(),
+        "CLI {:?}: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+// Structurally valid static entry fixture, never executed.
+fn entry() -> Vec<u8> {
+    let mut bytes = vec![0; 128];
+    bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    bytes[16..18].copy_from_slice(&2u16.to_le_bytes());
+    bytes[18..20].copy_from_slice(&62u16.to_le_bytes());
+    bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+    bytes[24..32].copy_from_slice(&0x400078u64.to_le_bytes());
+    bytes[32..40].copy_from_slice(&64u64.to_le_bytes());
+    bytes[52..54].copy_from_slice(&64u16.to_le_bytes());
+    bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
+    bytes[56..58].copy_from_slice(&1u16.to_le_bytes());
+    bytes[64..68].copy_from_slice(&1u32.to_le_bytes());
+    bytes[68..72].copy_from_slice(&5u32.to_le_bytes());
+    bytes[80..88].copy_from_slice(&0x400000u64.to_le_bytes());
+    bytes[96..104].copy_from_slice(&128u64.to_le_bytes());
+    bytes[104..112].copy_from_slice(&128u64.to_le_bytes());
+    bytes[112..120].copy_from_slice(&4096u64.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn service_cli_pack_sign_verify_are_data_only() {
+    // The service authoring lane is explicitly non-root.
+    bundle_format::service::require_author().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    for name in bundle_format::service::RESERVED_DIRECTORIES
+        .iter()
+        .copied()
+        .chain(
+            bundle_format::service::REQUIRED_BASE_DIRECTORIES
+                .iter()
+                .copied(),
+        )
+    {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    let program = root.join("bin/worker");
+    fs::write(&program, entry()).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    let manifest = dir.path().join("manifest.json");
+    fs::write(&manifest, r#"{"version":1,"profile":"service","id":"org.example.worker","entrypoint":"bin/worker","resources":{"network":"none","cpu_quota_percent":50,"memory_max_bytes":16777216,"tasks_max":12}}"#).unwrap();
+    let unsigned = dir.path().join("unsigned.bundle");
+    let signed = dir.path().join("signed.bundle");
+    let key = dir.path().join("key.pem");
+    assert!(
+        Command::new("/usr/bin/openssl")
+            .env_clear()
+            .args(["genpkey", "-algorithm", "ED25519", "-out"])
+            .arg(&key)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let p = Path::new;
+    let pack = [
+        p("service"),
+        p("pack"),
+        &root,
+        p("--manifest"),
+        &manifest,
+        p("-o"),
+        &unsigned,
+    ];
+    okay(&pack);
+    let artifact = fs::read(&unsigned).unwrap();
+    assert_eq!(&artifact[..64], &bundle_format::service::PREFIX);
+    assert_eq!(
+        fs::metadata(&unsigned).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+    assert!(!run(&pack).status.success());
+    assert_eq!(fs::read(&unsigned).unwrap(), artifact);
+    let verified = okay(&[p("service"), p("verify"), &unsigned, p("--json")]);
+    let info: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
+    assert_eq!(info["signed"], false);
+    assert!(info["publisher_sha256"].is_null());
+    assert_eq!(info["manifest"]["id"], "org.example.worker");
+    // Ordinary desktop verifier/parser must reject both artifact forms.
+    assert!(!run(&[p("verify"), &unsigned]).status.success());
+    assert!(
+        !run(&[p("inspect"), p("--manifest"), &unsigned])
+            .status
+            .success()
+    );
+
+    let alias = dir.path().join("alias.bundle");
+    std::os::unix::fs::symlink(&unsigned, &alias).unwrap();
+    assert!(!run(&[p("service"), p("verify"), &alias]).status.success());
+    // This apparent regular procfs input is disallowed during O_PATH
+    // metadata qualification, before the service data reopen.
+    assert!(
+        !run(&[p("service"), p("verify"), p("/proc/version")])
+            .status
+            .success()
+    );
+
+    let sign = [
+        p("service"),
+        p("sign"),
+        &unsigned,
+        p("--key"),
+        &key,
+        p("-o"),
+        &signed,
+    ];
+    okay(&sign);
+    assert_eq!(
+        fs::metadata(&signed).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+    let verified = okay(&[p("service"), p("verify"), &signed, p("--json")]);
+    let info: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
+    assert_eq!(info["signed"], true);
+    assert_eq!(info["publisher_sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(info["manifest"]["id"], "org.example.worker");
+    assert!(!run(&sign).status.success());
+    assert!(!run(&[p("verify"), &signed]).status.success());
+    assert!(!run(&[p("service"), p("start"), &signed]).status.success());
+}

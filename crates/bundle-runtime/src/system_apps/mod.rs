@@ -43,6 +43,12 @@ pub use required_retry::{
 pub(super) fn open_candidate_input(path: &std::path::Path) -> bundle_core::Result<std::fs::File> {
     origin::open_candidate_input(path)
 }
+pub(super) fn open_service_candidate_input(
+    path: &std::path::Path,
+) -> bundle_core::Result<std::fs::File> {
+    origin::open_service_candidate_input(path)
+}
+
 mod policy;
 pub use policy::{
     MAX_SYSTEM_POLICY_BYTES, SystemPolicy, SystemPolicyBuild, check_system_policy,

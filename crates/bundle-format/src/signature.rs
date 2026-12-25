@@ -246,6 +246,27 @@ pub(super) fn sign_tree(
     if package.filesystem != tree::NAME {
         return Err("expected verified unsigned tree-v1 package".into());
     }
+    sign_checked_tree(
+        file,
+        package.digest,
+        package.offset,
+        package.size,
+        private,
+        sampled_footer,
+    )
+}
+
+// Both the desktop tree signer and the separate service tree signer
+// supply a previously verified exact unsigned checksum and geometry.
+// The common append/signature-domain operation is byte-for-byte unchanged.
+pub(super) fn sign_checked_tree(
+    file: &mut File,
+    expected_digest: [u8; 32],
+    expected_offset: u64,
+    expected_size: u64,
+    private: &Path,
+    sampled_footer: Option<&[u8; 64]>,
+) -> Result<([u8; 32], [u8; 32])> {
     let end = file.seek(SeekFrom::End(-64))?;
     let mut original = [0; 64];
     file.read_exact(&mut original)?;
@@ -253,7 +274,7 @@ pub(super) fn sign_tree(
         || u16::from_le_bytes(original[12..14].try_into()?) != tree::ID
         || original[14..16] != [0; 2]
         || original[28..32] != [0; 4]
-        || &original[32..] != package.digest.as_slice()
+        || &original[32..] != expected_digest.as_slice()
         || sampled_footer.is_some_and(|sample| sample != &original)
     {
         return Err("unsigned tree-v1 signing footer differs from verified package".into());
@@ -267,7 +288,7 @@ pub(super) fn sign_tree(
         end.checked_add(64)
             .ok_or("tree-v1 signing layout overflow")?,
     )?;
-    if offset != package.offset || size != package.size {
+    if offset != expected_offset || size != expected_size {
         return Err("tree-v1 signing section layout differs from verified package".into());
     }
 
@@ -276,7 +297,7 @@ pub(super) fn sign_tree(
     // obtaining a signature. Reuse that hash, never hash a second prefix.
     let hash = super::prefix_hash(file, end)?;
     let actual_unsigned: [u8; 32] = hash.clone().chain_update(&original[..32]).finalize().into();
-    if actual_unsigned != package.digest {
+    if actual_unsigned != expected_digest {
         return Err("unsigned tree-v1 signing contents differ from verified package".into());
     }
     let key = public_key(private, false)?;

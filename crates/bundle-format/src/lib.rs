@@ -1,3 +1,4 @@
+pub mod service;
 mod signature;
 mod tree_copy;
 use bundle_core::{Manifest, Result};

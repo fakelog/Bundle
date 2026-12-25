@@ -642,8 +642,28 @@ impl PreparedAuthor {
     /// No signature/publisher authority is inferred from the callback.
     pub fn publish_output(
         &self,
+        stage: StagedOutput<'_>,
+        verify: impl FnOnce(&mut File, &tree::Plan, &str) -> bundle_core::Result<ImageSection>,
+    ) -> bundle_core::Result<()> {
+        // Existing portable application output remains exactly owner-executable.
+        self.publish_output_mode(stage, verify, 0o700)
+    }
+
+    /// Data-only service artifact. Use the same pinned publication and
+    /// re-verification, but do not mark the completed file executable.
+    pub fn publish_data_output(
+        &self,
+        stage: StagedOutput<'_>,
+        verify: impl FnOnce(&mut File, &tree::Plan, &str) -> bundle_core::Result<ImageSection>,
+    ) -> bundle_core::Result<()> {
+        self.publish_output_mode(stage, verify, 0o600)
+    }
+
+    fn publish_output_mode(
+        &self,
         mut stage: StagedOutput<'_>,
         verify: impl FnOnce(&mut File, &tree::Plan, &str) -> bundle_core::Result<ImageSection>,
+        mode: u32,
     ) -> bundle_core::Result<()> {
         if !std::ptr::eq(stage.owner, self) {
             return Err(E::Changed.into());
@@ -671,24 +691,24 @@ impl PreparedAuthor {
 
         self.before_stage()?;
         assembled.check_named(self.parent.end(), &stage.name, &stage.file)?;
-        // Existing authored Bundle contract: owner-executable 0700.
+        // The public wrapper selects the exact final data/application mode.
         stage
             .file
-            .set_permissions(std::fs::Permissions::from_mode(0o700))
+            .set_permissions(std::fs::Permissions::from_mode(mode))
             .map_err(|_| E::Output)?;
-        let ready = stage.current(0o700)?;
-        if !assembled.after_mode(ready, 0o700) {
+        let ready = stage.current(mode)?;
+        if !assembled.after_mode(ready, mode) {
             return Err(E::Changed.into());
         }
         stage.file.sync_all().map_err(|_| E::Output)?;
-        if stage.current(0o700)? != ready {
+        if stage.current(mode)? != ready {
             return Err(E::Changed.into());
         }
         let reader = self.prepared.proc.regular_reader(&stage.file, ready)?;
         ready.check_named(self.parent.end(), &stage.name, &reader)?;
         stage.file = reader; // no owned writer remains at cutover
         self.before_stage()?;
-        if stage.current(0o700)? != ready {
+        if stage.current(mode)? != ready {
             return Err(E::Changed.into());
         }
 

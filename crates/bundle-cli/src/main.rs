@@ -11,6 +11,7 @@ mod permission_diff;
 mod permission_explain;
 mod permission_withdraw;
 mod sdk;
+mod service;
 mod system_apps;
 mod tree_author;
 use bundle_core::{Manifest, Permission, Result};
@@ -491,6 +492,7 @@ const HELP: &str = "Bundle — Linux application containers
   bundle sdk inspect APPDIR [--id ID | --manifest FILE] [--json]
   bundle sdk migrate --help
   bundle lint APPDIR [--id ID]
+  bundle service --help
   bundle pack APPDIR -o OUTPUT [network] [wayland] [--device=dri] [audio] [documents] [notifications]
   bundle pack PAYLOAD --manifest FILE [--filesystem erofs|squashfs|dwarfs|tree-v1] -o OUTPUT [--reproducible --source-date-epoch SECONDS --mkfs-sha256 DIGEST]
   bundle pack PAYLOAD ID ENTRY OUTPUT [network] [wayland] [--device=dri] [audio] [documents] [notifications]
@@ -551,6 +553,7 @@ fn main() -> Result<()> {
         return app::command(&args[1..]);
     }
     match args.as_slice() {
+        [cmd, args @ ..] if cmd == "service" => service::command(args)?,
         [] => println!("{HELP}"),
         [flag] if flag == "--help" || flag == "-h" => println!("{HELP}"),
         [flag] if flag == "--version" => println!("bundle {}", env!("CARGO_PKG_VERSION")),

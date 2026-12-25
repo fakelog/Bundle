@@ -186,3 +186,8 @@ These are development features. Check the linked documentation for prerequisites
 Report a reproducible issue with the Bundle revision, distribution, desktop session, architecture and exact error message. Include a relevant, redacted diagnostic output if available. Do not post private keys, personal paths or unredacted logs. Contributions and portability testing are welcome.
 
 The project is released under the [MIT License](LICENSE).
+
+
+### Service Bundle v1 (v0.5.0-service branch)
+
+A separate non-executable artifact: [strict manifest, pack, sign and verify](docs/service-v1.md). The S1 artifact stage does not install or start services. Desktop Bundle rejects service artifacts.

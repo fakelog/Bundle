@@ -59,6 +59,11 @@ pub use system_apps::{
 pub fn open_system_policy_candidate_input(path: &std::path::Path) -> Result<std::fs::File> {
     system_apps::open_candidate_input(path)
 }
+/// Service input is classified on actual native O_PATH pins before data
+/// reopen, in both unprivileged authoring and privileged verification.
+pub fn open_service_candidate_input(path: &std::path::Path) -> Result<std::fs::File> {
+    system_apps::open_service_candidate_input(path)
+}
 
 use std::io::{Read, Seek};
 

@@ -480,6 +480,16 @@ pub(crate) fn reopen_inspection_input(pin: &File) -> Result<File> {
 /// following either ordinary symlinks or procfs-style magic links. Hold the
 /// resulting O_PATH inode across authentication and the eventual data open.
 pub(super) fn open_candidate_input(path: &Path) -> Result<File> {
+    open_candidate_input_with(path, false)
+}
+
+/// Service input must satisfy native regular-file classification before
+/// any data reopen. Keep the older ordinary/system-app contract unchanged.
+pub(super) fn open_service_candidate_input(path: &Path) -> Result<File> {
+    open_candidate_input_with(path, true)
+}
+
+fn open_candidate_input_with(path: &Path, service: bool) -> Result<File> {
     let raw = path.as_os_str().as_bytes();
     const INVALID: &str = "invalid explicit candidate input path";
     if raw.is_empty() || raw.len() >= libc::PATH_MAX as usize || raw.contains(&0) {
@@ -525,6 +535,9 @@ pub(super) fn open_candidate_input(path: &Path) -> Result<File> {
     }
     // SAFETY: a successful openat2 returns a fresh owned file descriptor.
     let pin = unsafe { File::from_raw_fd(fd as libc::c_int) };
+    if service {
+        bundle_format::service::require_native_regular_input(&pin)?;
+    }
     let stamp = Stamp::read(&pin)?;
     if stamp.identity.kind != libc::S_IFREG || stamp.links == 0 {
         return Err("candidate input must be a named regular file".into());
@@ -533,8 +546,17 @@ pub(super) fn open_candidate_input(path: &Path) -> Result<File> {
     if Stamp::read(&pin)? != stamp || Stamp::read(&input.actual)? != stamp {
         return Err(CHANGED.into());
     }
+    if service {
+        // The original and independently authenticated actual O_PATH pins
+        // must both qualify before reopening either for content.
+        bundle_format::service::require_native_regular_input(&pin)?;
+        bundle_format::service::require_native_regular_input(&input.actual)?;
+    }
     // Reopen only the authenticated procfs FD link, never the caller's path.
     let file = input.reopen(&pin)?;
+    if service {
+        bundle_format::service::require_native_regular_input(&file)?;
+    }
     if Stamp::read(&file)? != stamp
         || Stamp::read(&pin)? != stamp
         || Identity::read(&anchor)? != anchor_id
