@@ -264,12 +264,12 @@ impl DocumentBinding {
         }
     }
 
-    pub(super) fn choosing_marker(&self) -> &str {
-        &self.choosing
+    pub(super) fn choosing_marker(&self) -> Result<&str> {
+        Ok(&self.choosing)
     }
 
     pub(super) fn contains_marker(&self, name: &str) -> bool {
-        name == self.choosing_marker()
+        self.choosing_marker().is_ok_and(|marker| name == marker)
             || DocumentScope::ALL
                 .into_iter()
                 .any(|scope| self.for_scope(scope).is_ok_and(|r| r.marker() == name))

@@ -221,7 +221,7 @@ pub(super) fn disable(
     // A local reduction must hold the exclusive lock of the exact scope.
     // The writable chooser flag belongs to the write scope, not another
     // recipient or a shared observation guard.
-    let scope = if name == binding.choosing_marker() {
+    let scope = if name == binding.choosing_marker()? {
         Some(crate::DocumentScope::Write)
     } else {
         crate::DocumentScope::ALL

@@ -1211,7 +1211,7 @@ impl Policy {
         self.revalidate_document_root()?;
         let host = documents::HostWritableProfile::new(self)?;
         let recipient = self.document_binding.for_permission(p)?;
-        let active = self.document_binding.choosing_marker();
+        let active = self.document_binding.choosing_marker()?;
         let stamp = self.with_captured_publisher(publisher, Ok)?;
         let picker = self.private_lock_file("documents-write-picker.lock")?;
         picker
@@ -1347,11 +1347,11 @@ impl Policy {
         }
         require_publisher(&self.app_id, publisher)?;
         let recipient = self.document_binding.for_permission(p)?;
+        let active = self.document_binding.choosing_marker()?;
         let picker = self.private_lock_file("documents-write-picker.lock")?;
         picker
             .try_lock()
             .map_err(|_| "another writable document chooser is active")?;
-        let active = self.document_binding.choosing_marker();
         {
             let _lock = self.document_lock(p)?;
             self.write_marker(active, false)?;
@@ -1494,6 +1494,9 @@ impl Policy {
                 );
             }
             let recipient = self.document_binding.for_permission(p)?;
+            let active = (p == Permission::DocumentsWrite)
+                .then(|| self.document_binding.choosing_marker())
+                .transpose()?;
             let lock = self.document_lock(p)?;
             let current = || -> Result<()> {
                 self.validate_document_root()?;
@@ -1502,12 +1505,12 @@ impl Policy {
             current()?;
             let local = (|| -> Result<()> {
                 self.set_marker(p, false)?;
-                if p == Permission::DocumentsWrite {
-                    self.write_marker(self.document_binding.choosing_marker(), false)?;
+                if let Some(active) = active {
+                    self.write_marker(active, false)?;
                 }
                 document_markers::sync(self, recipient.marker(), false)?;
-                if p == Permission::DocumentsWrite {
-                    document_markers::sync(self, self.document_binding.choosing_marker(), false)?;
+                if let Some(active) = active {
+                    document_markers::sync(self, active, false)?;
                 }
                 current()
             })();
@@ -1523,14 +1526,17 @@ impl Policy {
             }
             return current();
         }
+        let active = (p == Permission::DocumentsWrite && !grant)
+            .then(|| self.document_binding.choosing_marker())
+            .transpose()?;
         let _lock = self.document_lock(p)?;
         if grant {
             self.portal(if self.allows(p)? { "add" } else { "first" }, p)?;
             self.set_marker(p, true)
         } else {
             self.set_marker(p, false)?;
-            if p == Permission::DocumentsWrite {
-                self.write_marker(self.document_binding.choosing_marker(), false)?;
+            if let Some(active) = active {
+                self.write_marker(active, false)?;
             }
             self.portal("revoke", p)
         }
@@ -1558,13 +1564,16 @@ impl Policy {
         if !self.requested.contains(&p) {
             return Err("portal permission not requested".into());
         }
+        let active = (p == Permission::DocumentsWrite)
+            .then(|| self.document_binding.choosing_marker())
+            .transpose()?;
         let lock = self.document_lock(p)?;
-        if p == Permission::DocumentsWrite {
-            self.write_marker(self.document_binding.choosing_marker(), false)?;
+        if let Some(active) = active {
+            self.write_marker(active, false)?;
         }
         if self.document_binding.is_profile_v2() {
-            if p == Permission::DocumentsWrite {
-                document_markers::sync(self, self.document_binding.choosing_marker(), false)?;
+            if let Some(active) = active {
+                document_markers::sync(self, active, false)?;
             }
             let current = || -> Result<()> {
                 self.validate_document_root()?;

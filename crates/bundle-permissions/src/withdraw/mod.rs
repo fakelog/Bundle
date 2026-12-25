@@ -163,7 +163,7 @@ fn observe(
     };
     let granted = present(binding.marker_name(&row.scope)?)?;
     let choosing =
-        row.scope == Permission::DocumentsWrite.name() && present(binding.choosing_marker())?;
+        row.scope == Permission::DocumentsWrite.name() && present(binding.choosing_marker()?)?;
     Ok(match (granted, choosing) {
         (true, true) => "granted_choosing",
         (false, true) => "choosing",
@@ -418,7 +418,7 @@ fn apply_portals(
         };
         let marker = binding.marker_name(p.name()).and_then(|name| disable(name));
         let cancel = if p == Permission::DocumentsWrite {
-            disable(binding.choosing_marker())
+            binding.choosing_marker().and_then(|name| disable(name))
         } else {
             Ok(())
         };
