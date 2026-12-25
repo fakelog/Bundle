@@ -159,6 +159,18 @@ impl FileStamp {
     pub(super) fn read(f: &File) -> io::Result<Self> {
         Self::from_stat(&stat(f)?)
     }
+    pub(super) fn len(self) -> u64 {
+        self.bytes
+    }
+    fn repair_private(self) -> Result<()> {
+        if self.mode != (libc::S_IFREG | 0o400)
+            || self.uid != unsafe { libc::geteuid() }
+            || self.links != 1
+        {
+            return Err("repair requires an existing private regular object owned by the current user, mode 0400, with one link; inspect app audit --json".into());
+        }
+        Ok(())
+    }
     pub(super) fn named(parent: &File, name: &CStr) -> io::Result<Option<Self>> {
         at(parent, name)?.as_ref().map(Self::from_stat).transpose()
     }
@@ -462,6 +474,215 @@ impl Authority {
     }
 }
 
+/// Repair-only mount identity. Do not change compatibility of the legacy
+/// store readers or mutators. Require actual statx mount/device/inode/type;
+/// an unresolved or unsupported mount ID is not repair authority.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct MountStamp {
+    mount: u64,
+    device: (u32, u32),
+    inode: u64,
+    kind: u32,
+}
+impl MountStamp {
+    fn stat(fd: i32, name: &CStr, flags: i32) -> io::Result<Self> {
+        let mut value = MaybeUninit::<libc::statx>::zeroed();
+        let mask = libc::STATX_TYPE | libc::STATX_INO | libc::STATX_MNT_ID;
+        // SAFETY: valid live FD or AT_FDCWD and NUL-terminated name.
+        if unsafe { libc::statx(fd, name.as_ptr(), flags, mask, value.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let value = unsafe { value.assume_init() };
+        if value.stx_mask & mask != mask {
+            return Err(io::Error::other("repair requires statx mount identity"));
+        }
+        Ok(Self {
+            mount: value.stx_mnt_id,
+            device: (value.stx_dev_major, value.stx_dev_minor),
+            inode: value.stx_ino,
+            kind: u32::from(value.stx_mode) & libc::S_IFMT,
+        })
+    }
+    pub(super) fn read(file: &File) -> io::Result<Self> {
+        Self::stat(
+            file.as_raw_fd(),
+            c"",
+            libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,
+        )
+    }
+    fn named(parent: &File, name: &CStr) -> io::Result<Option<Self>> {
+        match Self::stat(
+            parent.as_raw_fd(),
+            name,
+            libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT,
+        ) {
+            Ok(value) => Ok(Some(value)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    fn on(self, directory: Self) -> bool {
+        self.mount == directory.mount && self.device == directory.device
+    }
+}
+
+/// Follow only a genuine procfs numeric descriptor link to an already held
+/// regular file. This stronger route is intentionally limited to repair.
+pub(super) fn reopen_repair(pin: &File, mark: FileStamp, location: MountStamp) -> Result<File> {
+    fn proc_directory(file: &File, location: MountStamp) -> Result<()> {
+        let mut info = MaybeUninit::<libc::statfs>::zeroed();
+        // SAFETY: live held FD; fstatfs initializes the result on success.
+        if unsafe { libc::fstatfs(file.as_raw_fd(), info.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let info = unsafe { info.assume_init() };
+        if info.f_type as i64 != libc::PROC_SUPER_MAGIC as i64
+            || MountStamp::read(file)?.kind != libc::S_IFDIR
+            || !MountStamp::read(file)?.on(location)
+        {
+            return Err("repair requires the genuine procfs descriptor route".into());
+        }
+        Ok(())
+    }
+    fn follow_at(parent: &File, name: &CStr, flags: i32) -> Result<File> {
+        // SAFETY: live parent and NUL-terminated name. Only called on held
+        // genuine procfs for the self and exact numeric descriptor links.
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                flags | libc::O_CLOEXEC,
+                0,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+    if FileStamp::read(pin)? != mark
+        || MountStamp::read(pin)? != location
+        || location.kind != libc::S_IFREG
+    {
+        return Err(CHANGED.into());
+    }
+    let proc = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open("/proc")?;
+    let proc_mount = MountStamp::read(&proc)?;
+    proc_directory(&proc, proc_mount)?;
+    let me = follow_at(&proc, c"self", libc::O_PATH | libc::O_DIRECTORY)?;
+    proc_directory(&me, proc_mount)?;
+    let me_mark = MountStamp::read(&me)?;
+    let descriptors = open_at(&me, c"fd", libc::O_PATH | libc::O_DIRECTORY, 0)?;
+    proc_directory(&descriptors, proc_mount)?;
+    let descriptor_mark = MountStamp::read(&descriptors)?;
+    let name = CString::new(pin.as_raw_fd().to_string())?;
+    let check_link = || -> Result<()> {
+        if MountStamp::stat(proc.as_raw_fd(), c"self", libc::AT_NO_AUTOMOUNT)? != me_mark
+            || MountStamp::named(&me, c"fd")? != Some(descriptor_mark)
+            || MountStamp::stat(descriptors.as_raw_fd(), &name, libc::AT_NO_AUTOMOUNT)? != location
+            || FileStamp::read(pin)? != mark
+            || MountStamp::read(pin)? != location
+        {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    };
+    check_link()?;
+    let file = follow_at(&descriptors, &name, libc::O_RDONLY | libc::O_NONBLOCK)?;
+    if FileStamp::read(&file)? != mark || MountStamp::read(&file)? != location {
+        return Err(CHANGED.into());
+    }
+    check_link()?;
+    Ok(file)
+}
+
+/// Exact root/objects mount observations captured once for explicit repair.
+/// The original Authority still owns the actual held ancestor path and root
+/// flock. Each short check uses held or fd-relative nonfollowing metadata.
+pub(super) struct RepairMounts {
+    root: MountStamp,
+    objects: MountStamp,
+}
+impl RepairMounts {
+    pub(super) fn capture(authority: &Authority, root: &File) -> Result<Self> {
+        let value = Self {
+            root: MountStamp::read(root)?,
+            objects: MountStamp::read(&authority.objects)?,
+        };
+        value.check(authority, root)?;
+        Ok(value)
+    }
+    pub(super) fn check(&self, authority: &Authority, root: &File) -> Result<()> {
+        authority.check_held(root)?;
+        if self.root.kind != libc::S_IFDIR
+            || self.objects.kind != libc::S_IFDIR
+            || MountStamp::read(root)? != self.root
+            || MountStamp::named(authority.ancestors.end(), c"bundle-store")? != Some(self.root)
+            || MountStamp::read(&authority.objects)? != self.objects
+            || MountStamp::named(root, c"objects")? != Some(self.objects)
+        {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+    pub(super) fn check_file(
+        &self,
+        objects: &File,
+        name: &CStr,
+        file: &File,
+        mark: FileStamp,
+        location: MountStamp,
+    ) -> Result<()> {
+        mark.repair_private()?;
+        mark.check(objects, name, file)?;
+        if location.kind != libc::S_IFREG
+            || !location.on(self.objects)
+            || MountStamp::read(objects)? != self.objects
+            || MountStamp::read(file)? != location
+            || MountStamp::named(objects, name)? != Some(location)
+        {
+            return Err("repair object mount or identity changed; inspect app audit --json".into());
+        }
+        mark.check(objects, name, file)?;
+        Ok(())
+    }
+    pub(super) fn absent(&self, objects: &File, name: &CStr) -> Result<()> {
+        if MountStamp::read(objects)? != self.objects
+            || FileStamp::named(objects, name)?.is_some()
+            || MountStamp::named(objects, name)?.is_some()
+        {
+            return Err("repair target is no longer absent; inspect app audit --json".into());
+        }
+        Ok(())
+    }
+    /// Only genuine absence of the literal named digest permits repair.
+    /// Classify the original leaf and mount before opening a data FD; invalid
+    /// or disappeared observed entries never become the missing branch.
+    pub(super) fn open_target(
+        &self,
+        objects: &File,
+        name: &CStr,
+    ) -> Result<Option<(File, FileStamp, MountStamp)>> {
+        let Some(mark) = FileStamp::named(objects, name)? else {
+            self.absent(objects, name)?;
+            return Ok(None);
+        };
+        mark.repair_private()?;
+        let location = MountStamp::named(objects, name)?.ok_or(CHANGED)?;
+        if location.kind != libc::S_IFREG || !location.on(self.objects) {
+            return Err("repair target is not a regular object on the actual objects mount".into());
+        }
+        let pin = open_at(objects, name, libc::O_PATH, 0)?;
+        self.check_file(objects, name, &pin, mark, location)?;
+        let file = reopen_repair(&pin, mark, location)?;
+        self.check_file(objects, name, &file, mark, location)?;
+        Ok(Some((file, mark, location)))
+    }
+}
+
 /// Classify the named regular leaf before opening a data FD. Follow only
 /// our still-held O_PATH descriptor, then compare the exact named stamp.
 pub(super) fn regular_at(parent: &File, name: &CStr) -> io::Result<(File, FileStamp)> {
@@ -634,6 +855,23 @@ impl Stage {
     }
     pub(super) fn check(&self, mark: FileStamp) -> Result<()> {
         Ok(mark.check(&self.parent, &self.name, self.file())?)
+    }
+    pub(super) fn repair_location(
+        &self,
+        mounts: &RepairMounts,
+        mark: FileStamp,
+    ) -> Result<MountStamp> {
+        let location = MountStamp::read(self.file())?;
+        self.repair_check(mounts, mark, location)?;
+        Ok(location)
+    }
+    pub(super) fn repair_check(
+        &self,
+        mounts: &RepairMounts,
+        mark: FileStamp,
+        location: MountStamp,
+    ) -> Result<()> {
+        mounts.check_file(&self.parent, &self.name, self.file(), mark, location)
     }
     pub(super) fn check_bytes(&self, mark: FileStamp, bytes: &[u8]) -> Result<()> {
         self.check(mark)?;

@@ -21,6 +21,7 @@ bundle app path ID [--null]
 bundle app launcher-path ID [--null]
 bundle app update ID FILE [--allow-unsigned] [--from CURRENT_DIGEST]
 bundle app rollback ID
+bundle app repair ID FILE --slot active|previous --expected-digest DIGEST [--json]
 bundle app migrate-data ID
 bundle app backup-data ID NEW_DIRECTORY [--previous] [--allow-unsigned]
 bundle app restore-data ID BACKUP_DIRECTORY [--allow-unsigned]
@@ -202,6 +203,9 @@ pub fn command(args: &[OsString]) -> Result<()> {
             }
             Ok(())
         });
+    }
+    if cmd == "repair" {
+        return store::repair::command(args);
     }
     if cmd == "gc" {
         if !args.is_empty() {

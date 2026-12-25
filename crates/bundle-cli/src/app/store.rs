@@ -3,6 +3,7 @@
 pub(crate) mod deploy;
 mod durable;
 pub(super) mod gc_plan;
+pub(super) mod repair;
 pub(crate) use durable::{DurableRevision, RevisionCheck, StoreIdentity};
 
 use bundle_core::{Result, validate_id};
@@ -442,7 +443,22 @@ impl Store {
         let mutation = self.mutation()?;
         mutation.authority.check_full(&self.directory)?;
         let name = CString::new(r.digest.as_bytes())?;
-        let (mut file, mark) = durable::regular_at(&mutation.authority.objects, &name)?;
+        let (file, mark) = durable::regular_at(&mutation.authority.objects, &name)?;
+        self.durable_revision_opened(id, r, file, mark)
+    }
+
+    // Repair passes a strictly classified original object FD, never reopening
+    // the target between inspection, verification, sync, and cutover.
+    fn durable_revision_opened(
+        &self,
+        id: &str,
+        r: &Revision,
+        mut file: File,
+        mark: FileStamp,
+    ) -> Result<DurableRevision> {
+        let mutation = self.mutation()?;
+        let name = CString::new(r.digest.as_bytes())?;
+        mark.check(&mutation.authority.objects, &name, &file)?;
         let package = bundle_runtime::verify(&mut file)?;
         if package.manifest.id != id || Revision::from_package(&package) != *r {
             return Err("installed object does not match app registry".into());
@@ -488,6 +504,14 @@ impl Store {
         self.stage_open(&mut source)
     }
     fn stage_open(&self, source: &mut File) -> Result<(Stage, Package, FileStamp)> {
+        self.stage_open_checked(source, None)
+    }
+
+    fn stage_open_checked(
+        &self,
+        source: &mut File,
+        expected: Option<FileStamp>,
+    ) -> Result<(Stage, Package, FileStamp)> {
         let mutation = self.mutation()?;
         mutation.authority.check_full(&self.directory)?;
         source.rewind()?;
@@ -495,13 +519,26 @@ impl Store {
         if !meta.is_file() {
             return Err("expected regular package file".into());
         }
+        let source_len = if let Some(expected) = expected {
+            if FileStamp::read(source)? != expected || meta.len() != expected.len() {
+                return Err("repair source changed before staging".into());
+            }
+            expected.len()
+        } else {
+            meta.len()
+        };
         let mut out = Stage::create(Arc::clone(&mutation.authority.objects), ".incoming-")?;
         if io::copy(
-            &mut source.take(meta.len().saturating_add(1)),
+            &mut (&mut *source).take(source_len.saturating_add(1)),
             out.file_mut(),
-        )? != meta.len()
+        )? != source_len
         {
             return Err("package length changed during copy".into());
+        }
+        if let Some(expected) = expected
+            && FileStamp::read(source)? != expected
+        {
+            return Err("repair source changed during staging".into());
         }
         let mark = out.mark()?;
         let package = bundle_runtime::verify(out.file_mut())?;
