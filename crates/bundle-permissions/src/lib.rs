@@ -2046,12 +2046,8 @@ impl PermissionView {
             .requires_native_local()
             .then(|| withdraw::NativeDocumentChain::passive(digest))
             .transpose()?;
-        let binding = if contract.uses_scoped_documents() {
-            let host = host.as_ref().ok_or("native document profile unavailable")?;
-            DocumentBinding::profile_v2(host.proof(), digest)?
-        } else {
-            DocumentBinding::legacy(digest)
-        };
+        let binding =
+            DocumentBinding::for_contract(contract, host.as_ref().map(|h| h.proof()), digest)?;
         let base = if let Some(host) = &host {
             host.profile_fd()
                 .map(|fd| PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd())))

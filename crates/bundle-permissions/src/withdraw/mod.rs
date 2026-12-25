@@ -513,7 +513,9 @@ pub fn revoke_all_permissions(
     }
     manifest.validate()?;
     let contract = manifest.profile_contract();
-    if contract.uses_scoped_documents() && !contract.requires_native_local() {
+    if contract.requires_native_local()
+        != (contract.uses_scoped_documents() || contract.documents_disabled())
+    {
         return Err("native document profile unavailable".into());
     }
     let serial_keys = device_grants::serial_keys(manifest);
@@ -590,12 +592,7 @@ pub fn revoke_all_permissions(
         (None, Some(chain))
     };
     let host = host.as_ref();
-    let binding = if contract.uses_scoped_documents() {
-        let h = host.ok_or("native document profile unavailable")?;
-        DocumentBinding::profile_v2(h.proof(), digest)?
-    } else {
-        DocumentBinding::legacy(digest)
-    };
+    let binding = DocumentBinding::for_contract(contract, host.map(|h| h.proof()), digest)?;
     let chain = host
         .map(|h| h.chain())
         .or(legacy.as_ref())

@@ -674,11 +674,9 @@ fn native_snapshot(
 ) -> Result<PersistentAuditSnapshot> {
     let host = crate::withdraw::NativeDocumentChain::passive(digest)
         .map_err(|_| AuditError::Unavailable)?;
-    let binding = if manifest.profile_contract().uses_scoped_documents() {
-        DocumentBinding::profile_v2(host.proof(), digest).map_err(|_| AuditError::Unavailable)?
-    } else {
-        DocumentBinding::legacy(digest)
-    };
+    let binding =
+        DocumentBinding::for_contract(manifest.profile_contract(), Some(host.proof()), digest)
+            .map_err(|_| AuditError::Unavailable)?;
     let publisher_pin = NativePublisherPin::prepare(&host, &manifest.id)?;
     // Prepare all exact lock descriptors outside the global publisher guard.
     let mut prepared = vec![
@@ -751,10 +749,8 @@ pub fn persistent_permission_snapshot(
     if contract.requires_native_local() {
         return native_snapshot(digest, manifest, publisher, &scopes, &serial_keys);
     }
-    if contract.uses_scoped_documents() {
-        return Err(AuditError::Unavailable);
-    }
-    let binding = DocumentBinding::legacy(digest);
+    let binding = DocumentBinding::for_contract(contract, None, digest)
+        .map_err(|_| AuditError::Unavailable)?;
     let root_path = Policy::state_home()
         .map_err(|_| AuditError::Unavailable)?
         .join("bundle");
