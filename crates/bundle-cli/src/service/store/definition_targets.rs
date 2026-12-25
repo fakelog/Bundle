@@ -2,15 +2,17 @@
 //! activation directory and native unit parent are only one component of a
 //! later composite proof: absence here does not mean absence in systemd's
 //! actual UnitPath, manager, aliases, drop-ins, masks or dependency links.
-//! No stage/file creation, lock upgrade, manager call or publication API.
+//! No manager call or definition publication. The exclusively held pending
+//! fence primitive provides narrow exact stage/marker successors only.
 #![allow(dead_code)] // Dormant until exact positive/negative proof integration.
 use super::{
-    Leaf, MAX_RECORDS, Root, Witness,
+    Leaf, Root, Witness,
     native::{self, Admin, CHANGED, Identity, Stamp, UnitDirectory},
+    pending_fence::{self, PendingFence, PendingStage},
     policy::valid_sha,
 };
 use bundle_core::Result;
-use std::{collections::BTreeSet, ffi::CString};
+use std::ffi::CString;
 
 const DOMAIN: &[u8] = b"Bundle.ServiceLocalDefinitionTargets.v1\0";
 
@@ -58,6 +60,7 @@ struct Names {
     token: String,
     record: CString,
     unit: CString,
+    pending: CString,
 }
 impl Names {
     fn new(token: &str) -> Result<Self> {
@@ -65,30 +68,9 @@ impl Names {
             token: token.to_owned(),
             record: FileRole::ActivationRecord.leaf(token)?,
             unit: FileRole::UnitDefinition.leaf(token)?,
+            pending: native::name(&format!("{token}.pending"))?,
         })
     }
-}
-
-/// Unknown entries and incomplete record stages cannot be silently adopted
-/// or retried. Do not read any unrelated activation record's bytes here. A
-/// complete historical pair is not treated as absent or another creation.
-fn check_activation_index(entries: &BTreeSet<String>, target: &str) -> Result<()> {
-    if entries.len() >= MAX_RECORDS {
-        return Err("service activation record capacity reached".into());
-    }
-    for name in entries {
-        if !name.strip_suffix(".json").is_some_and(valid_sha) {
-            return Err(
-                "unexpected or staged service activation record; inspect before definition".into(),
-            );
-        }
-        if name == target {
-            return Err(
-                "service activation record already exists; explicit inspection required".into(),
-            );
-        }
-    }
-    Ok(())
 }
 
 /// Retains original fixed native directory proofs under the same borrowed
@@ -142,15 +124,67 @@ impl<'a> LocalDefinitionTargets<'a> {
     pub(in crate::service) fn local_target_authority_sha256(&self) -> &[u8; 32] {
         &self.local_sha256
     }
+    /// Actual original Admin, locked Root and activation parent; store-only
+    /// for exclusively authorized pending fence construction. No lock FD
+    /// or independently reacquired path is exposed.
+    pub(super) fn pending_parts(&self) -> (&'a Admin, &'a Root, &Leaf) {
+        (self.admin, self.root, &self.activations)
+    }
     pub(in crate::service) fn current_absent(&self) -> Result<()> {
+        self.current_absence_impl(|| {
+            pending_fence::check_new_target(
+                self.admin,
+                self.root,
+                &self.activations.file,
+                &self.names.token,
+            )
+        })
+    }
+    pub(super) fn current_absent_with_stage(&self, stage: &PendingStage) -> Result<()> {
+        self.current_absence_impl(|| {
+            stage.check_index(
+                self.admin,
+                self.root,
+                &self.activations.file,
+                &self.names.token,
+            )
+        })
+    }
+    pub(super) fn unit_parent_identity_with_stage(&self, stage: &PendingStage) -> Result<Identity> {
+        self.current_absent_with_stage(stage)?;
+        Ok(Stamp::fd(self.units.end())?.id)
+    }
+    pub(in crate::service) fn current_absent_with_fence(
+        &self,
+        fence: &PendingFence<'_>,
+    ) -> Result<()> {
+        self.current_absence_impl(|| {
+            fence.check_index(
+                self.admin,
+                self.root,
+                &self.activations.file,
+                &self.names.token,
+            )
+        })
+    }
+    pub(super) fn unit_parent_identity_with_fence(
+        &self,
+        fence: &PendingFence<'_>,
+    ) -> Result<Identity> {
+        self.current_absent_with_fence(fence)?;
+        Ok(Stamp::fd(self.units.end())?.id)
+    }
+    // This private helper is called only by the above exact index routes.
+    // Unrelated canonical fences are bounded metadata; a target fence or
+    // unknown inert stage is never silently ignored/adopted.
+    fn current_absence_impl(&self, index: impl Fn() -> Result<()>) -> Result<()> {
         let parents = || -> Result<()> {
             self.root.current(self.admin)?;
             self.activations.current(self.root.var.end())?;
             self.units.current(self.admin)
         };
         let absent = || -> Result<()> {
-            let entries = native::names(&self.activations.file, MAX_RECORDS + 1)?;
-            check_activation_index(&entries, self.names.record.to_str()?)?;
+            index()?;
             native::ensure_absent(&self.activations.file, &self.names.record)?;
             native::ensure_absent(self.units.end(), &self.names.unit)
         };
@@ -180,6 +214,8 @@ fn witness(root: &Root, activations: &Leaf, units: &UnitDirectory, names: &Names
     h.field(names.record.as_bytes());
     h.field(b"local-unit-absent");
     h.field(names.unit.as_bytes());
+    h.field(b"local-pending-absent");
+    h.field(names.pending.as_bytes());
     h.finish_bytes()
 }
 
@@ -202,30 +238,11 @@ mod tests {
         assert!(inert_stage_name(&stage));
         assert!(!inert_stage_name(n.record.to_str().unwrap()));
         assert!(!inert_stage_name(n.unit.to_str().unwrap()));
+        assert!(!inert_stage_name(n.pending.to_str().unwrap()));
         assert!(!inert_stage_name(&(stage + ".service")));
         assert_eq!(FileRole::ActivationRecord.initial_mode(), 0o600);
         assert_eq!(FileRole::UnitDefinition.initial_mode(), 0o600);
         assert_eq!(FileRole::ActivationRecord.final_mode(), 0o600);
         assert_eq!(FileRole::UnitDefinition.final_mode(), 0o644);
-    }
-    #[test]
-    fn passive_new_definition_rejects_stages_existing_and_capacity() {
-        let target = format!("{}.json", "a".repeat(64));
-        let known = format!("{}.json", "b".repeat(64));
-        assert!(check_activation_index(&BTreeSet::new(), &target).is_ok());
-        assert!(check_activation_index(&[known].into_iter().collect(), &target).is_ok());
-        assert!(check_activation_index(&[target.clone()].into_iter().collect(), &target).is_err());
-        assert!(
-            check_activation_index(
-                &[format!(".stage-{}", "2".repeat(32))].into_iter().collect(),
-                &target
-            )
-            .is_err()
-        );
-        assert!(
-            check_activation_index(&["unknown".to_owned()].into_iter().collect(), &target).is_err()
-        );
-        let full = (0..MAX_RECORDS).map(|i| format!("{i:064x}.json")).collect();
-        assert!(check_activation_index(&full, &target).is_err());
     }
 }

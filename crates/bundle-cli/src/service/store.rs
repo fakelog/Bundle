@@ -6,6 +6,7 @@ mod definition_targets;
 mod installed;
 mod materialize;
 mod native;
+mod pending_fence;
 mod policy;
 mod unit_evidence;
 use account::{Account, AccountPin};
@@ -26,6 +27,7 @@ use policy::{Effective, PolicyPin, hex, token, valid_sha};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     ffi::{CStr, CString},
     fs::File,
@@ -49,7 +51,18 @@ fn stage_headroom(verified: &VerifiedServiceSnapshot) -> Result<usize> {
         .ok_or_else(|| "service descriptor budget overflow".into())
 }
 
+// Tracks the actual flock on the one original Store var-root open file
+// description. An uncertain unlock or failed reacquisition is never treated
+// as a held exclusive lock. No duplicate of this lock FD is made.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LockState {
+    Shared,
+    Exclusive,
+    Released,
+    Poisoned,
+}
 struct Root {
+    lock: Cell<LockState>,
     var: Route,
     etc: Route,
     objects: Leaf,
@@ -118,6 +131,11 @@ impl Root {
         let config = Leaf::directory(etc.end(), "config", 0, 0, 0o700)?;
         let policy = Leaf::directory(etc.end(), "policy", 0, 0, 0o700)?;
         let r = Self {
+            lock: Cell::new(if exclusive {
+                LockState::Exclusive
+            } else {
+                LockState::Shared
+            }),
             var,
             etc,
             objects,
@@ -128,6 +146,12 @@ impl Root {
         };
         r.current(admin)?;
         Ok(r)
+    }
+    fn require_exclusive(&self, admin: &Admin) -> Result<()> {
+        if self.lock.get() != LockState::Exclusive {
+            return Err("service mutation requires the original held exclusive Store lock".into());
+        }
+        self.current(admin)
     }
     fn current(&self, admin: &Admin) -> Result<()> {
         admin.check()?;

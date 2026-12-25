@@ -150,6 +150,9 @@ impl ActivationRecord {
     pub(in crate::service) fn unit_sha256(&self) -> &str {
         &self.plan.unit_sha256
     }
+    pub(in crate::service) fn authority_sha256(&self) -> &str {
+        &self.plan.authority_sha256
+    }
     pub(in crate::service) fn installed_record_sha256(&self) -> &str {
         &self.plan.installed_record_sha256
     }
