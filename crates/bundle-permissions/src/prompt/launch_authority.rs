@@ -587,16 +587,17 @@ impl LaunchPublisher {
             let _guard = system.try_publisher_guard()?;
             Authority::System(Arc::clone(system))
         } else {
-            let ordinary = if policy.document_binding.is_profile_v2() && policy.document_runtime {
-                let original = policy
-                    .runtime_publisher
-                    .as_ref()
-                    .ok_or("missing pre-lease publisher witness")?;
-                original.validate_bound(policy, key)?;
-                Arc::clone(original)
-            } else {
-                Arc::new(Ordinary::capture(policy, profile, key)?)
-            };
+            let ordinary =
+                if policy.profile_contract.requires_native_local() && policy.document_runtime {
+                    let original = policy
+                        .runtime_publisher
+                        .as_ref()
+                        .ok_or("missing pre-lease publisher witness")?;
+                    original.validate_bound(policy, key)?;
+                    Arc::clone(original)
+                } else {
+                    Arc::new(Ordinary::capture(policy, profile, key)?)
+                };
             Authority::Ordinary(ordinary)
         };
         Ok(Self(authority))

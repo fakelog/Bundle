@@ -725,7 +725,7 @@ impl Policy {
         publisher: Option<&[u8; 32]>,
         try_only: bool,
     ) -> Result<fs::File> {
-        if self.document_binding.is_profile_v2() && self.system.is_none() {
+        if self.profile_contract.requires_native_local() && self.system.is_none() {
             return Err("profile-v2 publisher requires its exact captured witness".into());
         }
         if let Some(proof) = &self.system {
@@ -758,7 +758,7 @@ impl Policy {
         try_only: bool,
         commit: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        if self.document_binding.is_profile_v2() && self.system.is_none() {
+        if self.profile_contract.requires_native_local() && self.system.is_none() {
             return self.with_captured_publisher(publisher, |_stamp| commit());
         }
         let _guard = self.launch_publisher_guard(publisher, try_only)?;

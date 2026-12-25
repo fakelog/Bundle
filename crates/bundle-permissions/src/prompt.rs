@@ -715,7 +715,7 @@ impl PublisherStamp {
             proof.revalidate_metadata()?;
             return Ok(Self::System(Arc::clone(proof)));
         }
-        if policy.document_binding.is_profile_v2() {
+        if policy.profile_contract.requires_native_local() {
             return Err("profile-v2 requires a pre-captured publisher witness".into());
         }
         let path = Policy::state_home()?
