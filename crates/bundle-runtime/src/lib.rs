@@ -777,7 +777,8 @@ fn launch(
         |source, package| {
             // Called on the source before opening a profile, and on the actual
             // immutable image before publishing its lease. No UI in either pass.
-            let native_local = package.manifest.profile_contract().requires_native_local();
+            let contract = package.manifest.profile_contract();
+            let native_local = contract.requires_native_local();
             if let Action::Launch(Launch::Managed(selected)) = &action {
                 selected.check(package)?;
             }
@@ -790,6 +791,36 @@ fn launch(
                 }
                 if expected.is_some_and(|key| key != package.key()) {
                     return Err("desktop package changed".into());
+                }
+            }
+            if contract.documents_disabled() {
+                match &action {
+                    Action::RevokeDocuments
+                    | Action::Launch(
+                        Launch::ChooseFile
+                        | Launch::OpenFile
+                        | Launch::OpenFilePath(_)
+                        | Launch::OpenFileCopy
+                        | Launch::OpenFileCopyPath(_)
+                        | Launch::OpenMediaFileCopy
+                        | Launch::OpenMediaFileCopyPath(_)
+                        | Launch::OpenFilesCopy(_)
+                        | Launch::EditFile
+                        | Launch::EditFilePath(_)
+                        | Launch::ReopenDocument(_)
+                        | Launch::OpenFiles
+                        | Launch::OpenFolder,
+                    ) => return Err("document recipient unavailable".into()),
+                    Action::GrantRequired
+                    | Action::Launch(
+                        Launch::Run(_)
+                        | Launch::Managed(_)
+                        | Launch::Desktop(_)
+                        | Launch::RequestOptional(_),
+                    ) => {}
+                }
+                if let Some(key) = optional_key {
+                    bundle_permissions::validate_optional_scope(&package.manifest, key)?;
                 }
             }
             // All origins: reject missing/unsigned write declaration before
