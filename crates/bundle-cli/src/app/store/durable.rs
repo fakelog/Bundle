@@ -4,7 +4,7 @@ mod review;
 use super::{MAX_REGISTRY, Registry, Revision, parse_registry};
 use bundle_core::Result;
 use bundle_format::Package;
-pub(super) use review::{ReviewLeaf, ReviewObjects};
+pub(super) use review::{ReviewLeaf, ReviewObjects, ReviewVerifier};
 use std::{
     ffi::{CStr, CString},
     fs::{self, File, OpenOptions},
@@ -991,6 +991,12 @@ impl Seek for Bounded<'_> {
 /// Callers check the held/named stamps across this potentially slow operation.
 pub(super) fn verify_observed(file: &mut File, mark: FileStamp) -> Result<Package> {
     bundle_runtime::verify(&mut Bounded::new(file, mark.len())?)
+}
+
+// Dashboard-only transport: retain precisely the same observed-length bound
+// and original readable FD, but do not create named signature scratch files.
+fn verify_observed_memory_signature(file: &mut File, mark: FileStamp) -> Result<Package> {
+    bundle_runtime::verify_memory_signature(&mut Bounded::new(file, mark.len())?)
 }
 
 /// Store-anchored metadata witness for a verified outgoing rollback

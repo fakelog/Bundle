@@ -1,9 +1,12 @@
 //! Advisory review of the registered current/previous pair. Observe Store
 //! identity in short shared phases, verify packages and inspect independent
 //! saved local snapshots in between. Neither launch nor mutate anything.
+mod permissions;
+pub(in crate::app) use permissions::command as permissions_command;
+
 use super::{
     Entry, Revision, Store, StoreIdentity,
-    durable::{ReviewLeaf, ReviewObjects},
+    durable::{ReviewLeaf, ReviewObjects, ReviewVerifier},
 };
 use bundle_core::{Device, Manifest, Result};
 use bundle_format::Package;
@@ -274,6 +277,14 @@ impl SlotPin {
         Ok(())
     }
     fn sample(&mut self, id: &str, objects: &ReviewObjects) -> Result<SlotSample> {
+        self.sample_with(id, objects, ReviewVerifier::Legacy)
+    }
+    fn sample_with(
+        &mut self,
+        id: &str,
+        objects: &ReviewObjects,
+        verifier: ReviewVerifier,
+    ) -> Result<SlotSample> {
         let Some(leaf) = &mut self.leaf else {
             return Ok(SlotSample::unknown(
                 &self.revision,
@@ -284,7 +295,7 @@ impl SlotPin {
                 },
             ));
         };
-        let Some(verified) = leaf.verify(objects.directory().ok_or(STALE)?)? else {
+        let Some(verified) = leaf.verify(objects.directory().ok_or(STALE)?, verifier)? else {
             return Ok(SlotSample::unknown(
                 &self.revision,
                 if leaf.missing() {

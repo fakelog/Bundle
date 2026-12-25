@@ -3,7 +3,7 @@
 //! caller's StoreIdentity. Here only objects and literal leaves are pinned.
 use super::{
     DirStamp, FileStamp, MountStamp, at, directory_at, open_at, reopen_repair, stat,
-    verify_observed,
+    verify_observed, verify_observed_memory_signature,
 };
 use bundle_core::Result;
 use bundle_format::Package;
@@ -214,6 +214,14 @@ impl ReviewObjects {
     }
 }
 
+/// Explicit signature transport selection. The existing rollback reviewer
+/// uses its original verifier; only the installed permissions observation
+/// requires anonymous signature inputs. No fallback between modes.
+pub(in crate::app::store) enum ReviewVerifier {
+    Legacy,
+    MemorySignature,
+}
+
 struct Readable {
     file: File,
     mark: FileStamp,
@@ -306,13 +314,19 @@ impl ReviewLeaf {
     pub(in crate::app::store) fn verify(
         &mut self,
         parent: &File,
+        verifier: ReviewVerifier,
     ) -> Result<Option<Result<Package>>> {
         if self.data.is_none() {
             return Ok(None);
         }
         self.check(parent)?;
         let data = self.data.as_mut().ok_or(STALE)?;
-        let result = verify_observed(&mut data.file, data.mark);
+        let result = match verifier {
+            ReviewVerifier::Legacy => verify_observed(&mut data.file, data.mark),
+            ReviewVerifier::MemorySignature => {
+                verify_observed_memory_signature(&mut data.file, data.mark)
+            }
+        };
         self.check(parent)?;
         Ok(Some(result))
     }

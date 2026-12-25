@@ -1339,6 +1339,165 @@ std::optional<Inventory> inventory(const QByteArray &wire, bool verificationRequ
     } catch (const Invalid &) { return {}; }
 }
 
+std::optional<ManagedPermissions> managedPermissions(
+    const QByteArray &wire, const QString &expectedId, const Revision &expectedActive)
+{
+    try {
+        const auto m = fields(Reader(wire, managedPermissionsLimit, 18).read(),
+            {"schema", "operation", "status", "id", "active_digest", "registered_publisher",
+             "integrity", "trust", "audit_error", "recipient_scheme", "required_summary", "scopes",
+             "portal_remote", "effective", "once", "running", "admin", "host_resources"});
+        need(number(m["schema"]) == 1 && str(m["operation"]) == "app_permissions");
+        auto nullableString = [](const QVariant &v) -> std::optional<QString> {
+            return v.isValid() ? std::optional<QString>(str(v)) : std::nullopt;
+        };
+
+        ManagedPermissions out;
+        out.id = idAfter(m["id"], {});
+        out.active = {sha(m["active_digest"]), nullableSha(m["registered_publisher"]).value_or(QString())};
+        need(out.id == expectedId && out.active == expectedActive);
+        out.status = str(m["status"]);
+        out.integrity = str(m["integrity"]);
+        out.trust = str(m["trust"]);
+        out.requiredSummary = str(m["required_summary"]);
+        out.auditError = nullableString(m["audit_error"]);
+        out.recipientScheme = nullableString(m["recipient_scheme"]);
+        need(oneOf(out.integrity, {"verified", "missing", "unavailable", "verification_failed", "identity_mismatch"})
+            && oneOf(out.trust, {"trusted", "unsigned_allowed", "revoked", "signature_required", "untrusted", "unknown"}));
+        for (const auto *key : {"portal_remote", "effective", "once", "running", "admin", "host_resources"})
+            need(str(m[key]) == "not_checked");
+
+        if (out.integrity != "verified") {
+            need(out.status == "incomplete" && out.trust == "unknown" && !out.auditError
+                && !out.recipientScheme && !m["scopes"].isValid() && out.requiredSummary == "unknown");
+            return out;
+        }
+        need(out.recipientScheme && oneOf(*out.recipientScheme, {"legacy", "profile-v2"}));
+        const bool known = !out.auditError;
+        if (known) {
+            need(out.status == "observed" && out.trust != "unknown");
+            // Unsigned registry revisions can have unsigned-allowed, a
+            // required signature or revoked trust, never a trusted key.
+            need(!(out.active.publisher.isEmpty() && oneOf(out.trust, {"trusted", "untrusted"}))
+                && !(!out.active.publisher.isEmpty() && oneOf(out.trust, {"unsigned_allowed", "signature_required"})));
+        } else {
+            need(out.status == "incomplete" && out.trust == "unknown" && out.requiredSummary == "unknown"
+                && oneOf(*out.auditError, {"audit_state_busy", "audit_state_changed", "audit_state_invalid", "audit_state_unavailable"}));
+        }
+
+        out.scopes.emplace();
+        QString last;
+        bool hasRequired = false, denied = false, pending = false;
+        bool legacy = false, grouped = false, hasProfileDocument = false;
+        bool hasX11 = false, hasWayland = false, requiredX11 = false, requiredNetwork = false;
+        bool hasSerial = false;
+        int requiredDevices = 0, optionalDevices = 0;
+        auto namedDevice = [](const QString &scope) {
+            if (!scope.startsWith("device=") || scope == "device=dri")
+                return false;
+            const auto name = scope.mid(7);
+            if (name.isEmpty() || name.size() > 64)
+                return false;
+            for (const auto ch : name)
+                if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+                    || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_'))
+                    return false;
+            return true;
+        };
+        for (const auto &value : array(m["scopes"], maxManagedScopes)) {
+            const auto r = fields(value,
+                {"scope", "kind", "saved_state", "saved_state_source", "selector_type",
+                 "device_mode", "selected_path_count", "portal_remote"});
+            ManagedPermissionRow row{str(r["scope"]), str(r["kind"]), str(r["saved_state"]),
+                str(r["saved_state_source"]), nullableString(r["selector_type"]),
+                nullableString(r["device_mode"]), nullableString(r["portal_remote"]), {}};
+            if (r["selected_path_count"].isValid())
+                row.selectedPathCount = number(r["selected_path_count"]);
+            const bool named = namedDevice(row.scope), dri = row.scope == "device=dri";
+            const bool document = oneOf(row.scope, {"documents", "document-folders", "documents-write"});
+            const bool required = row.kind == "required", old = row.kind == "legacy";
+            need(row.scope > last && (builtinScope(row.scope) || named)
+                && oneOf(row.kind, {"required", "optional", "legacy"}));
+            last = row.scope;
+            legacy |= old; grouped |= !old;
+            need(!(legacy && grouped));
+            if (old)
+                need(oneOf(row.scope, {"network", "wayland", "device=dri", "audio", "documents", "notifications"}));
+            if (required)
+                need(requiredScope(row.scope) || named);
+            if (document) {
+                need(row.savedStateSource == "local_marker" && row.portalRemote == QString("not_checked"));
+                hasProfileDocument |= row.kind == "optional";
+            } else {
+                need(row.savedStateSource == "local_saved_decision" && !row.portalRemote);
+            }
+
+            if (dri) {
+                need(row.selectorType == QString("dri") && !row.deviceMode && !row.selectedPathCount);
+            } else if (!named) {
+                need(!row.selectorType && !row.deviceMode && !row.selectedPathCount);
+            } else {
+                need(row.selectorType && oneOf(*row.selectorType, {"paths", "hardware", "serial"}));
+                if (row.selectorType == QString("serial"))
+                    need(row.kind == "optional");
+                if (!known) {
+                    need(!row.deviceMode && !row.selectedPathCount);
+                } else {
+                    need(row.deviceMode && row.selectedPathCount
+                        && oneOf(*row.deviceMode, {"none", "all_matching", "selected_paths"}));
+                    const bool selected = *row.deviceMode == "selected_paths";
+                    if (row.selectorType == QString("serial"))
+                        need(*row.deviceMode != "all_matching" && *row.selectedPathCount <= 16);
+                    need(selected ? (*row.selectedPathCount >= 1 && *row.selectedPathCount <= 256)
+                                  : *row.selectedPathCount == 0);
+                    need((row.savedState == "granted") == (*row.deviceMode != "none"));
+                }
+            }
+
+            if (!old) {
+                hasX11 |= row.scope == "x11";
+                hasWayland |= row.scope == "wayland";
+                requiredX11 |= required && row.scope == "x11";
+                requiredNetwork |= required && row.scope == "network";
+                hasSerial |= row.selectorType == QString("serial");
+                if (named || dri) {
+                    if (required) need(++requiredDevices <= 32);
+                    else need(++optionalDevices <= 32);
+                }
+            }
+            if (known) {
+                need(required ? oneOf(row.savedState, {"granted", "undecided", "denied", "retry_pending"})
+                              : oneOf(row.savedState, {"granted", "not_granted"}));
+            } else {
+                need(row.savedState == "unknown");
+            }
+            if (required) {
+                hasRequired = true;
+                denied |= row.savedState == "denied";
+                pending |= oneOf(row.savedState, {"undecided", "retry_pending"});
+            }
+            out.scopes->append(row);
+        }
+        // Verified grouped declarations must obey the same manifest-wide
+        // conflicts as the core: X11 and Wayland exclude one another;
+        // required X11 excludes required network; typed serial must be the
+        // sole active device declaration and optional. DRI=false is absent
+        // from this report and does not count. These checks are independent
+        // of whether local saved decisions were observable.
+        if (grouped) {
+            need(!(hasX11 && hasWayland) && !(requiredX11 && requiredNetwork));
+            if (hasSerial)
+                need(requiredDevices == 0 && optionalDevices == 1);
+        }
+        if (*out.recipientScheme == "profile-v2")
+            need(grouped && !legacy && hasProfileDocument);
+        if (known)
+            need(out.requiredSummary == (!hasRequired ? "no_required_scopes" : denied ? "explicit_local_denial"
+                : pending ? "pending_local_consent" : "all_required_locally_saved"));
+        return out;
+    } catch (const Invalid &) { return {}; }
+}
+
 std::optional<Plan> plan(const QByteArray &wire) {
     try {
         const auto m = fields(Reader(wire, planLimit).read(), {"schema","kit_sha256","policy_sha256","actions","staging_bytes_upper_bound"});

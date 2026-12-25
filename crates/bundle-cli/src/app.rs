@@ -17,6 +17,7 @@ const HELP: &str = "bundle app install FILE
 bundle app list [--json]
 bundle app audit --json
 bundle app info ID [--json]
+bundle app permissions ID [--sha256 EXPECTED] [--json]
 bundle app path ID [--null]
 bundle app launcher-path ID [--null]
 bundle app update ID FILE [--allow-unsigned] [--from CURRENT_DIGEST]
@@ -288,6 +289,9 @@ pub fn command(args: &[OsString]) -> Result<()> {
     }
     if cmd == "rollback-review" {
         return store::rollback_review::command(args);
+    }
+    if cmd == "permissions" {
+        return store::rollback_review::permissions_command(args);
     }
     if cmd == "rollback" {
         if let [name] = args {

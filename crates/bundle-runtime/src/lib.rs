@@ -94,6 +94,15 @@ pub fn verify(file: &mut (impl Read + Seek)) -> Result<Package> {
     bundle_format::verify(file, BACKENDS)
 }
 
+/// Format verification on the caller's exact bounded reader, with only
+/// fixed-size sealed anonymous signature inputs and no named scratch or
+/// fallback. This does not create an immutable whole-image snapshot;
+/// the caller must independently retain and recheck its source identity.
+#[doc(hidden)]
+pub fn verify_memory_signature(file: &mut (impl Read + Seek)) -> Result<Package> {
+    bundle_format::verify_memory_signature(file, BACKENDS)
+}
+
 /// Verify an immutable snapshot without opening permission or publisher state.
 pub fn verify_snapshot(file: &mut std::fs::File) -> Result<Package> {
     verify(&mut snapshot::snapshot(file)?)

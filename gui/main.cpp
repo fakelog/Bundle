@@ -1,4 +1,5 @@
 #include "manager.h"
+#include "managed_apps.h"
 #include "operations.h"
 #include "system_apps.h"
 
@@ -22,13 +23,20 @@ int main(int argc, char **argv)
     parser.addOption(operations);
     QCommandLineOption systemApps("system-apps", "Системные приложения Bundle (проверка, явный отзыв, разрешение повторного запроса, постоянная выдача или создание отсутствующей ревизии прежнего отказа)");
     parser.addOption(systemApps);
+    QCommandLineOption apps("apps", "Обзор локальных сохранённых разрешений управляемых приложений");
+    parser.addOption(apps);
     parser.addPositionalArgument("FILE", "Путь к пакету Bundle", "[FILE]");
     parser.process(app);
     const auto files = parser.positionalArguments();
-    if (files.size() > 1
-        || ((parser.isSet(operations) || parser.isSet(systemApps)) && !files.isEmpty())
-        || (parser.isSet(operations) && parser.isSet(systemApps)))
+    const int modes = int(parser.isSet(operations)) + int(parser.isSet(systemApps)) + int(parser.isSet(apps));
+    if (files.size() > 1 || modes > 1 || (modes && !files.isEmpty()))
         parser.showHelp(2);
+
+    if (parser.isSet(apps)) {
+        std::unique_ptr<QWidget> window(createManagedApps());
+        window->show();
+        return app.exec();
+    }
 
     if (parser.isSet(systemApps)) {
         std::unique_ptr<QWidget> window(createSystemApps());

@@ -33,6 +33,24 @@ struct Inventory {
     bool absent;
     QVector<App> apps;
 };
+// Read-only, exact active-revision report. No paths, portal IDs, runtime
+// authority or action tokens can enter this wire profile.
+constexpr qsizetype managedPermissionsLimit = 256 * 1024;
+constexpr int maxManagedScopes = 78; // 14 builtins plus at most 64 named selectors
+struct ManagedPermissionRow {
+    QString scope, kind, savedState, savedStateSource;
+    std::optional<QString> selectorType, deviceMode, portalRemote;
+    std::optional<quint64> selectedPathCount;
+};
+struct ManagedPermissions {
+    QString id;
+    Revision active; // publisher is the registry claim, not a trust verdict
+    QString status, integrity, trust, requiredSummary;
+    std::optional<QString> auditError, recipientScheme;
+    std::optional<QVector<ManagedPermissionRow>> scopes;
+};
+std::optional<ManagedPermissions> managedPermissions(
+    const QByteArray &wire, const QString &expectedId, const Revision &expectedActive);
 struct Entry {
     Revision active;
     std::optional<Revision> previous;
