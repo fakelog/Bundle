@@ -3,7 +3,7 @@
 //! build digest, not the configured profile root. Neither the IDs nor the
 //! marker names are grants or evidence of user consent.
 use crate::{digest_key, document_root::DocumentRootProof, documents::Selection};
-use bundle_core::{Permission, Result};
+use bundle_core::{Permission, ProfileContract, Result};
 use sha2::{Digest, Sha256};
 use std::ffi::{CStr, CString};
 
@@ -204,8 +204,6 @@ pub(super) struct DocumentBinding {
 enum BindingState {
     Legacy(Recipients),
     Scoped(Recipients),
-    // Dormant until all document operations have explicit absence guards.
-    #[allow(dead_code)]
     NoDocuments,
 }
 
@@ -250,11 +248,36 @@ impl DocumentBinding {
         })
     }
 
-    // Not yet selected by any manifest or policy constructor.
-    #[allow(dead_code)]
+    // No current manifest selects this state.
     pub(super) fn no_documents() -> Self {
         Self {
             state: BindingState::NoDocuments,
+        }
+    }
+
+    /// Interpret only the declared internal pair. An actual native proof
+    /// supplies identity for the native lanes, never the choice of scheme.
+    pub(super) fn for_contract(
+        contract: ProfileContract,
+        proof: Option<&DocumentRootProof>,
+        digest: &[u8; 32],
+    ) -> Result<Self> {
+        match (
+            contract.requires_native_local(),
+            contract.uses_scoped_documents(),
+            contract.documents_disabled(),
+            proof,
+        ) {
+            (false, false, false, None) => Ok(Self::legacy(digest)),
+            (true, true, false, Some(proof)) => Self::profile_v2(proof, digest),
+            (true, false, true, Some(proof)) => {
+                proof.identity(digest)?;
+                Ok(Self::no_documents())
+            }
+            (true, true, false, None) | (true, false, true, None) => {
+                Err("native document profile unavailable".into())
+            }
+            _ => Err("unexpected document profile proof".into()),
         }
     }
 

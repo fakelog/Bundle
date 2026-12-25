@@ -395,7 +395,8 @@ impl Policy {
         }
         manifest.validate()?;
         let proof = document_root.ok_or("missing document profile proof")?;
-        let binding = Self::bind_scoped_documents(manifest, &proof, digest)?;
+        let binding =
+            DocumentBinding::for_contract(manifest.profile_contract(), Some(&proof), digest)?;
         let mut policy = Self::from_profile(proof.base(), digest, manifest);
         policy.profile = Some(profile);
         policy.profile_parent = Some(root);
@@ -454,6 +455,7 @@ impl Policy {
     }
 
     fn from_profile(base: PathBuf, digest: &[u8; 32], manifest: &Manifest) -> Self {
+        let contract = manifest.profile_contract();
         Self {
             digest: *digest,
             app_id: manifest.id.clone(),
@@ -465,8 +467,14 @@ impl Policy {
                 .map(|(name, _, _)| format!("device={name}"))
                 .collect(),
             serial_devices: device_grants::serial_keys(manifest),
-            profile_contract: manifest.profile_contract(),
-            document_binding: DocumentBinding::legacy(digest),
+            profile_contract: contract,
+            document_binding: if contract.documents_disabled() {
+                DocumentBinding::no_documents()
+            } else {
+                // The scoped binding is installed once its native proof has
+                // been acquired, as before. A disabled scheme needs no IDs.
+                DocumentBinding::legacy(digest)
+            },
             document_root: None,
             document_runtime: false,
             runtime_publisher: None,
@@ -497,7 +505,8 @@ impl Policy {
         if manifest.profile_contract().requires_native_local() {
             manifest.validate()?;
             let root = document_root::DocumentRootProof::for_policy(&policy)?;
-            policy.document_binding = Self::bind_scoped_documents(manifest, &root, digest)?;
+            policy.document_binding =
+                DocumentBinding::for_contract(policy.profile_contract, Some(&root), digest)?;
             policy.document_root = Some(root);
             policy.document_runtime = true;
             policy.revalidate_document_root()?;
@@ -505,23 +514,14 @@ impl Policy {
         Ok(policy)
     }
 
-    // Both native constructors already checked the local requirement. The
-    // held proof is an input to the declared recipient scheme, not its selector.
-    fn bind_scoped_documents(
-        manifest: &Manifest,
-        proof: &document_root::DocumentRootProof,
-        digest: &[u8; 32],
-    ) -> Result<DocumentBinding> {
-        if !manifest.document_recipient_profile_v2() {
-            return Err("unexpected document profile proof".into());
-        }
-        DocumentBinding::profile_v2(proof, digest)
-    }
-
     fn held_profile_root(&self) -> Result<Option<&document_root::DocumentRootProof>> {
-        if self.profile_contract.requires_native_local() != self.document_root.is_some()
-            || self.profile_contract.uses_scoped_documents()
-                != self.document_binding.is_profile_v2()
+        let native = self.profile_contract.requires_native_local();
+        let scoped = self.profile_contract.uses_scoped_documents();
+        let disabled = self.profile_contract.documents_disabled();
+        if native != (scoped || disabled)
+            || native != self.document_root.is_some()
+            || scoped != self.document_binding.is_profile_v2()
+            || disabled != self.document_binding.is_no_documents()
         {
             return Err("document profile proof missing or unexpected".into());
         }

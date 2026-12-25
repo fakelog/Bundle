@@ -45,20 +45,23 @@ pub enum DocumentRecipientMode {
 
 // Internal interpretation, not a serializable part of a bundle. Only
 // Manifest can derive the pair, from the two existing wire states.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum LocalProfileMode {
     LegacyLocal,
     NativeLocalRequired,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum DocumentScheme {
     LegacyDigest,
     ScopedRootV2,
+    // No current manifest maps to this internal scheme.
+    #[allow(dead_code)]
+    NoDocuments,
 }
 
 #[doc(hidden)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct ProfileContract {
     local: LocalProfileMode,
     documents: DocumentScheme,
@@ -71,6 +74,11 @@ impl ProfileContract {
 
     pub const fn uses_scoped_documents(self) -> bool {
         matches!(self.documents, DocumentScheme::ScopedRootV2)
+    }
+
+    #[doc(hidden)]
+    pub const fn documents_disabled(self) -> bool {
+        matches!(self.documents, DocumentScheme::NoDocuments)
     }
 }
 
