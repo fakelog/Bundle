@@ -1,24 +1,29 @@
 //! Per-user store. The registry is the only activation authority. Installed
 //! bytes are verified before publication and kept separate from runtime profiles.
 pub(crate) mod deploy;
+mod durable;
 pub(super) mod gc_plan;
+pub(crate) use durable::{DurableRevision, RevisionCheck, StoreIdentity};
 
 use bundle_core::{Result, validate_id};
 use bundle_format::Package;
+use durable::{Authority, DirStamp, FileStamp, RegistryWitness, Stage};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
+    ffi::CString,
     fs,
     fs::{File, OpenOptions},
     io::{self, Read, Seek, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
+    sync::Arc,
 };
-use tempfile::{Builder, NamedTempFile};
 
 // Bound local metadata, not packages: real applications can be very large.
 const MAX_REGISTRY: u64 = 16 << 20;
@@ -49,7 +54,7 @@ pub struct Entry {
     pub active: Revision,
     pub previous: Option<Revision>,
 }
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Registry {
     version: u32,
@@ -88,13 +93,6 @@ pub fn is_digest(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn private_dir(path: &Path) -> Result<()> {
-    match fs::DirBuilder::new().mode(0o700).create(path) {
-        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e.into()),
-        _ => {}
-    }
-    Ok(check_private(path)?)
-}
 fn check_private(path: &Path) -> io::Result<()> {
     let meta = path.symlink_metadata()?;
     // SAFETY: geteuid() takes no arguments.
@@ -229,59 +227,162 @@ fn audit_revision(id: &str, revision: &Revision, root: &Path, tree: &'static str
     json!({"digest":revision.digest,"integrity":integrity,"trust":trust})
 }
 
+struct Mutation {
+    authority: Authority,
+    registry: RegistryWitness,
+}
+
+/// Staged registry transaction. Exact root OFD, old registry stamp, relevant
+/// verified object FDs and any new serialized bytes remain private here.
+pub(crate) struct PreparedActivation {
+    directory: Arc<File>,
+    old: Option<FileStamp>,
+    next: Registry,
+    staged: Option<(Stage, FileStamp, Vec<u8>)>,
+    revisions: Vec<DurableRevision>,
+}
+
 pub struct Store {
+    configured: PathBuf,
     root: PathBuf,
     objects: PathBuf,
-    directory: File, // owns the flock until the Store is dropped
+    directory: Arc<File>, // owns the original flock until the Store is dropped
     registry: Registry,
+    mutation: Option<Mutation>,
+    // Never continue to mutation/GC once publication has been attempted but
+    // the exact visible/durable state could not be confirmed.
+    poisoned: Cell<bool>,
 }
 impl Store {
     pub fn open() -> Result<Self> {
-        let parent = data_home()?;
-        fs::create_dir_all(&parent)?;
-        let root = parent.canonicalize()?.join("bundle-store");
-        private_dir(&root)?;
-        let directory = File::open(&root)?;
-        directory.lock()?;
-        let objects = root.join("objects");
-        private_dir(&objects)?;
-        let registry = read_registry(&root)?;
+        Self::open_expected(None)
+    }
+
+    /// Reopen the exact existing root from the plan's read phase. A
+    /// disappeared/replaced previously observed root must not be recreated.
+    pub(crate) fn open_expected(expected: Option<&StoreIdentity>) -> Result<Self> {
+        Self::open_mutation(expected, expected.is_none())
+    }
+
+    /// Existing-app actions never provision missing object storage.
+    pub(super) fn open_existing() -> Result<Self> {
+        Self::open_mutation(None, false)
+    }
+
+    fn open_mutation(expected: Option<&StoreIdentity>, allow_provision: bool) -> Result<Self> {
+        let configured = data_home()?;
+        let (root, directory, authority) =
+            Authority::acquire(configured.clone(), expected, allow_provision).map_err(|e| {
+                format!("store directory authority unavailable before activation: {e}")
+            })?;
+        let (registry, witness) = RegistryWitness::capture(&directory)?;
+        authority.check_full(&directory)?;
         Ok(Self {
+            objects: root.join("objects"),
+            configured,
             root,
-            objects,
             directory,
             registry,
+            mutation: Some(Mutation {
+                authority,
+                registry: witness,
+            }),
+            poisoned: Cell::new(false),
         })
     }
-    /// Read a coherent registry under a shared lock without creating any directories.
+
+    /// Read a coherent registry under a shared lock without creating or
+    /// syncing anything. Canonicalize only the existing configured parent;
+    /// a store-root symlink is still not an admissible private directory.
     pub fn with_read<T>(read: impl FnOnce(Option<&Self>) -> Result<T>) -> Result<T> {
-        let root = data_home()?.join("bundle-store");
-        match check_private(&root) {
+        let configured = data_home()?;
+        let path = configured.join("bundle-store");
+        match check_private(&path) {
             Ok(()) => (),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return read(None),
             Err(e) => return Err(e.into()),
         }
-        let directory = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-            .open(&root)?;
+        let canonical = configured.canonicalize()?;
+        let root = canonical.join("bundle-store");
+        let before = DirStamp::from_metadata(&path.symlink_metadata()?)?;
+        check_private(&root)?;
+        let directory = Arc::new(
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+                .open(&root)?,
+        );
         directory.lock_shared()?;
-        let registry = read_registry(&root)?;
+        let check = || -> Result<()> {
+            check_private(&path)?;
+            if DirStamp::read(&directory)? != before
+                || DirStamp::from_metadata(&path.symlink_metadata()?)? != before
+                || DirStamp::from_metadata(&root.symlink_metadata()?)? != before
+                || configured.canonicalize()?.as_os_str() != canonical.as_os_str()
+            {
+                return Err("store directory changed during read".into());
+            }
+            Ok(())
+        };
+        check()?;
+        // Use the original locked directory rather than a later named path.
+        let registry = read_registry(Path::new(&format!(
+            "/proc/self/fd/{}",
+            directory.as_raw_fd()
+        )))?;
+        check()?;
         let store = Self {
             objects: root.join("objects"),
+            configured,
             root,
             directory,
             registry,
+            mutation: None,
+            poisoned: Cell::new(false),
         };
         read(Some(&store))
     }
 
+    pub(crate) fn identity(&self) -> Result<StoreIdentity> {
+        let actual = self.configured.join("bundle-store");
+        let mark = DirStamp::read(&self.directory)?;
+        if DirStamp::from_metadata(&actual.symlink_metadata()?)? != mark
+            || DirStamp::from_metadata(&self.root.symlink_metadata()?)? != mark
+            || self
+                .configured
+                .canonicalize()?
+                .join("bundle-store")
+                .as_os_str()
+                != self.root.as_os_str()
+        {
+            return Err("store directory changed during observation".into());
+        }
+        StoreIdentity::capture(&self.configured, &self.root, &self.directory)
+    }
+
+    fn mutation(&self) -> Result<&Mutation> {
+        if self.poisoned.get() {
+            return Err("store publication not confirmed; reopen and inspect the registry before another operation".into());
+        }
+        self.mutation
+            .as_ref()
+            .ok_or_else(|| "expected exclusive store mutation authority".into())
+    }
+
     pub fn open_revision(&self, revision: &Revision) -> io::Result<File> {
-        if !is_digest(&revision.digest) {
+        if self.poisoned.get() || !is_digest(&revision.digest) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "invalid revision digest",
+                "invalid or unavailable revision authority",
             ));
+        }
+        if let Some(mutation) = &self.mutation {
+            mutation
+                .authority
+                .check_full(&self.directory)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            let name = CString::new(revision.digest.as_bytes())?;
+            return durable::regular_at(&mutation.authority.objects, &name).map(|(file, _)| file);
         }
         check_private(&self.objects)?;
         plain_read(&self.path(revision))
@@ -291,6 +392,9 @@ impl Store {
         &self.registry.apps
     }
     pub fn get(&self, id: &str) -> Result<&Entry> {
+        if self.poisoned.get() {
+            return Err("store publication not confirmed; reopen and inspect the registry".into());
+        }
         validate_id(id)?;
         self.registry
             .apps
@@ -303,79 +407,387 @@ impl Store {
 
     pub fn verify_revision(&self, id: &str, r: &Revision) -> Result<(File, Package)> {
         let mut f = self.open_revision(r)?;
+        let mark = self
+            .mutation
+            .as_ref()
+            .map(|_| FileStamp::read(&f))
+            .transpose()?;
         let p = bundle_runtime::verify(&mut f)?;
         if p.manifest.id != id || Revision::from_package(&p) != *r {
             return Err("installed object does not match app registry".into());
         }
+        if let Some(mark) = mark {
+            let mutation = self.mutation()?;
+            mark.check(
+                &mutation.authority.objects,
+                &CString::new(r.digest.as_bytes())?,
+                &f,
+            )?;
+            mutation.authority.check_full(&self.directory)?;
+        }
         f.rewind()?;
         Ok((f, p))
     }
+
     pub fn load(&self, id: &str, r: &Revision) -> Result<(File, Package)> {
         let (f, p) = self.verify_revision(id, r)?;
         bundle_runtime::require_trust(&p)?;
         Ok((f, p))
     }
+
+    /// Verified reuse never rewrites/chmods an existing object. Sync the
+    /// actual verified FD and retain its exact named stamp through commit.
+    pub(crate) fn durable_revision(&self, id: &str, r: &Revision) -> Result<DurableRevision> {
+        r.validate()?;
+        let mutation = self.mutation()?;
+        mutation.authority.check_full(&self.directory)?;
+        let name = CString::new(r.digest.as_bytes())?;
+        let (mut file, mark) = durable::regular_at(&mutation.authority.objects, &name)?;
+        let package = bundle_runtime::verify(&mut file)?;
+        if package.manifest.id != id || Revision::from_package(&package) != *r {
+            return Err("installed object does not match app registry".into());
+        }
+        mark.check(&mutation.authority.objects, &name, &file)?;
+        bundle_runtime::require_trust(&package)?;
+        let witness = DurableRevision {
+            revision: r.clone(),
+            package,
+            file,
+            mark,
+        };
+        (|| -> Result<()> {
+            witness.sync(&mutation.authority.objects)?;
+            mutation.authority.objects.sync_all()?;
+            witness.check(&mutation.authority.objects)?;
+            mutation.authority.check_full(&self.directory)
+        })()
+        .map_err(|e| format!("object durability not confirmed before activation: {e}"))?;
+        Ok(witness)
+    }
+
+    pub(crate) fn prepare_revision_check(
+        &self,
+        revision: &Revision,
+        file: &File,
+    ) -> Result<RevisionCheck> {
+        revision.validate()?;
+        let mutation = self.mutation()?;
+        mutation.authority.check_full(&self.directory)?;
+        let witness =
+            RevisionCheck::prepare(Arc::clone(&mutation.authority.objects), revision, file)?;
+        mutation.authority.check_full(&self.directory)?;
+        Ok(witness)
+    }
+
     // The source may disappear as soon as we return. Never register its path.
-    fn stage(&self, path: &Path) -> Result<(NamedTempFile, Package)> {
+    fn stage(&self, path: &Path) -> Result<(Stage, Package, FileStamp)> {
         let mut source = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
             .open(path)?;
         self.stage_open(&mut source)
     }
-    fn stage_open(&self, source: &mut File) -> Result<(NamedTempFile, Package)> {
+    fn stage_open(&self, source: &mut File) -> Result<(Stage, Package, FileStamp)> {
+        let mutation = self.mutation()?;
+        mutation.authority.check_full(&self.directory)?;
         source.rewind()?;
         let meta = source.metadata()?;
         if !meta.is_file() {
             return Err("expected regular package file".into());
         }
-        let mut out = Builder::new()
-            .prefix(".incoming-")
-            .tempfile_in(&self.objects)?;
+        let mut out = Stage::create(Arc::clone(&mutation.authority.objects), ".incoming-")?;
         if io::copy(
             &mut source.take(meta.len().saturating_add(1)),
-            out.as_file_mut(),
+            out.file_mut(),
         )? != meta.len()
         {
             return Err("package length changed during copy".into());
         }
-        let p = bundle_runtime::verify(out.as_file_mut())?;
-        bundle_runtime::require_trust(&p)?;
-        Ok((out, p))
+        let mark = out.mark()?;
+        let package = bundle_runtime::verify(out.file_mut())?;
+        out.check(mark)?;
+        bundle_runtime::require_trust(&package)?;
+        mutation.authority.check_full(&self.directory)?;
+        out.check(mark)?;
+        Ok((out, package, mark))
     }
-    fn publish(&self, id: &str, r: &Revision, temp: NamedTempFile) -> Result<()> {
-        let dest = self.path(r);
-        match dest.try_exists()? {
-            true => {
-                self.load(id, r)?;
+
+    fn publish(
+        &self,
+        id: &str,
+        r: &Revision,
+        mut temp: Stage,
+        package: Package,
+        verified: FileStamp,
+    ) -> Result<DurableRevision> {
+        r.validate()?;
+        let mutation = self.mutation()?;
+        mutation.authority.check_full(&self.directory)?;
+        if package.manifest.id != id || Revision::from_package(&package) != *r {
+            return Err("staged package identity changed".into());
+        }
+        let dest = CString::new(r.digest.as_bytes())?;
+        if FileStamp::named(&mutation.authority.objects, &dest)?.is_some() {
+            return self.durable_revision(id, r);
+        }
+        temp.check(verified)?;
+        temp.file()
+            .set_permissions(fs::Permissions::from_mode(0o400))?;
+        let before = temp.sync().map_err(|e| {
+            format!("staged object durability not confirmed before publication: {e}")
+        })?;
+        if !verified.same_after_chmod(before, 0o400) {
+            return Err("staged object changed after package verification".into());
+        }
+        mutation.authority.check_full(&self.directory)?;
+        // Single atomic, no-replace object publication. Never fall back to
+        // overwrite or retry a name after an uncertain publication attempt.
+        let mark = match temp.rename(&dest, before, false) {
+            Ok(mark) => mark,
+            Err(e) if temp.attempted => {
+                self.poisoned.set(true);
+                return Err(format!("object publication attempted, durability not confirmed; inspect store before retrying: {e}").into());
             }
-            false => {
-                temp.as_file()
-                    .set_permissions(fs::Permissions::from_mode(0o400))?;
-                temp.as_file().sync_all()?;
-                temp.persist_noclobber(dest)?;
-                File::open(&self.objects)?.sync_all()?;
+            Err(e) => return Err(e),
+        };
+        let file = temp.into_file().map_err(|e| {
+            self.poisoned.set(true);
+            format!("object published, durability not confirmed: {e}")
+        })?;
+        let witness = DurableRevision {
+            revision: r.clone(),
+            package,
+            file,
+            mark,
+        };
+        let confirmed = (|| -> Result<()> {
+            witness.sync(&mutation.authority.objects)?;
+            mutation.authority.objects.sync_all()?;
+            witness.check(&mutation.authority.objects)?;
+            mutation.authority.check_full(&self.directory)
+        })();
+        confirmed.map_err(|e| {
+            self.poisoned.set(true);
+            format!(
+                "object published, durability not confirmed; no registry reference was added: {e}"
+            )
+        })?;
+        Ok(witness)
+    }
+
+    /// Prepare a single atomic registry activation, or a no-rewrite
+    /// durability barrier for a previously applied exact plan.
+    pub(crate) fn prepare_activation(
+        &self,
+        changes: Vec<(String, Entry)>,
+        revisions: Vec<DurableRevision>,
+    ) -> Result<PreparedActivation> {
+        let mut next = self.registry.clone();
+        let mut seen = BTreeSet::new();
+        for (id, entry) in changes {
+            if !seen.insert(id.clone()) {
+                return Err("duplicate activation target".into());
             }
+            if !revisions
+                .iter()
+                .any(|w| w.package.manifest.id == id && w.revision == entry.active)
+            {
+                return Err("missing verified durable active object for activation".into());
+            }
+            next.apps.insert(id, entry);
+        }
+        self.prepare_registry(next, revisions)
+    }
+
+    fn prepare_registry(
+        &self,
+        next: Registry,
+        revisions: Vec<DurableRevision>,
+    ) -> Result<PreparedActivation> {
+        let mutation = self.mutation()?;
+        mutation.authority.check_full(&self.directory)?;
+        // Each supplied witness is an exact, already verified and synced
+        // actual file. Do not inspect unrelated stored objects.
+        for witness in &revisions {
+            witness.check(&mutation.authority.objects)?;
+        }
+        mutation.registry.sync(&self.directory).map_err(|e| {
+            format!("existing registry durability not confirmed before activation: {e}")
+        })?;
+        let staged = if next == self.registry {
+            None
+        } else {
+            let mut bytes = serde_json::to_vec_pretty(&next)?;
+            if bytes.len() as u64 >= MAX_REGISTRY {
+                return Err("registry too large".into());
+            }
+            bytes.push(b'\n');
+            if parse_registry(Some(&bytes))? != next {
+                return Err("staged registry schema changed".into());
+            }
+            let mut stage = Stage::create(Arc::clone(&self.directory), ".registry-")?;
+            stage.file_mut().write_all(&bytes)?;
+            let mark = stage.sync().map_err(|e| {
+                format!("registry stage durability not confirmed before publication: {e}")
+            })?;
+            stage.check_bytes(mark, &bytes)?;
+            Some((stage, mark, bytes))
+        };
+        // Bottom-up even for an interrupted previously existing tree, not
+        // just newly created leaves. No publisher custody during any sync.
+        mutation.authority.barrier(&self.directory).map_err(|e| {
+            format!("store durability barrier failed before registry publication: {e}")
+        })?;
+        mutation.registry.full(&self.directory)?;
+        if let Some((stage, mark, bytes)) = &staged {
+            stage.check_bytes(*mark, bytes)?;
+        }
+        for witness in &revisions {
+            witness.check(&mutation.authority.objects)?;
+        }
+        Ok(PreparedActivation {
+            directory: Arc::clone(&self.directory),
+            old: mutation.registry.mark(),
+            next,
+            staged,
+            revisions,
+        })
+    }
+
+    fn validate_prepared_held(&self, prepared: &PreparedActivation) -> Result<()> {
+        let mutation = self.mutation()?;
+        if !Arc::ptr_eq(&self.directory, &prepared.directory)
+            || mutation.registry.mark() != prepared.old
+        {
+            return Err("store or registry authority changed before activation".into());
+        }
+        mutation.authority.check_held(&self.directory)?;
+        mutation.registry.check(&self.directory)?;
+        if let Some((stage, mark, _)) = &prepared.staged {
+            stage.check(*mark)?;
+        }
+        for witness in &prepared.revisions {
+            witness.check(&mutation.authority.objects)?;
         }
         Ok(())
     }
-    fn save(&self) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(&self.registry)?;
-        if bytes.len() as u64 >= MAX_REGISTRY {
-            return Err("registry too large".into());
+
+    /// Ops preserves the existing Store -> shared publishers lock ordering.
+    /// The caller's callback is only its existing short metadata/trust check.
+    pub(crate) fn commit_activation(
+        &mut self,
+        prepared: PreparedActivation,
+        check_trust: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.commit_inner(prepared, true, check_trust)
+    }
+
+    fn commit_inner(
+        &mut self,
+        mut prepared: PreparedActivation,
+        lock_publishers: bool,
+        check_trust: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        // Re-observe the complete old and staged registry bytes before
+        // entering the short guard. Inside there are only held/named stamps.
+        self.validate_prepared_held(&prepared)?;
+        let mutation = self.mutation()?;
+        mutation.authority.check_full(&self.directory)?;
+        mutation.registry.full(&self.directory)?;
+        if let Some((stage, mark, bytes)) = &prepared.staged {
+            stage.check_bytes(*mark, bytes)?;
         }
-        let mut out = Builder::new()
-            .prefix(".registry-")
-            .tempfile_in(&self.root)?;
-        out.write_all(&bytes)?;
-        out.write_all(b"\n")?;
-        out.as_file().sync_all()?;
-        out.persist(self.root.join("registry.json"))?;
-        self.directory
-            .sync_all()
-            .map_err(|e| format!("registry renamed, cannot confirm durability: {e}"))?;
+        let cutover = || -> Result<Option<FileStamp>> {
+            self.validate_prepared_held(&prepared)?;
+            for witness in &prepared.revisions {
+                bundle_runtime::require_trust(witness.package())?;
+            }
+            check_trust()?;
+            self.validate_prepared_held(&prepared)?;
+            if let Some((stage, mark, _)) = &mut prepared.staged {
+                // First create must not overwrite even an unexpected empty
+                // leaf. Replacement of an already reviewed registry is one
+                // atomic rename with the exact previous stamp checked above.
+                let published = stage.rename(c"registry.json", *mark, prepared.old.is_some())?;
+                self.mutation()?.authority.check_held(&self.directory)?;
+                Ok(Some(published))
+            } else {
+                Ok(None)
+            }
+        };
+        let result = if lock_publishers {
+            bundle_runtime::with_existing_publisher_lock(cutover)
+        } else {
+            // Direct app commands keep existing trust semantics. No publisher
+            // directory creation just to activate an unsigned package.
+            cutover()
+        };
+        let published = match result {
+            Ok(mark) => mark,
+            Err(e) => {
+                if let Some((stage, _, _)) = &prepared.staged
+                    && stage.attempted
+                {
+                    self.poisoned.set(true);
+                    return Err((if stage.renamed {
+                        format!("registry renamed, durability not confirmed: {e}")
+                    } else {
+                        format!("registry publication attempted, activation/durability not confirmed: {e}")
+                    }).into());
+                }
+                return Err(e);
+            }
+        };
+
+        if let Some(mark) = published {
+            // Publisher lock is already released. Only after an exact
+            // visible new name and exact bytes are observed does the
+            // in-memory registry follow that visible state.
+            let confirm = (|| -> Result<RegistryWitness> {
+                let (stage, _, bytes) =
+                    prepared.staged.take().ok_or("missing published registry")?;
+                self.mutation()?.authority.check_full(&self.directory)?;
+                RegistryWitness::published(&self.directory, stage.into_file()?, mark, bytes)
+            })();
+            let witness = match confirm {
+                Ok(witness) => witness,
+                Err(e) => {
+                    self.poisoned.set(true);
+                    return Err(format!("registry renamed, durability not confirmed: {e}").into());
+                }
+            };
+            self.registry = prepared.next;
+            self.mutation
+                .as_mut()
+                .ok_or("missing mutation authority")?
+                .registry = witness;
+            let confirmed = (|| -> Result<()> {
+                let mutation = self.mutation()?;
+                mutation.registry.sync(&self.directory)?;
+                mutation.authority.barrier(&self.directory)?;
+                mutation.registry.full(&self.directory)?;
+                for revision in &prepared.revisions {
+                    revision.check(&mutation.authority.objects)?;
+                }
+                mutation.authority.check_full(&self.directory)
+            })();
+            if let Err(e) = confirmed {
+                self.poisoned.set(true);
+                return Err(format!("registry renamed, durability not confirmed: {e}").into());
+            }
+        } else {
+            // Successful no-op acknowledges the exact previously durable
+            // current registry and relevant objects, never rewrites them.
+            let mutation = self.mutation()?;
+            mutation.registry.full(&self.directory)?;
+            for revision in &prepared.revisions {
+                revision.check(&mutation.authority.objects)?;
+            }
+            mutation.authority.check_full(&self.directory)?;
+        }
         Ok(())
     }
+
     pub fn install(
         &mut self,
         path: &Path,
@@ -383,14 +795,15 @@ impl Store {
         allow_unsigned: bool,
         from: Option<&str>,
     ) -> Result<String> {
+        let mut outgoing = None;
         if let Some(id) = target {
             let existing = self.get(id)?;
             if from.is_some_and(|h| h != existing.active.digest) {
                 return Err("active version changed; nothing updated".into());
             }
-            self.load(id, &existing.active)?;
+            outgoing = Some(self.durable_revision(id, &existing.active)?);
         }
-        let (tmp, p) = self.stage(path)?;
+        let (tmp, p, verified) = self.stage(path)?;
         let id = p.manifest.id.clone();
         if target.is_some_and(|expected| expected != id) {
             return Err("update has a different application ID".into());
@@ -399,7 +812,12 @@ impl Store {
         let previous = self.registry.apps.get(&id).cloned();
         if let Some(old) = &previous {
             if old.active == next {
-                self.load(&id, &next)?;
+                let witness = match outgoing {
+                    Some(witness) => witness,
+                    None => self.durable_revision(&id, &next)?,
+                };
+                let prepared = self.prepare_activation(Vec::new(), vec![witness])?;
+                self.commit_inner(prepared, false, || Ok(()))?;
                 return Ok(id);
             }
             if target.is_none() {
@@ -412,34 +830,53 @@ impl Store {
                 return Err("unsigned update has no authenticated publisher; inspect it and explicitly pass --allow-unsigned".into());
             }
         }
-        self.publish(&id, &next, tmp)?;
-        self.registry.apps.insert(
-            id.clone(),
-            Entry {
-                active: next,
-                previous: previous.map(|e| e.active),
-            },
-        );
-        self.save()?;
+        let target = self.publish(&id, &next, tmp, p, verified)?;
+        let revisions = std::iter::once(target).chain(outgoing).collect();
+        let prepared = self.prepare_activation(
+            vec![(
+                id.clone(),
+                Entry {
+                    active: next,
+                    previous: previous.map(|e| e.active),
+                },
+            )],
+            revisions,
+        )?;
+        self.commit_inner(prepared, false, || Ok(()))?;
         Ok(id)
     }
+
     pub fn rollback(&mut self, id: &str) -> Result<()> {
-        let prev = self
-            .get(id)?
-            .previous
-            .clone()
-            .ok_or("no previous version")?;
-        self.load(id, &prev)?;
-        let e = self.registry.apps.get_mut(id).expect("validated entry");
-        e.previous = Some(std::mem::replace(&mut e.active, prev));
-        self.save()
+        let entry = self.get(id)?.clone();
+        let prev = entry.previous.ok_or("no previous version")?;
+        // The rescue target must be verified and durable. Do not require the
+        // possibly broken outgoing package to become readable/syncable.
+        let target = self.durable_revision(id, &prev)?;
+        let prepared = self.prepare_activation(
+            vec![(
+                id.to_owned(),
+                Entry {
+                    active: prev,
+                    previous: Some(entry.active),
+                },
+            )],
+            vec![target],
+        )?;
+        self.commit_inner(prepared, false, || Ok(()))
     }
+
     pub fn remove(&mut self, id: &str) -> Result<()> {
         self.get(id)?;
-        self.registry.apps.remove(id);
-        self.save()
+        let mut next = self.registry.clone();
+        next.apps.remove(id);
+        let prepared = self.prepare_registry(next, Vec::new())?;
+        self.commit_inner(prepared, false, || Ok(()))
     }
+
     pub fn gc(&self) -> Result<usize> {
+        let mutation = self.mutation()?;
+        mutation.authority.check_full(&self.directory)?;
+        mutation.registry.full(&self.directory)?;
         // Never inspect/remove runtime profiles or manually named user files.
         let reachable: BTreeSet<&str> = self
             .entries()
@@ -447,32 +884,68 @@ impl Store {
             .flat_map(|e| std::iter::once(&e.active).chain(&e.previous))
             .map(|r| r.digest.as_str())
             .collect();
+        let objects_anchor = format!("/proc/self/fd/{}", mutation.authority.objects.as_raw_fd());
+        let root_anchor = format!("/proc/self/fd/{}", self.directory.as_raw_fd());
+        let mut durable_registry = false;
+        let mut before_unlink = |parent: &File, name: &std::ffi::OsStr| -> Result<()> {
+            use std::os::unix::ffi::OsStrExt;
+            let name = CString::new(name.as_bytes())?;
+            let mark = FileStamp::named(parent, &name)?.ok_or("GC candidate disappeared")?;
+            // The visible registry can be the result of an earlier process's
+            // unconfirmed rename. Confirm it before removing anything that
+            // the old, not-yet-durable registry might still reference.
+            if !durable_registry {
+                mutation.registry.sync(&self.directory).map_err(|e| {
+                    format!("registry durability not confirmed before GC; no files removed: {e}")
+                })?;
+                mutation.authority.barrier(&self.directory).map_err(|e| {
+                    format!("store durability not confirmed before GC; no files removed: {e}")
+                })?;
+                mutation.registry.full(&self.directory)?;
+                durable_registry = true;
+            }
+            mutation.authority.check_full(&self.directory)?;
+            mutation.registry.check(&self.directory)?;
+            if FileStamp::named(parent, &name)? != Some(mark) {
+                return Err("GC candidate changed before removal".into());
+            }
+            Ok(())
+        };
         let mut removed = 0;
-        for entry in fs::read_dir(&self.objects)? {
+        for entry in fs::read_dir(objects_anchor)? {
             let entry = entry?;
             let name = entry.file_name();
             if let Some(s) = name.to_str()
                 && ((is_digest(s) && !reachable.contains(s)) || s.starts_with(".incoming-"))
                 && entry.file_type()?.is_file()
             {
+                before_unlink(&mutation.authority.objects, &name)?;
                 fs::remove_file(entry.path())?;
                 removed += 1;
             }
         }
         if removed > 0 {
-            File::open(&self.objects)?.sync_all()?;
+            mutation.authority.objects.sync_all()?;
         }
         // Atomic registry writes can leave only a staging file after interruption.
-        for e in fs::read_dir(&self.root)? {
+        let mut cleaned = false;
+        for e in fs::read_dir(root_anchor)? {
             let e = e?;
             if e.file_name()
                 .to_str()
                 .is_some_and(|s| s.starts_with(".registry-"))
                 && e.file_type()?.is_file()
             {
+                before_unlink(&self.directory, &e.file_name())?;
                 fs::remove_file(e.path())?;
+                cleaned = true;
             }
         }
+        if cleaned {
+            self.directory.sync_all()?;
+        }
+        mutation.registry.full(&self.directory)?;
+        mutation.authority.check_full(&self.directory)?;
         Ok(removed)
     }
 }

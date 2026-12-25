@@ -83,6 +83,69 @@ pub(crate) fn open_entry(
     bundle_runtime::run_managed_pinned(&mut file, args, &selected, input)
 }
 
+// Passive queries observe the registry under the store's shared lock. Build
+// the complete response first, then release that lock before writing to a
+// potentially blocked pipe. A genuinely absent store is an empty registry,
+// not a reason to initialize state or repair a missing object directory.
+fn read_command(cmd: &str, args: &[OsString]) -> Result<()> {
+    match (cmd, args) {
+        ("list", []) => {
+            let rows = Store::with_read(|store| {
+                Ok(store
+                    .map(|store| {
+                        store
+                            .entries()
+                            .iter()
+                            .map(|(id, e)| format!("{id}\t{}", e.active.digest))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default())
+            })?;
+            for row in rows {
+                println!("{row}");
+            }
+        }
+        ("list", [flag]) if flag == "--json" => {
+            let rows = Store::with_read(|store| {
+                Ok(store
+                    .map(|store| {
+                        store
+                            .entries()
+                            .iter()
+                            .map(|(id, e)| info(id, e))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default())
+            })?;
+            println!("{}", serde_json::to_string(&rows)?);
+        }
+        ("info", [name, flags @ ..]) if flags.is_empty() || flags == [OsString::from("--json")] => {
+            let name = id(name)?;
+            let row = Store::with_read(|store| {
+                let store = store.ok_or_else(|| format!("application is not installed: {name}"))?;
+                Ok(info(name, store.get(name)?))
+            })?;
+            if flags.is_empty() {
+                println!("{}", serde_json::to_string_pretty(&row)?);
+            } else {
+                println!("{}", serde_json::to_string(&row)?);
+            }
+        }
+        ("path", [name, flags @ ..]) if flags.is_empty() || flags == [OsString::from("--null")] => {
+            let name = id(name)?;
+            let path = Store::with_read(|store| {
+                let store = store.ok_or_else(|| format!("application is not installed: {name}"))?;
+                Ok(store.path(&store.get(name)?.active))
+            })?;
+            let mut out = io::stdout().lock();
+            out.write_all(path.as_os_str().as_bytes())?;
+            out.write_all(if flags.is_empty() { b"\n" } else { b"\0" })?;
+        }
+        _ => return Err(HELP.into()),
+    }
+    Ok(())
+}
+
 pub fn command(args: &[OsString]) -> Result<()> {
     let Some((cmd, args)) = args.split_first() else {
         println!("{HELP}");
@@ -140,10 +203,26 @@ pub fn command(args: &[OsString]) -> Result<()> {
             Ok(())
         });
     }
-    if cmd == "gc" && !args.is_empty() {
-        return store::gc_plan::command(args);
+    if cmd == "gc" {
+        if !args.is_empty() {
+            return store::gc_plan::command(args);
+        }
+        let expected = Store::with_read(|store| store.map(Store::identity).transpose())?;
+        let removed = match expected {
+            Some(expected) => Store::open_expected(Some(&expected))?.gc()?,
+            None => 0,
+        };
+        println!("removed {removed} unreferenced package files");
+        return Ok(());
     }
-    let mut store = Store::open()?;
+    if let Some(cmd @ ("list" | "info" | "path")) = cmd.to_str() {
+        return read_command(cmd, args);
+    }
+    let mut store = if cmd == "install" {
+        Store::open()?
+    } else {
+        Store::open_existing()?
+    };
     match (cmd.to_str(), args) {
         (Some("install"), [path]) => {
             let name = store.install(Path::new(path), None, false, None)?;
@@ -171,35 +250,6 @@ pub fn command(args: &[OsString]) -> Result<()> {
             store.install(Path::new(path), Some(name), unsigned, from)?;
             println!("{name} {}", store.get(name)?.active.digest);
             collect_after_commit(&store);
-        }
-        (Some("list"), []) => {
-            for (id, e) in store.entries() {
-                println!("{id}\t{}", e.active.digest);
-            }
-        }
-        (Some("list"), [flag]) if flag == "--json" => {
-            let rows: Vec<_> = store.entries().iter().map(|(id, e)| info(id, e)).collect();
-            println!("{}", serde_json::to_string(&rows)?);
-        }
-        (Some("info"), [name]) => {
-            let name = id(name)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&info(name, store.get(name)?))?
-            );
-        }
-        (Some("info"), [name, flag]) if flag == "--json" => {
-            let name = id(name)?;
-            println!("{}", serde_json::to_string(&info(name, store.get(name)?))?);
-        }
-        (Some("path"), [name, flags @ ..])
-            if flags.is_empty() || flags == [OsString::from("--null")] =>
-        {
-            let e = store.get(id(name)?)?;
-            let path = store.path(&e.active);
-            let mut out = io::stdout().lock();
-            out.write_all(path.as_os_str().as_bytes())?;
-            out.write_all(if flags.is_empty() { b"\n" } else { b"\0" })?;
         }
         (Some(verb @ ("backup-data" | "restore-data")), [name, path, options @ ..]) => {
             let name = id(name)?;
@@ -272,7 +322,6 @@ pub fn command(args: &[OsString]) -> Result<()> {
             println!("removed {name}; runtime profiles preserved");
             collect_after_commit(&store);
         }
-        (Some("gc"), []) => println!("removed {} unreferenced package files", store.gc()?),
         _ => return Err(HELP.into()),
     }
     Ok(())

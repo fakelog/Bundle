@@ -1,7 +1,9 @@
 //! Explicit local garbage-collection approval; never used by automatic or
 //! legacy GC. Registry-changing Bundle commands obey the same store flock.
 use super::{
-    Store, check_private, data_home, is_digest, parse_registry, plain_read, registry_bytes,
+    Store, check_private, data_home,
+    durable::{Authority, RegistryWitness},
+    is_digest, parse_registry, plain_read, registry_bytes,
 };
 use bundle_core::Result;
 use serde::{Deserialize, Serialize};
@@ -16,6 +18,7 @@ use std::{
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 const USAGE: &str =
@@ -388,6 +391,11 @@ impl<'a> Outcome<'a> {
     fn stale(reason: &'static str) -> Self {
         Self::empty(Status::Stale, Some(reason))
     }
+    fn not_removed(reason: &'static str, candidates: &'a [Candidate]) -> Self {
+        let mut value = Self::empty(Status::IoError, Some(reason));
+        value.remaining = Some(candidates.iter().map(|c| c.digest.as_str()).collect());
+        value
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -454,6 +462,23 @@ fn apply_locked<'a>(store: &Store, plan: &'a Plan) -> Outcome<'a> {
     let Some(objects) = view.objects else {
         return Outcome::stale("object_directory_changed");
     };
+    let objects = Arc::new(objects);
+    // Retain the already locked root and reviewed objects directory. A plan
+    // may be observed after interrupted publication in another process;
+    // mere visibility of the new registry does not authorize deletion.
+    let Ok(authority) = Authority::capture_existing(
+        store.configured.clone(),
+        &store.directory,
+        Arc::clone(&objects),
+    ) else {
+        return Outcome::stale("store_directory_authority_changed_or_unavailable");
+    };
+    let Ok((registry, witness)) = RegistryWitness::capture(&store.directory) else {
+        return Outcome::stale("registry_cannot_be_rechecked");
+    };
+    if registry != store.registry || witness.raw_bytes().map(sha) != plan.registry_sha256 {
+        return Outcome::stale("store_or_registry_changed");
+    }
     let reachable = reachable(store);
     let object_dir = fd_path(&objects);
     if crate::ops::check_package_verifier_scratch().is_err() {
@@ -471,7 +496,27 @@ fn apply_locked<'a>(store: &Store, plan: &'a Plan) -> Outcome<'a> {
             _ => return Outcome::stale("candidate_missing_changed_or_unverified"),
         }
     }
-    if !View::open(store).is_ok_and(|current| current.matches(plan)) {
+    let check_scope = || -> Result<()> {
+        authority.check_full(&store.directory)?;
+        witness.full(&store.directory)?;
+        if !View::open(store).is_ok_and(|current| current.matches(plan)) {
+            return Err("store or registry changed after review".into());
+        }
+        witness.check(&store.directory)?;
+        authority.check_full(&store.directory)
+    };
+    if check_scope().is_err() {
+        return Outcome::stale("store_or_registry_changed");
+    }
+    // No publisher custody, no provisioning. Confirm the exact registry
+    // (including absence) and all actual directory edges before any unlink.
+    if witness.sync(&store.directory).is_err() || authority.barrier(&store.directory).is_err() {
+        return Outcome::not_removed(
+            "registry_or_store_durability_not_confirmed",
+            &plan.candidates,
+        );
+    }
+    if check_scope().is_err() {
         return Outcome::stale("store_or_registry_changed");
     }
     for candidate in &plan.candidates {
@@ -486,17 +531,25 @@ fn apply_locked<'a>(store: &Store, plan: &'a Plan) -> Outcome<'a> {
             let path = object_dir.join(&candidate.digest);
             // External modifications are not serialized by the Bundle flock.
             // Refuse observed changes immediately; no race-proof unlink/CAS claim.
-            if !stamp_name(&path).is_ok_and(|s| s == Some(candidate.file)) {
+            if authority.check_full(&store.directory).is_err()
+                || witness.check(&store.directory).is_err()
+                || !stamp_name(&path).is_ok_and(|s| s == Some(candidate.file))
+            {
                 return Err(DeleteError::Changed);
             }
             fs::remove_file(path).map_err(|_| DeleteError::Unlink)
         },
-        || objects.sync_all(),
+        || {
+            check_scope().map_err(|e| io::Error::other(e.to_string()))?;
+            objects.sync_all()?;
+            check_scope().map_err(|e| io::Error::other(e.to_string()))
+        },
     )
 }
 
 fn apply(plan: &Plan) -> Result<Outcome<'_>> {
-    let root = data_home()?.join("bundle-store");
+    let configured = data_home()?;
+    let root = configured.join("bundle-store");
     let directory = match private_directory(&root) {
         Ok(d) => d,
         Err(e) if e.kind() == io::ErrorKind::NotFound && plan.scope.is_none() => {
@@ -511,9 +564,15 @@ fn apply(plan: &Plan) -> Result<Outcome<'_>> {
     };
     let store = Store {
         objects: root.join("objects"),
+        configured,
         root,
-        directory,
+        directory: std::sync::Arc::new(directory),
         registry,
+        // The GC plan retains its independent existing-only deletion
+        // authority. apply_locked captures the held durability proof only
+        // for a nonempty approved plan, not an activation transaction.
+        mutation: None,
+        poisoned: std::cell::Cell::new(false),
     };
     Ok(apply_locked(&store, plan))
 }
