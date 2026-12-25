@@ -153,6 +153,14 @@ impl<'a> InstalledAuthority<'a> {
             .get(&self.record_pin()?.record.sha256)
             .ok_or_else(|| CHANGED.into())
     }
+    /// Capture fixed local definition targets under this exact retained Store
+    /// lock. This does not attest manager UnitPath, guard or permission to
+    /// publish; future activation must reacquire a fresh exclusive proof.
+    pub(in crate::service) fn local_definition_targets(
+        &self,
+    ) -> Result<super::LocalDefinitionTargets<'_>> {
+        super::LocalDefinitionTargets::capture(&self.admin.0, &self.root, &self.token)
+    }
     pub(in crate::service) fn snapshot(&self) -> &VerifiedServiceSnapshot {
         self.stored.snapshot()
     }

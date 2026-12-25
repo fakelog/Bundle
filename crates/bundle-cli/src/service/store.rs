@@ -2,19 +2,25 @@
 //! publication; an orphan is not an installation and is never auto-adopted.
 //! No unit, daemon reload, start, enable, service account creation or data I/O.
 mod account;
+mod definition_targets;
 mod installed;
 mod materialize;
 mod native;
 mod policy;
+mod unit_evidence;
 use account::{Account, AccountPin};
 use bundle_core::{Result, service::Manifest};
 use bundle_format::service::VerifiedServiceSnapshot;
+// Local negative target evidence only; manager/guard and writes are not wired.
+#[allow(unused_imports)]
+pub(super) use definition_targets::LocalDefinitionTargets;
 // The positive installed-authority adapter is dormant until a separately
 // reviewed activation transaction composes this held proof with manager state.
 #[allow(unused_imports)]
 pub(super) use installed::{
     AccountEvidence, CurrentPolicyEvidence, InstalledAuthority, InstalledEvidence,
 };
+pub(super) use native::HostProof;
 use native::{Admin, CHANGED, Route, Stamp};
 use policy::{Effective, PolicyPin, hex, token, valid_sha};
 use serde::{Deserialize, Deserializer, Serialize};

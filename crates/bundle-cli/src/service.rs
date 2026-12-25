@@ -1,5 +1,12 @@
 //! Separate Service Bundle authoring, verification and exact root installation.
 //! No startup, desktop opener, trust enrollment or service account creation.
+// Dormant pure/observational service components; no command calls them.
+#[allow(dead_code)]
+mod activation_plan;
+#[allow(dead_code)]
+mod manager;
+#[allow(dead_code)]
+mod manager_transport;
 mod store;
 use bundle_core::{Result, service::Manifest};
 use bundle_format::service::{self, IMAGE_OFFSET};

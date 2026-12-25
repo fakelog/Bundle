@@ -8,13 +8,38 @@ use bundle_core::{
 };
 use bundle_format::service::VerifiedServiceSnapshot;
 use bundle_fs::tree;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+// Historical codec only; no public command or activation authority.
+#[allow(dead_code)]
+mod record;
+#[allow(unused_imports)]
+pub(super) use record::{ActivationRecord, MAX_ACTIVATION_RECORD_BYTES, MAX_DEFINITION_UNIT_BYTES};
 
 const IDENTITY_DOMAIN: &[u8] = b"Bundle.ServiceIdentity.v1\0";
 const PLAN_DOMAIN: &[u8] = b"Bundle.ServiceActivationPlan.v1\0";
 const TEMPLATE: &str = "root-directory-offline-v1";
 const MEMORY_PAGE_BYTES: u64 = 4096;
+// Frozen v1 historical entry contract: minimum guard/ELF header size and
+// exact S1 empty mount placeholders and required real directories. Their
+// explicit parents also cannot be regular file entries in a valid tree.
+const MIN_ENTRY_BYTES: u64 = 64;
+const V1_EMPTY_DIRECTORIES: &[&str] = &[
+    "dev",
+    "proc",
+    "sys",
+    "run",
+    "tmp",
+    "var/tmp",
+    "var/lib/bundle-state",
+    "etc/bundle-config",
+    "home",
+    "root",
+];
+const V1_REAL_DIRECTORIES: &[&str] = &[
+    "usr", "bin", "lib", "sbin", "lib64", "var", "var/lib", "etc",
+];
 const MIN_NOFILE: u32 = 32;
 const MAX_NOFILE: u32 = 4096;
 
@@ -61,18 +86,20 @@ pub(super) struct CurrentPolicyEvidence<'a> {
     pub limit_nofile: u32,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Account {
     name: String,
     uid: u32,
     gid: u32,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PlanBody {
     schema: u32,
-    operation: &'static str,
-    template: &'static str,
+    operation: String,
+    template: String,
     id: String,
     token: String,
     sha256: String,
@@ -85,6 +112,7 @@ struct PlanBody {
     // Opaque versioned witness hash from the actual held native authority.
     // Equal file bytes alone cannot identify a replaced root or directory.
     authority_sha256: String,
+    #[serde(deserialize_with = "record::object")]
     account: Account,
     // These are the signed requested resources, which must also equal the
     // installed record. The effective page-rounded ceiling is separate.
@@ -217,6 +245,7 @@ fn valid_id_number(id: u32) -> bool {
 // The versioned frame is exact: ASCII domain plus NUL, then a u32 big-endian
 // byte length and compact UTF-8 JSON of the fixed-order PlanBody struct.
 // No maps, floating-point numbers, time, or self-referential hash are used.
+// This v1 frame is frozen for historical ActivationRecord verification.
 // The body includes the literal unit bytes (including final newline), the
 // independent unit digest and boot_authorized=false.
 fn plan_hash(body: &PlanBody) -> Result<String> {
@@ -346,7 +375,7 @@ fn render(
         requested.memory_max_bytes - requested.memory_max_bytes % MEMORY_PAGE_BYTES;
     let entry = plan.require_entry(&manifest.entrypoint)?;
     let file = entry.file().ok_or("missing verified service entrypoint")?;
-    if !file.executable() || file.len() == 0 || file.len() > tree::MAX_DATA_BYTES {
+    if !file.executable() || !(MIN_ENTRY_BYTES..=tree::MAX_DATA_BYTES).contains(&file.len()) {
         return Err("invalid verified service entrypoint range".into());
     }
     let entry_sha256 = hex(file.digest());
@@ -368,8 +397,8 @@ fn render(
     let unit_sha256 = sha256(unit_contents.as_bytes());
     let body = PlanBody {
         schema: 1,
-        operation: "service_activation_plan",
-        template: TEMPLATE,
+        operation: "service_activation_plan".to_owned(),
+        template: TEMPLATE.to_owned(),
         id: manifest.id.clone(),
         token,
         sha256: digest,
@@ -410,12 +439,23 @@ fn render(
 // template. Do not propose an executable below the kernel-module mask.
 fn activation_entrypoint(entrypoint: &str) -> Result<()> {
     service::validate_entrypoint(entrypoint)?;
-    if entrypoint == "usr/lib/modules" || entrypoint.starts_with("usr/lib/modules/") {
+    let inside = |dir: &str| {
+        entrypoint == dir
+            || entrypoint
+                .strip_prefix(dir)
+                .is_some_and(|tail| tail.starts_with('/'))
+    };
+    if inside("usr/lib/modules")
+        || V1_EMPTY_DIRECTORIES.iter().any(|dir| inside(dir))
+        || V1_REAL_DIRECTORIES.contains(&entrypoint)
+    {
         return Err("service entrypoint is inaccessible in the activation template".into());
     }
     Ok(())
 }
 
+// Frozen v1 unit renderer and argv: historical ActivationRecord validation
+// must retain these exact bytes, even if a later template is introduced.
 // Only called after the exact ASCII identifiers, digests, entrypoint and
 // numeric limits have been validated. Every interpolated field has one
 // literal token spelling: no custom unit fragments, user arguments, quotes,
@@ -1010,6 +1050,57 @@ mod tests {
             err.to_string(),
             "service entrypoint is inaccessible in the activation template"
         );
+    }
+
+    #[test]
+    fn frozen_v1_entrypoint_excludes_empty_and_real_directories_and_short_entry() {
+        for dir in V1_EMPTY_DIRECTORIES {
+            assert!(
+                activation_entrypoint(dir).is_err(),
+                "empty directory accepted: {dir}"
+            );
+            assert!(
+                activation_entrypoint(&format!("{dir}/worker")).is_err(),
+                "reserved descendant accepted: {dir}"
+            );
+        }
+        for dir in V1_REAL_DIRECTORIES {
+            assert!(
+                activation_entrypoint(dir).is_err(),
+                "required directory accepted: {dir}"
+            );
+        }
+        for path in [
+            "devtools/worker",
+            "var/tmp-work/worker",
+            "usr/bin/worker",
+            "etc/tools/worker",
+            "var/lib/worker",
+        ] {
+            activation_entrypoint(path).unwrap();
+        }
+        let mut f = Fixture::new();
+        f.plan = encode_index(&[
+            RecordSpec {
+                path: "bin".to_owned(),
+                kind: RecordKind::Directory,
+            },
+            RecordSpec {
+                path: "bin/worker".to_owned(),
+                kind: RecordKind::File {
+                    executable: true,
+                    len: MIN_ENTRY_BYTES - 1,
+                    digest: [0x44; 32],
+                },
+            },
+        ])
+        .unwrap()
+        .0;
+        let err = f.render(f.installed(), f.current(), GUARD);
+        let Err(err) = err else {
+            panic!("short historical service entry accepted")
+        };
+        assert_eq!(err.to_string(), "invalid verified service entrypoint range");
     }
 
     #[test]

@@ -1,0 +1,1044 @@
+//! Dormant, passive local systemd-v257 definition absence evidence. The
+//! future transaction MUST compose this with actual authenticated Manager
+//! UnitPath/GetUnit/UnitFileState, LocalDefinitionTargets and the exclusive
+//! installed/guard/store authority. This module cannot create, load, start,
+//! enable, replace or adopt a unit. It does not read unrelated unit contents.
+#![allow(dead_code)]
+use super::{
+    Witness,
+    native::{self, Admin, CHANGED, Identity, Stamp},
+    policy::valid_sha,
+};
+use bundle_core::Result;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::{CStr, CString},
+    fs::File,
+    io,
+    mem::MaybeUninit,
+    os::fd::AsRawFd,
+};
+
+const DOMAIN: &[u8] = b"Bundle.ServiceLocalUnitAbsence.v1\0";
+const CONFLICT: &str =
+    "service unit lookup is not provably absent; inspect administrator definitions";
+const UNSUPPORTED: &str = "unsupported service manager UnitPath or local lookup topology";
+const CAPACITY: &str = "service unit lookup metadata inventory exceeds bounds";
+const TARGET_PARENT: &str = "/etc/systemd/system";
+const VENDOR: &str = "/usr/lib/systemd/system";
+const VENDOR_ALIAS: &str = "/lib/systemd/system";
+// systemd v257 src/libsystemd/sd-path/path-lookup.c, standard system manager
+// search order, INCLUDING absent directories and extension/attached paths.
+const STANDARD: [&str; 12] = [
+    "/etc/systemd/system.control",
+    "/run/systemd/system.control",
+    "/run/systemd/transient",
+    "/run/systemd/generator.early",
+    TARGET_PARENT,
+    "/etc/systemd/system.attached",
+    "/run/systemd/system",
+    "/run/systemd/system.attached",
+    "/run/systemd/generator",
+    "/usr/local/lib/systemd/system",
+    VENDOR,
+    "/run/systemd/generator.late",
+];
+const MAX_ENTRIES: usize = 16_384;
+const MAX_CHILDREN: usize = 4_096;
+const MAX_PER_DIR: usize = 4_096;
+const MAX_LINK_BYTES: usize = 4_095;
+// At most 13 fixed paths each with <=4 components. Reserve also temporary
+// O_PATH/readable pins, /dev mask proof and enumeration descriptors.
+const FD_RESERVE: usize = 128;
+const UNIT_TYPES: [&str; 11] = [
+    "service",
+    "socket",
+    "target",
+    "device",
+    "mount",
+    "automount",
+    "swap",
+    "timer",
+    "path",
+    "slice",
+    "scope",
+];
+const DEP_SUFFIXES: [&str; 3] = [".wants", ".requires", ".upholds"];
+
+fn qualified_paths(paths: &[String]) -> Result<bool> {
+    if !matches!(paths.len(), 12 | 13) {
+        return Err(UNSUPPORTED.into());
+    }
+    let plain = paths.iter().map(String::as_str).collect::<Vec<_>>();
+    if plain == STANDARD {
+        return Ok(false);
+    }
+    if plain.len() != STANDARD.len() + 1 {
+        return Err(UNSUPPORTED.into());
+    }
+    // The only additional spelling is the systemd build's split-/usr
+    // compatibility vendor path, immediately adjacent to the vendor path.
+    for index in [10, 11] {
+        let mut expected = STANDARD.to_vec();
+        expected.insert(index, VENDOR_ALIAS);
+        if plain == expected {
+            return Ok(true);
+        }
+    }
+    Err(UNSUPPORTED.into())
+}
+
+fn flags(file: &File) -> Result<u64> {
+    let mut raw = MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: live descriptor and writable statvfs output.
+    if unsafe { libc::fstatvfs(file.as_raw_fd(), raw.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(unsafe { raw.assume_init() }.f_flag as u64)
+}
+
+#[derive(Clone, Copy)]
+struct Owner {
+    uid: u32,
+    gid: u32,
+}
+impl Owner {
+    const ROOT: Self = Self { uid: 0, gid: 0 };
+}
+#[derive(Clone, Copy)]
+struct DirMark {
+    stamp: Stamp,
+    flags: u64,
+}
+impl DirMark {
+    fn capture(file: &File, owner: Owner) -> Result<Self> {
+        native::native(file)?;
+        let stamp = Stamp::fd(file)?.dir(owner.uid, Some(owner.gid), None, None)?;
+        native::no_acl(file, true)?;
+        let result = Self {
+            stamp,
+            flags: flags(file)?,
+        };
+        result.current(file, owner)?;
+        Ok(result)
+    }
+    fn current(self, file: &File, owner: Owner) -> Result<()> {
+        native::native(file)?;
+        let current = Stamp::fd(file)?.dir(owner.uid, Some(owner.gid), None, None)?;
+        if !self.stamp.dir_authority(current) || self.flags != flags(file)? {
+            return Err(CHANGED.into());
+        }
+        native::no_acl(file, true)?;
+        if !self.stamp.dir_authority(Stamp::fd(file)?) || self.flags != flags(file)? {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+    fn witness(self, h: &mut Witness) {
+        h.dir(self.stamp);
+        h.u64(self.flags);
+    }
+}
+struct DirPin {
+    leaf: CString,
+    file: File,
+    mark: DirMark,
+}
+impl DirPin {
+    fn open(parent: &File, leaf: CString, owner: Owner, same_mount: bool) -> Result<Self> {
+        let (file, stamp) =
+            native::child_dir(parent, &leaf, owner.uid, Some(owner.gid), None, same_mount)?;
+        let mark = DirMark::capture(&file, owner)?;
+        if !stamp.dir_authority(mark.stamp) {
+            return Err(CHANGED.into());
+        }
+        let result = Self { leaf, file, mark };
+        result.current(parent, owner)?;
+        Ok(result)
+    }
+    fn current(&self, parent: &File, owner: Owner) -> Result<()> {
+        self.mark.current(&self.file, owner)?;
+        self.mark
+            .stamp
+            .check_dir_named(parent, &self.leaf, &self.file)
+    }
+}
+
+/// The original held native route, ending either at an actual directory or
+/// at the nearest actual protected parent of the first missing component.
+/// None of the remaining missing suffix is traversed or created.
+struct LookupRoute {
+    path: &'static str,
+    dirs: Vec<DirPin>,
+    missing: Vec<CString>,
+}
+impl LookupRoute {
+    fn open(root: &File, path: &'static str, owner: Owner) -> Result<Self> {
+        let components = path.strip_prefix('/').ok_or(UNSUPPORTED)?.split('/');
+        let mut result = Self {
+            path,
+            dirs: Vec::new(),
+            missing: Vec::new(),
+        };
+        for component in components {
+            let leaf = native::name(component)?;
+            if !result.missing.is_empty() || Stamp::at(result.end(root), &leaf)?.is_none() {
+                result.missing.push(leaf);
+            } else {
+                let next = DirPin::open(result.end(root), leaf, owner, false)?;
+                result.dirs.push(next);
+            }
+        }
+        result.current(root, owner)?;
+        Ok(result)
+    }
+    fn end<'a>(&'a self, root: &'a File) -> &'a File {
+        self.dirs.last().map_or(root, |p| &p.file)
+    }
+    fn present(&self) -> Option<&DirPin> {
+        if self.missing.is_empty() {
+            self.dirs.last()
+        } else {
+            None
+        }
+    }
+    fn current(&self, root: &File, owner: Owner) -> Result<()> {
+        let mut parent = root;
+        for dir in &self.dirs {
+            dir.current(parent, owner)?;
+            parent = &dir.file;
+        }
+        if let Some(leaf) = self.missing.first() {
+            native::ensure_absent(parent, leaf)?;
+        }
+        Ok(())
+    }
+    fn witness(&self, h: &mut Witness) {
+        h.field(self.path.as_bytes());
+        h.u64(self.dirs.len() as u64);
+        for dir in &self.dirs {
+            h.field(dir.leaf.as_bytes());
+            dir.mark.witness(h);
+        }
+        h.u64(self.missing.len() as u64);
+        for leaf in &self.missing {
+            h.field(leaf.as_bytes());
+        }
+    }
+}
+
+fn read_link(file: &File) -> Result<String> {
+    let mut bytes = [0u8; MAX_LINK_BYTES + 1];
+    // SAFETY: O_PATH pin to a symlink, empty readlinkat path, bounded output.
+    let n = unsafe {
+        libc::readlinkat(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+        )
+    };
+    if n < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let n = usize::try_from(n)?;
+    if n == 0 || n > MAX_LINK_BYTES {
+        return Err(UNSUPPORTED.into());
+    }
+    let raw = &bytes[..n];
+    if raw.iter().any(|b| !b.is_ascii_graphic()) {
+        return Err(UNSUPPORTED.into());
+    }
+    Ok(std::str::from_utf8(raw)?.to_owned())
+}
+struct LinkPin {
+    file: File,
+    leaf: CString,
+    stamp: Stamp,
+    target: String,
+}
+impl LinkPin {
+    fn open(parent: &File, leaf: CString, owner: Owner) -> Result<Self> {
+        let (file, stamp) = native::pin(parent, &leaf, true)?;
+        if stamp.id.kind != libc::S_IFLNK
+            || stamp.uid != owner.uid
+            || stamp.gid != owner.gid
+            || stamp.links != 1
+            || stamp.bytes > MAX_LINK_BYTES as u64
+        {
+            return Err(UNSUPPORTED.into());
+        }
+        let target = read_link(&file)?;
+        let result = Self {
+            file,
+            leaf,
+            stamp,
+            target,
+        };
+        result.current(parent)?;
+        Ok(result)
+    }
+    fn current(&self, parent: &File) -> Result<()> {
+        self.stamp.check_named(parent, &self.leaf, &self.file)?;
+        if read_link(&self.file)? != self.target {
+            return Err(CHANGED.into());
+        }
+        self.stamp.check_named(parent, &self.leaf, &self.file)
+    }
+}
+
+/// A mask is not trusted merely because its link text names /dev/null.
+/// Qualify actual protected /dev and actual kernel null char 1:3, never
+/// open device contents. This narrow host requirement is only applied if
+/// a recognized unrelated mask actually occurs in the inventory.
+struct MaskPin {
+    dev: DirPin,
+    file: File,
+    stamp: Stamp,
+}
+fn null_device(file: &File, owner: Owner) -> Result<()> {
+    let stamp = Stamp::fd(file)?;
+    let mut raw = MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: original live O_PATH device pin; metadata only.
+    if unsafe { libc::fstat(file.as_raw_fd(), raw.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let r = unsafe { raw.assume_init() };
+    if stamp.id.kind != libc::S_IFCHR
+        || stamp.uid != owner.uid
+        || stamp.gid != owner.gid
+        || stamp.links != 1
+        || libc::major(r.st_rdev) != 1
+        || libc::minor(r.st_rdev) != 3
+    {
+        return Err(UNSUPPORTED.into());
+    }
+    Ok(())
+}
+fn tmpfs(file: &File) -> Result<()> {
+    let mut raw = MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: live held directory descriptor, writable output.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), raw.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if unsafe { raw.assume_init() }.f_type as u64 != libc::TMPFS_MAGIC as u64 {
+        return Err(UNSUPPORTED.into());
+    }
+    Ok(())
+}
+impl MaskPin {
+    fn open(root: &File, owner: Owner) -> Result<Self> {
+        let dev = DirPin::open(root, native::name("dev")?, owner, false)?;
+        tmpfs(&dev.file)?;
+        let (file, stamp) = native::pin(&dev.file, c"null", true)?;
+        null_device(&file, owner)?;
+        let result = Self { dev, file, stamp };
+        result.current(root, owner)?;
+        Ok(result)
+    }
+    fn current(&self, root: &File, owner: Owner) -> Result<()> {
+        self.dev.current(root, owner)?;
+        tmpfs(&self.dev.file)?;
+        self.stamp
+            .check_named(&self.dev.file, c"null", &self.file)?;
+        null_device(&self.file, owner)?;
+        self.stamp.check_named(&self.dev.file, c"null", &self.file)
+    }
+}
+
+fn unit_name(name: &str) -> bool {
+    // Conservative superset of unit name grammar; not a parser/admission
+    // for arbitrary units. Every v257 recognized type is included.
+    name.rsplit_once('.')
+        .is_some_and(|(base, kind)| !base.is_empty() && UNIT_TYPES.contains(&kind))
+}
+fn dependency_dir(name: &str) -> bool {
+    DEP_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
+}
+
+/// Lexically resolve only a relative *leading* .. run from the actual
+/// qualified physical directory. Internal a/../b is ambiguous if a is a
+/// symlink: reject instead of trusting a lexical reduction. Absolute and
+/// relative targets need not be opened; every qualified path is scanned.
+fn normalized_target(parent: &str, target: &str) -> Result<String> {
+    if target.is_empty()
+        || target.ends_with('/')
+        || target.len() > MAX_LINK_BYTES
+        || target.bytes().any(|b| !b.is_ascii_graphic())
+    {
+        return Err(UNSUPPORTED.into());
+    }
+    let absolute = target.starts_with('/');
+    let mut parts = if absolute {
+        Vec::new()
+    } else {
+        parent
+            .trim_start_matches('/')
+            .split('/')
+            .collect::<Vec<_>>()
+    };
+    let mut ordinary = absolute;
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if !ordinary => {
+                parts.pop().ok_or(UNSUPPORTED)?;
+            }
+            ".." => return Err(UNSUPPORTED.into()),
+            _ => {
+                native::name(part)?;
+                if parts.len() >= 128 {
+                    return Err(UNSUPPORTED.into());
+                }
+                ordinary = true;
+                parts.push(part);
+            }
+        }
+    }
+    let result = format!("/{}", parts.join("/"));
+    if result.len() > MAX_LINK_BYTES {
+        return Err(UNSUPPORTED.into());
+    }
+    Ok(result)
+}
+
+struct ScanBudget {
+    entries: usize,
+    children: usize,
+}
+impl ScanBudget {
+    fn entries(&mut self, n: usize) -> Result<()> {
+        self.entries = self
+            .entries
+            .checked_add(n)
+            .filter(|n| *n <= MAX_ENTRIES)
+            .ok_or(CAPACITY)?;
+        Ok(())
+    }
+    fn child(&mut self) -> Result<()> {
+        self.children = self
+            .children
+            .checked_add(1)
+            .filter(|n| *n <= MAX_CHILDREN)
+            .ok_or(CAPACITY)?;
+        Ok(())
+    }
+}
+
+struct LocalSearch {
+    root: DirMark,
+    owner: Owner,
+    ordered_paths: Vec<String>,
+    // Each canonical path walked once; only the known /lib symlink shares
+    // the actual VENDOR route and is separately pinned. No arbitrary alias.
+    routes: Vec<LookupRoute>,
+    alias: Option<LinkPin>,
+    unit: String,
+    applicable: Vec<CString>,
+    unit_parent: Identity,
+    sha256: [u8; 32],
+}
+impl LocalSearch {
+    fn prepare(
+        root: &File,
+        owner: Owner,
+        paths: &[String],
+        token: &str,
+        unit_parent: Identity,
+    ) -> Result<Self> {
+        let has_alias = qualified_paths(paths)?;
+        if !valid_sha(token) {
+            return Err("invalid service definition identity token".into());
+        }
+        let unit = format!("bundle-service-{token}.service");
+        let mut applicable = vec![native::name(&unit)?];
+        for base in [
+            unit.as_str(),
+            "bundle-service-.service",
+            "bundle-.service",
+            "service",
+        ] {
+            for suffix in [".d", ".wants", ".requires", ".upholds"] {
+                applicable.push(native::name(&format!("{base}{suffix}"))?);
+            }
+        }
+        let root_mark = DirMark::capture(root, owner)?;
+        // Some merged-/usr distributions retain /lib in otherwise
+        // standard unit symlink targets even when the authenticated
+        // UnitPath itself contains only /usr/lib. Prove the *actual*
+        // original protected alias without following it; the canonical
+        // vendor route below authenticates every real target component.
+        let alias = match Stamp::at(root, c"lib")? {
+            Some(s) if s.id.kind == libc::S_IFLNK && s.uid == owner.uid && s.gid == owner.gid => {
+                let pin = LinkPin::open(root, native::name("lib")?, owner)?;
+                if matches!(pin.target.as_str(), "usr/lib" | "/usr/lib") {
+                    Some(pin)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if has_alias && alias.is_none() {
+            return Err(UNSUPPORTED.into());
+        }
+        let mut routes = Vec::new();
+        let mut identities = BTreeSet::new();
+        for path in STANDARD {
+            let route = LookupRoute::open(root, path, owner)?;
+            if let Some(dir) = route.present() {
+                let id = dir.mark.stamp.id;
+                // A different lexical lookup route must not resolve to the
+                // same backing inode, with or without a nested bind mount.
+                if !identities.insert((id.dev, id.ino)) {
+                    return Err(UNSUPPORTED.into());
+                }
+                if path == TARGET_PARENT && id != unit_parent {
+                    return Err(CHANGED.into());
+                }
+            } else if path == TARGET_PARENT || path == VENDOR {
+                return Err(UNSUPPORTED.into());
+            }
+            routes.push(route);
+        }
+        let mut result = Self {
+            root: root_mark,
+            owner,
+            ordered_paths: paths.to_vec(),
+            routes,
+            alias,
+            unit,
+            applicable,
+            unit_parent,
+            sha256: [0; 32],
+        };
+        result.sha256 = result.witness();
+        result.current(root, paths, unit_parent)?;
+        Ok(result)
+    }
+    fn routes_current(&self, root: &File) -> Result<()> {
+        self.root.current(root, self.owner)?;
+        if let Some(alias) = &self.alias {
+            alias.current(root)?;
+        }
+        for route in &self.routes {
+            route.current(root, self.owner)?;
+        }
+        if self
+            .routes
+            .iter()
+            .find(|r| r.path == TARGET_PARENT)
+            .and_then(LookupRoute::present)
+            .is_none_or(|p| p.mark.stamp.id != self.unit_parent)
+        {
+            return Err(CHANGED.into());
+        }
+        self.root.current(root, self.owner)
+    }
+    fn witness(&self) -> [u8; 32] {
+        let mut h = Witness::with_domain(DOMAIN);
+        self.root.witness(&mut h);
+        h.field(self.unit.as_bytes());
+        if let Some(alias) = &self.alias {
+            h.field(b"protected-usrmerge-alias");
+            h.file(alias.stamp);
+            h.field(alias.target.as_bytes());
+            h.field(VENDOR.as_bytes());
+        } else {
+            h.field(b"no-qualified-usrmerge-alias");
+        }
+        h.u64(self.ordered_paths.len() as u64);
+        for path in &self.ordered_paths {
+            h.field(path.as_bytes());
+            let physical = if path == VENDOR_ALIAS {
+                VENDOR
+            } else {
+                path.as_str()
+            };
+            self.routes
+                .iter()
+                .find(|r| r.path == physical)
+                .expect("validated path")
+                .witness(&mut h);
+        }
+        h.field(b"applicable-local-leaves-absent");
+        for leaf in &self.applicable {
+            h.field(leaf.as_bytes());
+        }
+        h.field(b"bounded-local-incoming-alias-and-reverse-dependency-absent");
+        h.finish_bytes()
+    }
+    fn absent_here(&self, dir: &File) -> Result<()> {
+        for leaf in &self.applicable {
+            if Stamp::at(dir, leaf)?.is_some() {
+                return Err(CONFLICT.into());
+            }
+        }
+        Ok(())
+    }
+    fn check_link(
+        &self,
+        parent: &File,
+        name: &CStr,
+        stamp: Stamp,
+        physical_path: &str,
+        root: &File,
+        mask: &mut Option<MaskPin>,
+    ) -> Result<()> {
+        let link = LinkPin::open(parent, name.to_owned(), self.owner)?;
+        if link.stamp != stamp {
+            return Err(CHANGED.into());
+        }
+        let target = normalized_target(physical_path, &link.target)?;
+        self.check_target(&target, root, mask)?;
+        // systemd v257 unit_file_resolve_symlink uses the lexical lookup
+        // directory for relative paths. When both vendor spellings occur
+        // in actual UnitPath, qualify *both* results even though they
+        // share the same already-held physical directory. A leading ..
+        // run must not escape the shorter /lib spelling.
+        if physical_path == VENDOR
+            && !link.target.starts_with('/')
+            && self.ordered_paths.iter().any(|p| p == VENDOR_ALIAS)
+        {
+            let alias_target = normalized_target(VENDOR_ALIAS, &link.target)?;
+            self.check_target(&alias_target, root, mask)?;
+        }
+        link.current(parent)
+    }
+    fn check_target(&self, target: &str, root: &File, mask: &mut Option<MaskPin>) -> Result<()> {
+        let (target_parent, basename) = target.rsplit_once('/').ok_or(UNSUPPORTED)?;
+        // Block direct target basename even if its path or link type is
+        // otherwise unsupported. Every last edge of a qualified chain is
+        // visited by this complete metadata walk.
+        if basename == self.unit {
+            return Err(CONFLICT.into());
+        }
+        if target == "/dev/null" {
+            if mask.is_none() {
+                *mask = Some(MaskPin::open(root, self.owner)?);
+            }
+        } else if !unit_name(basename)
+            || (!self.ordered_paths.iter().any(|p| p == target_parent)
+                && !(target_parent == VENDOR_ALIAS && self.alias.is_some()))
+        {
+            return Err(UNSUPPORTED.into());
+        }
+        Ok(())
+    }
+    fn regular_metadata(&self, stamp: Stamp, parent: &File) -> Result<()> {
+        // No read/open of unrelated regular unit contents. The observed
+        // name is not a symlink or a foreign nested mount; unprotected or
+        // special unit-like objects are outside this supported topology.
+        if stamp.id.kind != libc::S_IFREG
+            || stamp.uid != self.owner.uid
+            || stamp.gid != self.owner.gid
+            || stamp.mode & 0o7022 != 0
+            || stamp.id.mount != Stamp::fd(parent)?.id.mount
+        {
+            return Err(UNSUPPORTED.into());
+        }
+        Ok(())
+    }
+    fn scan_dependencies(
+        &self,
+        parent: &File,
+        leaf: CString,
+        stamp: Stamp,
+        budget: &mut ScanBudget,
+    ) -> Result<Stamp> {
+        budget.child()?;
+        // v257 load-dropin.c uses the literal dependency entry basename,
+        // not the symlink target. No unresolved directory symlink or
+        // submount is followed, and no unrelated nested name/target or
+        // unit contents is enumerated. The exact leaf and held directory
+        // epoch are all that this reverse-edge check needs.
+        let dir = DirPin::open(parent, leaf, self.owner, true)?;
+        if Stamp::fd(&dir.file)? != stamp {
+            return Err(CHANGED.into());
+        }
+        let target = native::name(&self.unit)?;
+        if Stamp::at(&dir.file, &target)?.is_some() {
+            return Err(CONFLICT.into());
+        }
+        dir.current(parent, self.owner)?;
+        stamp.check_named(parent, &dir.leaf, &dir.file)?;
+        if Stamp::at(&dir.file, &target)?.is_some() {
+            return Err(CONFLICT.into());
+        }
+        stamp.check_named(parent, &dir.leaf, &dir.file)?;
+        Ok(stamp)
+    }
+    fn scan(&self, root: &File) -> Result<()> {
+        self.routes_current(root)?;
+        let mut budget = ScanBudget {
+            entries: 0,
+            children: 0,
+        };
+        let mut mask = None;
+        // Keep exact lookup directory epochs and every inspected reverse
+        // directory epoch until the complete metadata scan finishes. The
+        // stable approval hash does not contain unrelated unit inventories
+        // or mtimes: a fresh scan is mandatory on each cutover recheck.
+        let mut epochs = Vec::new();
+        let mut descendants = BTreeMap::new();
+        for (index, route) in self.routes.iter().enumerate() {
+            let Some(dir) = route.present() else {
+                continue;
+            };
+            let before = Stamp::fd(&dir.file)?;
+            self.absent_here(&dir.file)?;
+            let entries = native::names(&dir.file, MAX_PER_DIR)?;
+            budget.entries(entries.len())?;
+            for entry in entries {
+                let dep = dependency_dir(&entry);
+                if !dep && !unit_name(&entry) && !entry.ends_with(".d") {
+                    continue;
+                }
+                let leaf = native::name(&entry)?;
+                let stamp = Stamp::at(&dir.file, &leaf)?.ok_or(CHANGED)?;
+                if dep {
+                    let epoch =
+                        self.scan_dependencies(&dir.file, leaf.clone(), stamp, &mut budget)?;
+                    descendants.insert((index, leaf), epoch);
+                } else if entry.ends_with(".d") {
+                    // Unrelated drop-ins are NOT read. Reject unsupported
+                    // non-directory aliases instead of assuming a topology.
+                    budget.child()?;
+                    let child = DirPin::open(&dir.file, leaf.clone(), self.owner, true)?;
+                    stamp.check_named(&dir.file, &leaf, &child.file)?;
+                    descendants.insert((index, leaf), stamp);
+                } else if stamp.id.kind == libc::S_IFLNK {
+                    self.check_link(&dir.file, &leaf, stamp, route.path, root, &mut mask)?;
+                } else {
+                    self.regular_metadata(stamp, &dir.file)?;
+                }
+            }
+            self.absent_here(&dir.file)?;
+            if Stamp::fd(&dir.file)? != before {
+                return Err(CHANGED.into());
+            }
+            epochs.push((index, before));
+        }
+        self.routes_current(root)?;
+        for ((index, leaf), epoch) in descendants {
+            let dir = self.routes[index].present().ok_or(CHANGED)?;
+            if Stamp::at(&dir.file, &leaf)? != Some(epoch) {
+                return Err(CHANGED.into());
+            }
+        }
+        for (index, epoch) in epochs {
+            let dir = self.routes[index].present().ok_or(CHANGED)?;
+            if Stamp::fd(&dir.file)? != epoch {
+                return Err(CHANGED.into());
+            }
+            self.absent_here(&dir.file)?;
+        }
+        if let Some(mask) = mask {
+            mask.current(root, self.owner)?;
+        }
+        self.routes_current(root)
+    }
+    fn current(&self, root: &File, paths: &[String], unit_parent: Identity) -> Result<()> {
+        if paths != self.ordered_paths
+            || unit_parent != self.unit_parent
+            || self.witness() != self.sha256
+        {
+            return Err(CHANGED.into());
+        }
+        // Two complete bounded metadata passes (no manager or file write)
+        // narrow the observation window; root admin remains trusted and
+        // may later alter local definitions. No absolute future claim.
+        self.scan(root)?;
+        self.scan(root)
+    }
+}
+
+/// Local component only. Kept dormant until the composite layer admits only
+/// opaque authenticated Manager UnitPaths and UnitKey (not caller strings).
+/// All actual root/route descriptors remain held through revalidation, and
+/// LocalDefinitionTargets' original unit parent identity must agree.
+/// `current` requires freshly authenticated path order/identity at cutover.
+pub(super) struct NegativeUnitEvidence<'a> {
+    admin: &'a Admin,
+    local: LocalSearch,
+}
+impl<'a> NegativeUnitEvidence<'a> {
+    pub(super) fn capture(
+        admin: &'a Admin,
+        paths: &[String],
+        token: &str,
+        unit_parent: Identity,
+    ) -> Result<Self> {
+        admin.fd_headroom(FD_RESERVE)?;
+        let local =
+            LocalSearch::prepare(admin.root_anchor()?, Owner::ROOT, paths, token, unit_parent)?;
+        admin.check()?;
+        Ok(Self { admin, local })
+    }
+    pub(super) fn sha256(&self) -> &[u8; 32] {
+        &self.local.sha256
+    }
+    pub(super) fn current(
+        &self,
+        paths: &[String],
+        token: &str,
+        unit_parent: Identity,
+    ) -> Result<()> {
+        if !valid_sha(token) || self.local.unit != format!("bundle-service-{token}.service") {
+            return Err(CHANGED.into());
+        }
+        self.local
+            .current(self.admin.root_anchor()?, paths, unit_parent)?;
+        self.admin.check()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+
+    fn paths() -> Vec<String> {
+        STANDARD.iter().map(|p| (*p).to_owned()).collect()
+    }
+    fn token() -> String {
+        "a".repeat(64)
+    }
+    fn unit() -> String {
+        format!("bundle-service-{}.service", token())
+    }
+    struct Fixture {
+        tmp: tempfile::TempDir,
+        root: File,
+        owner: Owner,
+        parent: Identity,
+    }
+    impl Fixture {
+        fn make() -> Result<Self> {
+            // Test-only synthetic private root. Never call Admin::current_root
+            // or inspect actual host unit lookup paths in these pure tests.
+            let tmp = tempfile::tempdir()?;
+            for p in [TARGET_PARENT, VENDOR] {
+                fs::create_dir_all(tmp.path().join(p.trim_start_matches('/')))?;
+            }
+            let root = File::open(tmp.path())?;
+            let mark = Stamp::fd(&root)?;
+            let owner = Owner {
+                uid: mark.uid,
+                gid: mark.gid,
+            };
+            let parent = Stamp::fd(&File::open(
+                tmp.path().join(TARGET_PARENT.trim_start_matches('/')),
+            )?)?
+            .id;
+            Ok(Self {
+                tmp,
+                root,
+                owner,
+                parent,
+            })
+        }
+        fn path(&self, rel: &str) -> std::path::PathBuf {
+            self.tmp.path().join(rel.trim_start_matches('/'))
+        }
+        fn prepare(&self, paths: &[String]) -> Result<LocalSearch> {
+            LocalSearch::prepare(&self.root, self.owner, paths, &token(), self.parent)
+        }
+    }
+    #[test]
+    fn v257_order_and_optional_vendor_alias_only() {
+        let p = paths();
+        assert!(!qualified_paths(&p).unwrap());
+        for index in [10, 11] {
+            let mut with = p.clone();
+            with.insert(index, VENDOR_ALIAS.to_owned());
+            assert!(qualified_paths(&with).unwrap());
+        }
+        for index in [0, 9, 12] {
+            let mut wrong = p.clone();
+            wrong.insert(index, VENDOR_ALIAS.to_owned());
+            assert!(qualified_paths(&wrong).is_err());
+        }
+        let mut wrong = p.clone();
+        wrong.swap(0, 1);
+        assert!(qualified_paths(&wrong).is_err());
+        let mut wrong = p.clone();
+        wrong.remove(1);
+        assert!(qualified_paths(&wrong).is_err());
+        let mut wrong = p;
+        wrong[10] = "/usr//lib/systemd/system".to_owned();
+        assert!(qualified_paths(&wrong).is_err());
+    }
+    #[test]
+    fn held_missing_suffix_and_actual_local_parent_must_agree() -> Result<()> {
+        let f = Fixture::make()?;
+        let p = paths();
+        let evidence = f.prepare(&p)?;
+        // Unrelated protected unit contents do not enter stable hash or get
+        // read. Re-scans still qualify their actual metadata.
+        fs::write(
+            f.path("/usr/lib/systemd/system/unrelated.service"),
+            b"arbitrary\x00invalid\xfftext",
+        )?;
+        fs::set_permissions(
+            f.path("/usr/lib/systemd/system/unrelated.service"),
+            fs::Permissions::from_mode(0o400),
+        )?;
+        evidence.current(&f.root, &p, f.parent)?;
+        assert_eq!(f.prepare(&p)?.sha256, evidence.sha256);
+        let mut changed_parent = f.parent;
+        changed_parent.ino ^= 1;
+        assert!(LocalSearch::prepare(&f.root, f.owner, &p, &token(), changed_parent).is_err());
+        fs::create_dir_all(f.path("/run/systemd/generator"))?;
+        assert!(evidence.current(&f.root, &p, f.parent).is_err());
+        assert_ne!(f.prepare(&p)?.sha256, evidence.sha256);
+        Ok(())
+    }
+    #[test]
+    fn exact_leaf_and_all_applicable_prefix_type_directories_block() -> Result<()> {
+        let f = Fixture::make()?;
+        let p = paths();
+        let u = unit();
+        let candidate = f.path(&format!("{VENDOR}/{u}"));
+        symlink("/dev/null", &candidate)?; // exact target blocked without opening /dev
+        assert!(f.prepare(&p).is_err());
+        fs::remove_file(candidate)?;
+        for base in [
+            u.as_str(),
+            "bundle-service-.service",
+            "bundle-.service",
+            "service",
+        ] {
+            for suffix in [".d", ".wants", ".requires", ".upholds"] {
+                let candidate = f.path(&format!("{VENDOR}/{base}{suffix}"));
+                fs::create_dir(&candidate)?;
+                assert!(f.prepare(&p).is_err(), "{base}{suffix}");
+                fs::remove_dir(candidate)?;
+            }
+        }
+        f.prepare(&p)?;
+        Ok(())
+    }
+    #[test]
+    fn incoming_alias_graph_and_external_chain_fail_closed() -> Result<()> {
+        let f = Fixture::make()?;
+        let p = paths();
+        let a = f.path("/usr/lib/systemd/system/other.service");
+        let b = f.path("/usr/lib/systemd/system/next.service");
+        symlink("next.service", &a)?;
+        fs::write(&b, b"not read")?;
+        f.prepare(&p)?;
+        fs::remove_file(&b)?;
+        symlink(unit(), &b)?;
+        assert!(f.prepare(&p).is_err());
+        fs::remove_file(&b)?;
+        symlink("/some/external/otherwise.service", &b)?;
+        assert!(f.prepare(&p).is_err());
+        fs::remove_file(&b)?;
+        symlink("path/../next.service", &b)?;
+        assert!(f.prepare(&p).is_err());
+        Ok(())
+    }
+    #[test]
+    fn reverse_dependency_literal_not_unrelated_link_target() -> Result<()> {
+        let f = Fixture::make()?;
+        let p = paths();
+        let dir = f.path("/etc/systemd/system/multi-user.target.wants");
+        fs::create_dir(&dir)?;
+        let leaf = dir.join(unit());
+        symlink("/different.service", &leaf)?;
+        assert!(f.prepare(&p).is_err());
+        fs::remove_file(leaf)?;
+        symlink(format!("../{}", unit()), dir.join("other.service"))?;
+        // v257 records other.service, even though its link text names T;
+        // an unrelated reverse entry is not an incoming unit alias.
+        f.prepare(&p)?;
+        fs::remove_file(dir.join("other.service"))?;
+        symlink(
+            format!("{VENDOR}/unrelated.service"),
+            dir.join("other.service"),
+        )?;
+        f.prepare(&p)?;
+        fs::remove_file(dir.join("other.service"))?;
+        fs::remove_dir(&dir)?;
+        symlink("/unknown/dir", &dir)?;
+        assert!(f.prepare(&p).is_err());
+        Ok(())
+    }
+    #[test]
+    fn only_exact_usrmerge_alias_and_original_protected_route() -> Result<()> {
+        let f = Fixture::make()?;
+        let mut p = paths();
+        p.insert(11, VENDOR_ALIAS.to_owned());
+        assert!(f.prepare(&p).is_err());
+        symlink("usr/lib", f.path("/lib"))?;
+        symlink(
+            "/lib/systemd/system/unrelated.service",
+            f.path("/etc/systemd/system/alias.service"),
+        )?;
+        f.prepare(&paths())?;
+        let relative = f.path("/usr/lib/systemd/system/lexical.service");
+        symlink(
+            "../../../../etc/systemd/system/unrelated.service",
+            &relative,
+        )?;
+        // Canonical vendor spelling stays inside the qualified search
+        // path; systemd may resolve the shorter /lib spelling differently.
+        f.prepare(&paths())?;
+        assert!(f.prepare(&p).is_err());
+        fs::remove_file(relative)?;
+        let e = f.prepare(&p)?;
+        let named = f.path("/usr/lib/systemd/system");
+        fs::rename(&named, f.path("/usr/lib/systemd/old"))?;
+        fs::create_dir(&named)?;
+        assert!(e.current(&f.root, &p, f.parent).is_err());
+        fs::remove_file(f.path("/lib"))?;
+        symlink("etc", f.path("/lib"))?;
+        assert!(f.prepare(&p).is_err());
+        Ok(())
+    }
+    #[test]
+    fn strict_path_and_actual_dir_metadata_no_symlink_follow() -> Result<()> {
+        assert_eq!(
+            normalized_target("/etc/systemd/system/x.wants", "../a.service")?,
+            "/etc/systemd/system/a.service"
+        );
+        assert_eq!(
+            normalized_target("/etc/systemd/system", "./a.service")?,
+            "/etc/systemd/system/a.service"
+        );
+        for bad in [
+            "",
+            "../../../../x.service",
+            "a/../x.service",
+            "/a/../x.service",
+            "a.service/",
+            "a\nb.service",
+        ] {
+            assert!(normalized_target("/etc/systemd/system", bad).is_err());
+        }
+        let f = Fixture::make()?;
+        let p = paths();
+        let e = f.prepare(&p)?;
+        fs::set_permissions(f.path(VENDOR), fs::Permissions::from_mode(0o777))?;
+        assert!(e.current(&f.root, &p, f.parent).is_err());
+        fs::set_permissions(f.path(VENDOR), fs::Permissions::from_mode(0o755))?;
+        symlink("/arbitrary", f.path("/run"))?;
+        assert!(f.prepare(&p).is_err());
+        Ok(())
+    }
+    #[test]
+    fn global_inventory_and_child_caps_are_fail_closed() {
+        let mut b = ScanBudget {
+            entries: MAX_ENTRIES - 1,
+            children: MAX_CHILDREN - 1,
+        };
+        b.entries(1).unwrap();
+        b.child().unwrap();
+        assert!(b.entries(1).is_err());
+        assert!(b.child().is_err());
+    }
+}

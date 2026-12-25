@@ -1,5 +1,9 @@
 //! Descriptor-only native service store authority. Never resolve a caller's
 //! storage root, use a pathname cleanup, or execute package content.
+// Dormant authenticated host endpoint proof; no public command connects.
+#[allow(dead_code)]
+mod manager_host;
+pub(in crate::service) use manager_host::HostProof;
 use bundle_core::Result;
 use sha2::{Digest, Sha256};
 use std::{
@@ -184,14 +188,17 @@ fn persistent(file: &File) -> Result<()> {
         _ => Err("service storage requires supported persistent local backing".into()),
     }
 }
-fn safe_mount_flags(file: &File, require_exec: bool) -> Result<u64> {
-    // Query the flags of the actual held native mount, not an fstab path
-    // string. Every child in the service store stays on this same mount.
+fn held_mount_flags(file: &File) -> Result<libc::c_ulong> {
     let mut raw = MaybeUninit::<libc::statvfs>::uninit();
     if unsafe { libc::fstatvfs(file.as_raw_fd(), raw.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error().into());
     }
-    let flags = unsafe { raw.assume_init() }.f_flag;
+    Ok(unsafe { raw.assume_init() }.f_flag)
+}
+fn safe_mount_flags(file: &File, require_exec: bool) -> Result<u64> {
+    // Query the flags of the actual held native mount, not an fstab path
+    // string. Every child in the service store stays on this same mount.
+    let flags = held_mount_flags(file)?;
     // Linux statvfs ST_NODEV is bit 4. Do not infer from a filesystem type.
     const NODEV: libc::c_ulong = 4;
     if flags & NODEV == 0 || flags & libc::ST_NOSUID == 0 {
@@ -358,7 +365,9 @@ impl Route {
         Self::open(&["etc"], false, false)
     }
     fn open(parts: &[&str], private: bool, require_exec: bool) -> Result<Self> {
-        let root = slash()?;
+        Self::open_from(slash()?, parts, private, require_exec)
+    }
+    fn open_from(root: File, parts: &[&str], private: bool, require_exec: bool) -> Result<Self> {
         native(&root)?;
         let mark = Stamp::fd(&root)?.dir(0, None, None, None)?;
         let mut s = Self {
@@ -430,6 +439,80 @@ impl Route {
         self.dirs.iter().map(|(_, s)| *s)
     }
 }
+/// Fixed protected native `/etc/systemd/system` route. A unit is trusted
+/// configuration, not service payload/state: its actual persistent backing
+/// must be writable, but does not inherit S2 nodev/nosuid/exec requirements.
+/// This proof is read-only and exposes no publication operation.
+pub(super) struct UnitDirectory {
+    route: Route,
+    root_identity: Identity,
+    flags: u64,
+}
+impl UnitDirectory {
+    pub(super) fn open(admin: &Admin) -> Result<Self> {
+        // Walk from the exact original authenticated Administrator root FD,
+        // never from an independently reacquired slash or caller path. The
+        // clone is not the Store's separately locked var-root descriptor.
+        let root = admin.root_anchor()?.try_clone()?;
+        let root_identity = admin.root_id;
+        let route = Route::open_from(root, &["etc", "systemd", "system"], false, false)?;
+        let flags = Self::qualified_flags(route.end())?;
+        let s = Self {
+            route,
+            root_identity,
+            flags,
+        };
+        s.current(admin)?;
+        Ok(s)
+    }
+    fn qualified_flags(dir: &File) -> Result<u64> {
+        persistent(dir)?;
+        let flags = held_mount_flags(dir)?;
+        if flags & libc::ST_RDONLY != 0 {
+            return Err("service unit directory requires writable persistent local backing".into());
+        }
+        Ok(flags as u64)
+    }
+    pub(super) fn current(&self, admin: &Admin) -> Result<()> {
+        let same_root = || -> Result<()> {
+            admin.anchors()?;
+            if admin.root_id != self.root_identity
+                || self.route.dirs[0].1.id != self.root_identity
+                || Stamp::fd(&self.route.dirs[0].0)?.id != self.root_identity
+            {
+                return Err(CHANGED.into());
+            }
+            Ok(())
+        };
+        same_root()?;
+        self.route.current()?;
+        if Self::qualified_flags(self.route.end())? != self.flags {
+            return Err(CHANGED.into());
+        }
+        for (dir, stamp) in &self.route.dirs {
+            let now = Stamp::fd(dir)?.dir(0, Some(0), None, None)?;
+            if !stamp.dir_authority(now) {
+                return Err(CHANGED.into());
+            }
+            no_acl(dir, true)?;
+        }
+        self.route.current()?;
+        if Self::qualified_flags(self.route.end())? != self.flags {
+            return Err(CHANGED.into());
+        }
+        same_root()
+    }
+    pub(super) fn end(&self) -> &File {
+        self.route.end()
+    }
+    pub(super) fn flags(&self) -> u64 {
+        self.flags
+    }
+    pub(super) fn stamps(&self) -> impl Iterator<Item = Stamp> + '_ {
+        self.route.stamps()
+    }
+}
+
 fn proc_kind(file: &File, mount: Option<u64>, kind: u32) -> Result<Stamp> {
     let s = Stamp::fd(file)?;
     if fs_magic(file)? != libc::PROC_SUPER_MAGIC as libc::c_long
@@ -560,6 +643,14 @@ impl Admin {
         }
         self.anchors()?;
         credentials()
+    }
+    /// Borrow the exact original authenticated host root for a passive
+    /// qualified load-path walk. No replacement path or new root open.
+    pub(super) fn root_anchor(&self) -> Result<&File> {
+        self.check()?;
+        Stamp::fd(&self.root)?.dir(0, Some(0), None, None)?;
+        native(&self.root)?;
+        Ok(&self.root)
     }
     /// Count the genuine held /proc/<self>/fd directory, and additionally
     /// check actual free slots below a bounded RLIMIT_NOFILE window. The
