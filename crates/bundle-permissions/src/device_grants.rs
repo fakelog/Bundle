@@ -312,7 +312,7 @@ fn native_observation(mode: DeviceGrantMode, decided: bool, retry: bool) -> Resu
 
 impl Policy {
     pub(super) fn observe_device_choice(&self, key: &str) -> Result<Observation> {
-        if !self.document_binding.is_profile_v2() {
+        if !self.profile_contract.requires_native_local() {
             return if self.serial_devices.contains(key) {
                 observe_serial(Some(&self.base), key)
             } else {
@@ -357,7 +357,7 @@ impl Policy {
         paths: &BTreeSet<String>,
         validate: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        if self.document_binding.is_profile_v2() {
+        if self.profile_contract.requires_native_local() {
             return Err("profile-v2 requires exact verified publisher for device grants".into());
         }
         if !self.devices.iter().any(|d| d == key) {
@@ -379,7 +379,7 @@ impl Policy {
         publisher: Option<&[u8; 32]>,
         validate: impl Fn() -> Result<()>,
     ) -> Result<()> {
-        if !self.document_binding.is_profile_v2() {
+        if !self.profile_contract.requires_native_local() {
             return Err("expected native profile-v2 grant".into());
         }
         if !self.devices.iter().any(|d| d == key) || self.serial_devices.contains(key) {
@@ -605,7 +605,7 @@ impl Policy {
     /// the existing pending-only marker transition instead of replacement.
     pub(super) fn change_device(&self, key: &str, grant: bool) -> Result<()> {
         let serial = self.serial_devices.contains(key);
-        if self.document_binding.is_profile_v2() && !serial {
+        if self.profile_contract.requires_native_local() && !serial {
             if grant {
                 return Err(
                     "profile-v2 requires exact verified publisher for device grants".into(),

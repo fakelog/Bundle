@@ -611,7 +611,7 @@ pub fn inspect_native_device<T>(
     discover: impl FnOnce() -> T,
 ) -> bundle_core::Result<(device_grants::DeviceGrantMode, T)> {
     manifest.validate()?;
-    if !manifest.document_recipient_profile_v2()
+    if !manifest.profile_contract().requires_native_local()
         || !manifest
             .devices()
             .any(|(n, d, _)| n == name && !d.is_serial())

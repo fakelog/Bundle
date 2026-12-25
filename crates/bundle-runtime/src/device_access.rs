@@ -90,7 +90,7 @@ pub fn device_inventory_pinned(
             None => (None, None),
         };
         (mode, Some(fingerprint), Some(token))
-    } else if package.manifest.document_recipient_profile_v2() {
+    } else if package.manifest.profile_contract().requires_native_local() {
         let (mode, candidates) = bundle_permissions::inspect_native_device(
             &package.digest,
             &package.manifest,
@@ -239,13 +239,13 @@ pub fn grant_device_paths_conditional(
             || selection.recheck_metadata(),
         );
     }
-    if !package.manifest.document_recipient_profile_v2() {
+    if !package.manifest.profile_contract().requires_native_local() {
         super::require_trust(&package)?;
     }
     // Reject incomplete, stale or non-matching choices before creating a
     // profile. The launcher rechecks the entire set independently.
     bundle_sandbox::validate_device_paths(selector, paths)?;
-    if package.manifest.document_recipient_profile_v2() {
+    if package.manifest.profile_contract().requires_native_local() {
         let policy = Policy::open(&package.digest, &package.manifest)?;
         return policy.grant_device_paths_verified(
             &format!("device={name}"),
@@ -288,7 +288,7 @@ pub fn change_named_device(
         // unsupported legacy XDG path may only reduce an existing profile.
         return bundle_permissions::revoke_serial_paths(&package.digest, &package.manifest, &key);
     }
-    if package.manifest.document_recipient_profile_v2() {
+    if package.manifest.profile_contract().requires_native_local() {
         let policy = Policy::open(&package.digest, &package.manifest)?;
         return if grant {
             policy.change_verified(&key, package.publisher.as_ref())
