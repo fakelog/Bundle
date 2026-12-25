@@ -149,10 +149,15 @@ fn observe(
         }
         return local::observe(base, &row.scope, row.required());
     }
+    let document_host = if binding.is_profile_v2() {
+        Some(host.ok_or("native document profile unavailable")?)
+    } else {
+        None
+    };
     let Some(base) = base else {
         return Ok("disabled");
     };
-    let present = |name: &str| match host {
+    let present = |name: &str| match document_host {
         Some(h) => host::strict_marker(h, binding, name),
         None => local::marker_present(base, name),
     };
@@ -368,6 +373,18 @@ fn apply_portals(
     binding: &DocumentBinding,
     touched: &mut bool,
 ) -> bool {
+    let document_host = if binding.is_profile_v2() {
+        let Some(host) = host else {
+            for row in rows.iter_mut().filter(|r| r.group() != CHOICES) {
+                row.local_result = "unknown";
+                row.portal.status = "unknown";
+            }
+            return false;
+        };
+        Some(host)
+    } else {
+        None
+    };
     let base = chain.profile.as_ref().map(profile::at);
     let mut available = Vec::new();
     // Acquire non-blocking locks in fixed order. Cancel all local integration
@@ -395,7 +412,7 @@ fn apply_portals(
             row.portal.status = "unknown";
             continue;
         };
-        let mut disable = |name: &str| match host {
+        let mut disable = |name: &str| match document_host {
             Some(h) => host::disable(h, &guard, binding, name, touched),
             None => local::disable_marker(base, name, touched),
         };
@@ -428,7 +445,7 @@ fn apply_portals(
         match binding.for_permission(*p) {
             Ok(recipient) => {
                 consulted = true;
-                let mut result = if host.is_some() {
+                let mut result = if document_host.is_some() {
                     remote::withdraw_recipient_guarded(recipient.id(), &|| {
                         guard
                             .current(chain, host)
@@ -483,6 +500,10 @@ pub fn revoke_all_permissions(
         return Err("expected the target non-root user".into());
     }
     manifest.validate()?;
+    let contract = manifest.profile_contract();
+    if contract.uses_scoped_documents() && !contract.requires_native_local() {
+        return Err("native document profile unavailable".into());
+    }
     let serial_keys = device_grants::serial_keys(manifest);
     let mut report = WithdrawalReport {
         schema: 1,
@@ -528,7 +549,7 @@ pub fn revoke_all_permissions(
         .iter()
         .any(|r| r.required() || device_grants::named(&r.scope) || r.group() != CHOICES)
         || !serial_keys.is_empty();
-    let (host, mut legacy) = if manifest.document_recipient_profile_v2() {
+    let (host, mut legacy) = if contract.requires_native_local() {
         match NativeDocumentChain::inspect(digest, apply && provision, &mut touched) {
             Ok(native) => (Some(native), None),
             Err(_) => {
@@ -557,9 +578,11 @@ pub fn revoke_all_permissions(
         (None, Some(chain))
     };
     let host = host.as_ref();
-    let binding = match host {
-        Some(h) => DocumentBinding::profile_v2(h.proof(), digest)?,
-        None => DocumentBinding::legacy(digest),
+    let binding = if contract.uses_scoped_documents() {
+        let h = host.ok_or("native document profile unavailable")?;
+        DocumentBinding::profile_v2(h.proof(), digest)?
+    } else {
+        DocumentBinding::legacy(digest)
     };
     let chain = host
         .map(|h| h.chain())
