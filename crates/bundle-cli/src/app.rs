@@ -22,6 +22,7 @@ bundle app launcher-path ID [--null]
 bundle app update ID FILE [--allow-unsigned] [--from CURRENT_DIGEST]
 bundle app rollback ID
 bundle app rollback ID --from DIGEST --to DIGEST [--json]
+bundle app rollback-review ID [--json]
 bundle app repair ID FILE --slot active|previous --expected-digest DIGEST [--json]
 bundle app migrate-data ID
 bundle app backup-data ID NEW_DIRECTORY [--previous] [--allow-unsigned]
@@ -284,6 +285,9 @@ pub fn command(args: &[OsString]) -> Result<()> {
     }
     if cmd == "repair" {
         return store::repair::command(args);
+    }
+    if cmd == "rollback-review" {
+        return store::rollback_review::command(args);
     }
     if cmd == "rollback" {
         if let [name] = args {

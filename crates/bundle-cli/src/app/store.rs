@@ -4,6 +4,7 @@ pub(crate) mod deploy;
 mod durable;
 pub(super) mod gc_plan;
 pub(super) mod repair;
+pub(super) mod rollback_review;
 pub(crate) use durable::{DurableRevision, RevisionCheck, StoreIdentity};
 
 use bundle_core::{Result, validate_id};

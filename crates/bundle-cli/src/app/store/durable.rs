@@ -1,12 +1,14 @@
 //! Held directory and file authority for explicit, durable store mutations.
 //! Reading/listing a store deliberately does not acquire this proof or sync it.
+mod review;
 use super::{MAX_REGISTRY, Registry, Revision, parse_registry};
 use bundle_core::Result;
 use bundle_format::Package;
+pub(super) use review::{ReviewLeaf, ReviewObjects};
 use std::{
     ffi::{CStr, CString},
     fs::{self, File, OpenOptions},
-    io,
+    io::{self, Read, Seek, SeekFrom},
     mem::MaybeUninit,
     os::{
         fd::{AsRawFd, FromRawFd},
@@ -317,7 +319,7 @@ impl StoreIdentity {
             mark,
         })
     }
-    fn check(&self, configured: &Path, canonical: &Path, root: &File) -> Result<()> {
+    pub(super) fn check(&self, configured: &Path, canonical: &Path, root: &File) -> Result<()> {
         if configured.as_os_str() != self.configured.as_os_str()
             || canonical.as_os_str() != self.canonical.as_os_str()
             || DirStamp::read(&self.root)? != self.mark
@@ -938,6 +940,57 @@ impl Drop for Stage {
             let _ = unsafe { libc::unlinkat(self.parent.as_raw_fd(), self.name.as_ptr(), 0) };
         }
     }
+}
+
+// Verify no more bytes than the actual originally observed regular file.
+// A concurrent growth does not turn verification into an unbounded stream.
+struct Bounded<'a> {
+    file: &'a mut File,
+    len: u64,
+    pos: u64,
+}
+impl<'a> Bounded<'a> {
+    fn new(file: &'a mut File, len: u64) -> io::Result<Self> {
+        file.rewind()?;
+        Ok(Self { file, len, pos: 0 })
+    }
+}
+impl Read for Bounded<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let limit = usize::try_from(self.len - self.pos)
+            .unwrap_or(usize::MAX)
+            .min(bytes.len());
+        let count = self.file.read(&mut bytes[..limit])?;
+        self.pos += count as u64;
+        Ok(count)
+    }
+}
+impl Seek for Bounded<'_> {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let next = match from {
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::End(offset) => self.len.checked_add_signed(offset),
+            SeekFrom::Current(offset) => self.pos.checked_add_signed(offset),
+        }
+        .filter(|pos| *pos <= self.len)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "repair source seek beyond observed file",
+            )
+        })?;
+        self.pos = self.file.seek(SeekFrom::Start(next))?;
+        if self.pos != next {
+            return Err(io::Error::other("repair source seek changed"));
+        }
+        Ok(self.pos)
+    }
+}
+
+/// Reuse the exact observed length for a bounded regular-file verification.
+/// Callers check the held/named stamps across this potentially slow operation.
+pub(super) fn verify_observed(file: &mut File, mark: FileStamp) -> Result<Package> {
+    bundle_runtime::verify(&mut Bounded::new(file, mark.len())?)
 }
 
 /// Store-anchored metadata witness for a verified outgoing rollback

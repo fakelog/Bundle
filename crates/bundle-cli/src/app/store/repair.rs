@@ -2,7 +2,7 @@
 //! Never changes an active/previous registry pair, grants, or runtime state.
 use super::{
     DurableRevision, Entry, Revision, Store,
-    durable::{FileStamp, MountStamp, RepairMounts, reopen_repair},
+    durable::{FileStamp, MountStamp, RepairMounts, reopen_repair, verify_observed},
     is_digest,
 };
 use bundle_core::Result;
@@ -10,7 +10,7 @@ use bundle_format::Package;
 use std::{
     ffi::{CString, OsString},
     fs::{self, File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
 };
@@ -80,51 +80,6 @@ impl<'a> Selected<'a> {
     }
 }
 
-// Verify no more bytes than the actual originally observed regular source.
-// A concurrent growth does not turn verification into an unbounded stream.
-struct Bounded<'a> {
-    file: &'a mut File,
-    len: u64,
-    pos: u64,
-}
-impl<'a> Bounded<'a> {
-    fn new(file: &'a mut File, len: u64) -> io::Result<Self> {
-        file.rewind()?;
-        Ok(Self { file, len, pos: 0 })
-    }
-}
-impl Read for Bounded<'_> {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let limit = usize::try_from(self.len - self.pos)
-            .unwrap_or(usize::MAX)
-            .min(bytes.len());
-        let count = self.file.read(&mut bytes[..limit])?;
-        self.pos += count as u64;
-        Ok(count)
-    }
-}
-impl Seek for Bounded<'_> {
-    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-        let next = match from {
-            SeekFrom::Start(offset) => Some(offset),
-            SeekFrom::End(offset) => self.len.checked_add_signed(offset),
-            SeekFrom::Current(offset) => self.pos.checked_add_signed(offset),
-        }
-        .filter(|pos| *pos <= self.len)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "repair source seek beyond observed file",
-            )
-        })?;
-        self.pos = self.file.seek(SeekFrom::Start(next))?;
-        if self.pos != next {
-            return Err(io::Error::other("repair source seek changed"));
-        }
-        Ok(self.pos)
-    }
-}
-
 struct Source {
     file: File,
     mark: FileStamp,
@@ -149,7 +104,7 @@ impl Source {
         {
             return Err("repair source changed while opening the regular file".into());
         }
-        let package = bundle_runtime::verify(&mut Bounded::new(&mut file, mark.len())?)?;
+        let package = verify_observed(&mut file, mark)?;
         let value = Self {
             file,
             mark,
@@ -335,8 +290,7 @@ impl<'a> Repair<'a> {
             self.check_full()?;
             self.target(&target.file, mark, location)?;
             // Reconfirm the actual persisted bytes, not a reopened pathname.
-            let verified =
-                bundle_runtime::verify(&mut Bounded::new(&mut target.file, mark.len())?)?;
+            let verified = verify_observed(&mut target.file, mark)?;
             self.selected.verify_package(&verified)?;
             self.target(&target.file, mark, location)?;
             target.sync(self.objects()?)?;
