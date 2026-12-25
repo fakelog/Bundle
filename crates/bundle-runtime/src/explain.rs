@@ -162,7 +162,7 @@ pub fn explain_permissions_with_scratch(
     // follow a second (possibly alternate HOME/XDG) ordinary state path for
     // a possible system input, even if its matched root rule is empty.
     let publisher_status = if outside {
-        if tree && manifest.document_recipient_profile_v2() {
+        if tree && manifest.profile_contract().requires_native_local() {
             // For the new native tree launch, use the noncreating rooted
             // audit, not a legacy pin observed through another path.
             super::audit_persistent_permissions(&package)

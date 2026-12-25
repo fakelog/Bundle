@@ -465,7 +465,7 @@ impl Managed<'_> {
             self.intent.require_interactive(&self.input)?;
         }
         if package.filesystem == bundle_fs::tree::NAME
-            && package.manifest.document_recipient_profile_v2()
+            && package.manifest.profile_contract().requires_native_local()
         {
             // Actual tree's ordinary native publisher is checked against
             // the same rooted profile before digest provisioning in Shared.
