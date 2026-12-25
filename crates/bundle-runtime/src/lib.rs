@@ -276,10 +276,40 @@ fn require_tree_launch_credentials() -> Result<()> {
     Ok(())
 }
 
+fn verified_permission_package(
+    file: &mut std::fs::File,
+    expected: Option<&str>,
+    document_operation: bool,
+) -> Result<Package> {
+    let package = verify_snapshot(file)?;
+    if expected.is_some_and(|key| key != package.key()) {
+        return Err("package SHA-256 does not match expected digest".into());
+    }
+    if document_operation && package.manifest.profile_contract().documents_disabled() {
+        return Err("document recipient unavailable".into());
+    }
+    Ok(package)
+}
+
 pub fn inspect_permissions(
     file: &mut std::fs::File,
 ) -> Result<(Package, bundle_permissions::PermissionView)> {
-    let package = verify_snapshot(file)?;
+    inspect_permissions_inner(file, false)
+}
+
+/// Refuse unavailable document operations before inspecting a local profile.
+#[doc(hidden)]
+pub fn inspect_document_permissions(
+    file: &mut std::fs::File,
+) -> Result<(Package, bundle_permissions::PermissionView)> {
+    inspect_permissions_inner(file, true)
+}
+
+fn inspect_permissions_inner(
+    file: &mut std::fs::File,
+    document_operation: bool,
+) -> Result<(Package, bundle_permissions::PermissionView)> {
+    let package = verified_permission_package(file, None, document_operation)?;
     let view = bundle_permissions::PermissionView::open(&package.digest, &package.manifest)?;
     Ok((package, view))
 }
@@ -337,10 +367,24 @@ pub fn policy_pinned(
     file: &mut std::fs::File,
     expected: Option<&str>,
 ) -> Result<(Package, bundle_permissions::Policy)> {
-    let package = verify_snapshot(file)?;
-    if expected.is_some_and(|key| key != package.key()) {
-        return Err("package SHA-256 does not match expected digest".into());
-    }
+    policy_pinned_inner(file, expected, false)
+}
+
+/// Verify the package and document scheme before creating a document profile.
+#[doc(hidden)]
+pub fn document_policy_pinned(
+    file: &mut std::fs::File,
+    expected: Option<&str>,
+) -> Result<(Package, bundle_permissions::Policy)> {
+    policy_pinned_inner(file, expected, true)
+}
+
+fn policy_pinned_inner(
+    file: &mut std::fs::File,
+    expected: Option<&str>,
+    document_operation: bool,
+) -> Result<(Package, bundle_permissions::Policy)> {
+    let package = verified_permission_package(file, expected, document_operation)?;
     let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
     Ok((package, policy))
 }
@@ -405,7 +449,8 @@ pub fn retry_permission(
             || policy.retry_required(scope),
         );
     }
-    let (package, policy) = policy_pinned(file, expected)?;
+    let document_operation = matches!(scope, "documents" | "document-folders" | "documents-write");
+    let (package, policy) = policy_pinned_inner(file, expected, document_operation)?;
     if package.manifest.profile_contract().requires_native_local() {
         return policy.retry_required_verified(scope, package.publisher.as_ref());
     }

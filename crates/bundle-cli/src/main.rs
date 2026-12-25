@@ -169,8 +169,12 @@ fn change_permissions(path: &Path, expected: Option<&str>, name: &str, grant: bo
         }
         return Ok(());
     }
-    let (package, policy) =
-        bundle_runtime::policy_pinned(&mut File::open(path)?, digest.as_deref())?;
+    let document_scope = matches!(name, "documents" | "document-folders" | "documents-write");
+    let (package, policy) = if document_scope {
+        bundle_runtime::document_policy_pinned(&mut File::open(path)?, digest.as_deref())?
+    } else {
+        bundle_runtime::policy_pinned(&mut File::open(path)?, digest.as_deref())?
+    };
     if grant && name == "documents-write" {
         return policy.choose_writable_document_verified(
             &package.manifest,
@@ -212,8 +216,8 @@ fn change_permissions(path: &Path, expected: Option<&str>, name: &str, grant: bo
         );
         return Ok(());
     }
-    let native_local_grant = !matches!(name, "documents" | "document-folders" | "documents-write")
-        && package.manifest.profile_contract().requires_native_local();
+    let native_local_grant =
+        !document_scope && package.manifest.profile_contract().requires_native_local();
     if grant {
         if !native_local_grant {
             bundle_runtime::require_trust(&package)?;

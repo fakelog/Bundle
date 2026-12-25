@@ -21,7 +21,7 @@ pub(super) const HELP: &str = "  bundle documents choose [--sha256 DIGEST] FILE 
   bundle documents [folders|writable] revoke --sha256 DIGEST --if-entry-state TOKEN FILE DOC_ID --json";
 
 fn list(path: &Path, json: bool, permission: Permission) -> Result<()> {
-    let (package, view) = bundle_runtime::inspect_permissions(&mut File::open(path)?)?;
+    let (package, view) = bundle_runtime::inspect_document_permissions(&mut File::open(path)?)?;
     if !package.manifest.builtins().any(|p| p == permission) {
         return Err(format!("{} permission not requested", permission.name()).into());
     }
@@ -63,7 +63,7 @@ fn list(path: &Path, json: bool, permission: Permission) -> Result<()> {
 fn revoke(path: &Path, expected: Option<&str>, id: &str, permission: Permission) -> Result<()> {
     let expected = expected.map(expected_digest).transpose()?;
     let (package, policy) =
-        bundle_runtime::policy_pinned(&mut File::open(path)?, expected.as_deref())?;
+        bundle_runtime::document_policy_pinned(&mut File::open(path)?, expected.as_deref())?;
     // Match permission cleanup semantics: revocation is allowed after untrust.
     policy.revoke_portal_item(permission, id)?;
     println!(
@@ -141,7 +141,8 @@ fn read_path(
     match action {
         ReadAction::Choose(expected) => {
             let digest = expected.map(expected_digest).transpose()?;
-            let (pkg, policy) = bundle_runtime::policy_pinned(&mut file, digest.as_deref())?;
+            let (pkg, policy) =
+                bundle_runtime::document_policy_pinned(&mut file, digest.as_deref())?;
             if permission == Permission::DocumentFolders {
                 let selected = policy.choose_read_folder(
                     &pkg.manifest,
@@ -173,7 +174,7 @@ fn read_path(
             }
         }
         ReadAction::Path(id) => {
-            let (_, view) = bundle_runtime::inspect_permissions(&mut file)?;
+            let (_, view) = bundle_runtime::inspect_document_permissions(&mut file)?;
             if permission == Permission::DocumentFolders {
                 let info = view.read_folder_path(id)?;
                 print_read_path(
@@ -200,7 +201,7 @@ fn read_path(
 fn reserve(path: &Path, expected: Option<&str>, json: bool) -> Result<()> {
     let digest = expected.map(expected_digest).transpose()?;
     let (package, policy) =
-        bundle_runtime::policy_pinned(&mut File::open(path)?, digest.as_deref())?;
+        bundle_runtime::document_policy_pinned(&mut File::open(path)?, digest.as_deref())?;
     let (id, name) = policy.reserve_writable_document_verified(
         &package.manifest,
         &package.digest,
@@ -210,7 +211,7 @@ fn reserve(path: &Path, expected: Option<&str>, json: bool) -> Result<()> {
 }
 
 fn writable_path(path: &Path, id: &str, json: bool) -> Result<()> {
-    let (package, view) = bundle_runtime::inspect_permissions(&mut File::open(path)?)?;
+    let (package, view) = bundle_runtime::inspect_document_permissions(&mut File::open(path)?)?;
     let name = view.writable_document_basename(id)?;
     receipt(
         &package.manifest.id,

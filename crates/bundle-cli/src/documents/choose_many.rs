@@ -48,7 +48,9 @@ pub(super) fn command(tail: &[OsString]) -> Result<()> {
     let Ok(mut fd) = File::open(Path::new(path)) else {
         return early_failure("could not open the package");
     };
-    let Ok((package, policy)) = bundle_runtime::policy_pinned(&mut fd, expected.as_deref()) else {
+    let Ok((package, policy)) =
+        bundle_runtime::document_policy_pinned(&mut fd, expected.as_deref())
+    else {
         return early_failure(
             "could not verify the package, expected digest, or permission profile",
         );
