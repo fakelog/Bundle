@@ -152,6 +152,14 @@ impl PortalDecisions {
         {
             return Err("selected portal scope is not declared by the verified package".into());
         }
+        if policy.document_binding.is_no_documents()
+            && (selection.scope().is_some()
+                || SCOPES
+                    .into_iter()
+                    .any(|scope| policy.requested.contains(&scope)))
+        {
+            return Err("document recipient unavailable".into());
+        }
         policy.validate_document_root()?;
         let dir = profile(policy)?;
         let mut guards = Vec::new();

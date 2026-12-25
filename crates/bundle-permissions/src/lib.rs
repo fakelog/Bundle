@@ -558,6 +558,9 @@ impl Policy {
     }
 
     fn bus_context(&self) -> Result<bus::Context> {
+        if self.document_binding.is_no_documents() {
+            return Err("document recipient unavailable".into());
+        }
         if !self.document_binding.is_profile_v2() {
             return Ok(bus::Context::host());
         }
@@ -600,6 +603,9 @@ impl Policy {
         &self,
         ctx: bus::Context,
     ) -> Result<Option<documents::writable::selected::HostSourceWitness>> {
+        if self.document_binding.is_no_documents() {
+            return Err("document recipient unavailable".into());
+        }
         if ctx == bus::Context::profile_v2_host() {
             if self.bus_context()? != ctx {
                 return Err("document host policy context changed".into());
@@ -2147,6 +2153,9 @@ impl PermissionView {
         p: Permission,
         operation: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<T>,
     ) -> Result<T> {
+        if self.document_binding.is_no_documents() {
+            return Err("document recipient unavailable".into());
+        }
         if !self.document_binding.is_profile_v2() {
             return operation(&|| Ok(()));
         }

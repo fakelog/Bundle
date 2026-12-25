@@ -149,6 +149,9 @@ fn observe(
         }
         return local::observe(base, &row.scope, row.required());
     }
+    if binding.is_no_documents() {
+        return Err("document recipient unavailable".into());
+    }
     let document_host = if binding.is_profile_v2() {
         Some(host.ok_or("native document profile unavailable")?)
     } else {
@@ -186,10 +189,12 @@ fn snapshot(
     let mut guards = BTreeMap::new();
     for group in std::iter::once(CHOICES).chain(PORTALS.iter().map(|(_, g)| *g)) {
         if rows.iter().any(|r| r.group() == group) {
-            guards.insert(
-                group,
-                RowGuard::acquire(chain, host, group, false, &mut false),
-            );
+            let guard = if group != CHOICES && binding.is_no_documents() {
+                Err("unknown")
+            } else {
+                RowGuard::acquire(chain, host, group, false, &mut false)
+            };
+            guards.insert(group, guard);
         }
     }
     let sample = || {
@@ -373,6 +378,13 @@ fn apply_portals(
     binding: &DocumentBinding,
     touched: &mut bool,
 ) -> bool {
+    if binding.is_no_documents() {
+        for row in rows.iter_mut().filter(|r| r.group() != CHOICES) {
+            row.local_result = "unknown";
+            row.portal.status = "unknown";
+        }
+        return false;
+    }
     let document_host = if binding.is_profile_v2() {
         let Some(host) = host else {
             for row in rows.iter_mut().filter(|r| r.group() != CHOICES) {

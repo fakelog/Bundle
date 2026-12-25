@@ -283,6 +283,9 @@ impl ChoicesGuard {
         let name = crate::DocumentScope::from_permission(scope)
             .map_err(|_| "expected selected document or folder permission")?
             .lock_leaf();
+        if policy.document_binding.is_no_documents() {
+            return Err("document recipient unavailable".into());
+        }
         Self::lock(policy, profile, name, true)
     }
 

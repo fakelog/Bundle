@@ -213,6 +213,9 @@ fn strict_lock(policy: &Policy, name: &str, wait: bool) -> Result<File> {
     if !matches!(name, PICKER | LOCK | CHOICES | COPY_LOCK) {
         return Err("invalid selected writable lock".into());
     }
+    if policy.document_binding.is_no_documents() {
+        return Err("document recipient unavailable".into());
+    }
     if policy.document_binding.is_profile_v2() {
         let file = policy.private_lock_file(name)?;
         if wait {
