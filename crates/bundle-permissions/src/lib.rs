@@ -2026,21 +2026,22 @@ fn existing_choices_lock(base: &Path) -> Result<Option<fs::File>> {
 
 impl PermissionView {
     pub fn open(digest: &[u8; 32], manifest: &Manifest) -> Result<Self> {
-        let host = manifest
-            .document_recipient_profile_v2()
+        let contract = manifest.profile_contract();
+        let host = contract
+            .requires_native_local()
             .then(|| withdraw::NativeDocumentChain::passive(digest))
             .transpose()?;
-        let (base, binding) = if let Some(host) = &host {
-            let binding = DocumentBinding::profile_v2(host.proof(), digest)?;
-            let base = host
-                .profile_fd()
-                .map(|fd| PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd())));
-            (base, binding)
+        let binding = if contract.uses_scoped_documents() {
+            let host = host.as_ref().ok_or("native document profile unavailable")?;
+            DocumentBinding::profile_v2(host.proof(), digest)?
         } else {
-            (
-                Policy::existing_profile(digest)?,
-                DocumentBinding::legacy(digest),
-            )
+            DocumentBinding::legacy(digest)
+        };
+        let base = if let Some(host) = &host {
+            host.profile_fd()
+                .map(|fd| PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd())))
+        } else {
+            Policy::existing_profile(digest)?
         };
         let capture = |base: Option<&Path>| {
             manifest
@@ -2118,6 +2119,9 @@ impl PermissionView {
     }
 
     fn held_document_marker(&self, scope: DocumentScope) -> Result<bool> {
+        if !self.document_binding.is_profile_v2() {
+            return Err("native document profile unavailable".into());
+        }
         let host = self
             .document_host
             .as_ref()
@@ -2134,9 +2138,13 @@ impl PermissionView {
         p: Permission,
         operation: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<T>,
     ) -> Result<T> {
-        let Some(host) = &self.document_host else {
+        if !self.document_binding.is_profile_v2() {
             return operation(&|| Ok(()));
-        };
+        }
+        let host = self
+            .document_host
+            .as_ref()
+            .ok_or("native document profile unavailable")?;
         let recipient = self.document_binding.for_permission(p)?;
         let guard = host
             .read_guard(recipient.lock())
@@ -2166,7 +2174,7 @@ impl PermissionView {
             return Err("documents-write was not requested".into());
         }
         let recipient = self.document_binding.for_permission(p)?;
-        if self.document_host.is_some() {
+        if self.document_binding.is_profile_v2() {
             return self.document_scope_operation(p, |current| {
                 documents::review::writable_name_guarded(&self.app_id, recipient, id, current)
             });
@@ -2179,7 +2187,7 @@ impl PermissionView {
         if !self.requested.contains(&p) {
             return Err("portal permission not requested".into());
         }
-        if self.document_host.is_some() {
+        if self.document_binding.is_profile_v2() {
             return self.document_scope_operation(p, |current| {
                 Ok(
                     documents::review::inventory_guarded(&self.app_id, recipient, current)?
@@ -2280,17 +2288,24 @@ impl PermissionView {
     }
 
     fn marker(&self, name: &str) -> Result<bool> {
-        if self.document_host.is_some()
-            && let Some(scope) = DocumentScope::ALL
+        if self.document_binding.is_profile_v2() {
+            self.document_host
+                .as_ref()
+                .ok_or("native document profile unavailable")?;
+            if let Some(scope) = DocumentScope::ALL
                 .into_iter()
                 .find(|scope| scope.permission().name() == name)
-        {
-            return self.document_scope_operation(scope.permission(), |_| {
-                self.held_document_marker(scope)
-            });
+            {
+                return self.document_scope_operation(scope.permission(), |_| {
+                    self.held_document_marker(scope)
+                });
+            }
         }
         let name = self.document_binding.marker_name(name);
-        if let Some(host) = &self.document_host {
+        if let Some(host) = &self.document_host
+            && (self.document_binding.is_profile_v2()
+                || !self.document_binding.contains_marker(name))
+        {
             return self.document_operation(|| {
                 host.profile_fd()
                     .map(|dir| native_choice::marker_at(dir, name))
