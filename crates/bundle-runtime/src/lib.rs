@@ -953,7 +953,9 @@ fn launch(
             check_system()?;
             if let Some((input, intent)) = managed_request {
                 if shared.system.is_some() {
-                    let reason = if intent.edit_existing() {
+                    let reason = if intent.copy_selection().is_some() {
+                        "managed sealed copy selection cannot use system-slot approval"
+                    } else if intent.edit_existing() {
                         "managed existing-file edit cannot use system-slot approval"
                     } else if intent.folder_selection() {
                         "managed folder selection cannot use system-slot approval"
@@ -1011,6 +1013,14 @@ fn launch(
     let managed_folder_expected =
         matches!(&action, Launch::Managed(m) if m.intent.folder_selection());
     let managed_edit_expected = matches!(&action, Launch::Managed(m) if m.intent.edit_existing());
+    // Copy authority is a different selection from persistent read exports.
+    // Retain its exact one-versus-batch intent even if no receipt was returned.
+    let managed_copy_selection = match &action {
+        Launch::Managed(m) => m.intent.copy_selection(),
+        _ => None,
+    };
+    let mut managed_copy = None;
+    let mut managed_copies = None;
     let mut managed_edit = None;
     let mut managed_folder = None;
     let mut managed_selected = None;
@@ -1153,6 +1163,66 @@ fn launch(
                 let expected_id = id.to_owned();
                 let expected_path = path.to_owned();
                 managed_edit = Some((receipt, expected_id, expected_path));
+                (&[][..], once)
+            }
+            managed::ManagedIntent::CopyOne | managed::ManagedIntent::CopyMany => {
+                // The installed executable retains the same signed ordinary
+                // profile-v2 authority through required consent and a fresh
+                // independent FileChooser. Never route through portable path
+                // proposals, media copy, or persistent Documents exports.
+                let count = m
+                    .intent
+                    .copy_selection()
+                    .ok_or("missing managed sealed copy selection")?;
+                let once = launch_consent(true, Some((&m.input, m.intent)))?;
+                m.intent.require_interactive(&m.input)?;
+                if once.is_none() {
+                    policy.check_required()?;
+                }
+                check_system()?;
+                let publisher = package
+                    .publisher
+                    .as_ref()
+                    .ok_or("managed sealed copy selection requires the verified publisher")?;
+                m.intent.require_interactive(&m.input)?;
+                let before_commit = || {
+                    // The existing copy backend invokes this before the
+                    // picker, after the complete metadata preparation and
+                    // before content reads, and after sealing. Keep trust
+                    // rooted in the captured native policy, never reopen it
+                    // after acquiring the lease or hold a global lock over IO.
+                    m.intent.require_interactive(&m.input)?;
+                    check_system()
+                };
+                match count {
+                    managed::CopySelection::One => {
+                        let receipt = policy.choose_copy_document(
+                            &package.manifest,
+                            &package.digest,
+                            publisher,
+                            before_commit,
+                        )?;
+                        m.intent.require_interactive(&m.input)?;
+                        check_system()?;
+                        let expected_path = receipt.sandbox_path().to_owned();
+                        managed_copy = Some((receipt, expected_path));
+                    }
+                    managed::CopySelection::Many => {
+                        let receipt = policy.choose_copy_documents(
+                            &package.manifest,
+                            &package.digest,
+                            publisher,
+                            before_commit,
+                        )?;
+                        m.intent.require_interactive(&m.input)?;
+                        check_system()?;
+                        count.check_count(receipt.sandbox_paths().len())?;
+                        let expected_paths = receipt.sandbox_paths().to_vec();
+                        managed_copies = Some((receipt, expected_paths));
+                    }
+                }
+                // No user argv or original host descriptor survives. Earlier
+                // required decisions may persist, but no copy grants do.
                 (&[][..], once)
             }
         },
@@ -1358,7 +1428,107 @@ fn launch(
     // Consent might take minutes. Do not stage a sandbox from a superseded
     // slot or policy, even if every saved user permission still allows it.
     check_system()?;
-    let access = if managed_edit_expected {
+    let access = if let Some(expected) = managed_copy_selection {
+        // Distinct mandatory typed receipt paths. Never fall back to any
+        // saved aggregate read view or another explicit selection. Separately
+        // saved folder/write/etc. scopes retain their ordinary semantics.
+        if managed_edit_expected
+            || managed_edit.is_some()
+            || managed_folder_expected
+            || managed_folder.is_some()
+            || managed_read.is_some()
+            || managed_selected.is_some()
+            || selected.is_some()
+            || folder.is_some()
+            || chosen_document.is_some()
+            || existing.is_some()
+            || copies_selected.is_some()
+            || copy_selected.is_some()
+            || writable_selected.is_some()
+            || !args.is_empty()
+        {
+            return Err("mixed managed sealed copy selection".into());
+        }
+        let publisher = package
+            .publisher
+            .as_ref()
+            .ok_or("managed sealed copy selection requires the verified publisher")?;
+        let access = match expected {
+            managed::CopySelection::One => {
+                if managed_copies.is_some() {
+                    return Err("unexpected managed sealed copy batch".into());
+                }
+                let (receipt, expected_path) =
+                    managed_copy.ok_or("missing confirmed managed sealed copy")?;
+                let access = policy.launch_access_with_selected_copy(
+                    &package.manifest,
+                    &package.digest,
+                    publisher,
+                    once,
+                    receipt,
+                )?;
+                let (_, path) = access
+                    .selected_copy()
+                    .ok_or("missing confirmed managed sealed copy view")?;
+                if access.selected_copies().is_some() || path != expected_path.as_path() {
+                    return Err(
+                        "managed sealed copy view differs from the confirmed selection".into(),
+                    );
+                }
+                expected.check_count(1)?;
+                access
+            }
+            managed::CopySelection::Many => {
+                if managed_copy.is_some() {
+                    return Err("unexpected single managed sealed copy".into());
+                }
+                let (receipt, expected_paths) =
+                    managed_copies.ok_or("missing confirmed managed sealed copy batch")?;
+                expected.check_count(expected_paths.len())?;
+                let access = policy.launch_access_with_selected_copies(
+                    &package.manifest,
+                    &package.digest,
+                    publisher,
+                    once,
+                    receipt,
+                )?;
+                let actual = access
+                    .selected_copies()
+                    .ok_or("missing confirmed managed sealed copy batch view")?;
+                expected.check_count(actual.len())?;
+                // Check both exact lengths before comparing the original
+                // ordered virtual paths; zip must never hide a partial set.
+                if access.selected_copy().is_some()
+                    || actual.len() != expected_paths.len()
+                    || actual
+                        .iter()
+                        .zip(&expected_paths)
+                        .any(|((_, path), expected_path)| *path != expected_path.as_path())
+                {
+                    return Err(
+                        "managed sealed copy batch view differs from the confirmed selection"
+                            .into(),
+                    );
+                }
+                access
+            }
+        };
+        if !access.document_recipient_profile_v2()
+            || access.explicit_optional_scope().is_some()
+            || access.selected_document_view().is_some()
+            || access.selected_folder().is_some()
+            || access.selected_writable().is_some()
+        {
+            return Err(
+                "missing exclusive confirmed managed profile-v2 sealed copy selection".into(),
+            );
+        }
+        // The existing receipt rechecks sealed identity, offsets, sizes and
+        // full count during staging and Phase1/2; sandbox mounts only copies.
+        access
+    } else if managed_copy.is_some() || managed_copies.is_some() {
+        return Err("unexpected managed sealed copy selection".into());
+    } else if managed_edit_expected {
         let (receipt, expected_id, expected_path) =
             managed_edit.ok_or("missing confirmed managed existing-file edit selection")?;
         // Exclusive explicit *selection*, not a change to independently

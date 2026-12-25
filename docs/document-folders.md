@@ -33,7 +33,8 @@ optional. Если отдельно объявить `documents = true`, он т
 [поддерживаемого права](optional-consent.md). В новом отдельном режиме
 [`permission-documents-folders-write-v1`](documents-write.md#редактировать-существующий-файл-через-установленное-приложение)
 read-папка доступна только при отдельно заявленном `document-folders`;
-это не write-папка. Более ранние `permission-v1`
+то же действует в отдельном режиме `permission-documents-folders-write-copy-v1`
+для [одноразовый выбор sealed-копий](open-document.md#одноразовые-копии-через-установленное-приложение). Это не write-папка. Более ранние `permission-v1`
 и `permission-documents-v1` не получают управляющего ключа выбора папки;
 без `managed_launch_actions` аргументы по-прежнему полностью буквальны.
 Старые загрузчики не знают новое значение; манифест влияет на digest,

@@ -34,7 +34,9 @@ pub struct SelectedCopy<'p> {
 }
 
 impl SelectedCopy<'_> {
-    pub(super) fn sandbox_path(&self) -> &Path {
+    /// Read-only virtual identity of this exact opaque selected copy.
+    #[doc(hidden)]
+    pub fn sandbox_path(&self) -> &Path {
         &self.sandbox_path
     }
 
@@ -95,7 +97,9 @@ pub struct SelectedCopies<'p> {
 }
 
 impl SelectedCopies<'_> {
-    pub(super) fn sandbox_paths(&self) -> &[PathBuf] {
+    /// Read-only ordered virtual identities of the complete opaque batch.
+    #[doc(hidden)]
+    pub fn sandbox_paths(&self) -> &[PathBuf] {
         &self.sandbox_paths
     }
 

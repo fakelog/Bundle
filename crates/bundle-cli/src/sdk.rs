@@ -143,6 +143,13 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
                 "  managed_launch_actions: permission-documents-folders-write-v1 (declared; runtime not checked)"
             );
         }
+        if let Some(bundle_core::ManagedLaunchActions::PermissionDocumentsFoldersWriteCopyV1) =
+            manifest.managed_launch_actions
+        {
+            println!(
+                "  managed_launch_actions: permission-documents-folders-write-copy-v1 (declared; runtime not checked)"
+            );
+        }
         for (path, obj) in &s.objects {
             println!("  {:?}: {} {}", path, obj.class, obj.machine);
             for dep in dependencies(&s, path, obj, &names) {
