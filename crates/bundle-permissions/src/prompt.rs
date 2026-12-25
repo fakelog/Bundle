@@ -525,8 +525,8 @@ impl Policy {
                 "Разрешить запрошенный доступ: {}?\n{signature} · SHA-256: {hex_digest}",
                 request.access
             );
-            let outcome = request_consent(&manifest.id, &body, self.bus_context()?).map_err(|e| {
-                format!("could not complete permission prompt: {e}; no decision recorded for this request; check bundle-portal and reopen the package")
+            let outcome = self.consent_context().and_then(|ctx| request_consent(&manifest.id, &body, ctx)).map_err(|e| {
+                format!("could not complete permission prompt: {e}; no decision recorded for this request; check the desktop AccessDialog backend and reopen the package")
             })?;
             if let Outcome::Unanswered(reason) = outcome {
                 return Err(format!(

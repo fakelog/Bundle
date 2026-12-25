@@ -444,7 +444,10 @@ impl Policy {
             let body = format!(
                 "Запрошено необязательное разрешение: {access}. Разрешить, если ресурс доступен?\n{signature} · SHA-256: {hex}"
             );
-            let outcome = match request_consent(&manifest.id, &body, self.bus_context()?) {
+            let outcome = match self
+                .consent_context()
+                .and_then(|ctx| request_consent(&manifest.id, &body, ctx))
+            {
                 Ok(Outcome::Allow) => Outcome::Allow,
                 Ok(Outcome::AllowOnce) => Outcome::AllowOnce,
                 Ok(Outcome::Deny) => {

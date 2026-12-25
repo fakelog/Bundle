@@ -551,6 +551,28 @@ impl Policy {
         Ok(bus::Context::profile_v2_host())
     }
 
+    /// Interactive consent always keeps a strict socket/owner epoch, even
+    /// for the original document schema. A runtime may hold a POSIX lease:
+    /// derive its negative exclusion from the *original* acquired profile
+    /// FD, never by reopening a path or duplicating the leased directory.
+    fn consent_context(&self) -> Result<bus::Context> {
+        self.validate_document_root()?;
+        if self.host_administration {
+            return Ok(bus::Context::profile_v2_host());
+        }
+        self.validate_system_metadata()?;
+        let profile = self
+            .profile
+            .as_deref()
+            .ok_or("missing acquired consent profile")?;
+        let exclusion = if self.system.is_some() || self.document_binding.is_profile_v2() {
+            session_bus::LeaseExclusion::from_profile(profile)?
+        } else {
+            session_bus::LeaseExclusion::from_legacy_consent_profile(self)?
+        };
+        Ok(bus::Context::profile_v2_launch(exclusion))
+    }
+
     fn document_host_source(
         &self,
         ctx: bus::Context,
@@ -752,7 +774,7 @@ impl Policy {
                     "previously denied or revoked; grant explicitly or use bundle permissions retry"
                 }
                 RequiredDecision::Pending => {
-                    "awaiting consent; open the package file from a graphical session with bundle-portal, or grant access explicitly"
+                    "awaiting consent; open the package file from a graphical session with an AccessDialog backend, or grant access explicitly"
                 }
             };
             return Err(format!("required permission not granted: {key} ({detail})").into());

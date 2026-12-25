@@ -282,7 +282,7 @@ bundle permissions explain /usr/lib/bundle/system-apps/org.example.Calculator.bu
   пассивную проверку фиксированного сокета, локальной идентичности и
   допустимых переменных [нативного транспорта](session-bus.md).
   Она не подключается к шине, не выполняет D-Bus аутентификацию,
-  не проверяет GUID сервера и не опрашивает Bundle Portal.
+  не проверяет GUID сервера и не опрашивает AccessDialog backend.
   При невозможности подтвердить эти метаданные выводится
   `required_pending_consent_address_unavailable`.
 * Для документов, папок и записи в файл `dynamic_unchecked` означает, что

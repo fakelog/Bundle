@@ -39,7 +39,7 @@ use std::{
         fd::{AsRawFd, FromRawFd, RawFd},
         unix::{
             ffi::{OsStrExt, OsStringExt},
-            fs::FileExt,
+            fs::{FileExt, MetadataExt},
         },
     },
     path::{Path, PathBuf},
@@ -177,6 +177,35 @@ impl Identity {
 
     pub(super) fn inode_pair(self) -> (u64, u64) {
         (libc::makedev(self.dev.0, self.dev.1), self.inode)
+    }
+
+    /// Negative POSIX lease exclusion ONLY for the borrowed, already
+    /// acquired legacy ordinary profile. Do not use this to qualify a route,
+    /// native directory, trust store or other positive authority. Unlike
+    /// native profile-v2 this does not reject a filesystem by its type.
+    pub(super) fn legacy_consent_lease(file: &File) -> Result<Self> {
+        let user = User::read()?;
+        let observe = || -> Result<DirStamp> {
+            let stamp = DirStamp::from_stat(&fd_stat(file, MODE_MASK)?);
+            let meta = file.metadata()?;
+            if stamp.id.kind != libc::S_IFDIR
+                || !meta.is_dir()
+                || stamp.uid != user.uid
+                || stamp.mode & 0o077 != 0
+                || stamp.id.inode_pair() != (meta.dev(), meta.ino())
+                || stamp.uid != meta.uid()
+                || stamp.gid != meta.gid()
+                || stamp.mode != meta.mode()
+            {
+                return Err("cannot identify the held legacy consent profile lease".into());
+            }
+            Ok(stamp)
+        };
+        let before = observe()?;
+        if observe()? != before || User::read()? != user {
+            return Err("held legacy consent profile lease changed".into());
+        }
+        Ok(before.id)
     }
 
     // POSIX directory leases attach to the inode, not its vfsmount.

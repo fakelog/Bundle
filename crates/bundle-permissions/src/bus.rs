@@ -225,7 +225,7 @@ async fn strict_bus_id(conn: &Connection) -> Result<String> {
     Ok(value)
 }
 
-async fn strict_owner(conn: &Connection, service: &str) -> Result<String> {
+pub(super) async fn strict_owner(conn: &Connection, service: &str) -> Result<String> {
     let reply = owner_reply(conn, service).await?;
     let body = reply.body();
     if body.len() > 512 {

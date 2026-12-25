@@ -88,6 +88,22 @@ impl LeaseExclusion {
         Ok(Self(stamp.id))
     }
 
+    /// Only an already acquired ordinary legacy launch Policy may supply
+    /// this negative witness. No reopening, duplication, closing or fresh
+    /// profile route resolution, and no change to existing document lanes.
+    pub(super) fn from_legacy_consent_profile(policy: &super::Policy) -> InternalResult<Self> {
+        if policy.host_administration
+            || policy.system.is_some()
+            || policy.document_binding.is_profile_v2()
+            || policy.document_root.is_some()
+            || policy.profile_parent.is_none()
+        {
+            return Err(invalid().into());
+        }
+        let profile = policy.profile.as_deref().ok_or_else(invalid)?;
+        Ok(Self(Identity::legacy_consent_lease(profile)?))
+    }
+
     /// Duplicate one already qualified, held staging descriptor. This cannot
     /// mint authority and cannot duplicate the directory owning our lease.
     #[doc(hidden)]

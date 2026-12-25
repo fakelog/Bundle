@@ -1,9 +1,18 @@
 //! AccessDialog is a backend UI, not a permission store. Use the actual desktop
 //! backend, never impersonate XDG Desktop Portal or change portals.conf.
-use super::{ALWAYS, CANCEL, DENY, DIALOG_LIMIT, ONCE, Purpose, activate, bus};
+use super::{ALWAYS, CANCEL, DENY, DIALOG_LIMIT, NoAnswer, ONCE, Outcome, Purpose, bus};
+use crate::session_bus::SessionBusProof;
 use futures_util::future::{self, Either};
-use std::{collections::HashMap, future::Future, time::Duration};
-use zbus::{Connection, ObjectPath, OwnedVariant, Variant};
+use futures_util::{FutureExt, StreamExt};
+use serde::{
+    Deserialize, Deserializer,
+    de::{Error, MapAccess, Visitor},
+};
+use std::{collections::HashMap, fmt, future::Future, sync::Arc, time::Duration};
+use zbus::{
+    Connection, MessageStream, ObjectPath, OwnedVariant, Signature, Type as VariantType, Variant,
+    message::Type,
+};
 
 const DESKTOP: &str = "/org/freedesktop/portal/desktop";
 const ACCESS: &str = "org.freedesktop.impl.portal.Access";
@@ -13,6 +22,35 @@ const GTK: &str = "org.freedesktop.impl.portal.desktop.gtk";
 
 type Results = HashMap<String, OwnedVariant>;
 type Choices = Vec<(String, String, Vec<(String, String)>, String)>;
+
+// D-Bus dictionaries can have repeated keys. A plain HashMap would silently
+// accept an ambiguous answer before the existing checkbox decoder sees it.
+struct AccessResults(Results);
+impl VariantType for AccessResults {
+    const SIGNATURE: &'static Signature = <Results as VariantType>::SIGNATURE;
+}
+impl<'de> Deserialize<'de> for AccessResults {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = AccessResults;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("bounded exact AccessDialog results")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut values = HashMap::new();
+                while let Some(key) = map.next_key::<&str>()? {
+                    if key.len() > 255 || values.len() >= 64 || values.contains_key(key) {
+                        return Err(A::Error::custom("invalid AccessDialog results"));
+                    }
+                    values.insert(key.to_owned(), map.next_value::<OwnedVariant>()?);
+                }
+                Ok(AccessResults(values))
+            }
+        }
+        de.deserialize_map(V)
+    }
+}
 
 fn choices() -> Choices {
     vec![
@@ -112,19 +150,138 @@ fn backends(desktop: &str) -> &[&'static str] {
     }
 }
 
-async fn prepare() -> Result<(Connection, String, String), String> {
-    let proof = bus::session_proof().await.map_err(|e| e.to_string())?;
-    let conn = bus::connect_pinned_with_timeout(&proof, DIALOG_LIMIT)
+/// Connection and the actual socket proof which established it. Never use
+/// an ambient session-bus resolver, including in the optional legacy server.
+pub(super) struct Session {
+    conn: Connection,
+    proof: Arc<SessionBusProof>,
+    ctx: bus::Context,
+}
+
+impl Session {
+    pub(super) async fn connect(ctx: bus::Context) -> Result<Self, String> {
+        if !ctx.is_profile_v2() {
+            return Err("interactive consent requires a strict local bus context".into());
+        }
+        let proof = bus::session_proof_in(ctx)
+            .await
+            .map_err(|e| e.to_string())?;
+        let conn = bus::connect_pinned_with_timeout(&proof, DIALOG_LIMIT)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(Self { conn, proof, ctx })
+    }
+
+    #[cfg(feature = "portal-service")]
+    pub(super) fn into_host_parts(self) -> (Connection, Arc<SessionBusProof>) {
+        (self.conn, self.proof)
+    }
+
+    #[cfg(feature = "portal-service")]
+    pub(super) fn host_connection(conn: Connection, proof: Arc<SessionBusProof>) -> Self {
+        Self {
+            conn,
+            proof,
+            ctx: bus::Context::profile_v2_host(),
+        }
+    }
+}
+
+/// Return false only for a bus-authenticated, genuinely unavailable service.
+/// A malformed reply, timeout or transport error is not a fallback request.
+async fn activate(conn: &Connection, name: &str) -> Result<bool, String> {
+    let status = bus::call(
+        conn,
+        bus::DBUS,
+        bus::BUS_PATH,
+        bus::DBUS,
+        "NameHasOwner",
+        &name,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let status_body = status.body();
+    if status.header().signature() != &zbus::signature!("b") || status_body.len() != 4 {
+        return Err("invalid AccessDialog activation status".into());
+    }
+    status_body.validate().map_err(|e| e.to_string())?;
+    if status_body
+        .deserialize::<bool>()
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(true);
+    }
+    match conn
+        .call_method(
+            Some(bus::DBUS),
+            bus::BUS_PATH,
+            Some(bus::DBUS),
+            "StartServiceByName",
+            &(name, 0u32),
+        )
+        .await
+    {
+        Ok(reply)
+            if bus::authentic(&reply, Type::MethodReturn, bus::DBUS)
+                && reply.header().signature() == &zbus::signature!("u")
+                && reply.body().len() == 4
+                && reply.body().validate().is_ok()
+                && matches!(reply.body().deserialize::<u32>(), Ok(1 | 2)) =>
+        {
+            Ok(true)
+        }
+        Err(zbus::Error::MethodError(name, _, reply))
+            if name.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown"
+                && bus::authentic(&reply, Type::Error, bus::DBUS)
+                && reply.header().signature() == &zbus::signature!("s")
+                && reply.body().len() <= 1024
+                && reply.body().validate().is_ok() =>
+        {
+            Ok(false)
+        }
+        _ => Err("could not confirm AccessDialog backend activation".into()),
+    }
+}
+
+async fn prepare(
+    session: impl Future<Output = Result<Session, String>>,
+) -> Result<(Connection, bus::EndpointEpoch, MessageStream), String> {
+    let Session { conn, proof, ctx } = session.await?;
+    bus::recheck_pinned(&proof)
         .await
         .map_err(|e| e.to_string())?;
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     for &name in backends(&desktop) {
-        // Select another backend only before sending a dialog call.
-        if let Ok(Ok(owner)) =
-            tokio::time::timeout(Duration::from_secs(7), activate(&conn, name)).await
+        if !tokio::time::timeout(Duration::from_secs(7), activate(&conn, name))
+            .await
+            .map_err(|_| "AccessDialog backend activation timed out")??
         {
-            return Ok((conn, name.into(), owner));
+            continue;
         }
+        // Subscribe *after* activation, before binding the owner. The
+        // filtered stream stays live across capture, UI and final recheck.
+        let rule = zbus::MatchRule::builder()
+            .msg_type(Type::Signal)
+            .sender(bus::DBUS)
+            .path(bus::BUS_PATH)
+            .interface(bus::DBUS)
+            .member("NameOwnerChanged")
+            .add_arg(name)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let messages = MessageStream::for_match_rule(rule, &conn, std::num::NonZeroUsize::new(8))
+            .await
+            .map_err(|e| e.to_string())?;
+        let owner = bus::strict_owner(&conn, name)
+            .await
+            .map_err(|e| e.to_string())?;
+        let epoch = bus::EndpointEpoch::capture(proof, &conn, name, &owner)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !epoch.matches_context(ctx) {
+            return Err("consent bus context changed".into());
+        }
+        return Ok((conn, epoch, messages));
     }
     Err("no suitable AccessDialog backend; install xdg-desktop-portal-gtk or xdg-desktop-portal-kde".into())
 }
@@ -140,19 +297,43 @@ async fn close(conn: &Connection, owner: &str, handle: &str) {
 }
 
 pub(super) async fn present(
+    session: impl Future<Output = Result<Session, String>> + Send,
     purpose: Purpose,
     app_id: &str,
     body: &str,
     stop: impl Future<Output = ()> + Send,
-) -> Result<u32, String> {
+) -> Result<Outcome, String> {
     futures_util::pin_mut!(stop);
-    let setup = tokio::time::timeout(Duration::from_secs(18), prepare());
+    let setup = tokio::time::timeout(Duration::from_secs(18), prepare(session));
     futures_util::pin_mut!(setup);
-    let (conn, name, owner) = match future::select(setup, &mut stop).await {
-        Either::Left((Ok(result), _)) => result?,
-        Either::Left((Err(_), _)) => return Err("AccessDialog backend activation timed out".into()),
-        Either::Right(_) => return Ok(CANCEL),
+    let (conn, epoch, mut messages) = match future::select(&mut stop, setup).await {
+        Either::Left(_) => return Ok(Outcome::Unanswered(NoAnswer::Closed)),
+        Either::Right((Ok(result), _)) => result?,
+        Either::Right((Err(_), _)) => return Err("AccessDialog backend setup timed out".into()),
     };
+    let owner = epoch.owner();
+    let lost = async {
+        while let Some(message) = messages.next().await {
+            let msg = message.map_err(|_| "AccessDialog owner monitor disconnected")?;
+            if super::owner_changed(&msg, epoch.service()).map_err(|e| e.to_string())? {
+                return Err("AccessDialog backend changed during consent".into());
+            }
+        }
+        Err("AccessDialog owner monitor disconnected".into())
+    };
+    let abort = async {
+        futures_util::pin_mut!(lost);
+        match future::select(&mut stop, lost).await {
+            Either::Left(_) => Ok(Outcome::Unanswered(NoAnswer::Closed)),
+            Either::Right((result, _)) => result,
+        }
+    };
+    futures_util::pin_mut!(abort);
+    // In particular reject ownership changes already queued during capture
+    // without sending any dialog request.
+    if let Some(result) = (&mut abort).now_or_never() {
+        return result;
+    }
     let sender = conn
         .unique_name()
         .ok_or("no backend client identity")?
@@ -180,34 +361,51 @@ pub(super) async fn present(
         text,
         options(purpose),
     );
-    let call = async {
-        bus::call(&conn, &owner, DESKTOP, ACCESS, "AccessDialog", &args)
-            .await
-            .map_err(|e| e.to_string())
-    };
-    futures_util::pin_mut!(call);
-    let response = match future::select(call, &mut stop).await {
-        Either::Right(_) => {
-            close(&conn, &owner, &path).await;
-            return Ok(CANCEL);
-        }
-        Either::Left((Ok(reply), _)) => reply,
-        Either::Left((Err(error), _)) => {
-            close(&conn, &owner, &path).await;
-            return Err(format!("AccessDialog failed: {error}"));
-        }
-    };
-    if tokio::time::timeout(Duration::from_secs(5), bus::owner(&conn, &name))
+    let dialog = async {
+        let reply = match tokio::time::timeout(
+            DIALOG_LIMIT,
+            bus::call(&conn, owner, DESKTOP, ACCESS, "AccessDialog", &args),
+        )
         .await
-        .map_err(|_| "backend owner check timed out")?
-        .map_err(|e| e.to_string())?
-        != owner
-    {
-        return Err("AccessDialog backend changed during consent".into());
+        {
+            Ok(r) => r.map_err(|e| e.to_string())?,
+            Err(_) => return Ok(Outcome::Unanswered(NoAnswer::Expired)),
+        };
+        let body = reply.body();
+        if body.len() > 8192 || reply.header().signature() != &zbus::signature!("(ua{sv})") {
+            return Err("invalid AccessDialog reply".into());
+        }
+        body.validate().map_err(|e| e.to_string())?;
+        let (code, results): (u32, AccessResults) =
+            body.deserialize().map_err(|e| e.to_string())?;
+        let outcome =
+            super::decode(decision(purpose, code, results.0)?).map_err(|e| e.to_string())?;
+        tokio::time::timeout(Duration::from_secs(7), epoch.current(&conn))
+            .await
+            .map_err(|_| "AccessDialog final verification timed out")?
+            .map_err(|e| e.to_string())?;
+        Ok(outcome)
+    };
+    futures_util::pin_mut!(dialog);
+    let (result, needs_close) = match future::select(&mut abort, dialog).await {
+        Either::Left((result, _)) => (result, true),
+        Either::Right((result, _)) => {
+            // Reject an owner change already queued before the final
+            // verification completed, even if its owner later returned.
+            match (&mut abort).now_or_never() {
+                Some(changed) => (changed, true),
+                None => {
+                    let close = result.is_err()
+                        || matches!(result, Ok(Outcome::Unanswered(NoAnswer::Expired)));
+                    (result, close)
+                }
+            }
+        }
+    };
+    if needs_close {
+        close(&conn, owner, &path).await;
     }
-    let (code, results): (u32, Results) =
-        response.body().deserialize().map_err(|e| e.to_string())?;
-    decision(purpose, code, results)
+    result
 }
 
 #[cfg(test)]
