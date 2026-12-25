@@ -631,7 +631,7 @@ impl Policy {
     }
 
     fn validate_lock(&self, name: &str, lock: &fs::File) -> Result<()> {
-        if self.document_binding.is_profile_v2() {
+        if self.profile_contract.requires_native_local() {
             document_markers::validate_lock(self, name, lock)?;
         }
         if let Some(proof) = &self.system {
@@ -657,7 +657,7 @@ impl Policy {
     }
 
     fn cancel_optional_choice(&self, key: &str) -> Result<bool> {
-        if self.document_binding.is_profile_v2() {
+        if self.profile_contract.requires_native_local() {
             if !prompt::optional_request_key(key) {
                 return Ok(false);
             }
@@ -679,12 +679,12 @@ impl Policy {
 
     fn checked_local_marker(&self, name: &str) -> Result<bool> {
         let name = self.document_binding.marker_name(name);
-        if self.document_binding.is_profile_v2() {
-            return if self.document_binding.contains_marker(name) {
-                document_markers::observe(self, name)
-            } else {
-                native_choice::marker(self, name)
-            };
+        let doc_leaf = self.document_binding.contains_marker(name);
+        if doc_leaf && self.document_binding.is_profile_v2() {
+            return document_markers::observe(self, name);
+        }
+        if !doc_leaf && self.profile_contract.requires_native_local() {
+            return native_choice::marker(self, name);
         }
         if let Some(proof) = &self.system {
             proof.marker(name)
@@ -1061,12 +1061,12 @@ impl Policy {
 
     fn marker(&self, name: &str) -> Result<bool> {
         let name = self.document_binding.marker_name(name);
-        if self.document_binding.is_profile_v2() {
-            return if self.document_binding.contains_marker(name) {
-                document_markers::observe(self, name)
-            } else {
-                native_choice::marker(self, name)
-            };
+        let doc_leaf = self.document_binding.contains_marker(name);
+        if doc_leaf && self.document_binding.is_profile_v2() {
+            return document_markers::observe(self, name);
+        }
+        if !doc_leaf && self.profile_contract.requires_native_local() {
+            return native_choice::marker(self, name);
         }
         if let Some(proof) = &self.system {
             proof.marker(name)
@@ -1599,7 +1599,9 @@ impl Policy {
     }
 
     fn record_choice(&self, key: &str, grant: bool) -> Result<()> {
-        if self.document_binding.is_profile_v2() && !self.document_binding.contains_marker(key) {
+        if self.profile_contract.requires_native_local()
+            && !self.document_binding.contains_marker(key)
+        {
             if grant {
                 return Err("profile-v2 grant requires verified publisher".into());
             }
@@ -1654,7 +1656,7 @@ impl Policy {
     }
 
     fn private_lock_file(&self, name: &str) -> Result<fs::File> {
-        if self.document_binding.is_profile_v2() {
+        if self.profile_contract.requires_native_local() {
             let file = document_markers::lock_file(self, name)?;
             self.validate_lock(name, &file)?;
             return Ok(file);
@@ -1835,7 +1837,7 @@ impl Policy {
     }
 
     fn validate_held_profile(&self, profile: &fs::File) -> Result<()> {
-        if self.document_binding.is_profile_v2() {
+        if self.profile_contract.requires_native_local() {
             if !self
                 .profile
                 .as_deref()
@@ -1873,12 +1875,12 @@ impl Policy {
     }
 
     fn write_marker(&self, name: &str, grant: bool) -> Result<()> {
-        if self.document_binding.is_profile_v2() {
-            return if self.document_binding.contains_marker(name) {
-                document_markers::change(self, name, grant)
-            } else {
-                native_choice::change_marker(self, name, grant)
-            };
+        let doc_leaf = self.document_binding.contains_marker(name);
+        if doc_leaf && self.document_binding.is_profile_v2() {
+            return document_markers::change(self, name, grant);
+        }
+        if !doc_leaf && self.profile_contract.requires_native_local() {
+            return native_choice::change_marker(self, name, grant);
         }
         let marker = self.base.join(name);
         // Required consent/denial/retry must survive a successful operation.

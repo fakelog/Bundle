@@ -86,7 +86,7 @@ fn open(dir: &File, parent: DirStamp, name: &CStr, flags: i32, mode: u32) -> Res
     }
 }
 fn policy_profile(policy: &Policy) -> Result<(&File, DirStamp)> {
-    if !policy.document_binding.is_profile_v2() {
+    if !policy.profile_contract.requires_native_local() {
         return Err(CHANGED.into());
     }
     let dir = policy.profile.as_deref().ok_or(CHANGED)?;
