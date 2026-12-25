@@ -438,6 +438,7 @@ impl Policy {
         if self.app_id != manifest.id || &self.digest != digest {
             return Err("permission policy does not match verified package".into());
         }
+        self.validate_native_manifest_contract(manifest)?;
         if manifest.required(Permission::Cups) && publisher.is_none() {
             return Err("cups requires a signed, locally trusted publisher".into());
         }

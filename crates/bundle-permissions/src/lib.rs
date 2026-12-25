@@ -514,6 +514,25 @@ impl Policy {
         Ok(policy)
     }
 
+    // Old accepted manifest modes retain their exact calling contract.
+    // The native document-free lane must not borrow a supplied manifest
+    // with a different meaning, even from a direct library caller.
+    fn validate_native_manifest_contract(&self, manifest: &Manifest) -> Result<()> {
+        let supplied = manifest.profile_contract();
+        if self.profile_contract.documents_disabled() || supplied.documents_disabled() {
+            if supplied != self.profile_contract {
+                return Err("permission policy does not match verified package".into());
+            }
+            manifest.validate()?;
+        }
+        Ok(())
+    }
+
+    fn documents_disabled_for(&self, manifest: &Manifest) -> bool {
+        self.profile_contract.documents_disabled()
+            || manifest.profile_contract().documents_disabled()
+    }
+
     fn held_profile_root(&self) -> Result<Option<&document_root::DocumentRootProof>> {
         let native = self.profile_contract.requires_native_local();
         let scoped = self.profile_contract.uses_scoped_documents();
@@ -1163,6 +1182,9 @@ impl Policy {
         digest: &[u8; 32],
         publisher: Option<&[u8; 32]>,
     ) -> Result<()> {
+        if self.documents_disabled_for(manifest) {
+            return Err("document recipient unavailable".into());
+        }
         if !manifest.document_recipient_profile_v2() {
             return self.choose_writable_document(publisher);
         }
@@ -1178,6 +1200,9 @@ impl Policy {
         digest: &[u8; 32],
         publisher: Option<&[u8; 32]>,
     ) -> Result<(String, String)> {
+        if self.documents_disabled_for(manifest) {
+            return Err("document recipient unavailable".into());
+        }
         if !manifest.document_recipient_profile_v2() {
             return self.reserve_writable_document(publisher);
         }
@@ -2042,6 +2067,9 @@ fn existing_choices_lock(base: &Path) -> Result<Option<fs::File>> {
 impl PermissionView {
     pub fn open(digest: &[u8; 32], manifest: &Manifest) -> Result<Self> {
         let contract = manifest.profile_contract();
+        if contract.documents_disabled() {
+            manifest.validate()?;
+        }
         let host = contract
             .requires_native_local()
             .then(|| withdraw::NativeDocumentChain::passive(digest))

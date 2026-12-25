@@ -209,6 +209,9 @@ impl Policy {
         if self.app_id != manifest.id || &self.digest != digest {
             return Err("permission policy does not match verified package".into());
         }
+        if self.documents_disabled_for(manifest) {
+            return Err("document recipient unavailable".into());
+        }
         if !matches!(p, Permission::Documents | Permission::DocumentFolders)
             || !self.requested.contains(&p)
             || !manifest.builtins().any(|s| s == p)
@@ -470,6 +473,13 @@ impl Policy {
         publisher: Option<&[u8; 32]>,
         exact: Option<&Path>,
     ) -> std::result::Result<ReadDocumentBatch<'p>, BatchFailure> {
+        if self.documents_disabled_for(manifest) {
+            return Err(BatchFailure::new(
+                "failed",
+                "document recipient unavailable",
+                None,
+            ));
+        }
         let marker = || self.checked_local_marker(Permission::Documents.name()).ok();
         let observe = |mut e: BatchFailure| {
             e.local_enabled = marker();

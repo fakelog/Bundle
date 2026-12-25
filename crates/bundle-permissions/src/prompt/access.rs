@@ -437,6 +437,7 @@ impl Policy {
         if self.app_id != manifest.id || &self.digest != digest {
             return Err("permission policy does not match verified package".into());
         }
+        self.validate_native_manifest_contract(manifest)?;
         if let Some(t) = once
             && (!std::ptr::eq(self, t.policy)
                 || !std::ptr::eq(manifest, t.manifest)

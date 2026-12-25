@@ -318,6 +318,7 @@ impl Policy {
         if uid == 0 || uid != euid || self.app_id != manifest.id || &self.digest != digest {
             return Err("optional request requires the verified package and non-root user".into());
         }
+        self.validate_native_manifest_contract(manifest)?;
         validate_optional_scope(manifest, scope.name())?;
         if scope == Permission::Cups && publisher.is_none() {
             return Err("cups requires a signed, locally trusted publisher".into());
