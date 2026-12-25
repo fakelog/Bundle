@@ -1,21 +1,29 @@
-//! Separate data-only Service Bundle authoring and verification. No
-//! management, service startup, desktop opener or trust enrollment.
+//! Separate Service Bundle authoring, verification and exact root installation.
+//! No startup, desktop opener, trust enrollment or service account creation.
+mod store;
 use bundle_core::{Result, service::Manifest};
 use bundle_format::service::{self, IMAGE_OFFSET};
 use bundle_fs_tree::ImageSection;
-use std::{ffi::OsString, io::Read, path::Path};
+use std::{
+    ffi::OsString,
+    io::{self, Read, Write},
+    path::Path,
+};
 
 const HELP: &str =
     "Bundle service-v1 artifacts (tree-v1, static x86_64 ELF, non-executable package)
   bundle service pack ROOT --manifest JSON -o FILE
   bundle service sign FILE --key KEY -o FILE
   bundle service verify FILE [--json]
+  bundle service plan FILE [--json]
+  bundle service install FILE --expected-digest D --expected-publisher P --expected-plan-sha256 H --confirm [--json]
 
 Pack and sign are ordinary non-root authoring operations.
 Verify supports root and ordinary users; verification is sealed in memory.
-Unsigned verification is structural only; a signature does not enroll a
-publisher or authorize an installation. There is no service install/start
-command in this artifact-authoring stage.";
+Unsigned verification is structural only. Plan and install require root, an
+explicit signed-artifact policy and an exact reviewed install plan. Installation
+materializes files only; it never creates units, reloads or starts services.
+See docs/service-v1.md for required administrator provisioning.";
 
 fn regular(path: &Path) -> Result<std::fs::File> {
     // Explicit no-symlink regular O_PATH acquisition, native inode stamp,
@@ -86,6 +94,52 @@ fn verify(path: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
+fn output(report: &impl serde::Serialize, json: bool, code: i32) -> Result<()> {
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    if json {
+        serde_json::to_writer(&mut out, report)?;
+    } else {
+        serde_json::to_writer_pretty(&mut out, report)?;
+    }
+    out.write_all(b"\n")?;
+    out.flush()?;
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+fn plan(path: &Path, json: bool) -> Result<()> {
+    let admin = store::Administrator::acquire()?;
+    let verified = service::verify(&mut regular(path)?)?;
+    output(&store::plan(&admin, &verified)?, json, 0)
+}
+
+fn install(path: &Path, digest: &str, publisher: &str, plan_sha: &str, json: bool) -> Result<()> {
+    // Validate the whole approval and authenticate the root caller before
+    // opening the untrusted artifact or reading any store/policy state.
+    store::validate_approval(digest, publisher, plan_sha, true)?;
+    let attempt = || -> Result<store::InstallReceipt> {
+        let admin = store::Administrator::acquire()?;
+        let verified = service::verify(&mut regular(path)?)?;
+        store::install(&admin, &verified, digest, publisher, plan_sha, true)
+    };
+    match attempt() {
+        Ok(report) => output(&report, json, report.exit_code()),
+        Err(error) => output(
+            &serde_json::json!({
+                "schema": 1, "operation": "service_install", "status": "blocked",
+                "phase": "preflight", "expected_digest": digest,
+                "expected_publisher": publisher, "expected_plan_sha256": plan_sha,
+                "activation": false, "detail": error.to_string(),
+            }),
+            json,
+            1,
+        ),
+    }
+}
+
 pub(super) fn command(args: &[OsString]) -> Result<()> {
     match args {
         [] => println!("{HELP}"),
@@ -104,6 +158,34 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
         }
         [cmd, path] if cmd == "verify" => verify(path.as_ref(), false)?,
         [cmd, path, flag] if cmd == "verify" && flag == "--json" => verify(path.as_ref(), true)?,
+        [cmd, path] if cmd == "plan" => plan(path.as_ref(), false)?,
+        [cmd, path, flag] if cmd == "plan" && flag == "--json" => plan(path.as_ref(), true)?,
+        [
+            cmd,
+            path,
+            df,
+            digest,
+            pf,
+            publisher,
+            hf,
+            plan_sha,
+            confirm,
+            tail @ ..,
+        ] if cmd == "install"
+            && df == "--expected-digest"
+            && pf == "--expected-publisher"
+            && hf == "--expected-plan-sha256"
+            && confirm == "--confirm"
+            && (tail.is_empty() || matches!(tail, [flag] if flag == "--json")) =>
+        {
+            install(
+                path.as_ref(),
+                super::text(digest)?,
+                super::text(publisher)?,
+                super::text(plan_sha)?,
+                !tail.is_empty(),
+            )?;
+        }
         _ => return Err("invalid service command (see bundle service --help)".into()),
     }
     Ok(())

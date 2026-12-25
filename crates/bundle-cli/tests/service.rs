@@ -1,5 +1,6 @@
-//! Narrow service authoring CLI integration. No payload execution,
-//! installation, service manager, permissions state, or host changes.
+//! Narrow service authoring and unprivileged administrative-gate CLI integration.
+//! No payload execution, installation, service manager, permissions state,
+//! or host changes.
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -146,4 +147,50 @@ fn service_cli_pack_sign_verify_are_data_only() {
     assert!(!run(&sign).status.success());
     assert!(!run(&[p("verify"), &signed]).status.success());
     assert!(!run(&[p("service"), p("start"), &signed]).status.success());
+
+    // Administrative access is rejected before even looking up an untrusted
+    // file, for both an existing signed package and an absent path.
+    let absent = dir.path().join("absent.bundle");
+    let d = p(info["sha256"].as_str().unwrap());
+    let publisher = p(info["publisher_sha256"].as_str().unwrap());
+    let expected = "0".repeat(64);
+    for path in [&signed, &absent] {
+        let plan = run(&[p("service"), p("plan"), path, p("--json")]);
+        assert!(!plan.status.success());
+        assert!(String::from_utf8_lossy(&plan.stderr).contains("root UID/GID"));
+        let install = run(&[
+            p("service"),
+            p("install"),
+            path,
+            p("--expected-digest"),
+            d,
+            p("--expected-publisher"),
+            publisher,
+            p("--expected-plan-sha256"),
+            p(&expected),
+            p("--confirm"),
+            p("--json"),
+        ]);
+        assert_eq!(install.status.code(), Some(1));
+        let receipt: serde_json::Value = serde_json::from_slice(&install.stdout).unwrap();
+        assert_eq!(receipt["status"], "blocked");
+        assert_eq!(receipt["phase"], "preflight");
+        assert_eq!(receipt["activation"], false);
+        assert!(receipt["detail"].as_str().unwrap().contains("root UID/GID"));
+        assert!(receipt.get("record_durable").is_none());
+    }
+    let missing_confirmation = run(&[
+        p("service"),
+        p("install"),
+        &signed,
+        p("--expected-digest"),
+        d,
+        p("--expected-publisher"),
+        publisher,
+        p("--expected-plan-sha256"),
+        p(&expected),
+        p("--json"),
+    ]);
+    assert!(!missing_confirmation.status.success());
+    assert!(missing_confirmation.stdout.is_empty());
 }
