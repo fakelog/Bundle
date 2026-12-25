@@ -57,6 +57,31 @@ where
     }
 }
 
+/// Opt-in reserved argument namespace for an installed application's own
+/// trusted managed executable. It does not declare or grant a permission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ManagedLaunchActions {
+    #[serde(rename = "permission-v1")]
+    PermissionV1,
+}
+
+fn deserialize_managed_launch_actions<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<ManagedLaunchActions>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Only absence retains the legacy opaque managed argv contract.
+    let value = String::deserialize(deserializer)?;
+    match value.as_str() {
+        "permission-v1" => Ok(Some(ManagedLaunchActions::PermissionV1)),
+        _ => Err(serde::de::Error::unknown_variant(
+            &value,
+            &["permission-v1"],
+        )),
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -85,6 +110,12 @@ pub struct Manifest {
         deserialize_with = "deserialize_document_recipient"
     )]
     pub document_recipient: Option<DocumentRecipientMode>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_managed_launch_actions"
+    )]
+    pub managed_launch_actions: Option<ManagedLaunchActions>,
 }
 
 pub fn validate_id(id: &str) -> Result<()> {
@@ -111,6 +142,7 @@ impl Manifest {
             desktop: None,
             home_layout: None,
             document_recipient: None,
+            managed_launch_actions: None,
         }
     }
 
@@ -120,6 +152,15 @@ impl Manifest {
         matches!(
             self.document_recipient,
             Some(DocumentRecipientMode::ProfileV2)
+        )
+    }
+
+    /// Absent mode never interprets any managed user arguments.
+    #[doc(hidden)]
+    pub const fn managed_permission_v1(&self) -> bool {
+        matches!(
+            self.managed_launch_actions,
+            Some(ManagedLaunchActions::PermissionV1)
         )
     }
 
@@ -192,6 +233,15 @@ impl Manifest {
                     .into(),
             );
         }
+        if self.managed_permission_v1()
+            && !self.permission.as_ref().is_some_and(|r| {
+                r.optional
+                    .builtins()
+                    .any(|p| p.supports_optional_launch_request() && !self.required(p))
+            })
+        {
+            return Err("managed_launch_actions = permission-v1 requires a declared non-portal optional builtin permission".into());
+        }
         if self.entrypoint.len() > 4095
             || self.entrypoint.chars().any(char::is_control)
             || self
@@ -257,6 +307,26 @@ pub enum Permission {
 }
 
 impl Permission {
+    /// The existing explicit optional consent family. Manifest opt-in and
+    /// the actual host consent validator share this allowlist; neither named
+    /// devices nor any Documents Portal export are eligible here.
+    pub const fn supports_optional_launch_request(self) -> bool {
+        matches!(
+            self,
+            Self::Network
+                | Self::Wayland
+                | Self::X11
+                | Self::Cups
+                | Self::Pcsc
+                | Self::DeviceDri
+                | Self::Audio
+                | Self::Notifications
+                | Self::DesktopSettings
+                | Self::RegionalSettings
+                | Self::UserFonts
+        )
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Network => "network",

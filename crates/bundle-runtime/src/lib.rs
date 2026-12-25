@@ -405,7 +405,7 @@ fn existing_document_argument(value: &str) -> Result<(&str, &str)> {
     Ok((digest, id))
 }
 
-// Only the embedded loader interprets a single control switch. After `--`,
+// Embedded controls are independent of the opt-in managed parser. After `--`,
 // every argument belongs to the application, even if it is a control switch.
 fn embedded_action(args: &[std::ffi::OsString]) -> Action<'_> {
     match args {
@@ -809,9 +809,14 @@ fn launch(
     }
     // Reject an undeclared, unsupported or non-exact optional scope before
     // asking for *any* consent, including the required scopes.
-    let optional = optional_key
-        .map(|key| bundle_permissions::validate_optional_scope(&package.manifest, key))
-        .transpose()?;
+    let optional = match &action {
+        // The typed managed request was independently checked on the actual
+        // source and immutable snapshot before entering this path.
+        Action::Launch(Launch::Managed(m)) => m.intent.optional(),
+        _ => optional_key
+            .map(|key| bundle_permissions::validate_optional_scope(&package.manifest, key))
+            .transpose()?,
+    };
     // A local display credential is only transferred to a signed, locally
     // trusted build. Do not ask the user to approve an impossible required
     // or explicitly requested X11 launch. Existing unsigned optional apps
@@ -918,7 +923,13 @@ fn launch(
     // host sandbox; every actual launch still goes through qualification and
     // the later authenticated launch-access check under the choices lock.
     let managed_ui = matches!(&action, Launch::Managed(m) if m.input.interactive());
-    if matches!(&action, Launch::Managed(_)) && !managed_ui {
+    if let Launch::Managed(m) = &action
+        && m.intent.optional().is_some()
+    {
+        // Explicit managed actions never fall through to saved-only launch,
+        // even if the requested permission already has a persistent grant.
+        m.input.require_interactive()?;
+    } else if matches!(&action, Launch::Managed(_)) && !managed_ui {
         policy.check_required().map_err(|err| {
             format!(
                 "managed launch uses saved permissions only in this context ({} · {}): {err}",
@@ -935,40 +946,50 @@ fn launch(
     // Keep this exact executable pinned across desktop interaction; never
     // request permissions or open a picker for an unsupported sandbox.
     let bwrap = CheckedBwrap::qualify()?;
-    let launch_consent = |interactive: bool| -> Result<_> {
-        check_system()?;
-        let once = if shared.system.is_some() {
-            Some(
-                policy.request_system_required(
+    let launch_consent =
+        |interactive: bool, managed_request: Option<&managed::ManagedInput>| -> Result<_> {
+            check_system()?;
+            if let Some(input) = managed_request {
+                if shared.system.is_some() {
+                    return Err("managed optional request cannot use system-slot approval".into());
+                }
+                // Actual consent boundary: recheck the original inherited stdin
+                // cue and current credentials/display, never a saved-only
+                // fallback. The authenticated prompt independently proves consent.
+                input.require_interactive()?;
+            }
+            let once = if shared.system.is_some() {
+                Some(
+                    policy.request_system_required(
+                        &package.manifest,
+                        &package.digest,
+                        package
+                            .publisher
+                            .as_ref()
+                            .ok_or("system application must be signed")?,
+                        &shared.preapproved,
+                        interactive && desktop_session(),
+                    )?,
+                )
+            } else if managed_request.is_some() || (interactive && desktop_session()) {
+                let once = policy.request_required(
                     &package.manifest,
                     &package.digest,
-                    package
-                        .publisher
-                        .as_ref()
-                        .ok_or("system application must be signed")?,
-                    &shared.preapproved,
-                    interactive && desktop_session(),
-                )?,
-            )
-        } else if interactive && desktop_session() {
-            let once = policy.request_required(
-                &package.manifest,
-                &package.digest,
-                package.publisher.as_ref(),
-            )?;
-            if !package.manifest.document_recipient_profile_v2() {
-                require_trust(package)?;
-            }
-            once
-        } else {
-            None
+                    package.publisher.as_ref(),
+                )?;
+                if !package.manifest.document_recipient_profile_v2() {
+                    require_trust(package)?;
+                }
+                once
+            } else {
+                None
+            };
+            // A root change during required consent must stop the next explicit
+            // optional request or document picker as well as the eventual spawn.
+            check_system()?;
+            Ok(once)
         };
-        // A root change during required consent must stop the next explicit
-        // optional request or document picker as well as the eventual spawn.
-        check_system()?;
-        Ok(once)
-    };
-    let desktop_consent = || launch_consent(true);
+    let desktop_consent = || launch_consent(true, None);
     let mut selected = None;
     let mut chosen_document = None;
     let mut folder = None;
@@ -978,13 +999,35 @@ fn launch(
     let mut existing = None;
     let (args, once) = match action {
         Launch::Run(args) => (args, None),
-        Launch::Managed(m) => {
-            if managed_ui && m.input.interactive() {
-                (m.args, desktop_consent()?)
-            } else {
-                (m.args, None)
+        Launch::Managed(m) => match m.intent {
+            managed::ManagedIntent::Application(args) => {
+                // Plain managed launches keep the legacy saved-only fallback.
+                if managed_ui && m.input.interactive() {
+                    (args, desktop_consent()?)
+                } else {
+                    (args, None)
+                }
             }
-        }
+            managed::ManagedIntent::RequestOptional(scope) => {
+                // Remain the original ordinary managed launch. Required
+                // native consent and its exact once token come first.
+                let required_once = launch_consent(true, Some(&m.input))?;
+                // In particular, loss of eligibility during a required
+                // dialog must not proceed to another dialog or a saved grant.
+                m.input.require_interactive()?;
+                let token = policy.request_optional_for_launch(
+                    &package.manifest,
+                    &package.digest,
+                    package.publisher.as_ref(),
+                    required_once,
+                    scope,
+                )?;
+                m.input.require_interactive()?;
+                // The explicit control switch is not application argv. Only
+                // user argv is empty; the manifest-authored argv is untouched.
+                (&[][..], Some(token))
+            }
+        },
         Launch::Desktop(args) => (args, desktop_consent()?),
         Launch::RequestOptional(_) => {
             let scope = optional.ok_or("missing validated optional permission")?;
@@ -1007,7 +1050,7 @@ fn launch(
                 .publisher
                 .as_ref()
                 .ok_or("missing verified publisher")?;
-            let consent = launch_consent(false)?;
+            let consent = launch_consent(false, None)?;
             existing = Some(policy.launch_access_with_existing_document_and_consent(
                 &package.manifest,
                 &package.digest,

@@ -43,6 +43,7 @@ fn wording(p: Permission) -> Option<&'static str> {
 pub fn validate_optional_scope(manifest: &Manifest, key: &str) -> Result<Permission> {
     let p = Permission::parse(key)?;
     if p.name() != key
+        || !p.supports_optional_launch_request()
         || wording(p).is_none()
         || !manifest
             .permission
@@ -55,7 +56,9 @@ pub fn validate_optional_scope(manifest: &Manifest, key: &str) -> Result<Permiss
 }
 
 pub(crate) fn optional_request_key(key: &str) -> bool {
-    Permission::parse(key).is_ok_and(|p| p.name() == key && wording(p).is_some())
+    Permission::parse(key).is_ok_and(|p| {
+        p.name() == key && p.supports_optional_launch_request() && wording(p).is_some()
+    })
 }
 
 fn active_path(base: &Path, key: &str) -> PathBuf {
@@ -299,8 +302,9 @@ impl Consent {
 }
 
 impl Policy {
-    /// Explicit embedded launch only. Reuse the required one-shot lock/stamp
-    /// if present; otherwise take the same prompt lock for this one action.
+    /// Explicit embedded or opted-in managed launch. Reuse the required
+    /// one-shot lock/stamp if present; otherwise take the same prompt lock
+    /// for this one action.
     pub fn request_optional_for_launch<'p>(
         &'p self,
         manifest: &'p Manifest,

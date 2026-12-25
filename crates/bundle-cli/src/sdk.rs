@@ -117,6 +117,11 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
         if let Some(bundle_core::DocumentRecipientMode::ProfileV2) = manifest.document_recipient {
             println!("  document_recipient: profile-v2 (declared; runtime not checked)");
         }
+        if let Some(bundle_core::ManagedLaunchActions::PermissionV1) =
+            manifest.managed_launch_actions
+        {
+            println!("  managed_launch_actions: permission-v1 (declared; runtime not checked)");
+        }
         for (path, obj) in &s.objects {
             println!("  {:?}: {} {}", path, obj.class, obj.machine);
             for dep in dependencies(&s, path, obj, &names) {
@@ -172,6 +177,9 @@ fn report(
     }
     if let Some(recipient) = m.document_recipient {
         result["document_recipient"] = json!(recipient);
+    }
+    if let Some(actions) = m.managed_launch_actions {
+        result["managed_launch_actions"] = json!(actions);
     }
     result
 }
