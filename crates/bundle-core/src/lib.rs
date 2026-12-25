@@ -63,6 +63,8 @@ where
 pub enum ManagedLaunchActions {
     #[serde(rename = "permission-v1")]
     PermissionV1,
+    #[serde(rename = "permission-documents-v1")]
+    PermissionDocumentsV1,
 }
 
 fn deserialize_managed_launch_actions<'de, D>(
@@ -75,9 +77,10 @@ where
     let value = String::deserialize(deserializer)?;
     match value.as_str() {
         "permission-v1" => Ok(Some(ManagedLaunchActions::PermissionV1)),
+        "permission-documents-v1" => Ok(Some(ManagedLaunchActions::PermissionDocumentsV1)),
         _ => Err(serde::de::Error::unknown_variant(
             &value,
-            &["permission-v1"],
+            &["permission-v1", "permission-documents-v1"],
         )),
     }
 }
@@ -164,6 +167,15 @@ impl Manifest {
         )
     }
 
+    /// Explicit managed options and native profile-v2 selected read files.
+    #[doc(hidden)]
+    pub const fn managed_permission_documents_v1(&self) -> bool {
+        matches!(
+            self.managed_launch_actions,
+            Some(ManagedLaunchActions::PermissionDocumentsV1)
+        )
+    }
+
     pub fn builtins(&self) -> impl Iterator<Item = Permission> {
         self.permissions.iter().copied().chain(
             self.permission
@@ -241,6 +253,15 @@ impl Manifest {
             })
         {
             return Err("managed_launch_actions = permission-v1 requires a declared non-portal optional builtin permission".into());
+        }
+        if self.managed_permission_documents_v1()
+            && (!self.document_recipient_profile_v2()
+                || !self
+                    .permission
+                    .as_ref()
+                    .is_some_and(|r| r.optional.documents && !self.required(Permission::Documents)))
+        {
+            return Err("managed_launch_actions = permission-documents-v1 requires document_recipient = profile-v2 and grouped optional documents".into());
         }
         if self.entrypoint.len() > 4095
             || self.entrypoint.chars().any(char::is_control)

@@ -66,16 +66,42 @@ impl ManagedInput {
     }
 }
 
-/// The only recognized managed intent is scoped to an exact selected build.
-/// It never becomes an embedded or standalone RequestOptional action.
+/// The recognized managed intents are scoped to an exact selected build.
+/// They never become embedded or standalone launch variants.
 #[derive(Clone, Copy)]
 pub(super) enum ManagedIntent<'a> {
     Application(&'a [OsString]),
     RequestOptional(Permission),
+    ReadFile,
+    ReadFiles,
+}
+
+/// Retain the exact receipt cardinality contract independently of the
+/// chooser result, through the final mandatory LaunchAccess handoff.
+#[derive(Clone, Copy)]
+pub(super) enum ReadSelection {
+    One,
+    Many,
+}
+impl ReadSelection {
+    pub(super) fn check_count(self, count: usize) -> Result<()> {
+        let valid = match self {
+            Self::One => count == 1,
+            Self::Many => (1..=16).contains(&count),
+        };
+        if !valid {
+            return Err(
+                "managed document selection count not confirmed; inspect saved document grants"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
 }
 impl<'a> ManagedIntent<'a> {
     fn parse(manifest: &Manifest, args: &'a [OsString]) -> Result<Self> {
-        if !manifest.managed_permission_v1() {
+        let documents = manifest.managed_permission_documents_v1();
+        if !manifest.managed_permission_v1() && !documents {
             // Legacy managed launches preserve every user argv byte, even
             // a leading -- or an embedded-looking control.
             return Ok(Self::Application(args));
@@ -93,22 +119,61 @@ impl<'a> ManagedIntent<'a> {
             return Ok(Self::Application(args));
         }
         // Any reserved-looking raw byte prefix anywhere makes this a control
-        // candidate. The one supported control must stand alone, exactly.
-        let [arg] = args else {
-            return Err("use exactly --bundle-request-permission=SCOPE, or a leading -- for literal application arguments".into());
+        // candidate. Each supported control must stand alone, exactly. Keep
+        // the permission-v1 grammar and its diagnostic unchanged.
+        let usage = if documents {
+            "use exactly --bundle-request-permission=SCOPE, --bundle-open-file or --bundle-open-files, or a leading -- for literal application arguments"
+        } else {
+            "use exactly --bundle-request-permission=SCOPE, or a leading -- for literal application arguments"
         };
-        let key = arg.as_bytes()
+        let [arg] = args else {
+            return Err(usage.into());
+        };
+        if documents {
+            match arg.as_bytes() {
+                b"--bundle-open-file" => return Ok(Self::ReadFile),
+                b"--bundle-open-files" => return Ok(Self::ReadFiles),
+                _ => (),
+            }
+        }
+        let key = arg
+            .as_bytes()
             .strip_prefix(b"--bundle-request-permission=")
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            .ok_or("use exactly --bundle-request-permission=SCOPE, or a leading -- for literal application arguments")?;
+            .ok_or(usage)?;
         let scope = bundle_permissions::validate_optional_scope(manifest, key)?;
         Ok(Self::RequestOptional(scope))
     }
 
     pub(super) fn optional(self) -> Option<Permission> {
         match self {
-            Self::Application(_) => None,
             Self::RequestOptional(scope) => Some(scope),
+            _ => None,
+        }
+    }
+
+    pub(super) fn read_selection(self) -> Option<ReadSelection> {
+        match self {
+            Self::ReadFile => Some(ReadSelection::One),
+            Self::ReadFiles => Some(ReadSelection::Many),
+            _ => None,
+        }
+    }
+
+    pub(super) fn explicit(self) -> bool {
+        !matches!(self, Self::Application(_))
+    }
+
+    pub(super) fn require_interactive(self, input: &ManagedInput) -> Result<()> {
+        match self {
+            Self::RequestOptional(_) => input.require_interactive(),
+            Self::ReadFile | Self::ReadFiles => {
+                if !input.interactive() {
+                    return Err("managed document selection requires eligible inherited stdin and a non-root graphical session".into());
+                }
+                Ok(())
+            }
+            Self::Application(_) => Err("expected explicit managed action".into()),
         }
     }
 }
@@ -137,7 +202,8 @@ impl Managed<'_> {
             // Both actual source and immutable snapshot pass this callback.
             // Reject missing opt-in, undeclared/invalid scopes, or impossible
             // unsigned launches before even acquiring the digest profile.
-            if !package.manifest.managed_permission_v1()
+            if (!package.manifest.managed_permission_v1()
+                && !package.manifest.managed_permission_documents_v1())
                 || bundle_permissions::validate_optional_scope(&package.manifest, scope.name())?
                     != scope
             {
@@ -156,7 +222,28 @@ impl Managed<'_> {
                     }
                 }
             }
-            self.input.require_interactive()?;
+        } else if self.intent.read_selection().is_some() {
+            // Strict, separately opted-in positive read lane. Both actual
+            // source and snapshot must have this exact native declaration.
+            // A signed publisher is required here even though the existing
+            // portable read chooser has its own older contract.
+            if !package.manifest.managed_permission_documents_v1()
+                || !package.manifest.document_recipient_profile_v2()
+                || !package.manifest.permission.as_ref().is_some_and(|r| {
+                    r.optional.documents && !package.manifest.required(Permission::Documents)
+                })
+            {
+                return Err("managed document selection requires permission-documents-v1, profile-v2 and grouped optional documents".into());
+            }
+            if package.publisher.is_none() {
+                return Err(
+                    "managed document selection requires a signed, locally trusted publisher"
+                        .into(),
+                );
+            }
+        }
+        if self.intent.explicit() {
+            self.intent.require_interactive(&self.input)?;
         }
         require_trust(package)
     }
@@ -176,8 +263,8 @@ pub fn run_managed_pinned(
     // Reject invalid requests or missing graphical eligibility before shared
     // acquisition can create state, even if a permission was already saved.
     let intent = ManagedIntent::parse(&selected.manifest, args)?;
-    if intent.optional().is_some() {
-        input.require_interactive()?;
+    if intent.explicit() {
+        intent.require_interactive(&input)?;
     }
     let managed = Managed {
         intent,

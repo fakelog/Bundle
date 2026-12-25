@@ -924,11 +924,11 @@ fn launch(
     // the later authenticated launch-access check under the choices lock.
     let managed_ui = matches!(&action, Launch::Managed(m) if m.input.interactive());
     if let Launch::Managed(m) = &action
-        && m.intent.optional().is_some()
+        && m.intent.explicit()
     {
         // Explicit managed actions never fall through to saved-only launch,
         // even if the requested permission already has a persistent grant.
-        m.input.require_interactive()?;
+        m.intent.require_interactive(&m.input)?;
     } else if matches!(&action, Launch::Managed(_)) && !managed_ui {
         policy.check_required().map_err(|err| {
             format!(
@@ -947,16 +947,23 @@ fn launch(
     // request permissions or open a picker for an unsupported sandbox.
     let bwrap = CheckedBwrap::qualify()?;
     let launch_consent =
-        |interactive: bool, managed_request: Option<&managed::ManagedInput>| -> Result<_> {
+        |interactive: bool,
+         managed_request: Option<(&managed::ManagedInput, managed::ManagedIntent<'_>)>|
+         -> Result<_> {
             check_system()?;
-            if let Some(input) = managed_request {
+            if let Some((input, intent)) = managed_request {
                 if shared.system.is_some() {
-                    return Err("managed optional request cannot use system-slot approval".into());
+                    let reason = if intent.read_selection().is_some() {
+                        "managed document selection cannot use system-slot approval"
+                    } else {
+                        "managed optional request cannot use system-slot approval"
+                    };
+                    return Err(reason.into());
                 }
                 // Actual consent boundary: recheck the original inherited stdin
                 // cue and current credentials/display, never a saved-only
                 // fallback. The authenticated prompt independently proves consent.
-                input.require_interactive()?;
+                intent.require_interactive(input)?;
             }
             let once = if shared.system.is_some() {
                 Some(
@@ -990,6 +997,14 @@ fn launch(
             Ok(once)
         };
     let desktop_consent = || launch_consent(true, None);
+    // Keep the managed read cardinality contract independent of its chooser
+    // output. The final access stage must receive a concrete receipt, not
+    // accidentally fall back to an ordinary saved Documents view.
+    let managed_read = match &action {
+        Launch::Managed(m) => m.intent.read_selection(),
+        _ => None,
+    };
+    let mut managed_selected = None;
     let mut selected = None;
     let mut chosen_document = None;
     let mut folder = None;
@@ -1011,7 +1026,7 @@ fn launch(
             managed::ManagedIntent::RequestOptional(scope) => {
                 // Remain the original ordinary managed launch. Required
                 // native consent and its exact once token come first.
-                let required_once = launch_consent(true, Some(&m.input))?;
+                let required_once = launch_consent(true, Some((&m.input, m.intent)))?;
                 // In particular, loss of eligibility during a required
                 // dialog must not proceed to another dialog or a saved grant.
                 m.input.require_interactive()?;
@@ -1026,6 +1041,44 @@ fn launch(
                 // The explicit control switch is not application argv. Only
                 // user argv is empty; the manifest-authored argv is untouched.
                 (&[][..], Some(token))
+            }
+            managed::ManagedIntent::ReadFile | managed::ManagedIntent::ReadFiles => {
+                // Never switch to the embedded OpenFile/Files path. This is
+                // the same signed ordinary profile-v2 managed selection and
+                // the original exact required once token stays with it.
+                let count = m
+                    .intent
+                    .read_selection()
+                    .ok_or("missing managed read selection")?;
+                let once = launch_consent(true, Some((&m.input, m.intent)))?;
+                m.intent.require_interactive(&m.input)?;
+                if once.is_none() {
+                    policy.check_required()?;
+                }
+                check_system()?;
+                let publisher = package
+                    .publisher
+                    .as_ref()
+                    .ok_or("managed document selection requires the verified publisher")?;
+                m.intent.require_interactive(&m.input)?;
+                let batch: bundle_permissions::ReadDocumentBatch<'_> = match count {
+                    managed::ReadSelection::One => policy
+                        .choose_read_document(&package.manifest, &package.digest, Some(publisher))?
+                        .into(),
+                    managed::ReadSelection::Many => policy.choose_read_documents(
+                        &package.manifest,
+                        &package.digest,
+                        Some(publisher),
+                    )?,
+                };
+                // A confirmed chooser grant may remain persistent if a later
+                // check fails; never retry or undo it speculatively. No user
+                // pathname or control switch is passed to the child.
+                m.intent.require_interactive(&m.input)?;
+                check_system()?;
+                count.check_count(batch.documents().len())?;
+                managed_selected = Some(batch);
+                (&[][..], once)
             }
         },
         Launch::Desktop(args) => (args, desktop_consent()?),
@@ -1230,7 +1283,34 @@ fn launch(
     // Consent might take minutes. Do not stage a sandbox from a superseded
     // slot or policy, even if every saved user permission still allows it.
     check_system()?;
-    let access = if let Some(existing) = existing {
+    let access = if let Some(expected) = managed_read {
+        let receipt = managed_selected.ok_or("missing confirmed managed document selection")?;
+        expected.check_count(receipt.documents().len())?;
+        let publisher = package
+            .publisher
+            .as_ref()
+            .ok_or("managed document selection requires the verified publisher")?;
+        // Concrete mandatory receipt, using the existing exact local marker,
+        // publisher, epoch, FUSE view, per-file pins and final launch guards.
+        // Never call this path with None or aggregate saved-only authority.
+        let access = policy.launch_access_with_documents(
+            &package.manifest,
+            &package.digest,
+            Some(publisher),
+            once,
+            Some(receipt),
+        )?;
+        if !access.document_recipient_profile_v2()
+            || access.selected_document_view().is_none()
+            || access.selected_document_without_args()
+        {
+            return Err("missing confirmed managed profile-v2 document view".into());
+        }
+        expected.check_count(access.selected_document_paths().count())?;
+        access
+    } else if managed_selected.is_some() {
+        return Err("unexpected managed document selection".into());
+    } else if let Some(existing) = existing {
         existing
     } else if let Some(chosen) = chosen_document {
         policy.launch_access_with_chosen_document_no_args(
