@@ -22,6 +22,7 @@ const MAX_RETIRED_REMOVED: usize = 10;
 const INVALID: &str = "invalid service revision record";
 const STALE: &str = "service revision or original record changed; re-plan explicitly";
 const CAPACITY: &str = "service retired revision capacity reached; explicit cleanup required";
+const FINAL_GENERATION: &str = "service revision final generation is reserved for logical removal";
 
 fn valid_hashes(values: &[&str]) -> bool {
     values.iter().all(|v| valid_sha(v))
@@ -402,7 +403,10 @@ impl RecordV2 {
             State::Installed
                 if self.current.is_none()
                     || self.previous.is_none()
-                    || self.retired.len() > MAX_RETIRED_INSTALLED =>
+                    || self.retired.len() > MAX_RETIRED_INSTALLED
+                    // Every installed record must retain one generation for
+                    // a logical removal, even if no more updates are possible.
+                    || self.generation == u64::MAX =>
             {
                 return Err(INVALID.into());
             }
@@ -666,6 +670,13 @@ impl RevisionRecord {
             .ok_or("service revision generation exhausted")?;
         Ok((current, generation))
     }
+    fn checked_positive_predecessor(&self, expected: &ExpectedCurrent) -> Result<(&Revision, u64)> {
+        let (current, generation) = self.checked_predecessor(expected)?;
+        if generation == u64::MAX {
+            return Err(FINAL_GENERATION.into());
+        }
+        Ok((current, generation))
+    }
     fn successor(
         &self,
         generation: u64,
@@ -702,7 +713,7 @@ impl RevisionRecord {
         materialization: &MaterializationMetadata,
         fresh: &TransitionFacts,
     ) -> Result<Self> {
-        let (current, generation) = self.checked_predecessor(expected)?;
+        let (current, generation) = self.checked_positive_predecessor(expected)?;
         fresh.validate()?;
         expected_target.validate()?;
         if materialization.id != self.id()
@@ -750,7 +761,7 @@ impl RevisionRecord {
         expected_previous: &RevisionId,
         fresh: &TransitionFacts,
     ) -> Result<Self> {
-        let (current, generation) = self.checked_predecessor(expected)?;
+        let (current, generation) = self.checked_positive_predecessor(expected)?;
         fresh.validate()?;
         expected_previous.validate()?;
         let previous = self
@@ -1245,6 +1256,11 @@ mod tests {
         fake.current.as_mut().unwrap().effective.limit_nofile = 4097;
         assert!(RevisionRecord::decode(&serde_json::to_vec(&fake)?, a.token()).is_err());
         let mut fake = body(&c);
+        // Both values are individually valid; the latest update must still
+        // bind the newly materialized row's exact approved nofile.
+        fake.current.as_mut().unwrap().effective.limit_nofile = 128;
+        assert!(RevisionRecord::decode(&serde_json::to_vec(&fake)?, a.token()).is_err());
+        let mut fake = body(&c);
         fake.current.as_mut().unwrap().policy_sha256 = hash(888);
         assert!(RevisionRecord::decode(&serde_json::to_vec(&fake)?, a.token()).is_err());
         let mut fake = body(&c);
@@ -1307,11 +1323,8 @@ mod tests {
         // Rollback and Remove add no objects of their own: compare with
         // the predecessor generation, not the successor generation.
         let fresh = TransitionFacts::new(&hash(105), 64, &hash(205))?;
-        let back = roundtrip(&b.rolled_back(
-            &expected(&b),
-            &a.current().unwrap().identity(),
-            &fresh,
-        )?);
+        let back =
+            roundtrip(&b.rolled_back(&expected(&b), &a.current().unwrap().identity(), &fresh)?);
         assert!(back.retired().is_empty());
         let mut excess_rollback = body(&back);
         excess_rollback.retired.push(fourth.clone());
@@ -1332,7 +1345,7 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn unsupported_prune_history_impossible_remove_and_generation_overflow() -> Result<()> {
+    fn unsupported_prune_history_and_impossible_remove() -> Result<()> {
         let a = initial();
         let b = update(&a, 2, 22, 102, 64, 202)?;
         let removed = b.removed(&expected(&b), &hash(300))?;
@@ -1354,45 +1367,115 @@ mod tests {
         invalid.retired.retain(|row| row.sha256 == hash(2));
         assert_eq!(invalid.retired.len(), 1);
         assert!(RevisionRecord::decode(&serde_json::to_vec(&invalid)?, a.token()).is_err());
-        let c = update(&b, 3, 33, 103, 64, 203)?;
-        let mut exhausted = body(&c);
-        exhausted.generation = u64::MAX;
-        if let LastTransition::Update {
+        Ok(())
+    }
+    #[test]
+    fn final_generation_is_reserved_for_logical_remove() -> Result<()> {
+        let a = initial();
+        let b = update(&a, 2, 22, 102, 64, 202)?;
+        let fresh = TransitionFacts::new(&hash(104), 128, &hash(204))?;
+        let back = b.rolled_back(&expected(&b), &a.current().unwrap().identity(), &fresh)?;
+        // Repeated exact rollback swaps can reach arbitrarily high
+        // generations without adding or rewriting any historical rows.
+        let mut near_end = body(&back);
+        near_end.generation = u64::MAX - 2;
+        let LastTransition::Rollback {
             from_generation, ..
-        } = &mut exhausted.last_transition
-        {
-            *from_generation = u64::MAX - 1;
+        } = &mut near_end.last_transition
+        else {
+            panic!("rollback")
+        };
+        *from_generation = u64::MAX - 3;
+        let near_end = roundtrip(&RevisionRecord::decode(
+            &serde_json::to_vec(&near_end)?,
+            a.token(),
+        )?);
+        assert_eq!(near_end.generation(), u64::MAX - 2);
+
+        // Either positive operation may use MAX-1; neither may use MAX.
+        let last_update = roundtrip(&update(&near_end, 3, 33, 103, 64, 203)?);
+        let last_rollback = roundtrip(&near_end.rolled_back(
+            &expected(&near_end),
+            &b.current().unwrap().identity(),
+            &fresh,
+        )?);
+        for last in [last_update, last_rollback] {
+            assert_eq!(last.generation(), u64::MAX - 1);
+            assert_eq!(last.state(), State::Installed);
+            // Structurally canonical installed MAX is impossible for
+            // either latest positive operation, even with valid history.
+            let mut invalid = body(&last);
+            invalid.generation = u64::MAX;
+            match &mut invalid.last_transition {
+                LastTransition::Update {
+                    from_generation, ..
+                }
+                | LastTransition::Rollback {
+                    from_generation, ..
+                } => *from_generation = u64::MAX - 1,
+                _ => panic!("positive"),
+            }
+            let bytes = serde_json::to_vec(&invalid)?;
+            assert_eq!(serde_json::from_slice::<RecordV2>(&bytes)?, invalid);
+            assert_eq!(
+                RevisionRecord::decode(&bytes, a.token())
+                    .err()
+                    .expect("reject installed MAX")
+                    .to_string(),
+                INVALID
+            );
+
+            let previous = last.previous().unwrap().identity();
+            assert_eq!(
+                update(&last, 4, 44, 105, 64, 205)
+                    .err()
+                    .expect("reserve removal generation")
+                    .to_string(),
+                FINAL_GENERATION
+            );
+            assert_eq!(
+                last.rolled_back(&expected(&last), &previous, &fresh)
+                    .err()
+                    .expect("reserve removal generation")
+                    .to_string(),
+                FINAL_GENERATION
+            );
+            let account = last.account().clone();
+            let mut all = last.owned_revisions().cloned().collect::<Vec<_>>();
+            all.sort_by(|a, b| a.sha256.cmp(&b.sha256));
+            let terminal = roundtrip(&last.removed(&expected(&last), &hash(300))?);
+            assert_eq!(terminal.schema(), SCHEMA);
+            assert_eq!(terminal.generation(), u64::MAX);
+            assert_eq!(terminal.state(), State::Removed);
+            assert!(terminal.current().is_none() && terminal.previous().is_none());
+            assert_eq!(terminal.retired(), all);
+            assert_eq!(terminal.account(), &account);
+
+            // Even an expectation using the exact terminal raw record and
+            // its historical current identity cannot mutate a tombstone.
+            let expect_terminal = ExpectedCurrent::new(
+                terminal.generation(),
+                last.current().unwrap().identity(),
+                terminal.raw_record_sha256(),
+            )?;
+            let new = facts(4, 44, 105, 64, 205);
+            assert!(terminal.removed(&expect_terminal, &hash(301)).is_err());
+            assert!(
+                terminal
+                    .rolled_back(&expect_terminal, &previous, &fresh)
+                    .is_err()
+            );
+            assert!(
+                terminal
+                    .updated(
+                        &expect_terminal,
+                        &RevisionId::new(&new.sha256, &new.publisher)?,
+                        &MaterializationMetadata::from_install_facts(&new, terminal.token())?,
+                        &TransitionFacts::new(&new.policy_sha256, 64, &new.install_plan_sha256)?,
+                    )
+                    .is_err()
+            );
         }
-        let exhausted = RevisionRecord::decode(&serde_json::to_vec(&exhausted)?, a.token())?;
-        assert_eq!(exhausted.generation(), u64::MAX);
-        let exhausted_error = "service revision generation exhausted";
-        assert_eq!(
-            update(&exhausted, 4, 44, 104, 64, 204)
-                .err()
-                .expect("update overflow")
-                .to_string(),
-            exhausted_error
-        );
-        assert_eq!(
-            exhausted
-                .removed(&expected(&exhausted), &hash(300))
-                .err()
-                .expect("remove overflow")
-                .to_string(),
-            exhausted_error
-        );
-        assert_eq!(
-            exhausted
-                .rolled_back(
-                    &expected(&exhausted),
-                    &b.current().unwrap().identity(),
-                    &TransitionFacts::new(&hash(104), 64, &hash(204))?
-                )
-                .err()
-                .expect("rollback overflow")
-                .to_string(),
-            exhausted_error
-        );
         Ok(())
     }
 }
