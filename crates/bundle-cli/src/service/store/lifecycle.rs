@@ -20,7 +20,8 @@ use super::{
 use crate::service::{
     activation_plan::ActivationRecord,
     manager::{
-        CheckError, LoadedObservation, PostJobDiagnostic, ServiceOutcome, UnitKey, UnitPhase,
+        CheckError, FileState, LoadedObservation, PostJobDiagnostic, ServiceOutcome, UnitKey,
+        UnitPhase,
     },
     manager_jobs::{self, After, Operation, Preflight, ReportedDone},
     manager_transport::{
@@ -145,6 +146,12 @@ impl<'a> StartPositive<'a> {
         installed: &'a InstalledAuthority<'a>,
         owned: &'a OwnedDefinition<'a>,
     ) -> Result<Self> {
+        // An enabled standing boot grant is not current manual positive
+        // admission. Reject before acquiring guard/payload proofs, even
+        // for the genuinely NotLoaded manager baseline.
+        if FileState::historical(owned.record()) != FileState::Disabled {
+            return Err(BLOCKED.into());
+        }
         let guard = GuardPin::capture(installed.admin())?;
         let entry = installed.materialized_entry()?;
         let storage = installed.payload_storage()?;
@@ -1262,6 +1269,12 @@ impl<'a> FinalLifecycleProof<'a> {
         }
         Ok(after)
     }
+    /// The final fence must compare its observed manager file state to
+    /// this original concrete owned canonical record, never to a state
+    /// selected from the observed manager reply itself.
+    pub(super) fn expected_file_state(&self) -> FileState {
+        FileState::historical(self.fenced.owned().record())
+    }
     pub(super) fn confirm_clear(
         &self,
         fence: &PendingFence<'_>,
@@ -1386,6 +1399,31 @@ impl LifecycleDiagnostic {
     }
 }
 
+/// Projection of already independently verified historical native and
+/// manager disk configuration. It does not authorize a new boot grant or
+/// imply current runtime or publisher approval. Legacy schema1 has no
+/// configured boot field in status/receipt JSON.
+#[derive(Serialize)]
+struct ConfiguredBoot {
+    generation: u64,
+    configured_on_disk: bool,
+    boot_plan_sha256: Option<String>,
+}
+impl ConfiguredBoot {
+    fn from_verified_record(record: &ActivationRecord) -> Option<Self> {
+        let generation = record.boot_generation();
+        if generation == 0 {
+            return None;
+        }
+        let grant = record.boot_grant();
+        Some(Self {
+            generation,
+            configured_on_disk: grant.is_some(),
+            boot_plan_sha256: grant.map(|g| g.boot_plan_sha256().to_owned()),
+        })
+    }
+}
+
 #[derive(Serialize)]
 pub(in crate::service) struct LifecycleReceipt {
     schema: u32,
@@ -1408,6 +1446,8 @@ pub(in crate::service) struct LifecycleReceipt {
     credential_drift: Option<bool>,
     readiness_claimed: bool,
     boot_authorized: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    configured_boot: Option<ConfiguredBoot>,
     reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     manager_diagnostic: Option<LifecycleDiagnostic>,
@@ -1435,6 +1475,7 @@ struct Progress {
     job_id: Option<u32>,
     observation: &'static str,
     credential_drift: Option<bool>,
+    configured_boot: Option<ConfiguredBoot>,
     no_call: bool,
     last_verified_post_job_diagnostic: Option<PostJobDiagnostic>,
     observed_executable: &'static str,
@@ -1451,6 +1492,7 @@ impl Progress {
             job_id: None,
             observation: "not_observed",
             credential_drift: None,
+            configured_boot: None,
             no_call: false,
             last_verified_post_job_diagnostic: None,
             observed_executable: "not_observed",
@@ -1571,6 +1613,14 @@ impl Progress {
             credential_drift: self.credential_drift,
             readiness_claimed: false,
             boot_authorized: false,
+            // A completed historical Stop preserves the exact observed
+            // standing boot configuration. Never report it from an
+            // incomplete/unknown operation or a positive lifecycle.
+            configured_boot: if success && op == Operation::Stop {
+                self.configured_boot
+            } else {
+                None
+            },
             reason,
             manager_diagnostic,
             last_verified_post_job_diagnostic: if success {
@@ -1618,6 +1668,8 @@ pub(in crate::service) struct StatusReport {
     resource_ceiling_drift: Option<bool>,
     payload_verified: bool,
     readiness_claimed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    configured_boot: Option<ConfiguredBoot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     manager_diagnostic: Option<LifecycleDiagnostic>,
 }
@@ -1682,6 +1734,9 @@ fn status_observed(
             .map_or("not_loaded", |o| phase_label(o.unit().phase()));
         report.cgroup_observation = if quiet.absent() { "absent" } else { "empty" };
         report.status = "stopped_observed";
+        // Both exact native pair/link scans and the final authenticated
+        // manager disk/loaded-or-not observation have succeeded.
+        report.configured_boot = ConfiguredBoot::from_verified_record(owned.record());
         return Ok(());
     }
     let first = first.as_ref().ok_or(CHANGED)?;
@@ -1692,7 +1747,7 @@ fn status_observed(
         return Err(BLOCKED.into());
     }
     let live = group.running()?;
-    let main = ServiceMainPin::capture(&live, first, &owned.record().manager_expectation())?;
+    let main = ServiceMainPin::capture_historical(&live, first, &owned)?;
     let resource_drift = live
         .resources()
         .ok()
@@ -1712,6 +1767,7 @@ fn status_observed(
     report.credential_drift = Some(main.credential_drift());
     report.resource_ceiling_drift = resource_drift;
     report.status = "running_observed";
+    report.configured_boot = ConfiguredBoot::from_verified_record(owned.record());
     Ok(())
 }
 pub(in crate::service) fn status(id: &str) -> Result<StatusReport> {
@@ -1735,6 +1791,7 @@ pub(in crate::service) fn status(id: &str) -> Result<StatusReport> {
         resource_ceiling_drift: None,
         payload_verified: false,
         readiness_claimed: false,
+        configured_boot: None,
         manager_diagnostic: None,
     };
     let result = (|| {
@@ -2232,6 +2289,7 @@ fn apply_stop(id: &str, d: &str, p: &str, a: &str, progress: &mut Progress) -> R
         owned.check_unfenced_index()?;
         progress.no_call = true;
         progress.observation = "stopped_observed";
+        progress.configured_boot = ConfiguredBoot::from_verified_record(owned.record());
         progress.phase = "complete";
         return Ok(());
     }
@@ -2243,7 +2301,7 @@ fn apply_stop(id: &str, d: &str, p: &str, a: &str, progress: &mut Progress) -> R
         return Err(BLOCKED.into());
     }
     let live = group.running()?;
-    let main = ServiceMainPin::capture(&live, &observed, &owned.record().manager_expectation())?;
+    let main = ServiceMainPin::capture_historical(&live, &observed, &owned)?;
     manager.verify_main_pidfd(&admin, owned.key(), &observed, &main)?;
     let prepared = PreparedStop::capture(&owned, &live, &main, observed, &epoch, &paths)?;
     progress.credential_drift = Some(main.credential_drift());
@@ -2295,7 +2353,11 @@ fn apply_stop(id: &str, d: &str, p: &str, a: &str, progress: &mut Progress) -> R
             stopped: &stopped,
         },
     };
-    finish_job(&admin, &mut manager, &proof, progress)
+    finish_job(&admin, &mut manager, &proof, progress)?;
+    // The final same-session manager and exact post-clear native custody
+    // prove that Stop preserved this standing schema2 configuration.
+    progress.configured_boot = ConfiguredBoot::from_verified_record(owned.record());
+    Ok(())
 }
 pub(in crate::service) fn stop(
     id: &str,
@@ -2315,6 +2377,70 @@ pub(in crate::service) fn stop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_boot_is_schema2_exact_and_only_reported_for_verified_stop() {
+        use crate::service::activation_plan::{test_activation_plan, test_boot_aware_record};
+        let legacy = ActivationRecord::from_generated(&test_activation_plan()).unwrap();
+        assert!(ConfiguredBoot::from_verified_record(&legacy).is_none());
+        let enabled = test_boot_aware_record(true);
+        let disabled = test_boot_aware_record(false);
+        let expected = serde_json::json!({
+            "generation": 1,
+            "configured_on_disk": true,
+            "boot_plan_sha256": enabled.boot_grant().unwrap().boot_plan_sha256()
+        });
+        assert_eq!(
+            serde_json::to_value(ConfiguredBoot::from_verified_record(&enabled)).unwrap(),
+            expected
+        );
+        assert_eq!(
+            serde_json::to_value(ConfiguredBoot::from_verified_record(&disabled)).unwrap(),
+            serde_json::json!({
+                "generation": 2,
+                "configured_on_disk": false,
+                "boot_plan_sha256": null
+            })
+        );
+        let h = "d".repeat(64);
+        let mut p = Progress::new();
+        p.no_call = true;
+        p.observation = "stopped_observed";
+        let legacy_receipt = p.receipt(Operation::Stop, enabled.id(), h.clone(), &h, &h, Ok(()));
+        let json = serde_json::to_value(legacy_receipt).unwrap();
+        assert!(json.get("configured_boot").is_none());
+        assert_eq!(json["boot_authorized"], false);
+        let mut p = Progress::new();
+        p.no_call = true;
+        p.observation = "stopped_observed";
+        p.configured_boot = ConfiguredBoot::from_verified_record(&enabled);
+        let json = serde_json::to_value(p.receipt(
+            Operation::Stop,
+            enabled.id(),
+            h.clone(),
+            &h,
+            &h,
+            Ok(()),
+        ))
+        .unwrap();
+        assert_eq!(json["status"], "already_stopped");
+        assert_eq!(json["configured_boot"], expected);
+        assert_eq!(json["boot_authorized"], false);
+        let mut p = Progress::new();
+        p.fence = FenceProgress::Durable;
+        p.configured_boot = ConfiguredBoot::from_verified_record(&enabled);
+        let json = serde_json::to_value(p.receipt(
+            Operation::Stop,
+            enabled.id(),
+            h,
+            enabled.digest(),
+            enabled.publisher(),
+            Err(CHANGED.into()),
+        ))
+        .unwrap();
+        assert_eq!(json["status"], "lifecycle_unverified");
+        assert!(json.get("configured_boot").is_none());
+    }
 
     #[test]
     fn fresh_start_baseline_has_one_canonical_shape_and_domain() {

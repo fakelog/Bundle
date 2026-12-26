@@ -14,7 +14,13 @@ use sha2::{Digest, Sha256};
 // Strict historical codec: no persisted positive activation authority.
 mod record;
 #[allow(unused_imports)]
-pub(super) use record::{ActivationRecord, MAX_ACTIVATION_RECORD_BYTES, MAX_DEFINITION_UNIT_BYTES};
+pub(super) use record::{
+    ActivationRecord, BootGrant, MAX_ACTIVATION_RECORD_BYTES, MAX_DEFINITION_UNIT_BYTES,
+};
+
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(super) use record::test_boot_aware_record;
 
 const IDENTITY_DOMAIN: &[u8] = b"Bundle.ServiceIdentity.v1\0";
 const PLAN_DOMAIN: &[u8] = b"Bundle.ServiceActivationPlan.v1\0";

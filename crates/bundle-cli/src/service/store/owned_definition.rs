@@ -111,7 +111,7 @@ impl<'a> OwnedDefinition<'a> {
             FileRole::ActivationRecord,
             &record_leaf,
         )?;
-        let record = ActivationRecord::decode(record_pin.bytes(), key.token())?;
+        let record = ActivationRecord::decode_boot_aware(record_pin.bytes(), key.token())?;
         if record.id() != id || record.token() != key.token() || record.unit_name() != key.name() {
             return Err(CHANGED.into());
         }
@@ -119,13 +119,25 @@ impl<'a> OwnedDefinition<'a> {
             HistoricalFile::read(&admin.0, units.end(), FileRole::UnitDefinition, &unit_leaf)?;
         let (record_sha256, unit_sha256) = verify_pair(&key, &record, &record_pin, &unit_pin)?;
         let parent = Stamp::fd(units.end())?.id;
-        let search = HistoricalUnitEvidence::capture(
-            &admin.0,
-            paths.paths(),
-            key.token(),
-            parent,
-            &unit_pin,
-        )?;
+        // The validated canonical grant selects the exact historical
+        // single-link lane. Never infer or adopt a grant from disk links.
+        let search = if record.boot_grant().is_some() {
+            HistoricalUnitEvidence::capture_enabled(
+                &admin.0,
+                paths.paths(),
+                key.token(),
+                &units,
+                &unit_pin,
+            )?
+        } else {
+            HistoricalUnitEvidence::capture(
+                &admin.0,
+                paths.paths(),
+                key.token(),
+                parent,
+                &unit_pin,
+            )?
+        };
         let mut owned = Self {
             admin,
             store,
@@ -260,7 +272,11 @@ impl<'a> OwnedDefinition<'a> {
         if !self.search.matches_paths(paths.paths()) {
             return Err(CHANGED.into());
         }
-        self.pair()
+        self.search
+            .current_link_custody(&self.units, &self.unit_pin)?;
+        self.pair()?;
+        self.search
+            .current_link_custody(&self.units, &self.unit_pin)
     }
     pub(super) fn record_leaf(&self) -> &CStr {
         &self.record_leaf

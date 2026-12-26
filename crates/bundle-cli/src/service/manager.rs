@@ -4,7 +4,7 @@
 //! The future transport must authenticate and retain one manager epoch before
 //! supplying replies, validate Unit identity before querying Service, and
 //! recheck both views and local activation authority around each operation.
-use super::activation_plan::{ManagerExpectation, identity_token};
+use super::activation_plan::{ActivationRecord, ManagerExpectation, identity_token};
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{Error, MapAccess, Visitor},
@@ -233,6 +233,16 @@ pub(super) enum FileState {
     Enabled,
 }
 impl FileState {
+    /// Expected configured state of an exact validated historical record.
+    /// The caller must still prove the original native record/unit/boot
+    /// link and independently recheck the authenticated manager.
+    pub(super) fn historical(record: &ActivationRecord) -> Self {
+        if record.boot_grant().is_some() {
+            Self::Enabled
+        } else {
+            Self::Disabled
+        }
+    }
     fn name(self) -> &'static str {
         match self {
             Self::Disabled => "disabled",
@@ -1834,6 +1844,94 @@ mod tests {
         .unwrap();
         wrong.configuration_argv[1] = "foreign".to_owned();
         assert!(reference_baseline(&record, Operation::Start, Some(&wrong)).is_err());
+    }
+
+    #[test]
+    fn historical_boot_baseline_is_exact_and_never_positive_enabled() {
+        use super::super::{
+            activation_plan::test_boot_aware_record,
+            manager_jobs::Operation,
+            manager_transport::{ReferenceBaseline, reference_baseline},
+        };
+
+        let enabled = test_boot_aware_record(true);
+        let disabled = test_boot_aware_record(false);
+        let key = UnitKey::from_id(enabled.id()).unwrap();
+        assert_eq!(FileState::historical(&enabled), FileState::Enabled);
+        assert_eq!(FileState::historical(&disabled), FileState::Disabled);
+        // A genuine NotLoaded observation cannot bypass the explicit
+        // current positive lane's disabled-only requirement.
+        assert!(reference_baseline(&enabled, Operation::Start, None).is_err());
+        assert!(reference_baseline(&enabled, Operation::TryRestart, None).is_err());
+        assert_eq!(
+            reference_baseline(&disabled, Operation::Start, None).unwrap(),
+            ReferenceBaseline::FreshStart
+        );
+
+        let expected = enabled.manager_expectation();
+        let running = |state: FileState| {
+            let mut unit = unit_map(&key, state);
+            text(&mut unit, "ActiveState", "active");
+            text(&mut unit, "SubState", "running");
+            put(&mut unit, "InvocationID", vec![0x44u8; 16]);
+            let unit = check_unit_reply(&key, state, &reply(&unit)).unwrap();
+            let mut service = service_map(&expected);
+            put(&mut service, "MainPID", 1234u32);
+            put(&mut service, "UID", expected.uid());
+            put(&mut service, "GID", expected.gid());
+            text(&mut service, "ControlGroup", &key.cgroup_path());
+            put(
+                &mut service,
+                "EffectiveMemoryMax",
+                expected.memory_max_bytes(),
+            );
+            put(
+                &mut service,
+                "EffectiveTasksMax",
+                u64::from(expected.tasks_max()),
+            );
+            check_historical_service_reply(&expected, unit, &reply(&service)).unwrap()
+        };
+        let active_enabled = running(FileState::Enabled);
+        let active_disabled = running(FileState::Disabled);
+
+        // The same immutable activation plan/unit can have distinct
+        // validated standing boot configuration. Historic Stop alone
+        // may use the exactly matching enabled actual manager view.
+        assert!(matches!(
+            reference_baseline(&enabled, Operation::Stop, Some(&active_enabled)).unwrap(),
+            ReferenceBaseline::Exact(_)
+        ));
+        assert!(reference_baseline(&enabled, Operation::Start, Some(&active_enabled)).is_err());
+        assert!(
+            reference_baseline(&enabled, Operation::TryRestart, Some(&active_enabled)).is_err()
+        );
+        assert!(reference_baseline(&enabled, Operation::Stop, Some(&active_disabled)).is_err());
+        assert!(reference_baseline(&disabled, Operation::Stop, Some(&active_enabled)).is_err());
+        assert!(matches!(
+            reference_baseline(&disabled, Operation::Stop, Some(&active_disabled)).unwrap(),
+            ReferenceBaseline::Exact(_)
+        ));
+        assert!(matches!(
+            reference_baseline(&disabled, Operation::TryRestart, Some(&active_disabled)).unwrap(),
+            ReferenceBaseline::Exact(_)
+        ));
+        let fresh_enabled = check_historical_service_reply(
+            &expected,
+            check_unit_reply(
+                &key,
+                FileState::Enabled,
+                &reply(&unit_map(&key, FileState::Enabled)),
+            )
+            .unwrap(),
+            &reply(&service_map(&expected)),
+        )
+        .unwrap();
+        assert!(reference_baseline(&enabled, Operation::Start, Some(&fresh_enabled)).is_err());
+        assert!(matches!(
+            super::super::manager_jobs::before(Operation::Stop, &fresh_enabled),
+            super::super::manager_jobs::Preflight::NotRunningNeedsEmptyCgroup(_)
+        ));
     }
 
     #[test]

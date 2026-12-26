@@ -1290,6 +1290,12 @@ impl<'a> PendingFence<'a> {
         let body = &self.pin.body;
         let loaded = observed.loaded();
         let unit = loaded.unit();
+        let expected_file_state = proof.expected_file_state();
+        if observed.operation() != ManagerOperation::Stop
+            && expected_file_state != FileState::Disabled
+        {
+            return Err(CHANGED.into());
+        }
         let final_shape = match observed.operation() {
             ManagerOperation::Start => {
                 body.operation == LifecycleOperation::Start.name()
@@ -1317,7 +1323,7 @@ impl<'a> PendingFence<'a> {
             || observed.key().token() != body.token.as_str()
             || observed.key().name() != format!("bundle-service-{}.service", body.token)
             || unit.key() != observed.key()
-            || unit.file_state() != FileState::Disabled
+            || unit.file_state() != expected_file_state
             || unit.job() != Job::Idle
             || unit.freezer() != Freezer::Running
             || loaded.control_pid() != 0

@@ -546,6 +546,28 @@ own cgroup, verifies exact unit/invocation, and separately proves the old
 PIDFD exited and the original own cgroup is absent or the same now-empty
 leaf. No arbitrary numeric PID signaling or replacement cgroup adoption.
 
+Historical status and Stop also understand the separately versioned
+schema-2 activation record. It preserves the original activation plan
+hash and exact generated unit; a checked odd boot generation contains a
+canonical standing boot grant, and an even positive generation contains
+an explicit null (disabled). Legacy schema-1 records remain unchanged.
+An enabled record is not adopted from filesystem link presence: the
+validated grant requires the exact original protected persistent
+`/etc/systemd/system/multi-user.target.wants/bundle-service-T.service`
+symlink to the original exact owned unit (with no additional alias,
+runtime link or conflicting lookup). Both actual native custody and the
+authenticated manager's exact configured state and link inventory must
+agree, including the loaded unit's reverse dependency when loaded.
+Ambiguous or stale observations fail closed. Manual positive Start and
+Restart still require disabled configuration, including NotLoaded.
+Historical Stop does not change the standing grant or boot link; a
+verified schema-2 status or completed Stop includes optional
+`configured_boot` with `generation`, `configured_on_disk`, and nullable
+`boot_plan_sha256`. This is a configured-disk observation, not current
+positive admission or an assertion of future startup. The existing
+`boot_authorized:false` on lifecycle receipts means the operation itself
+does not grant boot. No new boot-writing commands are included here.
+
 A process action requires the actual supported manager's held-PIDFD
 `GetUnitByPIDFD` mapping (no numeric fallback) and qualified native full
 cgroup2 hierarchy. Before Start or Restart the same live session also

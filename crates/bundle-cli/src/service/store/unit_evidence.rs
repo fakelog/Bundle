@@ -6,7 +6,7 @@
 use super::{
     Witness,
     definition_files::{HistoricalFile, PublishedFile},
-    native::{self, Admin, CHANGED, Identity, Stamp},
+    native::{self, Admin, CHANGED, HistoricalUnitDirectory, Identity, Stamp},
     policy::valid_sha,
 };
 use bundle_core::Result;
@@ -21,11 +21,13 @@ use std::{
 
 const DOMAIN: &[u8] = b"Bundle.ServiceLocalUnitAbsence.v1\0";
 const HISTORICAL_DOMAIN: &[u8] = b"Bundle.ServiceLocalHistoricalUnit.v1\0";
+const ENABLED_DOMAIN: &[u8] = b"Bundle.ServiceLocalHistoricalEnabledUnit.v1\0";
 const CONFLICT: &str =
     "service unit lookup is not provably absent; inspect administrator definitions";
 const UNSUPPORTED: &str = "unsupported service manager UnitPath or local lookup topology";
 const CAPACITY: &str = "service unit lookup metadata inventory exceeds bounds";
 const TARGET_PARENT: &str = "/etc/systemd/system";
+const BOOT_WANTS: &str = "multi-user.target.wants";
 const VENDOR: &str = "/usr/lib/systemd/system";
 const VENDOR_ALIAS: &str = "/lib/systemd/system";
 // systemd v257 src/libsystemd/sd-path/path-lookup.c, standard system manager
@@ -288,6 +290,75 @@ impl LinkPin {
     }
 }
 
+/// The only permitted own persistent boot edge in an enabled historical
+/// lookup. The original unit parent, exact original historical unit file,
+/// protected native wants directory and no-follow symlink are retained;
+/// neither relative/normalized link text nor a replacement may qualify.
+struct BootLinkPin {
+    parent: Identity,
+    unit_authority: [u8; 32],
+    wants: DirPin,
+    link: LinkPin,
+}
+impl BootLinkPin {
+    fn capture(parent: &File, owner: Owner, unit: &str, owned: &HistoricalFile) -> Result<Self> {
+        let parent_id = Stamp::fd(parent)?.id;
+        let leaf = native::name(unit)?;
+        owned.current_unit_at(parent, &leaf)?;
+        let wants = DirPin::open(parent, native::name(BOOT_WANTS)?, owner, true)?;
+        let link = LinkPin::open(&wants.file, leaf, owner)?;
+        let expected = format!("{TARGET_PARENT}/{unit}");
+        if link.target != expected || link.stamp.bytes != expected.len() as u64 {
+            return Err(CONFLICT.into());
+        }
+        let pin = Self {
+            parent: parent_id,
+            unit_authority: owned.authority_sha256(),
+            wants,
+            link,
+        };
+        pin.current(parent, owner, unit, owned)?;
+        Ok(pin)
+    }
+    fn current(
+        &self,
+        parent: &File,
+        owner: Owner,
+        unit: &str,
+        owned: &HistoricalFile,
+    ) -> Result<()> {
+        let leaf = native::name(unit)?;
+        if Stamp::fd(parent)?.id != self.parent
+            || self.unit_authority != owned.authority_sha256()
+            || self.wants.leaf.as_bytes() != BOOT_WANTS.as_bytes()
+            || self.link.leaf != leaf
+            || self.link.target != format!("{TARGET_PARENT}/{unit}")
+            || self.wants.mark.stamp.id.mount != self.parent.mount
+            || self.link.stamp.id.mount != self.wants.mark.stamp.id.mount
+        {
+            return Err(CHANGED.into());
+        }
+        owned.current_unit_at(parent, &leaf)?;
+        self.wants.current(parent, owner)?;
+        self.link.current(&self.wants.file)?;
+        self.wants.current(parent, owner)?;
+        owned.current_unit_at(parent, &leaf)
+    }
+    fn witness(&self, h: &mut Witness) {
+        h.field(BOOT_WANTS.as_bytes());
+        h.u64(self.parent.mount);
+        h.u64(u64::from(self.parent.dev.0));
+        h.u64(u64::from(self.parent.dev.1));
+        h.u64(self.parent.ino);
+        h.u64(u64::from(self.parent.kind));
+        h.field(&self.unit_authority);
+        self.wants.mark.witness(h);
+        h.field(self.link.leaf.as_bytes());
+        h.file(self.link.stamp);
+        h.field(self.link.target.as_bytes());
+    }
+}
+
 /// A mask is not trusted merely because its link text names /dev/null.
 /// Qualify actual protected /dev and actual kernel null char 1:3, never
 /// open device contents. This narrow host requirement is only applied if
@@ -451,6 +522,7 @@ struct LocalSearch {
     applicable: Vec<CString>,
     unit_parent: Identity,
     historical_unit: Option<[u8; 32]>,
+    boot_link: Option<BootLinkPin>,
     sha256: [u8; 32],
 }
 impl LocalSearch {
@@ -471,6 +543,23 @@ impl LocalSearch {
         unit_parent: Identity,
         historical: Option<&HistoricalFile>,
     ) -> Result<Self> {
+        Self::prepare_origin_with_boot(root, owner, paths, token, unit_parent, historical, None)
+    }
+    fn prepare_origin_with_boot(
+        root: &File,
+        owner: Owner,
+        paths: &[String],
+        token: &str,
+        unit_parent: Identity,
+        historical: Option<&HistoricalFile>,
+        boot_link: Option<BootLinkPin>,
+    ) -> Result<Self> {
+        if let Some(boot) = &boot_link {
+            let owned = historical.ok_or(CHANGED)?;
+            if boot.parent != unit_parent || boot.unit_authority != owned.authority_sha256() {
+                return Err(CHANGED.into());
+            }
+        }
         let has_alias = qualified_paths(paths)?;
         if !valid_sha(token) {
             return Err("invalid service definition identity token".into());
@@ -536,6 +625,7 @@ impl LocalSearch {
             applicable,
             unit_parent,
             historical_unit: historical.map(HistoricalFile::authority_sha256),
+            boot_link,
             sha256: [0; 32],
         };
         result.sha256 = result.witness();
@@ -567,7 +657,9 @@ impl LocalSearch {
         self.root.current(root, self.owner)
     }
     fn witness(&self) -> [u8; 32] {
-        let mut h = Witness::with_domain(if self.historical_unit.is_some() {
+        let mut h = Witness::with_domain(if self.boot_link.is_some() {
+            ENABLED_DOMAIN
+        } else if self.historical_unit.is_some() {
             HISTORICAL_DOMAIN
         } else {
             DOMAIN
@@ -606,7 +698,13 @@ impl LocalSearch {
         for leaf in &self.applicable {
             h.field(leaf.as_bytes());
         }
-        h.field(b"bounded-local-incoming-alias-and-reverse-dependency-absent");
+        if let Some(boot) = &self.boot_link {
+            h.field(b"bounded-local-incoming-alias-and-reverse-dependency-absent-except-exact-boot-link");
+            boot.witness(&mut h);
+        } else {
+            // Frozen disabled historical and C3 framing.
+            h.field(b"bounded-local-incoming-alias-and-reverse-dependency-absent");
+        }
         h.finish_bytes()
     }
     /// The original negative proof may transition only to the exact owned
@@ -725,13 +823,30 @@ impl LocalSearch {
         stamp.check_named(parent, &dir.leaf, &dir.file)?;
         Ok(stamp)
     }
+    fn current_boot(&self, owned: Option<OwnedSlot<'_>>) -> Result<()> {
+        if let Some(boot) = &self.boot_link {
+            let Some(OwnedSlot::Historical(unit)) = owned else {
+                return Err(CHANGED.into());
+            };
+            let parent = self
+                .routes
+                .iter()
+                .find(|r| r.path == TARGET_PARENT)
+                .and_then(LookupRoute::present)
+                .ok_or(CHANGED)?;
+            boot.current(&parent.file, self.owner, &self.unit, unit)?;
+        }
+        Ok(())
+    }
     fn scan(&self, root: &File, owned: Option<OwnedSlot<'_>>) -> Result<()> {
         self.routes_current(root)?;
+        self.current_boot(owned)?;
         let mut budget = ScanBudget {
             entries: 0,
             children: 0,
         };
         let mut mask = None;
+        let mut seen_boot = false;
         // Keep exact lookup directory epochs and every inspected reverse
         // directory epoch until the complete metadata scan finishes. The
         // stable approval hash does not contain unrelated unit inventories
@@ -754,8 +869,29 @@ impl LocalSearch {
                 let leaf = native::name(&entry)?;
                 let stamp = Stamp::at(&dir.file, &leaf)?.ok_or(CHANGED)?;
                 if dep {
-                    let epoch =
-                        self.scan_dependencies(&dir.file, leaf.clone(), stamp, &mut budget)?;
+                    let epoch = if let Some(boot) = self
+                        .boot_link
+                        .as_ref()
+                        .filter(|_| route.path == TARGET_PARENT && entry == BOOT_WANTS)
+                    {
+                        // Only this exact typed historical boot pin admits
+                        // one literal dependency leaf. Never follow a link,
+                        // excuse another directory or skip a missing edge.
+                        let Some(OwnedSlot::Historical(unit)) = owned else {
+                            return Err(CHANGED.into());
+                        };
+                        if seen_boot || Stamp::fd(&dir.file)?.id != self.unit_parent {
+                            return Err(CHANGED.into());
+                        }
+                        budget.child()?;
+                        stamp.check_named(&dir.file, &leaf, &boot.wants.file)?;
+                        boot.current(&dir.file, self.owner, &self.unit, unit)?;
+                        stamp.check_named(&dir.file, &leaf, &boot.wants.file)?;
+                        seen_boot = true;
+                        stamp
+                    } else {
+                        self.scan_dependencies(&dir.file, leaf.clone(), stamp, &mut budget)?
+                    };
                     descendants.insert((index, leaf), epoch);
                 } else if entry.ends_with(".d") {
                     // Unrelated drop-ins are NOT read. Reject unsupported
@@ -790,6 +926,10 @@ impl LocalSearch {
             }
             self.slots_here(&self.routes[index], &dir.file, owned)?;
         }
+        if self.boot_link.is_some() && !seen_boot {
+            return Err(CHANGED.into());
+        }
+        self.current_boot(owned)?;
         if let Some(mask) = mask {
             mask.current(root, self.owner)?;
         }
@@ -920,8 +1060,62 @@ impl<'a> HistoricalUnitEvidence<'a> {
         admin.check()?;
         Ok(Self { admin, local })
     }
+    /// Enabled historical evidence is selected only by the future caller's
+    /// exact canonical BootGrant, never discovered/adopted from filesystem
+    /// link presence. Original native UnitDirectory and unit are mandatory.
+    pub(super) fn capture_enabled(
+        admin: &'a Admin,
+        paths: &[String],
+        token: &str,
+        units: &HistoricalUnitDirectory,
+        unit: &HistoricalFile,
+    ) -> Result<Self> {
+        admin.fd_headroom(FD_RESERVE + 2)?;
+        units.current(admin)?;
+        if !valid_sha(token) {
+            return Err(CHANGED.into());
+        }
+        let unit_parent = Stamp::fd(units.end())?.id;
+        let boot = BootLinkPin::capture(
+            units.end(),
+            Owner::ROOT,
+            &format!("bundle-service-{token}.service"),
+            unit,
+        )?;
+        let local = LocalSearch::prepare_origin_with_boot(
+            admin.root_anchor()?,
+            Owner::ROOT,
+            paths,
+            token,
+            unit_parent,
+            Some(unit),
+            Some(boot),
+        )?;
+        units.current(admin)?;
+        admin.check()?;
+        Ok(Self { admin, local })
+    }
     pub(super) fn sha256(&self) -> &[u8; 32] {
         &self.local.sha256
+    }
+    /// Final short historical custody after a full current UnitPath scan.
+    /// Only enabled history has a boot edge to reprove; disabled history
+    /// performs no additional native I/O. No new scan or link adoption.
+    pub(super) fn current_link_custody(
+        &self,
+        units: &HistoricalUnitDirectory,
+        unit: &HistoricalFile,
+    ) -> Result<()> {
+        let Some(boot) = &self.local.boot_link else {
+            return Ok(());
+        };
+        units.current(self.admin)?;
+        if Stamp::fd(units.end())?.id != self.local.unit_parent {
+            return Err(CHANGED.into());
+        }
+        boot.current(units.end(), Owner::ROOT, &self.local.unit, unit)?;
+        units.current(self.admin)?;
+        self.admin.check()
     }
     /// Compare fresh authenticated search order to this original held proof
     /// without repeating the bounded native directory inventory.
@@ -1002,6 +1196,219 @@ mod tests {
         fn prepare(&self, paths: &[String]) -> Result<LocalSearch> {
             LocalSearch::prepare(&self.root, self.owner, paths, &token(), self.parent)
         }
+    }
+    fn historical_file(f: &Fixture) -> Result<(File, HistoricalFile)> {
+        use super::super::definition_targets::FileRole;
+        let name = unit();
+        let path = f.path(&format!("{TARGET_PARENT}/{name}"));
+        let parent = File::open(f.path(TARGET_PARENT))?;
+        fs::write(&path, b"historical unit bytes")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        let owned = HistoricalFile::test_file(
+            &parent,
+            FileRole::UnitDefinition,
+            native::name(&name)?,
+            File::open(&path)?,
+            b"historical unit bytes",
+        )?;
+        Ok((parent, owned))
+    }
+    fn enabled_fixture(f: &Fixture, parent: &File, owned: &HistoricalFile) -> Result<LocalSearch> {
+        let boot = BootLinkPin::capture(parent, f.owner, &unit(), owned)?;
+        LocalSearch::prepare_origin_with_boot(
+            &f.root,
+            f.owner,
+            &paths(),
+            &token(),
+            f.parent,
+            Some(owned),
+            Some(boot),
+        )
+    }
+    #[test]
+    fn exact_boot_link_only_enabled_historical_and_disabled_hash_unchanged() -> Result<()> {
+        let f = Fixture::make()?;
+        let (parent, owned) = historical_file(&f)?;
+        let wants = f.path(&format!("{TARGET_PARENT}/{BOOT_WANTS}"));
+        fs::create_dir(&wants)?;
+        let leaf = wants.join(unit());
+        let disabled = || {
+            LocalSearch::prepare_origin(
+                &f.root,
+                f.owner,
+                &paths(),
+                &token(),
+                f.parent,
+                Some(&owned),
+            )
+        };
+        let before = disabled()?;
+        assert!(enabled_fixture(&f, &parent, &owned).is_err());
+        let target = format!("{TARGET_PARENT}/{}", unit());
+        for bad in [
+            format!("../{}", unit()),
+            format!("/run/systemd/system/{}", unit()),
+            format!("{TARGET_PARENT}/./{}", unit()),
+            format!("{TARGET_PARENT}/other.service"),
+        ] {
+            symlink(bad, &leaf)?;
+            assert!(enabled_fixture(&f, &parent, &owned).is_err());
+            assert!(disabled().is_err());
+            fs::remove_file(&leaf)?;
+        }
+        symlink(&target, &leaf)?;
+        let enabled = enabled_fixture(&f, &parent, &owned)?;
+        assert_ne!(enabled.sha256, before.sha256);
+        enabled.current_boot(Some(OwnedSlot::Historical(&owned)))?;
+        before.current_boot(None)?;
+        assert!(disabled().is_err());
+        assert!(
+            before
+                .current_slot_kind(
+                    &f.root,
+                    &paths(),
+                    f.parent,
+                    Some(OwnedSlot::Historical(&owned))
+                )
+                .is_err()
+        );
+        enabled.current_slot_kind(
+            &f.root,
+            &paths(),
+            f.parent,
+            Some(OwnedSlot::Historical(&owned)),
+        )?;
+        assert!(
+            enabled
+                .current_slot_kind(&f.root, &paths(), f.parent, None)
+                .is_err()
+        );
+        // Current original hash does not adopt a missing or re-created link.
+        fs::remove_file(&leaf)?;
+        assert!(
+            enabled
+                .current_boot(Some(OwnedSlot::Historical(&owned)))
+                .is_err()
+        );
+        assert!(
+            enabled
+                .current_slot_kind(
+                    &f.root,
+                    &paths(),
+                    f.parent,
+                    Some(OwnedSlot::Historical(&owned))
+                )
+                .is_err()
+        );
+        assert_eq!(disabled()?.sha256, before.sha256);
+        symlink(target, &leaf)?;
+        assert!(
+            enabled
+                .current_boot(Some(OwnedSlot::Historical(&owned)))
+                .is_err()
+        );
+        assert!(
+            enabled
+                .current_slot_kind(
+                    &f.root,
+                    &paths(),
+                    f.parent,
+                    Some(OwnedSlot::Historical(&owned))
+                )
+                .is_err()
+        );
+        Ok(())
+    }
+    #[test]
+    fn enabled_lookup_still_rejects_foreign_reverse_runtime_alias_and_dropins() -> Result<()> {
+        let f = Fixture::make()?;
+        let (parent, owned) = historical_file(&f)?;
+        let target = format!("{TARGET_PARENT}/{}", unit());
+        let wants = f.path(&format!("{TARGET_PARENT}/{BOOT_WANTS}"));
+        let other = f.path(&format!("{TARGET_PARENT}/other.target.wants"));
+        let runtime = f.path(&format!("/run/systemd/system/{BOOT_WANTS}"));
+        for dir in [&wants, &other, &runtime] {
+            fs::create_dir_all(dir)?;
+        }
+        symlink(&target, wants.join(unit()))?;
+        let enabled = enabled_fixture(&f, &parent, &owned)?;
+        let current = || {
+            enabled.current_slot_kind(
+                &f.root,
+                &paths(),
+                f.parent,
+                Some(OwnedSlot::Historical(&owned)),
+            )
+        };
+        current()?;
+        for alternate in [
+            other.join(unit()),
+            runtime.join(unit()),
+            f.path(&format!("{VENDOR}/incoming.service")),
+        ] {
+            symlink(&target, &alternate)?;
+            assert!(current().is_err());
+            assert!(enabled_fixture(&f, &parent, &owned).is_err());
+            fs::remove_file(alternate)?;
+            current()?;
+        }
+        let dropin = f.path(&format!("{TARGET_PARENT}/{}.d", unit()));
+        fs::create_dir(&dropin)?;
+        assert!(current().is_err());
+        fs::remove_dir(dropin)?;
+        current()?;
+        Ok(())
+    }
+    #[test]
+    fn boot_link_requires_protected_actual_original_parent_and_nlink_one() -> Result<()> {
+        let f = Fixture::make()?;
+        let (parent, owned) = historical_file(&f)?;
+        let target = format!("{TARGET_PARENT}/{}", unit());
+        let wants = f.path(&format!("{TARGET_PARENT}/{BOOT_WANTS}"));
+        let alternative = f.path(&format!("{TARGET_PARENT}/alternate"));
+        fs::create_dir(&alternative)?;
+        symlink(&target, alternative.join(unit()))?;
+        symlink(&alternative, &wants)?;
+        assert!(enabled_fixture(&f, &parent, &owned).is_err());
+        fs::remove_file(&wants)?;
+        fs::rename(&alternative, &wants)?;
+        let enabled = enabled_fixture(&f, &parent, &owned)?;
+        let current = || {
+            enabled.current_slot_kind(
+                &f.root,
+                &paths(),
+                f.parent,
+                Some(OwnedSlot::Historical(&owned)),
+            )
+        };
+        current()?;
+        fs::set_permissions(&wants, fs::Permissions::from_mode(0o777))?;
+        assert!(current().is_err());
+        assert!(enabled_fixture(&f, &parent, &owned).is_err());
+        fs::set_permissions(&wants, fs::Permissions::from_mode(0o755))?;
+        let alias = wants.join("other.service");
+        fs::hard_link(wants.join(unit()), &alias)?;
+        assert!(current().is_err());
+        assert!(enabled_fixture(&f, &parent, &owned).is_err());
+        fs::remove_file(alias)?;
+        // A fresh current observation after removal can qualify the
+        // current state; never infer a transient unobserved change solely
+        // from timestamp granularity. The replacement below must fail.
+        let fresh = enabled_fixture(&f, &parent, &owned)?;
+        fs::rename(&wants, &alternative)?;
+        fs::create_dir(&wants)?;
+        symlink(target, wants.join(unit()))?;
+        assert!(
+            fresh
+                .current_slot_kind(
+                    &f.root,
+                    &paths(),
+                    f.parent,
+                    Some(OwnedSlot::Historical(&owned))
+                )
+                .is_err()
+        );
+        Ok(())
     }
     #[test]
     fn v257_order_and_optional_vendor_alias_only() {

@@ -13,7 +13,8 @@ use crate::service::{
     activation_plan::ManagerExpectation,
     manager::{FileState, Freezer, Job, LoadedObservation, UnitKey, UnitPhase},
     store::{
-        Witness, installed::PayloadStoragePin, materialize::MaterializedEntryPin, policy::hex,
+        Witness, installed::PayloadStoragePin, materialize::MaterializedEntryPin,
+        owned_definition::OwnedDefinition, policy::hex,
     },
 };
 use bundle_core::Result;
@@ -46,13 +47,14 @@ fn exact_running(
     observed: &LoadedObservation,
     expectation: &ManagerExpectation<'_>,
     live: &LiveCgroup<'_>,
+    expected_file_state: FileState,
 ) -> Result<()> {
     let key = UnitKey::from_id(expectation.id())?;
     let unit = observed.unit();
     if unit.key() != &key
         || key.name() != live.unit_name()?
         || unit.phase() != UnitPhase::Running
-        || unit.file_state() != FileState::Disabled
+        || unit.file_state() != expected_file_state
         || unit.job() != Job::Idle
         || unit.freezer() != Freezer::Running
         || unit.invocation_id() == &[0; 16]
@@ -234,7 +236,36 @@ impl<'a> ServiceMainPin<'a> {
         observed: &LoadedObservation,
         expectation: &ManagerExpectation<'_>,
     ) -> Result<Self> {
-        exact_running(observed, expectation, live)?;
+        Self::capture_exact(live, observed, expectation, FileState::Disabled)
+    }
+
+    /// Historical status and Stop use the exact actual owned record's
+    /// configured state, not an arbitrary state selected by a caller.
+    /// The native main-process proof is otherwise the same; positive
+    /// capture above remains strictly disabled-only.
+    pub(in crate::service::store) fn capture_historical(
+        live: &'a LiveCgroup<'a>,
+        observed: &LoadedObservation,
+        owned: &OwnedDefinition<'_>,
+    ) -> Result<Self> {
+        if observed.unit().key() != owned.key() {
+            return Err(CHANGED.into());
+        }
+        Self::capture_exact(
+            live,
+            observed,
+            &owned.record().manager_expectation(),
+            FileState::historical(owned.record()),
+        )
+    }
+
+    fn capture_exact(
+        live: &'a LiveCgroup<'a>,
+        observed: &LoadedObservation,
+        expectation: &ManagerExpectation<'_>,
+        expected_file_state: FileState,
+    ) -> Result<Self> {
+        exact_running(observed, expectation, live, expected_file_state)?;
         live.current()?;
         let admin = live.admin();
         admin.fd_headroom(24)?;

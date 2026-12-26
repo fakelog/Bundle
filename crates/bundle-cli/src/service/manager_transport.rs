@@ -1576,6 +1576,12 @@ pub(super) fn reference_baseline(
     operation: Operation,
     observed: Option<&LoadedObservation>,
 ) -> Checked<ReferenceBaseline> {
+    let expected_state = FileState::historical(record);
+    // A standing boot grant is not a manual positive Start or Restart
+    // authorization. Reject it even when GetUnit reports NotLoaded.
+    if expected_state == FileState::Enabled && operation != Operation::Stop {
+        return Err(TransportError::UnexpectedState);
+    }
     let expectation = record.manager_expectation();
     let key = UnitKey::from_id(expectation.id())?;
     if key.name() != record.unit_name() || key.token() != record.token() {
@@ -1584,7 +1590,7 @@ pub(super) fn reference_baseline(
     if let Some(loaded) = observed {
         loaded.unit().match_expectation(&expectation)?;
         if loaded.unit().key() != &key
-            || loaded.unit().file_state() != FileState::Disabled
+            || loaded.unit().file_state() != expected_state
             || loaded.configuration_argv() != expectation.argv().as_slice()
         {
             return Err(TransportError::UnexpectedState);
@@ -2232,19 +2238,25 @@ impl Session {
         Option<LoadedObservation>,
         Option<manager::PostJobDiagnostic>,
     )> {
+        let expected_state = FileState::historical(record);
+        if matches!(lane, HistoricalObservationLane::PositiveStart)
+            && expected_state != FileState::Disabled
+        {
+            return Err(TransportError::UnexpectedState);
+        }
         let expectation = record.manager_expectation();
         let key = UnitKey::from_id(expectation.id())?;
         let paths = self.unit_paths().await?;
         witness
             .current_fragment(&key, record, &self.epoch.stable, &paths)
             .await?;
-        self.definition_disabled_links(&key).await?;
-        let Some(unit) = self.unit(&key, FileState::Disabled).await? else {
+        self.historical_state_links(&key, record).await?;
+        let Some(unit) = self.unit(&key, expected_state).await? else {
             let paths = self.unit_paths().await?;
             witness
                 .current_fragment(&key, record, &self.epoch.stable, &paths)
                 .await?;
-            self.definition_disabled_links(&key).await?;
+            self.historical_state_links(&key, record).await?;
             if self.lookup(&key).await? != UnitLookup::NotLoaded {
                 return Err(TransportError::Stale);
             }
@@ -2278,10 +2290,10 @@ impl Session {
         witness
             .current_fragment(&key, record, &self.epoch.stable, &paths)
             .await?;
-        if self.unit(&key, FileState::Disabled).await?.as_ref() != Some(got.unit()) {
+        if self.unit(&key, expected_state).await?.as_ref() != Some(got.unit()) {
             return Err(TransportError::Stale);
         }
-        self.definition_disabled_links(&key).await?;
+        self.historical_state_links(&key, record).await?;
         let diagnostic =
             post_job.then(|| manager::PostJobDiagnostic::from_verified_reply(&got, &message));
         Ok((Some(got), diagnostic))
@@ -2292,6 +2304,9 @@ impl Session {
         witness: &W,
         operation: Operation,
     ) -> Checked<Option<LoadedObservation>> {
+        if FileState::historical(record) != FileState::Disabled {
+            return Err(TransportError::UnexpectedState);
+        }
         let restart_process = match (operation, witness.restarting_process()) {
             (Operation::Start, None) => None,
             (Operation::TryRestart, Some(process)) => Some(process),
@@ -2862,6 +2877,26 @@ impl Session {
     async fn definition_disabled_links(&mut self, key: &UnitKey) -> Checked<()> {
         self.definition_state_links(key, UnitFileObservation::Disabled)
             .await
+    }
+    // Historical boot-aware disk observation only. The sealed concrete
+    // OwnedDefinition separately proves the original actual native link
+    // (or strict absence), not just these authenticated manager replies.
+    // C3's disabled/negative definition helpers remain unchanged.
+    async fn historical_state_links(
+        &mut self,
+        key: &UnitKey,
+        record: &ActivationRecord,
+    ) -> Checked<()> {
+        if FileState::historical(record) == FileState::Disabled {
+            return self.definition_disabled_links(key).await;
+        }
+        if self.file_state(key).await? != UnitFileObservation::Enabled
+            || !self.links(key, false).await?
+            || self.links(key, true).await?
+        {
+            return Err(TransportError::UnexpectedState);
+        }
+        Ok(())
     }
     async fn definition_unloaded(
         &mut self,
