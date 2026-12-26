@@ -4,6 +4,7 @@
 //! boot enablement, account creation or service data-content I/O.
 mod account;
 mod activation;
+mod boot;
 mod definition_files;
 mod definition_targets;
 mod installed;
@@ -18,6 +19,7 @@ use account::{Account, AccountPin};
 pub(super) use activation::{
     PublishedDefinition, activate as activate_definition, plan as activation_plan,
 };
+pub(super) use boot::enable_boot_plan;
 use bundle_core::{Result, service::Manifest};
 use bundle_format::service::VerifiedServiceSnapshot;
 // Local negative target evidence is one component of exact definition.

@@ -514,6 +514,20 @@ impl RawReply {
     }
 }
 
+// Only the authenticated raw adapter produces RawReply. This checks the
+// exact fixed dependency object path before its Unit properties are read;
+// FileNotFound, a foreign object, or malformed body is never NotLoaded.
+fn dependency_loaded(reply: RawReply, dependency: &manager::DependencyKey) -> Checked<bool> {
+    if matches!(reply, RawReply::NoSuchUnit) {
+        return Ok(false);
+    }
+    let path: OwnedObjectPath = body(&reply.required()?, MAX_SIMPLE_BODY)?;
+    if path.as_str() != dependency.object_path() {
+        return Err(TransportError::UnexpectedState);
+    }
+    Ok(true)
+}
+
 // A single target-specific watch is reserved before its AddMatch.
 // Nothing accepts a manager signal before the actual correlated send;
 // the existing strict SignalState rejects it during every other call.
@@ -1170,6 +1184,111 @@ fn stable_manager_epoch(
     ManagerEpoch {
         sha256: h.finalize().into(),
         boot_sha256: *boot,
+    }
+}
+
+/// The actual shutdown target observation; truly NotLoaded and a loaded
+/// exact inactive/dead/idle target are intentionally distinct stable facts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
+pub(super) enum BootShutdownState {
+    NotLoaded,
+    InactiveIdle,
+}
+#[allow(dead_code)]
+impl BootShutdownState {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::NotLoaded => "not_loaded",
+            Self::InactiveIdle => "inactive_idle",
+        }
+    }
+}
+
+/// A passive manager-only observation, never an enable or native-file
+/// permission. The actual constructor is private to the retained Session.
+/// The later composite must independently bind the original native link
+/// absence/definition/cgroup/current admission and administrator approval.
+#[allow(dead_code)]
+pub(super) struct BootManagerObservation {
+    key: UnitKey,
+    epoch: ManagerEpoch,
+    paths: UnitPaths,
+    aliases: Vec<String>,
+    shutdown: BootShutdownState,
+    authority_sha256: [u8; 32],
+}
+#[allow(dead_code)]
+impl BootManagerObservation {
+    fn observed(
+        key: &UnitKey,
+        epoch: ManagerEpoch,
+        paths: UnitPaths,
+        aliases: Vec<String>,
+        shutdown: BootShutdownState,
+    ) -> Self {
+        // Versioned fixed ordered framing of actual stable observations.
+        // Neither caller/client IDs, time, FD numbers, nor raw replies
+        // enter a cross-process approval witness.
+        let mut h = Sha256::new();
+        h.update(b"Bundle.ServiceBootManagerObservation.v1\0");
+        let mut field = |value: &[u8]| {
+            h.update((value.len() as u64).to_be_bytes());
+            h.update(value);
+        };
+        field(key.token().as_bytes());
+        field(key.name().as_bytes());
+        field(epoch.sha256());
+        field(epoch.boot_sha256());
+        field(&(paths.paths().len() as u64).to_be_bytes());
+        for path in paths.paths() {
+            field(path.as_bytes());
+        }
+        field(&(aliases.len() as u64).to_be_bytes());
+        for alias in &aliases {
+            field(alias.as_bytes());
+        }
+        field(shutdown.label().as_bytes());
+        field(b"not_loaded");
+        field(b"disabled");
+        field(b"persistent_links_empty");
+        field(b"runtime_links_empty");
+        Self {
+            key: key.clone(),
+            epoch,
+            paths,
+            aliases,
+            shutdown,
+            authority_sha256: h.finalize().into(),
+        }
+    }
+    fn same(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.epoch == other.epoch
+            && self.paths.paths() == other.paths.paths()
+            && self.aliases == other.aliases
+            && self.shutdown == other.shutdown
+            && self.authority_sha256 == other.authority_sha256
+    }
+    pub(super) fn key(&self) -> &UnitKey {
+        &self.key
+    }
+    pub(super) fn epoch(&self) -> &ManagerEpoch {
+        &self.epoch
+    }
+    pub(super) fn paths(&self) -> &UnitPaths {
+        &self.paths
+    }
+    pub(super) fn aliases(&self) -> &[String] {
+        &self.aliases
+    }
+    pub(super) fn shutdown(&self) -> BootShutdownState {
+        self.shutdown
+    }
+    /// Stable manager observation component only (NOT current native or
+    /// manager write authority). Caller also needs actual local evidence.
+    pub(super) fn authority_sha256(&self) -> &[u8; 32] {
+        &self.authority_sha256
     }
 }
 
@@ -1993,38 +2112,47 @@ impl Session {
         cut: StartDependencyCut,
     ) -> Checked<()> {
         for dependency in keys {
-            let reply = self
-                .raw
-                .call(
-                    &self.epoch.owner,
-                    MANAGER_PATH,
-                    MANAGER,
-                    "GetUnit",
-                    &dependency.name(),
-                )
-                .await?;
-            if matches!(reply, RawReply::NoSuchUnit) && cut.allows_unloaded(dependency) {
+            let reply = self.dependency_reply(dependency).await?;
+            if reply.is_none() && cut.allows_unloaded(dependency) {
                 continue;
             }
-            let reply = reply.required()?;
-            let path: OwnedObjectPath = body(&reply, MAX_SIMPLE_BODY)?;
-            if path.as_str() != dependency.object_path() {
-                return Err(TransportError::UnexpectedState);
-            }
-            let reply = self
-                .raw
-                .call(
-                    &self.epoch.owner,
-                    dependency.object_path(),
-                    PROPERTIES,
-                    "GetAll",
-                    &UNIT,
-                )
-                .await?
-                .required()?;
-            manager::check_start_dependency_reply(&dependency, &reply)?;
+            let reply = reply.ok_or(TransportError::UnexpectedState)?;
+            manager::check_start_dependency_reply(dependency, &reply)?;
         }
         Ok(())
+    }
+    // Shared exact read-only dependency lookup; only a genuine typed
+    // NoSuchUnit returns None. Each fixed caller separately controls if
+    // missing is allowed, and checks its own typed Unit properties.
+    async fn dependency_reply(
+        &mut self,
+        dependency: &manager::DependencyKey,
+    ) -> Checked<Option<Message>> {
+        let reply = self
+            .raw
+            .call(
+                &self.epoch.owner,
+                MANAGER_PATH,
+                MANAGER,
+                "GetUnit",
+                &dependency.name(),
+            )
+            .await?;
+        if !dependency_loaded(reply, dependency)? {
+            return Ok(None);
+        }
+        let reply = self
+            .raw
+            .call(
+                &self.epoch.owner,
+                dependency.object_path(),
+                PROPERTIES,
+                "GetAll",
+                &UNIT,
+            )
+            .await?
+            .required()?;
+        Ok(Some(reply))
     }
     async fn verify_main_pidfd<W: main_pidfd_gate::Sealed>(
         &mut self,
@@ -2921,6 +3049,50 @@ impl Session {
         }
         Ok(paths)
     }
+    // Fixed passive boot-enable lane only: the exact owned service must
+    // be genuinely NotLoaded and reported disabled, with no links. Do
+    // not query its Unit/Service properties, load it or acquire a reference.
+    #[allow(dead_code)]
+    async fn boot_observation(
+        &mut self,
+        key: &UnitKey,
+        purpose: SessionPurpose,
+    ) -> Checked<BootManagerObservation> {
+        let paths = self.unit_paths().await?;
+        if self.lookup(key).await? != UnitLookup::NotLoaded {
+            return Err(TransportError::UnexpectedState);
+        }
+        let [multi_user, shutdown] = manager::boot_target_keys();
+        let multi_reply = self
+            .dependency_reply(&multi_user)
+            .await?
+            .ok_or(TransportError::UnexpectedState)?;
+        let aliases = manager::check_boot_target_reply(&multi_user, &multi_reply)?;
+        let shutdown = match self.dependency_reply(&shutdown).await? {
+            None => BootShutdownState::NotLoaded,
+            Some(reply) => {
+                manager::check_start_dependency_reply(&shutdown, &reply)?;
+                BootShutdownState::InactiveIdle
+            }
+        };
+        // Fresh exact own negative state and both link reads after the
+        // target observations. They must not silently load or retarget
+        // the own unit or change its ordered search paths.
+        let final_paths = self
+            .definition_unloaded(key, UnitFileObservation::Disabled, purpose)
+            .await?;
+        if final_paths.paths() != paths.paths() {
+            return Err(TransportError::Stale);
+        }
+        Ok(BootManagerObservation::observed(
+            key,
+            self.epoch.stable,
+            paths,
+            aliases,
+            shutdown,
+        ))
+    }
+
     async fn observe_definition<W: definition_gate::Sealed>(
         &mut self,
         plan: &ActivationPlan,
@@ -3649,6 +3821,24 @@ impl Manager {
         }
         result
     }
+    /// Check the original passive observation deadline after the final
+    /// synchronous native custody/render. No new query, new session,
+    /// renewal or authority to perform any mutation.
+    pub(super) fn require_passive_live(&mut self) -> Checked<()> {
+        let result = if self.session.is_none() {
+            Err(TransportError::Stale)
+        } else if self.purpose != SessionPurpose::Passive {
+            Err(TransportError::UnexpectedState)
+        } else if Instant::now() >= self.deadline {
+            Err(TransportError::Deadline)
+        } else {
+            Ok(())
+        };
+        if result.is_err() {
+            self.poison();
+        }
+        result
+    }
     /// Check the original absolute definition deadline after a full
     /// synchronous native proof and immediately before the next actual
     /// definition stage/publication/reference/clear operation. This does
@@ -4136,6 +4326,49 @@ impl Manager {
             Ok((epoch, paths))
         })
     }
+    /// One retained authenticated read-only boot enable observation. The
+    /// original administrator and epoch, exact own unloaded/disabled/no
+    /// link replies and fixed targets bracket the actual native callback.
+    /// No LoadUnit, RefUnit, job, reload, enable or filesystem mutation.
+    /// Returns only the stable manager evidence component, not authority.
+    #[allow(dead_code)]
+    pub(super) fn check_boot_observation(
+        &mut self,
+        admin: &Administrator,
+        key: &UnitKey,
+        expected_epoch: &ManagerEpoch,
+        native: impl FnOnce(&UnitPaths) -> bundle_core::Result<()>,
+    ) -> Checked<BootManagerObservation> {
+        let anchor = self.administrator_anchor(admin)?;
+        let purpose = self.purpose;
+        self.transact(async |s| {
+            administrator_current(s.epoch.host.proof()?, &anchor).await?;
+            if purpose == SessionPurpose::Passive {
+                s.require_definition_control_group().await?;
+            }
+            if &s.epoch.stable != expected_epoch {
+                return Err(TransportError::Stale);
+            }
+            let before = s.boot_observation(key, purpose).await?;
+            native(before.paths()).map_err(|_| TransportError::HostChanged)?;
+            // The synchronous actual native proof may overrun the
+            // original session. Never query again on an expired budget.
+            if Instant::now() >= s.raw.deadline {
+                return Err(TransportError::Deadline);
+            }
+            let after = s.boot_observation(key, purpose).await?;
+            if !before.same(&after) || &s.epoch.stable != expected_epoch {
+                return Err(TransportError::Stale);
+            }
+            administrator_current(s.epoch.host.proof()?, &anchor).await?;
+            if purpose == SessionPurpose::Passive {
+                s.require_definition_control_group().await?;
+            }
+            // Manager::transact then performs the original Session.current
+            // host/owner/epoch/raw drain under its unchanged deadline.
+            Ok(after)
+        })
+    }
     /// Group the complete passive manager-negative observation under the
     /// same retained authenticated epoch. The caller must separately prove
     /// native UnitPath target/link absence; these replies alone are not it.
@@ -4211,6 +4444,167 @@ mod tests {
             .sender(sender)
             .build(body)
             .unwrap()
+    }
+
+    #[test]
+    fn passive_boot_dependency_lookup_only_exact_object_or_genuine_absence() {
+        let [multi_user, shutdown] = manager::boot_target_keys();
+        let req = request();
+        // These are local synthetic reply shapes only. The real RawReply
+        // boundary separately verifies exact authenticated sender/serial.
+        for key in [&multi_user, &shutdown] {
+            let path = OwnedObjectPath::try_from(key.object_path()).unwrap();
+            assert_eq!(
+                dependency_loaded(RawReply::Return(returned(&req, OWNER, &path)), key),
+                Ok(true)
+            );
+            assert_eq!(dependency_loaded(RawReply::NoSuchUnit, key), Ok(false));
+            assert_eq!(
+                dependency_loaded(RawReply::FileNotFound, key),
+                Err(TransportError::UnexpectedState)
+            );
+            let foreign =
+                OwnedObjectPath::try_from("/org/freedesktop/systemd1/unit/foreign_2etarget")
+                    .unwrap();
+            assert_eq!(
+                dependency_loaded(RawReply::Return(returned(&req, OWNER, &foreign)), key),
+                Err(TransportError::UnexpectedState)
+            );
+            assert!(
+                dependency_loaded(
+                    RawReply::Return(returned(&req, OWNER, &key.object_path())),
+                    key
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn boot_manager_observation_binds_exact_stable_paths_aliases_and_shutdown() {
+        // Pure test metadata only, not a manufactured actual observation.
+        let key = UnitKey::from_id("org.example.boot").unwrap();
+        let epoch = ManagerEpoch {
+            sha256: [0x11; 32],
+            boot_sha256: [0x22; 32],
+        };
+        let paths = ["/etc/systemd/system", "/usr/lib/systemd/system"];
+        let aliases = ["default.target", "runlevel3.target"];
+        let make =
+            |key: &UnitKey, epoch: ManagerEpoch, paths: &[&str], aliases: &[&str], shutdown| {
+                BootManagerObservation::observed(
+                    key,
+                    epoch,
+                    unit_paths(paths.iter().map(|s| s.to_string()).collect()).unwrap(),
+                    aliases.iter().map(|s| s.to_string()).collect(),
+                    shutdown,
+                )
+            };
+        let before = make(&key, epoch, &paths, &aliases, BootShutdownState::NotLoaded);
+        let same = make(&key, epoch, &paths, &aliases, BootShutdownState::NotLoaded);
+        assert!(before.same(&same));
+        assert_eq!(before.key(), &key);
+        assert_eq!(before.epoch(), &epoch);
+        assert_eq!(before.paths().paths(), paths);
+        assert_eq!(before.aliases(), aliases);
+        assert_eq!(before.shutdown(), BootShutdownState::NotLoaded);
+        // Independent exact fixed-order u64be length framing including the
+        // counts without relying on the producer's closure implementation.
+        let path_count = 2u64.to_be_bytes();
+        let alias_count = 2u64.to_be_bytes();
+        let fields: &[&[u8]] = &[
+            key.token().as_bytes(),
+            key.name().as_bytes(),
+            &epoch.sha256,
+            &epoch.boot_sha256,
+            &path_count,
+            paths[0].as_bytes(),
+            paths[1].as_bytes(),
+            &alias_count,
+            aliases[0].as_bytes(),
+            aliases[1].as_bytes(),
+            b"not_loaded",
+            b"not_loaded",
+            b"disabled",
+            b"persistent_links_empty",
+            b"runtime_links_empty",
+        ];
+        let mut frame = b"Bundle.ServiceBootManagerObservation.v1\0".to_vec();
+        for field in fields {
+            frame.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            frame.extend_from_slice(field);
+        }
+        assert_eq!(
+            before.authority_sha256(),
+            &<[u8; 32]>::from(Sha256::digest(frame))
+        );
+        for after in [
+            make(
+                &UnitKey::from_id("org.example.other").unwrap(),
+                epoch,
+                &paths,
+                &aliases,
+                BootShutdownState::NotLoaded,
+            ),
+            make(
+                &key,
+                ManagerEpoch {
+                    sha256: [0x33; 32],
+                    ..epoch
+                },
+                &paths,
+                &aliases,
+                BootShutdownState::NotLoaded,
+            ),
+            make(
+                &key,
+                ManagerEpoch {
+                    boot_sha256: [0x33; 32],
+                    ..epoch
+                },
+                &paths,
+                &aliases,
+                BootShutdownState::NotLoaded,
+            ),
+            make(
+                &key,
+                epoch,
+                &[paths[1], paths[0]],
+                &aliases,
+                BootShutdownState::NotLoaded,
+            ),
+            make(
+                &key,
+                epoch,
+                &paths[..1],
+                &aliases,
+                BootShutdownState::NotLoaded,
+            ),
+            make(
+                &key,
+                epoch,
+                &paths,
+                &aliases[..1],
+                BootShutdownState::NotLoaded,
+            ),
+            make(
+                &key,
+                epoch,
+                &paths,
+                &["default.target", "runlevel4.target"],
+                BootShutdownState::NotLoaded,
+            ),
+            make(
+                &key,
+                epoch,
+                &paths,
+                &aliases,
+                BootShutdownState::InactiveIdle,
+            ),
+        ] {
+            assert!(!before.same(&after));
+            assert_ne!(before.authority_sha256(), after.authority_sha256());
+        }
     }
 
     #[test]

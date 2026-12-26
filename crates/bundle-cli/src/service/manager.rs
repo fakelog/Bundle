@@ -611,6 +611,64 @@ pub(super) fn check_start_dependency_reply(key: &DependencyKey, reply: &Message)
     let mut p = Properties::decode(reply)?;
     p.equal("Id", key.name.clone())?;
     p.equal("Names", vec![key.name.clone()])?;
+    check_dependency_state(key, &mut p)
+}
+
+/// The boot lane only queries these fixed two targets. No caller-selected
+/// target or change to the ordinary Start dependency set/name rule.
+#[allow(dead_code)] // Dormant passive boot observer, no enable route.
+pub(super) fn boot_target_keys() -> [DependencyKey; 2] {
+    [
+        DependencyKey::new(
+            "multi-user.target".into(),
+            DependencyPhase::ActiveTargetOrSlice,
+        ),
+        DependencyKey::new("shutdown.target".into(), DependencyPhase::InactiveShutdown),
+    ]
+}
+
+/// `multi-user.target` may have these fixed conventional systemd aliases
+/// on the qualified v257 manager. The returned sorted actual aliases
+/// exclude the required canonical name, but never permit duplicate,
+/// missing, empty or unknown names. All other dependency validation is
+/// unchanged; in particular Start still requires singleton Names.
+#[allow(dead_code)]
+pub(super) fn check_boot_target_reply(
+    key: &DependencyKey,
+    reply: &Message,
+) -> Checked<Vec<String>> {
+    let [multi_user, _] = boot_target_keys();
+    if key != &multi_user {
+        return Err(CheckError::InvalidIdentity);
+    }
+    let mut p = Properties::decode(reply)?;
+    p.equal("Id", key.name.clone())?;
+    let mut names: Vec<String> = p.take("Names")?;
+    const ALIASES: &[&str] = &[
+        "default.target",
+        "runlevel2.target",
+        "runlevel3.target",
+        "runlevel4.target",
+    ];
+    if names.is_empty() || names.len() > ALIASES.len() + 1 {
+        return Err(CheckError::Mismatch("Names"));
+    }
+    names.sort_unstable();
+    if names.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(CheckError::Mismatch("Names"));
+    }
+    let canonical = names
+        .binary_search(&key.name)
+        .map_err(|_| CheckError::Mismatch("Names"))?;
+    names.remove(canonical);
+    if names.iter().any(|alias| !ALIASES.contains(&alias.as_str())) {
+        return Err(CheckError::Mismatch("Names"));
+    }
+    check_dependency_state(key, &mut p)?;
+    Ok(names)
+}
+
+fn check_dependency_state(key: &DependencyKey, p: &mut Properties) -> Checked<()> {
     p.equal("Following", String::new())?;
     p.equal("LoadState", "loaded".to_owned())?;
     p.equal("FreezerState", "running".to_owned())?;
@@ -2067,6 +2125,149 @@ mod tests {
                 Err(CheckError::Mismatch("Names"))
             );
         }
+    }
+
+    #[test]
+    fn fixed_boot_target_accepts_only_actual_canonical_known_aliases() {
+        let [multi, shutdown] = boot_target_keys();
+        assert_eq!(multi.name(), "multi-user.target");
+        assert_eq!(
+            multi.object_path(),
+            "/org/freedesktop/systemd1/unit/multi_2duser_2etarget"
+        );
+        assert_eq!(shutdown.name(), "shutdown.target");
+        assert_eq!(
+            shutdown.object_path(),
+            "/org/freedesktop/systemd1/unit/shutdown_2etarget"
+        );
+        let target = |key: &DependencyKey, names: &[&str]| {
+            let mut map = PropertyMap::new();
+            text(&mut map, "Id", key.name());
+            texts(&mut map, "Names", names);
+            text(&mut map, "Following", "");
+            text(&mut map, "LoadState", "loaded");
+            text(&mut map, "FreezerState", "running");
+            put(&mut map, "LoadError", (String::new(), String::new()));
+            put(
+                &mut map,
+                "Job",
+                (0u32, OwnedObjectPath::try_from("/").unwrap()),
+            );
+            let (active, sub) = if key.is_shutdown() {
+                ("inactive", "dead")
+            } else {
+                ("active", "active")
+            };
+            text(&mut map, "ActiveState", active);
+            text(&mut map, "SubState", sub);
+            map
+        };
+        let mut map = target(
+            &multi,
+            &[
+                "runlevel4.target",
+                "multi-user.target",
+                "default.target",
+                "runlevel2.target",
+                "runlevel3.target",
+            ],
+        );
+        assert_eq!(
+            check_boot_target_reply(&multi, &reply(&map)).unwrap(),
+            [
+                "default.target",
+                "runlevel2.target",
+                "runlevel3.target",
+                "runlevel4.target"
+            ]
+        );
+        // The regular Start dependency checker is still strict singleton.
+        assert_eq!(
+            check_start_dependency_reply(&multi, &reply(&map)),
+            Err(CheckError::Mismatch("Names"))
+        );
+        texts(&mut map, "Names", &["multi-user.target"]);
+        assert!(
+            check_boot_target_reply(&multi, &reply(&map))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(check_start_dependency_reply(&multi, &reply(&map)).is_ok());
+        for bad in [
+            vec![],
+            vec!["default.target"],
+            vec!["multi-user.target", "multi-user.target"],
+            vec!["multi-user.target", "runlevel3.target", "runlevel3.target"],
+            vec!["multi-user.target", "graphical.target"],
+            vec!["multi-user.target", "runlevel5.target"],
+            vec!["multi-user.target", "DEFAULT.target"],
+            vec!["multi-user.target", ""],
+            vec![
+                "multi-user.target",
+                "default.target",
+                "runlevel2.target",
+                "runlevel3.target",
+                "runlevel4.target",
+                "foreign.target",
+            ],
+        ] {
+            assert_eq!(
+                check_boot_target_reply(&multi, &reply(&target(&multi, &bad))),
+                Err(CheckError::Mismatch("Names"))
+            );
+        }
+        for (property, value) in [
+            ("Id", "default.target"),
+            ("Following", "other.target"),
+            ("LoadState", "masked"),
+            ("FreezerState", "frozen"),
+            ("ActiveState", "inactive"),
+            ("SubState", "dead"),
+        ] {
+            let mut map = target(&multi, &["multi-user.target", "default.target"]);
+            text(&mut map, property, value);
+            assert!(check_boot_target_reply(&multi, &reply(&map)).is_err());
+        }
+        let mut map = target(&multi, &["multi-user.target"]);
+        put(
+            &mut map,
+            "Job",
+            (
+                1u32,
+                OwnedObjectPath::try_from("/org/freedesktop/systemd1/job/1").unwrap(),
+            ),
+        );
+        assert_eq!(
+            check_boot_target_reply(&multi, &reply(&map)),
+            Err(CheckError::Mismatch("Job"))
+        );
+        let mut map = target(&multi, &["multi-user.target"]);
+        put(
+            &mut map,
+            "LoadError",
+            (
+                "org.freedesktop.systemd1.Error".to_owned(),
+                "test".to_owned(),
+            ),
+        );
+        assert_eq!(
+            check_boot_target_reply(&multi, &reply(&map)),
+            Err(CheckError::Mismatch("LoadError"))
+        );
+        let mut map = target(&multi, &["multi-user.target"]);
+        text(&mut map, "Names", "multi-user.target");
+        assert_eq!(
+            check_boot_target_reply(&multi, &reply(&map)),
+            Err(CheckError::WrongType("Names"))
+        );
+        let mut map = target(&shutdown, &["shutdown.target"]);
+        assert!(check_start_dependency_reply(&shutdown, &reply(&map)).is_ok());
+        assert_eq!(
+            check_boot_target_reply(&shutdown, &reply(&map)),
+            Err(CheckError::InvalidIdentity)
+        );
+        text(&mut map, "ActiveState", "active");
+        assert!(check_start_dependency_reply(&shutdown, &reply(&map)).is_err());
     }
 
     #[test]

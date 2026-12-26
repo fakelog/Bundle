@@ -12,7 +12,7 @@ use super::{
     definition_targets::FileRole,
     native::{self, Admin, CHANGED, HistoricalUnitDirectory, Identity, Stamp},
     pending_fence::{self, PendingObservation},
-    unit_evidence::HistoricalUnitEvidence,
+    unit_evidence::{BootAbsentPin, HistoricalUnitEvidence},
 };
 use crate::service::{
     activation_plan::ActivationRecord, manager::UnitKey, manager_transport::UnitPaths,
@@ -214,6 +214,21 @@ impl<'a> OwnedDefinition<'a> {
             return Err(CHANGED.into());
         }
         Ok(())
+    }
+    /// The future boot destination is an exact actual absent slot only
+    /// for this original canonical disabled record and held unit. Retain
+    /// the existing lock/pair/index; no new directory or link is created.
+    pub(super) fn boot_absence<'held>(
+        &'held self,
+        paths: &UnitPaths,
+    ) -> Result<BootAbsentPin<'a, 'held>> {
+        if self.record.boot_grant().is_some() {
+            return Err(CHANGED.into());
+        }
+        self.check_unfenced_index()?;
+        let pin = BootAbsentPin::capture(&self.search, &self.units, &self.unit_pin, paths)?;
+        self.check_unfenced_index()?;
+        Ok(pin)
     }
     pub(super) fn current_unfenced(&self, paths: &UnitPaths) -> Result<()> {
         // The exact protected index and native pair bracket a single full

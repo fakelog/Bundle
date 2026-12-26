@@ -635,3 +635,47 @@ a reported code does not authenticate the guard or establish readiness.
 Status exit 0 is a verified point-in-time running or stopped observation,
 1 a blocked preflight, and 2 an unverified or pending observation. No status
 output authorizes a process action.
+
+
+## Read-only boot-enable proposal (B2)
+
+```sh
+bundle service enable-boot-plan org.example.worker --json
+```
+
+This root-only proposal performs no filesystem write, service load,
+reference, start, job, enablement or manager reload. It is available only
+for the exact qualified `root-directory-offline-v2` immutable activation
+template with its original approved guard, current independently approved
+signed artifact/account/resources and nofile ceiling. An older v1
+activation retains its existing manual lifecycle; there is no automatic
+migration or rewrite. The original exact shared Store lock protects the
+current installed/activation record, actual original unit and policy
+proofs throughout the proposal.
+
+The actual manager must report the own unit genuinely NotLoaded,
+disabled, and no persistent/runtime links, with an active idle canonical
+`multi-user.target` and no active shutdown. The genuine own cgroup must
+be absent or recursively empty. The fixed pre-existing protected writable
+`/etc/systemd/system/multi-user.target.wants` directory must be qualified,
+with the exact own boot-link leaf absent and no other UnitPath conflict.
+No directory or link is created. The original native proofs and
+authenticated manager observations are checked on the same retained
+session, before and after the full actual native custody check.
+
+The proposal identifies the exact activation A, raw predecessor record
+SHA and boot generation, proposed next generation, current policy SHA
+and ceiling, immutable unit/guard/effective resources, fixed persistent
+boot target/link and composite actual authority. The exact
+`boot_plan_sha256` B comes from the distinct versioned canonical
+boot-grant approval body, not a hash of the entire JSON presentation.
+The plan reports `configured_on_disk:false`, `start_requested:false`,
+and `boot_authorized:false`. It confers no standing grant, and is not a
+claim about a future boot or service readiness. No enable or disable
+writer is included in this slice.
+
+A separately committed standing boot grant, when supported, will be
+distinct from one-time manual admission. Editing current policy alone
+does not revoke an existing standing boot grant/link, and historical
+Stop does not disable it. Explicit reduction of that grant is a separate
+operation. A read-only proposal neither grants nor reduces it.

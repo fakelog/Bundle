@@ -31,6 +31,7 @@ const HELP: &str =
   bundle service restart ID --expected-digest D --expected-publisher P --expected-plan-sha256 H --confirm [--json]
   bundle service status ID [--json]
   bundle service stop ID --expected-digest D --expected-publisher P --expected-activation-plan-sha256 A --confirm [--json]
+  bundle service enable-boot-plan ID [--json]
 
 Pack and sign are ordinary non-root authoring operations.
 Verify supports root and ordinary users; verification is sealed in memory.
@@ -44,6 +45,7 @@ Restart additionally requires a fresh restart plan and the actual currently runn
 signed payload; a stopped unit is never started by restart.
 Status and stop use exact historical ownership; stop requires its activation plan hash.
 A successful start/restart means the actual signed payload was observed running, not ready.
+Enable-boot-plan is a root-only read-only proposal for an exact qualified disabled offline-v2 unit.
 No command enables boot or retries an uncertain operation. See docs/service-v1.md for required administrator provisioning.";
 
 fn regular(path: &Path) -> Result<std::fs::File> {
@@ -256,6 +258,12 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
         }
         [cmd, id, flag] if cmd == "restart-plan" && flag == "--json" => {
             output(&store::service_restart_plan(super::text(id)?)?, true, 0)?;
+        }
+        [cmd, id] if cmd == "enable-boot-plan" => {
+            output(&store::enable_boot_plan(super::text(id)?)?, false, 0)?;
+        }
+        [cmd, id, flag] if cmd == "enable-boot-plan" && flag == "--json" => {
+            output(&store::enable_boot_plan(super::text(id)?)?, true, 0)?;
         }
         [cmd, id] if cmd == "status" => {
             let report = store::service_status(super::text(id)?)?;

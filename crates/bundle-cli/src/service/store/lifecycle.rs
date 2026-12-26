@@ -134,7 +134,7 @@ impl OwnedObservation<'_> {
     }
 }
 
-struct StartPositive<'a> {
+pub(super) struct StartPositive<'a> {
     installed: &'a InstalledAuthority<'a>,
     owned: &'a OwnedDefinition<'a>,
     guard: GuardPin,
@@ -142,7 +142,7 @@ struct StartPositive<'a> {
     storage: PayloadStoragePin<'a>,
 }
 impl<'a> StartPositive<'a> {
-    fn capture(
+    pub(super) fn capture(
         installed: &'a InstalledAuthority<'a>,
         owned: &'a OwnedDefinition<'a>,
     ) -> Result<Self> {
@@ -192,13 +192,13 @@ impl<'a> StartPositive<'a> {
         }
         Ok(())
     }
-    fn current_short(&self) -> Result<()> {
+    pub(super) fn current_short(&self) -> Result<()> {
         self.installed.revalidate_custody()?;
         self.guard.current_custody(self.installed.admin())?;
         self.entry.current_custody()?;
         self.exact_current_admission()
     }
-    fn current_full(&self) -> Result<()> {
+    pub(super) fn current_full(&self) -> Result<()> {
         self.installed.revalidate()?;
         self.guard.current(self.installed.admin())?;
         self.entry.current_custody()?;
@@ -380,7 +380,7 @@ fn frame_epoch(h: &mut Witness, epoch: &ManagerEpoch) {
     h.field(epoch.sha256());
     h.field(epoch.boot_sha256());
 }
-fn start_authority(
+pub(super) fn start_authority(
     positive: &StartPositive<'_>,
     quiet: &QuiescentCgroup<'_>,
     epoch: &ManagerEpoch,

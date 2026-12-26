@@ -251,10 +251,48 @@ fn service_cli_pack_sign_verify_are_data_only() {
     ]);
     assert!(!unconfirmed.status.success());
     assert!(unconfirmed.stdout.is_empty());
-    for command in ["start-plan", "restart-plan"] {
+    for command in ["start-plan", "restart-plan", "enable-boot-plan"] {
         let plan = run(&[p("service"), p(command), id, p("--json")]);
         assert!(!plan.status.success());
         assert!(String::from_utf8_lossy(&plan.stderr).contains("root UID/GID"));
+    }
+    // Boot planning alone is read-only: no confirm or writer grammar.
+    for args in [
+        vec![
+            p("service"),
+            p("enable-boot-plan"),
+            id,
+            p("--confirm"),
+            p("--json"),
+        ],
+        vec![
+            p("service"),
+            p("enable-boot-plan"),
+            p("../foreign"),
+            p("--json"),
+        ],
+        vec![
+            p("service"),
+            p("enable-boot"),
+            id,
+            p("--expected-boot-plan-sha256"),
+            p(&expected),
+            p("--confirm"),
+            p("--json"),
+        ],
+        vec![
+            p("service"),
+            p("disable-boot"),
+            id,
+            p("--expected-boot-plan-sha256"),
+            p(&expected),
+            p("--confirm"),
+            p("--json"),
+        ],
+    ] {
+        let out = run(&args);
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
     }
     let status = run(&[p("service"), p("status"), id, p("--json")]);
     assert_eq!(status.status.code(), Some(1));

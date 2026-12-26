@@ -9,6 +9,7 @@ use super::{
     native::{self, Admin, CHANGED, HistoricalUnitDirectory, Identity, Stamp},
     policy::valid_sha,
 };
+use crate::service::manager_transport::UnitPaths;
 use bundle_core::Result;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,6 +23,7 @@ use std::{
 const DOMAIN: &[u8] = b"Bundle.ServiceLocalUnitAbsence.v1\0";
 const HISTORICAL_DOMAIN: &[u8] = b"Bundle.ServiceLocalHistoricalUnit.v1\0";
 const ENABLED_DOMAIN: &[u8] = b"Bundle.ServiceLocalHistoricalEnabledUnit.v1\0";
+const BOOT_ABSENT_DOMAIN: &[u8] = b"Bundle.ServiceHistoricalBootAbsent.v1\0";
 const CONFLICT: &str =
     "service unit lookup is not provably absent; inspect administrator definitions";
 const UNSUPPORTED: &str = "unsupported service manager UnitPath or local lookup topology";
@@ -356,6 +358,89 @@ impl BootLinkPin {
         h.field(self.link.leaf.as_bytes());
         h.file(self.link.stamp);
         h.field(self.link.target.as_bytes());
+    }
+}
+
+/// The original pre-existing writable native persistent boot-link parent
+/// and its exact own absent leaf. No mkdir, link creation or lookup through
+/// a symlink. The related directory marks intentionally ignore unrelated
+/// directory times, but never accept a replacement identity or flags.
+struct BootAbsentSlot {
+    parent: DirMark,
+    wants: DirPin,
+    leaf: CString,
+    unit_authority: [u8; 32],
+}
+impl BootAbsentSlot {
+    fn capture(parent: &File, owner: Owner, unit: &str, owned: &HistoricalFile) -> Result<Self> {
+        let parent_mark = DirMark::capture(parent, owner)?;
+        let leaf = native::name(unit)?;
+        owned.current_unit_at(parent, &leaf)?;
+        let wants = DirPin::open(parent, native::name(BOOT_WANTS)?, owner, true)?;
+        let slot = Self {
+            parent: parent_mark,
+            wants,
+            leaf,
+            unit_authority: owned.authority_sha256(),
+        };
+        slot.current(parent, owner, owned)?;
+        Ok(slot)
+    }
+    fn require_writable_same_mount(&self) -> Result<()> {
+        if self.parent.flags & libc::ST_RDONLY as u64 != 0
+            || self.wants.mark.flags & libc::ST_RDONLY as u64 != 0
+            || self.parent.flags != self.wants.mark.flags
+            || self.parent.stamp.id.mount != self.wants.mark.stamp.id.mount
+        {
+            return Err("service boot link requires writable same-mount native backing".into());
+        }
+        Ok(())
+    }
+    fn current(&self, parent: &File, owner: Owner, owned: &HistoricalFile) -> Result<()> {
+        self.require_writable_same_mount()?;
+        if self.unit_authority != owned.authority_sha256()
+            || self.wants.leaf.as_bytes() != BOOT_WANTS.as_bytes()
+        {
+            return Err(CHANGED.into());
+        }
+        self.parent.current(parent, owner)?;
+        owned.current_unit_at(parent, &self.leaf)?;
+        self.wants.current(parent, owner)?;
+        // Only actual nofollow statx ENOENT qualifies, not a dangling
+        // symlink or a differently typed object at the exact own leaf.
+        native::ensure_absent(&self.wants.file, &self.leaf)?;
+        self.wants.current(parent, owner)?;
+        owned.current_unit_at(parent, &self.leaf)?;
+        self.parent.current(parent, owner)?;
+        native::ensure_absent(&self.wants.file, &self.leaf)
+    }
+    fn check_disabled_search(&self, search: &LocalSearch, paths: &[String]) -> Result<()> {
+        if search.boot_link.is_some()
+            || search.historical_unit != Some(self.unit_authority)
+            || search.unit.as_bytes() != self.leaf.as_bytes()
+            || search.unit_parent != self.parent.stamp.id
+            || search.ordered_paths.as_slice() != paths
+            || search.witness() != search.sha256
+        {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+    fn witness(&self, search: &LocalSearch) -> [u8; 32] {
+        let mut h = Witness::with_domain(BOOT_ABSENT_DOMAIN);
+        h.field(&search.sha256);
+        h.field(TARGET_PARENT.as_bytes());
+        h.field(BOOT_WANTS.as_bytes());
+        h.field(self.leaf.as_bytes());
+        let mut target = TARGET_PARENT.as_bytes().to_vec();
+        target.push(b'/');
+        target.extend_from_slice(self.leaf.as_bytes());
+        h.field(&target);
+        self.parent.witness(&mut h);
+        self.wants.mark.witness(&mut h);
+        h.field(&self.unit_authority);
+        h.field(b"exact-own-boot-link-absent");
+        h.finish_bytes()
     }
 }
 
@@ -1142,6 +1227,98 @@ impl<'a> HistoricalUnitEvidence<'a> {
     }
 }
 
+/// Disabled historical boot absence under the original native search,
+/// exact owned unit and original protected parent. This is passive local
+/// evidence only; no enablement grant or mutation API. The future writer
+/// must separately prove exact current admission, manager, fence and
+/// durable transition. All original pins remain borrowed/held.
+#[allow(dead_code)]
+pub(super) struct BootAbsentPin<'admin, 'held> {
+    search: &'held HistoricalUnitEvidence<'admin>,
+    units: &'held HistoricalUnitDirectory,
+    unit: &'held HistoricalFile,
+    slot: BootAbsentSlot,
+    sha256: [u8; 32],
+}
+#[allow(dead_code)]
+impl<'admin, 'held> BootAbsentPin<'admin, 'held> {
+    pub(super) fn capture(
+        search: &'held HistoricalUnitEvidence<'admin>,
+        units: &'held HistoricalUnitDirectory,
+        unit: &'held HistoricalFile,
+        paths: &UnitPaths,
+    ) -> Result<Self> {
+        let admin = search.admin;
+        admin.fd_headroom(FD_RESERVE + 1)?;
+        units.current(admin)?;
+        let parent = Stamp::fd(units.end())?.id;
+        if search.local.boot_link.is_some()
+            || search.local.historical_unit != Some(unit.authority_sha256())
+            || search.local.unit_parent != parent
+            || units.flags() & libc::ST_RDONLY as u64 != 0
+        {
+            return Err(CHANGED.into());
+        }
+        // Start from the exact original disabled search and actual unit,
+        // not merely the absent link in an unqualified directory.
+        search.local.current_slot_kind(
+            admin.root_anchor()?,
+            paths.paths(),
+            parent,
+            Some(OwnedSlot::Historical(unit)),
+        )?;
+        units.current(admin)?;
+        let slot = BootAbsentSlot::capture(units.end(), Owner::ROOT, &search.local.unit, unit)?;
+        let sha256 = slot.witness(&search.local);
+        let pin = Self {
+            search,
+            units,
+            unit,
+            slot,
+            sha256,
+        };
+        pin.current(paths)?;
+        Ok(pin)
+    }
+    pub(super) fn sha256(&self) -> &[u8; 32] {
+        &self.sha256
+    }
+    /// Short recheck only after an actual complete search at the relevant
+    /// cut. Same protected original directory, unit, absent own leaf and
+    /// fresh exact ordered UnitPaths. No duplicate complete inventory.
+    pub(super) fn current_custody(&self, paths: &UnitPaths) -> Result<()> {
+        let admin = self.search.admin;
+        self.units.current(admin)?;
+        if Stamp::fd(self.units.end())?.id != self.slot.parent.stamp.id
+            || self.units.flags() != self.slot.parent.flags
+        {
+            return Err(CHANGED.into());
+        }
+        self.slot
+            .check_disabled_search(&self.search.local, paths.paths())?;
+        self.slot
+            .current(self.units.end(), Owner::ROOT, self.unit)?;
+        self.units.current(admin)?;
+        if self.slot.witness(&self.search.local) != self.sha256 {
+            return Err(CHANGED.into());
+        }
+        admin.check()
+    }
+    /// Reprove the full original bounded disabled UnitPath search between
+    /// actual current original protected boot parent/absence/owned unit
+    /// checks on this same pin. No inode replacement adoption.
+    pub(super) fn current(&self, paths: &UnitPaths) -> Result<()> {
+        self.current_custody(paths)?;
+        self.search.local.current_slot_kind(
+            self.search.admin.root_anchor()?,
+            paths.paths(),
+            self.slot.parent.stamp.id,
+            Some(OwnedSlot::Historical(self.unit)),
+        )?;
+        self.current_custody(paths)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1225,6 +1402,178 @@ mod tests {
             Some(boot),
         )
     }
+    #[test]
+    fn boot_absence_requires_preexisting_protected_wants_and_actual_nofollow_absence() -> Result<()>
+    {
+        let f = Fixture::make()?;
+        let (parent, owned) = historical_file(&f)?;
+        let wants = f.path(&format!("{TARGET_PARENT}/{BOOT_WANTS}"));
+        let capture = || BootAbsentSlot::capture(&parent, f.owner, &unit(), &owned);
+        assert!(capture().is_err());
+        assert!(!wants.exists());
+        let alternate = f.path(&format!("{TARGET_PARENT}/alternate"));
+        fs::create_dir(&alternate)?;
+        symlink(&alternate, &wants)?;
+        assert!(capture().is_err());
+        fs::remove_file(&wants)?;
+        fs::rename(&alternate, &wants)?;
+        let leaf = wants.join(unit());
+        fs::set_permissions(&wants, fs::Permissions::from_mode(0o777))?;
+        assert!(capture().is_err());
+        fs::set_permissions(&wants, fs::Permissions::from_mode(0o755))?;
+        let slot = capture()?;
+        slot.current(&parent, f.owner, &owned)?;
+        // A dangling symlink also occupies the exact leaf. Never follow
+        // or treat it as absence of its target.
+        symlink("/nonexistent/foreign.service", &leaf)?;
+        assert!(capture().is_err());
+        assert!(slot.current(&parent, f.owner, &owned).is_err());
+        fs::remove_file(&leaf)?;
+        fs::write(&leaf, b"foreign")?;
+        assert!(capture().is_err());
+        assert!(slot.current(&parent, f.owner, &owned).is_err());
+        fs::remove_file(&leaf)?;
+        fs::create_dir(&leaf)?;
+        assert!(capture().is_err());
+        assert!(slot.current(&parent, f.owner, &owned).is_err());
+        fs::remove_dir(&leaf)?;
+        slot.current(&parent, f.owner, &owned)?;
+        Ok(())
+    }
+
+    #[test]
+    fn boot_absent_slot_binds_exact_original_parent_flags_and_stable_disabled_search() -> Result<()>
+    {
+        let f = Fixture::make()?;
+        let (parent, owned) = historical_file(&f)?;
+        let wants = f.path(&format!("{TARGET_PARENT}/{BOOT_WANTS}"));
+        fs::create_dir(&wants)?;
+        let paths = paths();
+        let search = LocalSearch::prepare_origin(
+            &f.root,
+            f.owner,
+            &paths,
+            &token(),
+            f.parent,
+            Some(&owned),
+        )?;
+        let slot = BootAbsentSlot::capture(&parent, f.owner, &unit(), &owned)?;
+        let sha256 = slot.witness(&search);
+        slot.check_disabled_search(&search, &paths)?;
+        slot.current(&parent, f.owner, &owned)?;
+        let mut wrong_paths = paths.clone();
+        wrong_paths.swap(0, 1);
+        assert!(slot.check_disabled_search(&search, &wrong_paths).is_err());
+        // No mount mutation in synthetic fixtures. Test the checked
+        // read-only / mismatched mount facts directly as pure values.
+        let mut wrong = BootAbsentSlot::capture(&parent, f.owner, &unit(), &owned)?;
+        wrong.parent.flags |= libc::ST_RDONLY as u64;
+        assert!(wrong.require_writable_same_mount().is_err());
+        let mut wrong = BootAbsentSlot::capture(&parent, f.owner, &unit(), &owned)?;
+        wrong.wants.mark.flags |= libc::ST_RDONLY as u64;
+        assert!(wrong.require_writable_same_mount().is_err());
+        let mut wrong = BootAbsentSlot::capture(&parent, f.owner, &unit(), &owned)?;
+        wrong.wants.mark.stamp.id.mount ^= 1;
+        assert!(wrong.require_writable_same_mount().is_err());
+        // Unrelated directory timestamps are not stable plan authority.
+        let unrelated = wants.join("other.service");
+        symlink("/some/other.service", &unrelated)?;
+        slot.current(&parent, f.owner, &owned)?;
+        search.current_slot_kind(
+            &f.root,
+            &paths,
+            f.parent,
+            Some(OwnedSlot::Historical(&owned)),
+        )?;
+        assert_eq!(sha256, slot.witness(&search));
+        assert_eq!(
+            sha256,
+            BootAbsentSlot::capture(&parent, f.owner, &unit(), &owned)?.witness(&search)
+        );
+        fs::remove_file(unrelated)?;
+        // Replacement of the original wants directory changes authority,
+        // even when the exact own leaf remains absent in the new one.
+        fs::rename(&wants, f.path(&format!("{TARGET_PARENT}/old-wants")))?;
+        fs::create_dir(&wants)?;
+        assert!(slot.current(&parent, f.owner, &owned).is_err());
+        let fresh = BootAbsentSlot::capture(&parent, f.owner, &unit(), &owned)?;
+        assert_ne!(sha256, fresh.witness(&search));
+        Ok(())
+    }
+
+    #[test]
+    fn boot_absent_short_proof_never_substitutes_for_full_disabled_search() -> Result<()> {
+        let f = Fixture::make()?;
+        let wants = f.path(&format!("{TARGET_PARENT}/{BOOT_WANTS}"));
+        let foreign = f.path(&format!("{TARGET_PARENT}/other.target.wants"));
+        for dir in [&wants, &foreign] {
+            fs::create_dir(dir)?;
+        }
+        let paths = paths();
+        let c3 = f.prepare(&paths)?;
+        let (parent, owned) = historical_file(&f)?;
+        let disabled = LocalSearch::prepare_origin(
+            &f.root,
+            f.owner,
+            &paths,
+            &token(),
+            f.parent,
+            Some(&owned),
+        )?;
+        let slot = BootAbsentSlot::capture(&parent, f.owner, &unit(), &owned)?;
+        assert!(slot.check_disabled_search(&c3, &paths).is_err());
+        slot.check_disabled_search(&disabled, &paths)?;
+        // Own exact boot leaf is still absent, but an alternate reverse
+        // dependency conflicts with the full disabled search.
+        let edge = foreign.join(unit());
+        let target = format!("{TARGET_PARENT}/{}", unit());
+        symlink(&target, &edge)?;
+        slot.current(&parent, f.owner, &owned)?;
+        assert!(
+            disabled
+                .current_slot_kind(
+                    &f.root,
+                    &paths,
+                    f.parent,
+                    Some(OwnedSlot::Historical(&owned))
+                )
+                .is_err()
+        );
+        fs::remove_file(edge)?;
+        disabled.current_slot_kind(
+            &f.root,
+            &paths,
+            f.parent,
+            Some(OwnedSlot::Historical(&owned)),
+        )?;
+        symlink(target, wants.join(unit()))?;
+        let enabled = enabled_fixture(&f, &parent, &owned)?;
+        assert!(slot.check_disabled_search(&enabled, &paths).is_err());
+        assert!(slot.current(&parent, f.owner, &owned).is_err());
+        fs::remove_file(wants.join(unit()))?;
+        // Even identical unit bytes at a replacement inode cannot
+        // authorize the old pinned absence proof.
+        fs::rename(
+            f.path(&format!("{TARGET_PARENT}/{}", unit())),
+            f.path(&format!("{TARGET_PARENT}/old-unit")),
+        )?;
+        let (_, replacement) = historical_file(&f)?;
+        assert!(slot.current(&parent, f.owner, &replacement).is_err());
+        let replacement_search = LocalSearch::prepare_origin(
+            &f.root,
+            f.owner,
+            &paths,
+            &token(),
+            f.parent,
+            Some(&replacement),
+        )?;
+        assert!(
+            slot.check_disabled_search(&replacement_search, &paths)
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn exact_boot_link_only_enabled_historical_and_disabled_hash_unchanged() -> Result<()> {
         let f = Fixture::make()?;
