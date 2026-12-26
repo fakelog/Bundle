@@ -36,6 +36,9 @@ const HELP: &str =
   bundle service disable-boot ID --expected-digest D --expected-publisher P --expected-activation-plan-sha256 A --expected-boot-plan-sha256 B --confirm [--json]
   bundle service deactivate-plan ID [--json]
   bundle service deactivate ID --expected-digest D --expected-publisher P --expected-deactivation-plan-sha256 R --confirm [--json]
+  bundle service update-plan ID FILE [--json]
+  bundle service rollback-plan ID [--json]
+  bundle service remove-plan ID [--json]
 
 Pack and sign are ordinary non-root authoring operations.
 Verify supports root and ordinary users; verification is sealed in memory.
@@ -56,6 +59,12 @@ Neither boot command loads, starts, stops or reloads a unit. No retry or automat
 Deactivate-plan observes exact historical disabled, unloaded and quiet ownership.
 Deactivate requires fresh R and removes only the old generated unit and activation record.
 It never implicitly stops/disables a service or removes installed code, data or config.
+Update-plan, rollback-plan and remove-plan are root-only read-only revision proposals.
+They require the selected definition to be completely absent, unloaded and quiet.
+Update reviews a new signed target; rollback reviews the exact registered previous
+revision with current admission. Remove reviews a logical tombstone without current
+code/policy trust. They do not change revisions, materialize objects, or delete data.
+No revision update, rollback or remove apply command is available in this slice.
 See docs/service-v1.md for required administrator provisioning.";
 
 fn regular(path: &Path) -> Result<std::fs::File> {
@@ -171,6 +180,15 @@ fn install(path: &Path, digest: &str, publisher: &str, plan_sha: &str, json: boo
             1,
         ),
     }
+}
+
+fn update_plan(id: &str, path: &Path, json: bool) -> Result<()> {
+    // Explicit ID validation and the actual root gate precede any source
+    // input acquisition. The signed manifest must match the requested ID.
+    bundle_core::service::validate_id(id)?;
+    let admin = store::Administrator::acquire()?;
+    let verified = service::verify(&mut regular(path)?)?;
+    output(&store::update_plan(&admin, id, &verified)?, json, 0)
 }
 
 fn activation_plan(id: &str, json: bool) -> Result<()> {
@@ -365,6 +383,28 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
                 true,
             )?;
             output(&report, !tail.is_empty(), report.exit_code())?;
+        }
+        [cmd, id, path] if cmd == "update-plan" && !path.as_encoded_bytes().starts_with(b"-") => {
+            update_plan(super::text(id)?, path.as_ref(), false)?;
+        }
+        [cmd, id, path, flag]
+            if cmd == "update-plan"
+                && !path.as_encoded_bytes().starts_with(b"-")
+                && flag == "--json" =>
+        {
+            update_plan(super::text(id)?, path.as_ref(), true)?;
+        }
+        [cmd, id] if cmd == "rollback-plan" => {
+            output(&store::rollback_plan(super::text(id)?)?, false, 0)?;
+        }
+        [cmd, id, flag] if cmd == "rollback-plan" && flag == "--json" => {
+            output(&store::rollback_plan(super::text(id)?)?, true, 0)?;
+        }
+        [cmd, id] if cmd == "remove-plan" => {
+            output(&store::remove_plan(super::text(id)?)?, false, 0)?;
+        }
+        [cmd, id, flag] if cmd == "remove-plan" && flag == "--json" => {
+            output(&store::remove_plan(super::text(id)?)?, true, 0)?;
         }
         [cmd, id] if cmd == "status" => {
             let report = store::service_status(super::text(id)?)?;

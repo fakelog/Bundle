@@ -256,10 +256,63 @@ fn service_cli_pack_sign_verify_are_data_only() {
         "restart-plan",
         "enable-boot-plan",
         "deactivate-plan",
+        "rollback-plan",
+        "remove-plan",
     ] {
         let plan = run(&[p("service"), p(command), id, p("--json")]);
         assert!(!plan.status.success());
         assert!(String::from_utf8_lossy(&plan.stderr).contains("root UID/GID"));
+    }
+    // Revision plans authenticate root before any actual source/registry/
+    // manager work; no corresponding writer grammar is introduced.
+    for path in [&signed, &absent] {
+        for json in [false, true] {
+            let mut args = vec![p("service"), p("update-plan"), id, path];
+            if json {
+                args.push(p("--json"));
+            }
+            let plan = run(&args);
+            assert!(!plan.status.success());
+            assert!(plan.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&plan.stderr).contains("root UID/GID"));
+        }
+    }
+    for args in [
+        vec![p("service"), p("update-plan"), id],
+        vec![p("service"), p("update-plan"), id, p("--json")],
+        vec![p("service"), p("update-plan"), &signed, p("--json")],
+        vec![p("service"), p("update-plan"), id, &signed, p("--confirm")],
+        vec![p("service"), p("update-plan"), p("../foreign"), &signed],
+        vec![p("service"), p("rollback-plan"), id, p("--confirm")],
+        vec![p("service"), p("remove-plan"), id, p("--confirm")],
+        vec![
+            p("service"),
+            p("update"),
+            id,
+            &signed,
+            p("--expected-plan-sha256"),
+            p(&expected),
+            p("--confirm"),
+        ],
+        vec![
+            p("service"),
+            p("rollback"),
+            id,
+            p("--expected-plan-sha256"),
+            p(&expected),
+            p("--confirm"),
+        ],
+        vec![
+            p("service"),
+            p("remove"),
+            id,
+            p("--expected-plan-sha256"),
+            p(&expected),
+            p("--confirm"),
+        ],
+    ] {
+        let out = run(&args);
+        assert!(!out.status.success() && out.stdout.is_empty());
     }
     // Boot planning alone is read-only, and incomplete writer grammar
     // cannot be interpreted as an explicit approval.

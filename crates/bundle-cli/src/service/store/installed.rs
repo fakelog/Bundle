@@ -12,7 +12,7 @@ use super::{
     materialize::StoredObject,
     native::CHANGED,
     policy::{PolicyPin, hex, token},
-    revisions::RevisionRecord,
+    revisions::{Revision, RevisionRecord},
 };
 use bundle_core::{
     Result,
@@ -131,8 +131,8 @@ impl PayloadStoragePin<'_> {
         let object = p.object()?;
         p.stored
             .check_custody(&p.root.objects.file, &object.leaf, &object.file)?;
-        let data = p.inventory.data.get(&p.token).ok_or(CHANGED)?;
-        let config = p.inventory.config.get(&p.token).ok_or(CHANGED)?;
+        let data = p.inventory.top.data.get(&p.token).ok_or(CHANGED)?;
+        let config = p.inventory.top.config.get(&p.token).ok_or(CHANGED)?;
         let account = p.record_pin()?.record.account();
         if data.data_metadata_only || config.data_metadata_only {
             return Err(CHANGED.into());
@@ -176,8 +176,8 @@ impl<'a> InstalledAuthority<'a> {
         let inventory = Inventory::open(&admin.0, &root, &token, READ_FD_RESERVE)?;
         admin.0.fd_headroom(READ_FD_RESERVE)?;
         let record_pin = inventory
-            .records
-            .get(&token)
+            .registrations
+            .record(&token)
             .ok_or("no canonical service installation record; positive activation unavailable")?;
         let record = &record_pin.record;
         if record.id() != id {
@@ -249,8 +249,8 @@ impl<'a> InstalledAuthority<'a> {
     }
     fn record_pin(&self) -> Result<&RecordPin> {
         self.inventory
-            .records
-            .get(&self.token)
+            .registrations
+            .record(&self.token)
             .ok_or_else(|| CHANGED.into())
     }
     fn object(&self) -> Result<&Leaf> {
@@ -445,15 +445,42 @@ fn verify_record_claims(
     manifest_sha: &str,
     artifact_sha: &str,
 ) -> Result<()> {
-    let current = legacy_current(record)?;
-    if record.id() != manifest.id
+    verify_revision_claims(
+        record,
+        legacy_current(record)?,
+        target,
+        manifest,
+        digest,
+        signer,
+        manifest_sha,
+        artifact_sha,
+    )
+}
+
+/// Pure comparison shared by the existing legacy current and the explicit
+/// historical previous-revision proof. The caller must pass an actual row
+/// borrowed from this original canonical record and its sealed artifact.
+pub(super) fn verify_revision_claims(
+    record: &RevisionRecord,
+    revision: &Revision,
+    target: &str,
+    manifest: &Manifest,
+    digest: &str,
+    signer: &str,
+    manifest_sha: &str,
+    artifact_sha: &str,
+) -> Result<()> {
+    if !record
+        .owned_revisions()
+        .any(|actual| std::ptr::eq(actual, revision))
+        || record.id() != manifest.id
         || record.token() != target
         || token(&manifest.id)? != target
-        || current.sha256() != digest
-        || current.publisher() != signer
-        || current.manifest_sha256() != manifest_sha
-        || current.artifact_sha256() != artifact_sha
-        || current.resources() != &manifest.resources
+        || revision.sha256() != digest
+        || revision.publisher() != signer
+        || revision.manifest_sha256() != manifest_sha
+        || revision.artifact_sha256() != artifact_sha
+        || revision.resources() != &manifest.resources
     {
         return Err(
             "installed service record does not match the verified materialized artifact".into(),
@@ -494,7 +521,7 @@ fn witness(
     h.file(policy.stamp);
     h.field(policy.sha256.as_bytes());
     account.installed_witness(&mut h);
-    h.u64(u64::try_from(inventory.records.len())?);
+    h.u64(u64::try_from(inventory.registrations.records.len())?);
     inventory.frame_legacy_records(&mut h, true)?;
     let [object, artifact, root_dir] = stored.stamps();
     h.dir(object);
@@ -571,6 +598,71 @@ mod tests {
         r.publisher = "0".repeat(64);
         assert!(check(&r).is_err());
     }
+    #[test]
+    fn previous_revision_claims_require_the_actual_original_row() -> Result<()> {
+        use super::super::revisions::{
+            ExpectedCurrent, MaterializationMetadata, RevisionId, TransitionFacts,
+        };
+        let m = manifest();
+        let old_facts = record(&m);
+        let t = &old_facts.token;
+        let old = RevisionRecord::decode(&serde_json::to_vec(&old_facts)?, t)?;
+        let current = old.current().unwrap();
+        let expected = ExpectedCurrent::new(
+            old.generation(),
+            RevisionId::new(current.sha256(), current.publisher())?,
+            old.raw_record_sha256(),
+        )?;
+        let new_id = RevisionId::new(&"1".repeat(64), &"2".repeat(64))?;
+        let fresh = TransitionFacts::new(&"5".repeat(64), 512, &"6".repeat(64))?;
+        let materialization = MaterializationMetadata::from_target(
+            &old,
+            &new_id,
+            &"3".repeat(64),
+            &"4".repeat(64),
+            &fresh,
+            m.resources.clone(),
+        )?;
+        let next = old.updated(&expected, &new_id, &materialization, &fresh)?;
+        let actual = RevisionRecord::decode(next.canonical_bytes(), t)?;
+        let previous = actual.previous().unwrap();
+        let verify = |row: &Revision| {
+            verify_revision_claims(
+                &actual,
+                row,
+                t,
+                &m,
+                &old_facts.sha256,
+                &old_facts.publisher,
+                &old_facts.manifest_sha256,
+                &old_facts.artifact_sha256,
+            )
+        };
+        verify(previous)?;
+        let equal_but_detached = (*previous).clone();
+        assert!(verify(&equal_but_detached).is_err());
+        assert!(verify(actual.current().unwrap()).is_err());
+        // The legacy positive lane is still forbidden on the same mixed
+        // wire, even though the explicit previous claim comparison works.
+        assert!(
+            verify_record_claims(
+                &actual,
+                t,
+                &m,
+                &old_facts.sha256,
+                &old_facts.publisher,
+                &old_facts.manifest_sha256,
+                &old_facts.artifact_sha256
+            )
+            .is_err()
+        );
+        assert_eq!(
+            previous.materialization_limit_nofile(),
+            old_facts.effective.limit_nofile
+        );
+        Ok(())
+    }
+
     #[test]
     fn witness_domain_and_unrelated_data_identity_are_separate() {
         let s = Stamp {

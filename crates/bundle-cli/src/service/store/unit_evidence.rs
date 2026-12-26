@@ -1152,6 +1152,29 @@ impl<'a> NegativeUnitEvidence<'a> {
             .current(self.admin.root_anchor()?, paths, unit_parent)?;
         self.admin.check()
     }
+    /// Passive revision-plan short custody only: retain the exact
+    /// original negative route identities and alias under the actual
+    /// original Admin. This does not rescan any target/dependency leaf
+    /// or replace a complete native negative observation.
+    pub(super) fn current_routes(
+        &self,
+        paths: &[String],
+        token: &str,
+        unit_parent: Identity,
+    ) -> Result<()> {
+        if !valid_sha(token)
+            || self.local.unit != format!("bundle-service-{token}.service")
+            || self.local.historical_unit.is_some()
+            || self.local.boot_link.is_some()
+            || self.local.ordered_paths.as_slice() != paths
+            || self.local.unit_parent != unit_parent
+            || self.local.witness() != self.local.sha256
+        {
+            return Err(CHANGED.into());
+        }
+        self.local.routes_current(self.admin.root_anchor()?)?;
+        self.admin.check()
+    }
     pub(super) fn current_owned(
         &self,
         paths: &[String],

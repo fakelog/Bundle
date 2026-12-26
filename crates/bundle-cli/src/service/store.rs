@@ -16,6 +16,9 @@ mod native;
 mod owned_definition;
 mod pending_fence;
 mod policy;
+mod revision_absence;
+mod revision_plan;
+mod revision_targets;
 mod revisions;
 mod unit_evidence;
 use account::{Account, AccountPin};
@@ -41,11 +44,12 @@ pub(super) use lifecycle::{
 };
 #[allow(unused_imports)]
 pub(super) use native::ServiceMainPin;
-use native::{Admin, CHANGED, Route, Stamp};
+use native::{Admin, CHANGED, Identity, Route, Stamp};
 pub(super) use native::{AdministratorAnchor, HostProof};
 #[allow(unused_imports)]
 pub(super) use owned_definition::OwnedDefinition;
 use policy::{Effective, PolicyPin, hex, token, valid_sha};
+pub(super) use revision_plan::{remove_plan, rollback_plan, update_plan};
 use revisions::{Revision, RevisionRecord, State};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
@@ -477,141 +481,94 @@ impl RegistrationClaims {
     }
 }
 
-/// Metadata reconciliation never enumerates contents of account-owned leaves.
-/// All token records, state/config top leaves, and account claims must agree.
-struct Inventory {
+/// One canonical registration inventory. These are the SAME original
+/// RecordPins and derived global account/object reservations used by S2
+/// and the explicit revision plan lane. No second registry, synthetic
+/// record, object lookup, or per-token data/config open in this pass.
+struct RegistrationInventory {
     records: BTreeMap<String, RecordPin>,
-    reserved_digests: BTreeSet<String>,
-    data: BTreeMap<String, Leaf>,
-    config: BTreeMap<String, Leaf>,
-    objects: BTreeMap<String, Leaf>,
+    claims: RegistrationClaims,
+    parent_id: Identity,
 }
-impl Inventory {
-    fn open(admin: &Admin, root: &Root, target: &str, stage_need: usize) -> Result<Self> {
-        let names = native::names(&root.records.file, MAX_RECORDS)?;
+impl RegistrationInventory {
+    fn capture(admin: &Admin, parent: &File, reserve: usize) -> Result<Self> {
+        let parent_id = Stamp::fd(parent)?.dir(0, Some(0), Some(0o700), None)?.id;
+        native::native(parent)?;
+        native::no_acl(parent, true)?;
+        let names = native::names(parent, MAX_RECORDS)?;
+        // Keep S2's conservative existing four descriptors per registered
+        // service plus the caller's checked stage/read headroom.
         let budget = names
             .len()
             .checked_mul(4)
-            .and_then(|n| n.checked_add(stage_need))
+            .and_then(|n| n.checked_add(reserve))
             .ok_or("service descriptor budget overflow")?;
         admin.fd_headroom(budget)?;
-        let mut i = Self {
-            records: BTreeMap::new(),
-            reserved_digests: BTreeSet::new(),
-            data: BTreeMap::new(),
-            config: BTreeMap::new(),
-            objects: BTreeMap::new(),
-        };
-        // First read all exact canonical registrations, including tombstones.
-        // No object, state or config leaf is opened while collecting global
-        // metadata claims. No malformed/ambiguous registration is skipped.
+        let mut records = BTreeMap::new();
         let mut claims = RegistrationClaims::default();
         for leaf in &names {
             let t = leaf
                 .strip_suffix(".json")
                 .filter(|t| valid_sha(t))
                 .ok_or("unexpected service record entry; inspect before installation")?;
-            let r = RecordPin::open(admin, &root.records.file, leaf, t)?;
+            let r = RecordPin::open(admin, parent, leaf, t)?;
             claims.add(&r.record)?;
-            i.records.insert(t.to_owned(), r);
+            if records.insert(t.to_owned(), r).is_some() {
+                return Err(CHANGED.into());
+            }
         }
-        // Deliberately block EVERY existing positive route on a mixed or
-        // schema-2 inventory, even if its selected target is a legacy v1.
-        // Only the metadata parser/reservations are integrated in this slice.
-        // Reconcile the actual legacy physical inventory exactly as before.
-        claims.require_legacy()?;
-        i.reserved_digests = claims.digests;
-        for r in i.records.values() {
-            let current = legacy_current(&r.record)?;
-            let digest = current.sha256();
-            let object = Leaf::directory(&root.objects.file, digest, 0, 0, 0o555)?;
-            i.objects.insert(digest.to_owned(), object);
-        }
-        let expected: BTreeSet<_> = i.records.keys().cloned().collect();
-        if native::names(&root.data.file, MAX_RECORDS)? != expected
-            || native::names(&root.config.file, MAX_RECORDS)? != expected
-        {
-            return Err(
-                "missing or orphan service data/configuration leaf; explicit inspection required"
-                    .into(),
-            );
-        }
-        for (t, r) in &i.records {
-            let account = r.record.account();
-            let data = if t == target {
-                Leaf::directory(&root.data.file, t, account.uid, account.gid, 0o700)?
-            } else {
-                Leaf::unrelated_data(&root.data.file, t, account.uid, account.gid)?
-            };
-            i.data.insert(t.clone(), data);
-            i.config.insert(
-                t.clone(),
-                Leaf::directory(&root.config.file, t, 0, account.gid, 0o750)?,
-            );
-        }
-        i.current(root, None, None, None)?;
-        Ok(i)
+        let inventory = Self {
+            records,
+            claims,
+            parent_id,
+        };
+        inventory.current(parent)?;
+        Ok(inventory)
     }
-    fn current(
-        &self,
-        root: &Root,
-        extra_data: Option<&Leaf>,
-        extra_config: Option<&Leaf>,
-        extra_record: Option<&CStr>,
-    ) -> Result<()> {
+    fn record(&self, token: &str) -> Option<&RecordPin> {
+        self.records.get(token)
+    }
+    fn reserved(&self, digest: &str) -> bool {
+        self.claims.digests.contains(digest)
+    }
+    fn contains_installed_registration(&self, token: &str) -> bool {
+        self.record(token)
+            .is_some_and(|pin| pin.record.state() == State::Installed)
+    }
+    fn require_legacy(&self) -> Result<()> {
+        self.claims.require_legacy()
+    }
+    fn current(&self, parent: &File) -> Result<()> {
+        self.current_with_legacy_extra(parent, None)
+    }
+    // Only the existing all-v1 S2 transaction may supply its original
+    // stage-name exception. All revision plans use current(), with exact
+    // canonical names and no stage/unknown entry tolerated.
+    fn current_with_legacy_extra(&self, parent: &File, extra: Option<&CStr>) -> Result<()> {
+        let parent_current = || -> Result<()> {
+            if Stamp::fd(parent)?.dir(0, Some(0), Some(0o700), None)?.id != self.parent_id {
+                return Err(CHANGED.into());
+            }
+            native::native(parent)?;
+            native::no_acl(parent, true)
+        };
+        parent_current()?;
         let mut names: BTreeSet<_> = self.records.keys().map(|t| format!("{t}.json")).collect();
-        if let Some(record) = extra_record {
+        if let Some(record) = extra {
             if !names.insert(record.to_str()?.to_owned()) {
                 return Err(CHANGED.into());
             }
         }
-        if native::names(&root.records.file, MAX_RECORDS + 1)? != names {
+        if native::names(parent, MAX_RECORDS + 1)? != names {
             return Err(CHANGED.into());
         }
         for r in self.records.values() {
-            r.current(&root.records.file)?;
+            r.current(parent)?;
         }
-        for o in self.objects.values() {
-            o.current(&root.objects.file)?;
+        if native::names(parent, MAX_RECORDS + 1)? != names {
+            return Err(CHANGED.into());
         }
-        let check =
-            |parent: &File, leaves: &BTreeMap<String, Leaf>, extra: Option<&Leaf>| -> Result<()> {
-                let mut names: BTreeSet<_> = leaves.keys().cloned().collect();
-                if let Some(v) = extra {
-                    if !names.insert(v.leaf.to_str()?.to_owned()) {
-                        return Err(CHANGED.into());
-                    }
-                    v.current(parent)?;
-                }
-                if native::names(parent, MAX_RECORDS + 1)? != names {
-                    return Err(CHANGED.into());
-                }
-                for l in leaves.values() {
-                    l.current(parent)?;
-                }
-                Ok(())
-            };
-        check(&root.data.file, &self.data, extra_data)?;
-        check(&root.config.file, &self.config, extra_config)
-    }
-    fn frame_legacy_records(&self, h: &mut Witness, include_record_digest: bool) -> Result<()> {
-        for (t, r) in &self.records {
-            let data = self.data.get(t).ok_or(CHANGED)?;
-            frame_legacy_registration(
-                h,
-                t,
-                r.stamp,
-                include_record_digest.then(|| r.record.canonical_bytes()),
-                data.stamp,
-                data.data_metadata_only,
-                self.config.get(t).ok_or(CHANGED)?.stamp,
-                self.objects
-                    .get(legacy_current(&r.record)?.sha256())
-                    .ok_or(CHANGED)?
-                    .stamp,
-            );
-        }
-        Ok(())
+        parent_current()
     }
     fn account_available(&self, token: &str, account: &Account) -> Result<()> {
         if self.records.iter().any(|(t, r)| {
@@ -623,6 +580,268 @@ impl Inventory {
             return Err("dedicated service account is already claimed by another service".into());
         }
         Ok(())
+    }
+    /// New revision authority only. The original all-v1 witness continues
+    /// to frame its exact historical interleaved tuple below.
+    fn frame_metadata(&self, h: &mut Witness) -> Result<()> {
+        h.u64(u64::try_from(self.records.len())?);
+        for (t, r) in &self.records {
+            frame_revision_registration(h, t, r.stamp, &r.record)?;
+        }
+        Ok(())
+    }
+}
+
+// Pure row frame for the new domain, not a native registration authority.
+fn frame_revision_registration(
+    h: &mut Witness,
+    token: &str,
+    stamp: Stamp,
+    record: &RevisionRecord,
+) -> Result<()> {
+    h.field(token.as_bytes());
+    h.file(stamp);
+    h.field(&Sha256::digest(record.canonical_bytes()));
+    h.u64(u64::from(record.schema()));
+    h.u64(record.generation());
+    h.field(match record.state() {
+        State::Installed => b"installed",
+        State::Removed => b"removed",
+    });
+    h.u64(u64::try_from(record.owned_revisions().count())?);
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum SelectedDataPolicy<'a> {
+    Strict(&'a str),
+    MetadataOnly,
+}
+/// Same actual protected top-level state and config sets, including the
+/// retained tombstones. No contents are read; mutable unrelated state
+/// modes/timestamps do not enter the proof. Reduction uses metadata-only
+/// state identity for ALL rows.
+struct DataConfigInventory {
+    data: BTreeMap<String, Leaf>,
+    config: BTreeMap<String, Leaf>,
+    data_parent_id: Identity,
+    config_parent_id: Identity,
+}
+impl DataConfigInventory {
+    fn capture(
+        data_parent: &File,
+        config_parent: &File,
+        registrations: &RegistrationInventory,
+        selected: SelectedDataPolicy<'_>,
+    ) -> Result<Self> {
+        let data_parent_id = Stamp::fd(data_parent)?
+            .dir(0, Some(0), Some(0o700), None)?
+            .id;
+        let config_parent_id = Stamp::fd(config_parent)?
+            .dir(0, Some(0), Some(0o700), None)?
+            .id;
+        for parent in [data_parent, config_parent] {
+            native::native(parent)?;
+            native::no_acl(parent, true)?;
+        }
+        let expected: BTreeSet<_> = registrations.records.keys().cloned().collect();
+        if native::names(data_parent, MAX_RECORDS)? != expected
+            || native::names(config_parent, MAX_RECORDS)? != expected
+        {
+            return Err(
+                "missing or orphan service data/configuration leaf; explicit inspection required"
+                    .into(),
+            );
+        }
+        let mut data = BTreeMap::new();
+        let mut config = BTreeMap::new();
+        for (t, r) in &registrations.records {
+            let account = r.record.account();
+            let leaf = if matches!(selected, SelectedDataPolicy::Strict(target) if t == target) {
+                Leaf::directory(data_parent, t, account.uid, account.gid, 0o700)?
+            } else {
+                Leaf::unrelated_data(data_parent, t, account.uid, account.gid)?
+            };
+            data.insert(t.clone(), leaf);
+            config.insert(
+                t.clone(),
+                Leaf::directory(config_parent, t, 0, account.gid, 0o750)?,
+            );
+        }
+        let inventory = Self {
+            data,
+            config,
+            data_parent_id,
+            config_parent_id,
+        };
+        inventory.current(data_parent, config_parent)?;
+        Ok(inventory)
+    }
+    fn current(&self, data_parent: &File, config_parent: &File) -> Result<()> {
+        self.current_with_legacy_extras(data_parent, config_parent, None, None)
+    }
+    // This private compatibility path belongs only to the old S2
+    // install transaction's own actual retained new leaves.
+    fn current_with_legacy_extras(
+        &self,
+        data_parent: &File,
+        config_parent: &File,
+        extra_data: Option<&Leaf>,
+        extra_config: Option<&Leaf>,
+    ) -> Result<()> {
+        let check = |parent: &File,
+                     parent_id: Identity,
+                     leaves: &BTreeMap<String, Leaf>,
+                     extra: Option<&Leaf>|
+         -> Result<()> {
+            let parent_current = || -> Result<()> {
+                if Stamp::fd(parent)?.dir(0, Some(0), Some(0o700), None)?.id != parent_id {
+                    return Err(CHANGED.into());
+                }
+                native::native(parent)?;
+                native::no_acl(parent, true)
+            };
+            parent_current()?;
+            let mut names: BTreeSet<_> = leaves.keys().cloned().collect();
+            if let Some(v) = extra {
+                if !names.insert(v.leaf.to_str()?.to_owned()) {
+                    return Err(CHANGED.into());
+                }
+                v.current(parent)?;
+            }
+            if native::names(parent, MAX_RECORDS + 1)? != names {
+                return Err(CHANGED.into());
+            }
+            for l in leaves.values() {
+                l.current(parent)?;
+            }
+            if native::names(parent, MAX_RECORDS + 1)? != names {
+                return Err(CHANGED.into());
+            }
+            if let Some(v) = extra {
+                v.current(parent)?;
+            }
+            parent_current()
+        };
+        check(data_parent, self.data_parent_id, &self.data, extra_data)?;
+        check(
+            config_parent,
+            self.config_parent_id,
+            &self.config,
+            extra_config,
+        )
+    }
+    fn frame_revision_metadata(&self, h: &mut Witness) -> Result<()> {
+        h.u64(u64::try_from(self.data.len())?);
+        for (t, data) in &self.data {
+            frame_revision_top(
+                h,
+                t,
+                data.stamp,
+                data.data_metadata_only,
+                self.config.get(t).ok_or(CHANGED)?.stamp,
+            );
+        }
+        Ok(())
+    }
+}
+
+// New-domain top metadata frame only. No contents or data authority
+// can be reconstructed from these stamps.
+fn frame_revision_top(
+    h: &mut Witness,
+    token: &str,
+    data: Stamp,
+    metadata_only: bool,
+    config: Stamp,
+) {
+    h.field(token.as_bytes());
+    if metadata_only {
+        h.field(b"data-identity");
+        h.identity(data);
+    } else {
+        h.field(b"data-directory");
+        h.dir(data);
+    }
+    h.dir(config);
+}
+
+/// Legacy positive installation/activation wrapper. Its existing
+/// all-v1 gate and physical object/data/config evidence remain separate
+/// from the new metadata-only revision planning carriers.
+struct Inventory {
+    registrations: RegistrationInventory,
+    top: DataConfigInventory,
+    objects: BTreeMap<String, Leaf>,
+}
+impl Inventory {
+    fn open(admin: &Admin, root: &Root, target: &str, stage_need: usize) -> Result<Self> {
+        let registrations = RegistrationInventory::capture(admin, &root.records.file, stage_need)?;
+        // EVERY existing legacy positive route still fails closed on
+        // mixed/schema-2 metadata before opening per-token physical
+        // objects/state/config. No implicit migration or mixed writer.
+        registrations.require_legacy()?;
+        let mut objects = BTreeMap::new();
+        for r in registrations.records.values() {
+            let current = legacy_current(&r.record)?;
+            let digest = current.sha256();
+            let object = Leaf::directory(&root.objects.file, digest, 0, 0, 0o555)?;
+            objects.insert(digest.to_owned(), object);
+        }
+        let top = DataConfigInventory::capture(
+            &root.data.file,
+            &root.config.file,
+            &registrations,
+            SelectedDataPolicy::Strict(target),
+        )?;
+        let inventory = Self {
+            registrations,
+            top,
+            objects,
+        };
+        inventory.current(root, None, None, None)?;
+        Ok(inventory)
+    }
+    fn current(
+        &self,
+        root: &Root,
+        extra_data: Option<&Leaf>,
+        extra_config: Option<&Leaf>,
+        extra_record: Option<&CStr>,
+    ) -> Result<()> {
+        self.registrations
+            .current_with_legacy_extra(&root.records.file, extra_record)?;
+        for o in self.objects.values() {
+            o.current(&root.objects.file)?;
+        }
+        self.top.current_with_legacy_extras(
+            &root.data.file,
+            &root.config.file,
+            extra_data,
+            extra_config,
+        )
+    }
+    fn frame_legacy_records(&self, h: &mut Witness, include_record_digest: bool) -> Result<()> {
+        for (t, r) in &self.registrations.records {
+            let data = self.top.data.get(t).ok_or(CHANGED)?;
+            frame_legacy_registration(
+                h,
+                t,
+                r.stamp,
+                include_record_digest.then(|| r.record.canonical_bytes()),
+                data.stamp,
+                data.data_metadata_only,
+                self.top.config.get(t).ok_or(CHANGED)?.stamp,
+                self.objects
+                    .get(legacy_current(&r.record)?.sha256())
+                    .ok_or(CHANGED)?
+                    .stamp,
+            );
+        }
+        Ok(())
+    }
+    fn account_available(&self, token: &str, account: &Account) -> Result<()> {
+        self.registrations.account_available(token, account)
     }
 }
 
@@ -786,7 +1005,7 @@ impl Observation {
         inventory.account_available(&t, &account.account)?;
         let manifest_sha256 = hex(&Sha256::digest(p.manifest_bytes()));
         let artifact_sha256 = hex(&materialize::source_sha(verified)?);
-        let action = if let Some(r) = inventory.records.get(&t) {
+        let action = if let Some(r) = inventory.registrations.record(&t) {
             let v = &r.record;
             let current = legacy_current(v)?;
             if v.id() != manifest.id
@@ -811,12 +1030,12 @@ impl Observation {
             )?;
             "already_installed"
         } else {
-            if inventory.records.len() >= MAX_RECORDS {
+            if inventory.registrations.records.len() >= MAX_RECORDS {
                 return Err("service record capacity reached".into());
             }
             // A retained metadata claim is not a free digest even if the
             // object were missing. Legacy physical custody is still required.
-            if inventory.reserved_digests.contains(&digest) {
+            if inventory.registrations.reserved(&digest) {
                 return Err(
                     "service destination already exists; unknown objects are not adopted".into(),
                 );
@@ -1036,14 +1255,17 @@ pub(super) fn install(
             materialize::sync_object(admin, &root.objects.file, &obj.leaf, &obj.file, verified)?;
             receipt.object_durable = true;
             let t = &obs.report.plan.token;
-            sync_leaf(&root.data.file, obs.inventory.data.get(t).ok_or(CHANGED)?)?;
+            sync_leaf(
+                &root.data.file,
+                obs.inventory.top.data.get(t).ok_or(CHANGED)?,
+            )?;
             receipt.data_durable = true;
             sync_leaf(
                 &root.config.file,
-                obs.inventory.config.get(t).ok_or(CHANGED)?,
+                obs.inventory.top.config.get(t).ok_or(CHANGED)?,
             )?;
             receipt.config_durable = true;
-            let r = obs.inventory.records.get(t).ok_or(CHANGED)?;
+            let r = obs.inventory.registrations.record(t).ok_or(CHANGED)?;
             r.current(&root.records.file)?;
             r.file.sync_all()?;
             root.records.file.sync_all()?;
@@ -1420,6 +1642,83 @@ mod tests {
             );
             assert_eq!(h.finish(), expected);
         }
+    }
+
+    #[test]
+    fn new_revision_witness_binds_raw_registration_and_role_scoped_top_metadata() {
+        let a = registration(&registration_facts(
+            "org.example.inventory",
+            1,
+            11,
+            1001,
+            1002,
+        ));
+        let b = updated_registration(&a, 2);
+        let removed = removed_registration(&b);
+        // Synthetic pure frames only, no actual Admin/root/inventory or
+        // writer. Fix stamps to isolate the raw generation/state change.
+        let record = Stamp {
+            id: Identity {
+                mount: 9,
+                dev: (8, 1),
+                ino: 14,
+                kind: libc::S_IFREG,
+            },
+            mode: 0o600,
+            uid: 0,
+            gid: 0,
+            links: 1,
+            bytes: 816,
+            modified: (1, 0),
+            changed: (1, 0),
+        };
+        let data = Stamp {
+            id: Identity {
+                ino: 15,
+                kind: libc::S_IFDIR,
+                ..record.id
+            },
+            mode: 0o700,
+            uid: 1001,
+            gid: 1002,
+            links: 2,
+            ..record
+        };
+        let config = Stamp {
+            id: Identity { ino: 16, ..data.id },
+            mode: 0o750,
+            uid: 0,
+            gid: 1002,
+            ..data
+        };
+        let digest = |reg: &RevisionRecord, state: Stamp, metadata_only| {
+            let mut h = Witness::with_domain(b"Bundle.ServiceRevisionTargetAuthority.v1\0");
+            frame_revision_registration(&mut h, reg.token(), record, reg).unwrap();
+            frame_revision_top(&mut h, reg.token(), state, metadata_only, config);
+            h.finish_bytes()
+        };
+        assert_ne!(digest(&a, data, true), digest(&b, data, true));
+        assert_ne!(digest(&b, data, true), digest(&removed, data, true));
+        assert_ne!(digest(&b, data, true), digest(&b, data, false));
+        let drift = Stamp {
+            mode: 0o755,
+            bytes: 2048,
+            modified: (2, 0),
+            changed: (2, 0),
+            ..data
+        };
+        assert_eq!(digest(&b, data, true), digest(&b, drift, true));
+        assert_ne!(digest(&b, data, false), digest(&b, drift, false));
+        let replaced = Stamp {
+            id: Identity { ino: 99, ..data.id },
+            ..data
+        };
+        assert_ne!(digest(&b, data, true), digest(&b, replaced, true));
+        let reassigned = Stamp {
+            gid: data.gid + 1,
+            ..data
+        };
+        assert_ne!(digest(&b, data, true), digest(&b, reassigned, true));
     }
 
     #[test]

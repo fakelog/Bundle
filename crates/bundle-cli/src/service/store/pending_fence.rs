@@ -969,6 +969,110 @@ pub(super) fn check_historical_unfenced(
     )
 }
 
+/// Revision planning cannot proceed alongside ANY unresolved activation
+/// operation, unlike the legacy unrelated-marker observation. Retain
+/// protected metadata only for all OTHER canonical activation names;
+/// never open or read unrelated activation record contents. This is
+/// passive evidence, not an activation allocation or write exception.
+#[derive(PartialEq, Eq)]
+pub(super) struct RevisionQuietIndex {
+    records: BTreeMap<String, Stamp>,
+}
+impl RevisionQuietIndex {
+    pub(super) fn tokens(&self) -> impl Iterator<Item = &str> {
+        self.records.keys().map(String::as_str)
+    }
+}
+
+fn revision_record_token<'a>(name: &'a str, target: &str) -> Result<&'a str> {
+    match entry(name)? {
+        Entry::Record(token) if token != target => Ok(token),
+        // Includes the target activation, every pending marker (including
+        // unrelated), every inert stage, and malformed names via entry.
+        _ => Err(PENDING.into()),
+    }
+}
+
+fn revision_record_metadata(stamp: Stamp, parent_mount: u64) -> Result<Stamp> {
+    let stamp = stamp.regular(0, Some(0), Some(0o600), parent_mount, MAX_RECORD)?;
+    if stamp.bytes == 0 {
+        return Err(PENDING.into());
+    }
+    Ok(stamp)
+}
+
+fn revision_index_parent(admin: &Admin, store: &StoreLock, activations: &Leaf) -> Result<Stamp> {
+    // Same actual original shared Store and typed pre-provisioned
+    // activations directory. No positive Root or second lock acquisition.
+    if store.lock.get() != LockState::Shared
+        || activations.leaf.as_c_str() != c"activations"
+        || activations.data_metadata_only
+    {
+        return Err(CHANGED.into());
+    }
+    store.current(admin)?;
+    activations.current(store.var.end())?;
+    let stamp = Stamp::fd(&activations.file)?.dir(
+        0,
+        Some(0),
+        Some(0o700),
+        Some(Stamp::fd(store.var.end())?.id.mount),
+    )?;
+    if !activations.stamp.dir_authority(stamp) {
+        return Err(CHANGED.into());
+    }
+    store.current(admin)?;
+    Ok(stamp)
+}
+
+pub(super) fn check_revision_unfenced(
+    admin: &Admin,
+    store: &StoreLock,
+    activations: &Leaf,
+    target: &str,
+) -> Result<RevisionQuietIndex> {
+    if !valid_sha(target) {
+        return Err(INVALID.into());
+    }
+    let parent = &activations.file;
+    let record_name = native::name(&format!("{target}.json"))?;
+    let pending_name = leaf(target)?;
+    let before = revision_index_parent(admin, store, activations)?;
+    native::ensure_absent(parent, &record_name)?;
+    native::ensure_absent(parent, &pending_name)?;
+    let names = native::names(parent, MAX_INDEX)?;
+    // No new activation slot is requested. Exactly MAX_RECORDS OTHER
+    // records is valid; a hypothetical allocation-capacity test is not.
+    if names.len() > MAX_RECORDS {
+        return Err("service activation index exceeds revision planning bound".into());
+    }
+    let mut records = BTreeMap::new();
+    for name in &names {
+        let token = revision_record_token(name, target)?;
+        let record = native::name(name)?;
+        let stamp =
+            revision_record_metadata(Stamp::at(parent, &record)?.ok_or(CHANGED)?, before.id.mount)?;
+        if records.insert(token.to_owned(), stamp).is_some() {
+            return Err(CHANGED.into());
+        }
+    }
+    if native::names(parent, MAX_INDEX)? != names {
+        return Err(CHANGED.into());
+    }
+    for (token, stamp) in &records {
+        let record = native::name(&format!("{token}.json"))?;
+        if Stamp::at(parent, &record)? != Some(*stamp) {
+            return Err(CHANGED.into());
+        }
+    }
+    native::ensure_absent(parent, &record_name)?;
+    native::ensure_absent(parent, &pending_name)?;
+    if revision_index_parent(admin, store, activations)? != before {
+        return Err(CHANGED.into());
+    }
+    Ok(RevisionQuietIndex { records })
+}
+
 /// An exclusive original inert stage, only constructed by begin below.
 /// Before the only NOREPLACE publication all other local absence proofs and
 /// actual freshly authorized manager/guard/store facts must be rechecked.
@@ -2421,6 +2525,119 @@ impl<'a> PendingFence<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revision_global_quiet_index_accepts_only_other_canonical_record_names() {
+        let target = "a".repeat(64);
+        let other = "b".repeat(64);
+        assert_eq!(
+            revision_record_token(&format!("{other}.json"), &target).unwrap(),
+            other
+        );
+        for bad in [
+            format!("{target}.json"),
+            format!("{target}.pending"),
+            format!("{other}.pending"),
+            format!(".stage-{}", "1".repeat(32)),
+            format!("{}.json", "C".repeat(64)),
+            format!("{other}.json.backup"),
+            "unrecognized".into(),
+        ] {
+            assert!(revision_record_token(&bad, &target).is_err(), "{bad}");
+        }
+    }
+    #[test]
+    fn revision_global_quiet_record_metadata_is_strict_without_contents() {
+        use super::super::native::Identity;
+        let good = Stamp {
+            id: Identity {
+                mount: 9,
+                dev: (8, 1),
+                ino: 123,
+                kind: libc::S_IFREG,
+            },
+            mode: 0o600,
+            uid: 0,
+            gid: 0,
+            links: 1,
+            bytes: 12,
+            modified: (0, 0),
+            changed: (0, 0),
+        };
+        assert_eq!(revision_record_metadata(good, 9).unwrap(), good);
+        for bad in [
+            Stamp {
+                mode: 0o644,
+                ..good
+            },
+            Stamp { uid: 1000, ..good },
+            Stamp { gid: 1000, ..good },
+            Stamp { links: 2, ..good },
+            Stamp { bytes: 0, ..good },
+            Stamp {
+                bytes: MAX_RECORD + 1,
+                ..good
+            },
+            Stamp {
+                id: Identity {
+                    mount: 10,
+                    ..good.id
+                },
+                ..good
+            },
+            Stamp {
+                id: Identity {
+                    kind: libc::S_IFLNK,
+                    ..good.id
+                },
+                ..good
+            },
+        ] {
+            assert!(revision_record_metadata(bad, 9).is_err());
+        }
+    }
+    #[test]
+    fn revision_quiet_tokens_are_sorted_but_retained_metadata_is_exact() {
+        use super::super::native::Identity;
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let stamp = Stamp {
+            id: Identity {
+                mount: 1,
+                dev: (8, 1),
+                ino: 3,
+                kind: libc::S_IFREG,
+            },
+            mode: 0o600,
+            uid: 0,
+            gid: 0,
+            links: 1,
+            bytes: 32,
+            modified: (0, 0),
+            changed: (0, 0),
+        };
+        let one = RevisionQuietIndex {
+            records: BTreeMap::from([(b.clone(), stamp), (a.clone(), stamp)]),
+        };
+        let two = RevisionQuietIndex {
+            records: BTreeMap::from([
+                (a.clone(), stamp),
+                (
+                    b.clone(),
+                    Stamp {
+                        changed: (1, 0),
+                        ..stamp
+                    },
+                ),
+            ]),
+        };
+        assert_eq!(
+            one.tokens().collect::<Vec<_>>(),
+            vec![a.as_str(), b.as_str()]
+        );
+        assert!(one != two);
+    }
+
     use crate::service::store::native::Identity;
     fn hash(n: u64) -> String {
         format!("{n:064x}")

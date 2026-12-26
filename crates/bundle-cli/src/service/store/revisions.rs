@@ -875,6 +875,50 @@ pub(super) struct MaterializationMetadata {
     row: Revision,
 }
 impl MaterializationMetadata {
+    /// Projection of exact newly verified/admitted target metadata. The
+    /// caller supplies the freshly computed approved transition H, not a
+    /// synthetic schema-1 record or an invented historical install plan.
+    /// This pure value is not materialization/custody/permission proof.
+    pub(super) fn from_target(
+        original: &RevisionRecord,
+        identity: &RevisionId,
+        manifest_sha256: &str,
+        artifact_sha256: &str,
+        fresh: &TransitionFacts,
+        resources: Resources,
+    ) -> Result<Self> {
+        binding(
+            original.id(),
+            original.token(),
+            original.account(),
+            original.token(),
+        )?;
+        identity.validate()?;
+        fresh.validate()?;
+        if original.state() != State::Installed || original.current().is_none() {
+            return Err(INVALID.into());
+        }
+        let row = Revision {
+            sha256: identity.sha256().to_owned(),
+            publisher: identity.publisher().to_owned(),
+            manifest_sha256: manifest_sha256.to_owned(),
+            artifact_sha256: artifact_sha256.to_owned(),
+            policy_sha256: fresh.policy_sha256.clone(),
+            install_plan_sha256: fresh.plan_sha256.clone(),
+            effective: Effective {
+                resources,
+                limit_nofile: fresh.limit_nofile,
+            },
+        };
+        row.validate()?;
+        Ok(Self {
+            id: original.id().to_owned(),
+            token: original.token().to_owned(),
+            account: original.account().clone(),
+            row,
+        })
+    }
+
     pub(super) fn from_install_facts(facts: &Record, expected_token: &str) -> Result<Self> {
         binding(&facts.id, &facts.token, &facts.account, expected_token)?;
         Ok(Self {
@@ -990,6 +1034,84 @@ mod tests {
         );
         assert_eq!(roundtrip(&parsed).schema(), 1);
     }
+    #[test]
+    fn direct_target_metadata_does_not_synthesize_a_legacy_record() -> Result<()> {
+        let old = initial();
+        let original = old.canonical_bytes().to_vec();
+        let target = facts(2, 22, 102, 128, 202);
+        let identity = RevisionId::new(&target.sha256, &target.publisher)?;
+        let fresh = TransitionFacts::new(
+            &target.policy_sha256,
+            target.effective.limit_nofile,
+            &target.install_plan_sha256,
+        )?;
+        let metadata = MaterializationMetadata::from_target(
+            &old,
+            &identity,
+            &target.manifest_sha256,
+            &target.artifact_sha256,
+            &fresh,
+            target.effective.resources.clone(),
+        )?;
+        let next = roundtrip(&old.updated(&expected(&old), &identity, &metadata, &fresh)?);
+        // Same exact transition shape as the original bounded fixture,
+        // but no production caller has to fabricate a v1 Record.
+        assert_eq!(
+            next.canonical_bytes(),
+            update(&old, 2, 22, 102, 128, 202)?.canonical_bytes()
+        );
+        assert_eq!(old.canonical_bytes(), original);
+        assert_eq!(next.previous(), old.current());
+        assert_eq!(next.account(), old.account());
+        let current = next.current().unwrap();
+        assert_eq!(
+            current.materialization_plan_sha256(),
+            &target.install_plan_sha256
+        );
+        assert_eq!(
+            current.materialization_policy_sha256(),
+            &target.policy_sha256
+        );
+        assert_eq!(current.materialization_limit_nofile(), 128);
+        assert!(
+            MaterializationMetadata::from_target(
+                &old,
+                &identity,
+                "invalid",
+                &target.artifact_sha256,
+                &fresh,
+                target.effective.resources.clone(),
+            )
+            .is_err()
+        );
+        let mut invalid_resources = target.effective.resources.clone();
+        invalid_resources.memory_max_bytes = 0;
+        assert!(
+            MaterializationMetadata::from_target(
+                &old,
+                &identity,
+                &target.manifest_sha256,
+                &target.artifact_sha256,
+                &fresh,
+                invalid_resources,
+            )
+            .is_err()
+        );
+        let removed = old.removed(&expected(&old), &hash(303))?;
+        assert!(
+            MaterializationMetadata::from_target(
+                &removed,
+                &identity,
+                &target.manifest_sha256,
+                &target.artifact_sha256,
+                &fresh,
+                target.effective.resources,
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn exact_update_rollback_preserve_history_and_reject_aba() -> Result<()> {
         let a = initial();

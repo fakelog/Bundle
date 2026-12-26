@@ -282,7 +282,7 @@ The canonical registration inventory recognizes bounded schema-2 revision
 metadata, including previous/retired digests and removed registrations that
 retain their digest and account reservations. These metadata claims do not
 prove a historical object is present, materialized, trusted or executable.
-This reader alone exposes no revision update, rollback or remove operation.
+This reader exposes no revision update, rollback or remove apply operation.
 Existing positive operations (installation plans and installation, definition
 and positive service/boot admission) still require an entirely schema-1
 inventory. If any schema-2 registration is encountered, these operations
@@ -826,3 +826,84 @@ pair. After removal it may report `status_unverified` with the pending
 marker absent, not a claim of a running or installed service. The exact
 successful deactivation receipt supplies this operation's verified absence
 observation. Registration-aware status is a separate future feature.
+
+
+## Passive installed revision plans
+
+```sh
+bundle service update-plan org.example.worker /path/to/new.bundle --json
+bundle service rollback-plan org.example.worker --json
+bundle service remove-plan org.example.worker --json
+```
+
+These are **root-only, read-only proposals**, not apply commands. They share
+one actual original shared Store lock and exact bounded canonical registration
+inventory. Schema-1 registrations project as generation one without changing
+their bytes; canonical schema-2 metadata supplies the actual current, previous
+and retired rows and generation. Every registered digest is reserved globally
+regardless of publisher or whether its historical object still exists; every
+registered or removed service retains its account claim. The selected
+registration must be installed and have an exact current row. All canonical
+registration tokens must reconcile with the original data/config top leaves;
+no missing or orphan leaf is adopted or provisioned, and no service data or
+config contents are read.
+
+Before proposing any revision transition, the selected service must have no
+activation record, unit, boot link or pending marker. Any unresolved pending
+or staging entry in the protected activation index blocks revision planning.
+Other activation records must be protected native metadata with a corresponding
+installed registration; their contents are not read. The original protected
+native unit directory and complete actual ordered UnitPath search qualify
+absence of the exact unit, aliases, drop-ins and reverse dependencies. One
+authenticated passive systemd observation must establish genuine NotLoaded,
+FileNotFound and empty persistent and runtime link inventories; the actual
+own cgroup remains absent or recursively quiet. The final authenticated
+manager observation uses the same original epoch and search paths; the
+original Store/native/target custody and passive deadline are then checked
+again. The observation is point-in-time, not a guarantee that PID1 stays
+unchanged afterward. No load, reference, stop, start, reload or job is sent.
+If needed, explicitly disable boot and stop, then deactivate an existing definition first; a
+merely inactive but loaded unit is not eligible.
+
+* `update-plan ID FILE` additionally requires the exact signed new artifact
+  to match the supplied service ID and be globally unreserved, with a genuinely
+  absent native object destination. The sealed source, publisher, artifact and
+  manifest hashes, signed resources, fresh policy admission and exact dedicated
+  account are reviewed. The outgoing current object's code need not be read.
+* `rollback-plan ID` reviews only the exact registered previous revision,
+  never an arbitrary retired digest. Its actual original stored signed package
+  and complete materialized code tree must verify against the immutable
+  historical row, with fresh current policy approval and the same account.
+  The previous row's historical materialization policy/plan/limits are not
+  rewritten to pretend they were the fresh admission. No outgoing code proof
+  is needed.
+* `remove-plan ID` proposes only a logical removed registration (tombstone),
+  retaining all digest and account reservations and persistent state and
+  config. It needs exact historical registration and protected top-leaf
+  metadata, not current package, policy, guard, target-account NSS or a readable
+  outgoing object. The service's mutable state-directory mode is not a
+  removal prerequisite and its contents are not read; its native identity
+  and owner/GID must remain correct. No object is deleted or physically pruned.
+
+The report includes the exact predecessor raw record SHA-256, schema and
+generation, current/previous/retired metadata, account, the actual target
+identities and fresh approval (explicit nulls for remove), the next generation
+and intended successor state. The distinct operation-domain `plan_sha256`
+H is SHA-256 of the fixed domain and length-framed canonical plan body. It
+binds the actual global canonical metadata/native and target/manager absence
+proof, not a synthetic activation A or a caller-supplied digest alone. Only
+**after** H is computed does the audited pure transition derive a canonical
+proposed successor; `proposed_record_sha256` reports that exact proposal and
+is excluded from H, because the successor itself contains H. Invalid reserved
+digests, missing previous revisions, exhausted generation or retention
+capacity cannot produce a proposal. Reports explicitly say `read_only: true`
+and `installed_revision_changed: false`.
+
+A successful proposal establishes no standing authorization, materialization,
+revision change, removal, payload readiness or future launch. There is no
+`update`, `rollback` or `remove` apply command in this slice. Existing positive
+installation and activation/lifecycle admission still fail closed if any
+schema-2 registration is present. A future separately qualified explicit
+transaction must reacquire the original exclusive Store, repeat all actual
+evidence and compare the exact reviewed H before mutation; no automatic
+migration, orphan adoption, record edit, retry or release of reservations.
