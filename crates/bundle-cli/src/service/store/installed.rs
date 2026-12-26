@@ -6,11 +6,13 @@
 //! and compare the exact user-approved H; never upgrade this shared lock.
 
 use super::{
-    Administrator, Inventory, Leaf, Record, RecordPin, Root, Witness,
+    Administrator, Inventory, Leaf, RecordPin, Root, Witness,
     account::{Account, AccountPin},
+    legacy_current,
     materialize::StoredObject,
     native::CHANGED,
     policy::{PolicyPin, hex, token},
+    revisions::RevisionRecord,
 };
 use bundle_core::{
     Result,
@@ -131,7 +133,7 @@ impl PayloadStoragePin<'_> {
             .check_custody(&p.root.objects.file, &object.leaf, &object.file)?;
         let data = p.inventory.data.get(&p.token).ok_or(CHANGED)?;
         let config = p.inventory.config.get(&p.token).ok_or(CHANGED)?;
-        let account = &p.record_pin()?.record.account;
+        let account = p.record_pin()?.record.account();
         if data.data_metadata_only || config.data_metadata_only {
             return Err(CHANGED.into());
         }
@@ -178,17 +180,21 @@ impl<'a> InstalledAuthority<'a> {
             .get(&token)
             .ok_or("no canonical service installation record; positive activation unavailable")?;
         let record = &record_pin.record;
-        if record.id != id {
+        if record.id() != id {
             return Err(CHANGED.into());
         }
-        let object = inventory.objects.get(&record.sha256).ok_or(CHANGED)?;
+        // The complete inventory already rejected schema-2 metadata before
+        // acquiring any per-token object/state/config leaves. Select only
+        // the exact canonical legacy current; never rebuild a v1 Record.
+        let current = legacy_current(record)?;
+        let object = inventory.objects.get(current.sha256()).ok_or(CHANGED)?;
         let stored =
             StoredObject::capture(&admin.0, &root.objects.file, &object.leaf, &object.file)?;
         verify_record(record, &token, stored.snapshot(), stored.raw_sha())?;
         let policy = PolicyPin::open(&admin.0, &root.policy.file, &token)?;
         policy.policy.authorize_with_approval(stored.snapshot())?;
         let account = AccountPin::open(&admin.0, &policy.policy)?;
-        if account.account != record.account {
+        if &account.account != record.account() {
             return Err(
                 "current service policy account differs from installed dedicated account".into(),
             );
@@ -197,7 +203,7 @@ impl<'a> InstalledAuthority<'a> {
         // Establish full actual tree/byte identity before computing the
         // store witness, then revalidate the retained proof after framing.
         stored.current(&admin.0, &root.objects.file, &object.leaf, &object.file)?;
-        let record_sha256 = hex(&Sha256::digest(&record_pin.bytes));
+        let record_sha256 = record.raw_record_sha256().to_owned();
         let authority_sha256 = witness(
             &root,
             &inventory,
@@ -250,7 +256,7 @@ impl<'a> InstalledAuthority<'a> {
     fn object(&self) -> Result<&Leaf> {
         self.inventory
             .objects
-            .get(&self.record_pin()?.record.sha256)
+            .get(legacy_current(&self.record_pin()?.record)?.sha256())
             .ok_or_else(|| CHANGED.into())
     }
     /// Capture fixed local definition targets under this exact retained Store
@@ -301,19 +307,20 @@ impl<'a> InstalledAuthority<'a> {
     }
     pub(in crate::service) fn installed_evidence(&self) -> Result<InstalledEvidence<'_>> {
         let r = &self.record_pin()?.record;
+        let current = legacy_current(r)?;
         Ok(InstalledEvidence {
-            id: &r.id,
-            token: &r.token,
-            sha256: &r.sha256,
-            publisher: &r.publisher,
-            manifest_sha256: &r.manifest_sha256,
-            artifact_sha256: &r.artifact_sha256,
+            id: r.id(),
+            token: r.token(),
+            sha256: current.sha256(),
+            publisher: current.publisher(),
+            manifest_sha256: current.manifest_sha256(),
+            artifact_sha256: current.artifact_sha256(),
             record_sha256: &self.record_sha256,
-            installed_policy_sha256: &r.policy_sha256,
-            install_plan_sha256: &r.install_plan_sha256,
-            account: (&r.account).into(),
-            resources: &r.effective.resources,
-            limit_nofile: r.effective.limit_nofile,
+            installed_policy_sha256: current.materialization_policy_sha256(),
+            install_plan_sha256: current.materialization_plan_sha256(),
+            account: r.account().into(),
+            resources: current.resources(),
+            limit_nofile: current.materialization_limit_nofile(),
         })
     }
     pub(in crate::service) fn current_policy_evidence(&self) -> Result<CurrentPolicyEvidence<'_>> {
@@ -376,8 +383,8 @@ impl<'a> InstalledAuthority<'a> {
             self.snapshot(),
             self.artifact_sha256(),
         )?;
-        if self.account.account != r.record.account
-            || self.record_sha256 != hex(&Sha256::digest(&r.bytes))
+        if &self.account.account != r.record.account()
+            || self.record_sha256 != r.record.raw_record_sha256()
         {
             return Err(CHANGED.into());
         }
@@ -409,7 +416,7 @@ impl<'a> InstalledAuthority<'a> {
 /// Compare historical installed code identity, not the old current-policy
 /// nofile limit. Current policy authorization is checked independently.
 fn verify_record(
-    record: &Record,
+    record: &RevisionRecord,
     target: &str,
     snapshot: &VerifiedServiceSnapshot,
     artifact_sha256: &[u8; 32],
@@ -430,7 +437,7 @@ fn verify_record(
 // The sealed-snapshot wrapper above is the only production caller. This
 // pure identity comparison carries no positive authority on its own.
 fn verify_record_claims(
-    record: &Record,
+    record: &RevisionRecord,
     target: &str,
     manifest: &Manifest,
     digest: &str,
@@ -438,14 +445,15 @@ fn verify_record_claims(
     manifest_sha: &str,
     artifact_sha: &str,
 ) -> Result<()> {
-    record.validate(target)?;
-    if record.id != manifest.id
+    let current = legacy_current(record)?;
+    if record.id() != manifest.id
+        || record.token() != target
         || token(&manifest.id)? != target
-        || record.sha256 != digest
-        || record.publisher != signer
-        || record.manifest_sha256 != manifest_sha
-        || record.artifact_sha256 != artifact_sha
-        || record.effective.resources != manifest.resources
+        || current.sha256() != digest
+        || current.publisher() != signer
+        || current.manifest_sha256() != manifest_sha
+        || current.artifact_sha256() != artifact_sha
+        || current.resources() != &manifest.resources
     {
         return Err(
             "installed service record does not match the verified materialized artifact".into(),
@@ -487,25 +495,7 @@ fn witness(
     h.field(policy.sha256.as_bytes());
     account.installed_witness(&mut h);
     h.u64(u64::try_from(inventory.records.len())?);
-    for (t, r) in &inventory.records {
-        h.field(t.as_bytes());
-        h.file(r.stamp);
-        h.field(&Sha256::digest(&r.bytes));
-        let data = inventory.data.get(t).ok_or(CHANGED)?;
-        if data.data_metadata_only {
-            h.identity(data.stamp);
-        } else {
-            h.dir(data.stamp);
-        }
-        h.dir(inventory.config.get(t).ok_or(CHANGED)?.stamp);
-        h.dir(
-            inventory
-                .objects
-                .get(&r.record.sha256)
-                .ok_or(CHANGED)?
-                .stamp,
-        );
-    }
+    inventory.frame_legacy_records(&mut h, true)?;
     let [object, artifact, root_dir] = stored.stamps();
     h.dir(object);
     h.file(artifact);
@@ -517,6 +507,7 @@ fn witness(
 #[cfg(test)]
 mod tests {
     use super::super::{
+        Record,
         native::{Identity, Stamp},
         policy::{self, Effective},
     };
@@ -561,7 +552,11 @@ mod tests {
             r.manifest_sha256.clone(),
             r.artifact_sha256.clone(),
         );
-        let check = |r: &Record| verify_record_claims(r, &t, &m, &d, &p, &msha, &asha);
+        let check = |r: &Record| -> Result<()> {
+            let raw = serde_json::to_vec(r)?;
+            let record = RevisionRecord::decode(&raw, &t)?;
+            verify_record_claims(&record, &t, &m, &d, &p, &msha, &asha)
+        };
         check(&r).unwrap();
         r.effective.limit_nofile = 512;
         r.policy_sha256 = "1".repeat(64);

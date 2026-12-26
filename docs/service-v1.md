@@ -278,6 +278,21 @@ implicit update or repair. No update, rollback, remove or unit-definition operat
 S2 installation command. The separate S3c operation below defines only a
 disabled unit; it does not execute it.
 
+The canonical registration inventory recognizes bounded schema-2 revision
+metadata, including previous/retired digests and removed registrations that
+retain their digest and account reservations. These metadata claims do not
+prove a historical object is present, materialized, trusted or executable.
+This reader alone exposes no revision update, rollback or remove operation.
+Existing positive operations (installation plans and installation, definition
+and positive service/boot admission) still require an entirely schema-1
+inventory. If any schema-2 registration is encountered, these operations
+fail closed before per-service object/data/config leaf acquisition, including
+when the selected service is still schema-1. Do not edit, convert or delete a
+registration to bypass the gate. There is no automatic migration or adoption.
+Existing historical reduction and status remain independent of current
+registration/positive admission; a legacy schema-1 registration and its
+approval framing are unchanged.
+
 ### Outcomes and interrupted operations
 
 An install receipt reports `installed` or `already_installed` only after the

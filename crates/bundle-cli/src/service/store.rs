@@ -16,6 +16,7 @@ mod native;
 mod owned_definition;
 mod pending_fence;
 mod policy;
+mod revisions;
 mod unit_evidence;
 use account::{Account, AccountPin};
 pub(super) use activation::{
@@ -45,6 +46,7 @@ pub(super) use native::{AdministratorAnchor, HostProof};
 #[allow(unused_imports)]
 pub(super) use owned_definition::OwnedDefinition;
 use policy::{Effective, PolicyPin, hex, token, valid_sha};
+use revisions::{Revision, RevisionRecord, State};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -57,8 +59,11 @@ use std::{
 const VAR: &str = "/var/lib/bundle-services";
 const ETC: &str = "/etc/bundle-services";
 const MAX_RECORD: u64 = 64 * 1024;
-// MVP bounded capacity: four retained authority FDs per installed record.
+// Bounded capacity: four retained authority FDs per legacy installed record.
+// Canonical revision metadata has a separate bounded digest reservation count;
+// no previous/retired revision object is opened to establish its reservation.
 const MAX_RECORDS: usize = 128;
+const MAX_RESERVED_DIGESTS: usize = MAX_RECORDS * revisions::MAX_OWNED_REVISIONS_PER_RECORD;
 const INSTALL_FD_RESERVE: usize = 128;
 fn stage_headroom(verified: &VerifiedServiceSnapshot) -> Result<usize> {
     verified
@@ -391,8 +396,9 @@ struct RecordPin {
     file: File,
     stamp: Stamp,
     leaf: CString,
-    bytes: Vec<u8>,
-    record: Record,
+    // One canonical typed record retaining the exact original bytes. Never
+    // synthesize a legacy Record from a schema-2 registration.
+    record: RevisionRecord,
 }
 impl RecordPin {
     fn open(admin: &Admin, parent: &File, name: &str, expected_token: &str) -> Result<Self> {
@@ -400,16 +406,11 @@ impl RecordPin {
         let (file, stamp) =
             native::held_regular(admin, parent, &leaf, 0, Some(0), Some(0o600), MAX_RECORD)?;
         let bytes = native::read_exact_bytes(&file, stamp)?;
-        let record: Record = serde_json::from_slice(&bytes)?;
-        record.validate(expected_token)?;
-        if serde_json::to_vec(&record)? != bytes {
-            return Err("noncanonical service record".into());
-        }
+        let record = RevisionRecord::decode(&bytes, expected_token)?;
         let p = Self {
             file,
             stamp,
             leaf,
-            bytes,
             record,
         };
         p.current(parent)?;
@@ -418,16 +419,69 @@ impl RecordPin {
     fn current(&self, parent: &File) -> Result<()> {
         self.stamp.check_named(parent, &self.leaf, &self.file)?;
         native::no_acl(&self.file, false)?;
-        if native::read_exact_bytes(&self.file, self.stamp)? != self.bytes {
+        if native::read_exact_bytes(&self.file, self.stamp)? != self.record.canonical_bytes() {
             return Err(CHANGED.into());
         }
         self.stamp.check_named(parent, &self.leaf, &self.file)
     }
 }
+/// All existing positive operations are still the legacy schema-1 protocol.
+/// Reading canonical revision metadata is not authorization to select or
+/// materialize a schema-2 current, previous or retired revision. Fail closed
+/// until the actual mixed-inventory positive protocol is separately qualified.
+const REVISION_LIFECYCLE_REQUIRED: &str = "service revision metadata requires explicit revision lifecycle support; legacy positive operations are unavailable for a schema-2 inventory (no automatic migration)";
+fn legacy_current(record: &RevisionRecord) -> Result<&Revision> {
+    if record.schema() != 1 || record.state() != State::Installed {
+        return Err(REVISION_LIFECYCLE_REQUIRED.into());
+    }
+    record.current().ok_or_else(|| CHANGED.into())
+}
+
+/// Derived, bounded claims from the one canonical record inventory. A digest
+/// is reserved regardless of publisher or whether its historical object is
+/// present; a removed registration retains its account and digest claims.
+/// This is metadata only, not an object custody proof or a second registry.
+#[derive(Default)]
+struct RegistrationClaims {
+    accounts: BTreeSet<String>,
+    uids: BTreeSet<u32>,
+    gids: BTreeSet<u32>,
+    digests: BTreeSet<String>,
+    has_revision_record: bool,
+}
+impl RegistrationClaims {
+    fn add(&mut self, record: &RevisionRecord) -> Result<()> {
+        let account = record.account();
+        if !self.accounts.insert(account.name.clone())
+            || !self.uids.insert(account.uid)
+            || !self.gids.insert(account.gid)
+        {
+            return Err("service records have conflicting account claims".into());
+        }
+        for revision in record.owned_revisions() {
+            if self.digests.len() >= MAX_RESERVED_DIGESTS {
+                return Err("service revision reservation capacity reached".into());
+            }
+            if !self.digests.insert(revision.sha256().to_owned()) {
+                return Err("service records share an object identity".into());
+            }
+        }
+        self.has_revision_record |= record.schema() != 1;
+        Ok(())
+    }
+    fn require_legacy(&self) -> Result<()> {
+        if self.has_revision_record {
+            return Err(REVISION_LIFECYCLE_REQUIRED.into());
+        }
+        Ok(())
+    }
+}
+
 /// Metadata reconciliation never enumerates contents of account-owned leaves.
 /// All token records, state/config top leaves, and account claims must agree.
 struct Inventory {
     records: BTreeMap<String, RecordPin>,
+    reserved_digests: BTreeSet<String>,
     data: BTreeMap<String, Leaf>,
     config: BTreeMap<String, Leaf>,
     objects: BTreeMap<String, Leaf>,
@@ -443,28 +497,35 @@ impl Inventory {
         admin.fd_headroom(budget)?;
         let mut i = Self {
             records: BTreeMap::new(),
+            reserved_digests: BTreeSet::new(),
             data: BTreeMap::new(),
             config: BTreeMap::new(),
             objects: BTreeMap::new(),
         };
-        let (mut accounts, mut uids, mut gids) =
-            (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        // First read all exact canonical registrations, including tombstones.
+        // No object, state or config leaf is opened while collecting global
+        // metadata claims. No malformed/ambiguous registration is skipped.
+        let mut claims = RegistrationClaims::default();
         for leaf in &names {
             let t = leaf
                 .strip_suffix(".json")
                 .filter(|t| valid_sha(t))
                 .ok_or("unexpected service record entry; inspect before installation")?;
             let r = RecordPin::open(admin, &root.records.file, leaf, t)?;
-            let a = &r.record.account;
-            if !accounts.insert(a.name.clone()) || !uids.insert(a.uid) || !gids.insert(a.gid) {
-                return Err("service records have conflicting account claims".into());
-            }
-            if i.objects.contains_key(&r.record.sha256) {
-                return Err("service records share an object identity".into());
-            }
-            let object = Leaf::directory(&root.objects.file, &r.record.sha256, 0, 0, 0o555)?;
-            i.objects.insert(r.record.sha256.clone(), object);
+            claims.add(&r.record)?;
             i.records.insert(t.to_owned(), r);
+        }
+        // Deliberately block EVERY existing positive route on a mixed or
+        // schema-2 inventory, even if its selected target is a legacy v1.
+        // Only the metadata parser/reservations are integrated in this slice.
+        // Reconcile the actual legacy physical inventory exactly as before.
+        claims.require_legacy()?;
+        i.reserved_digests = claims.digests;
+        for r in i.records.values() {
+            let current = legacy_current(&r.record)?;
+            let digest = current.sha256();
+            let object = Leaf::directory(&root.objects.file, digest, 0, 0, 0o555)?;
+            i.objects.insert(digest.to_owned(), object);
         }
         let expected: BTreeSet<_> = i.records.keys().cloned().collect();
         if native::names(&root.data.file, MAX_RECORDS)? != expected
@@ -476,26 +537,16 @@ impl Inventory {
             );
         }
         for (t, r) in &i.records {
+            let account = r.record.account();
             let data = if t == target {
-                Leaf::directory(
-                    &root.data.file,
-                    t,
-                    r.record.account.uid,
-                    r.record.account.gid,
-                    0o700,
-                )?
+                Leaf::directory(&root.data.file, t, account.uid, account.gid, 0o700)?
             } else {
-                Leaf::unrelated_data(
-                    &root.data.file,
-                    t,
-                    r.record.account.uid,
-                    r.record.account.gid,
-                )?
+                Leaf::unrelated_data(&root.data.file, t, account.uid, account.gid)?
             };
             i.data.insert(t.clone(), data);
             i.config.insert(
                 t.clone(),
-                Leaf::directory(&root.config.file, t, 0, r.record.account.gid, 0o750)?,
+                Leaf::directory(&root.config.file, t, 0, account.gid, 0o750)?,
             );
         }
         i.current(root, None, None, None)?;
@@ -543,17 +594,63 @@ impl Inventory {
         check(&root.data.file, &self.data, extra_data)?;
         check(&root.config.file, &self.config, extra_config)
     }
+    fn frame_legacy_records(&self, h: &mut Witness, include_record_digest: bool) -> Result<()> {
+        for (t, r) in &self.records {
+            let data = self.data.get(t).ok_or(CHANGED)?;
+            frame_legacy_registration(
+                h,
+                t,
+                r.stamp,
+                include_record_digest.then(|| r.record.canonical_bytes()),
+                data.stamp,
+                data.data_metadata_only,
+                self.config.get(t).ok_or(CHANGED)?.stamp,
+                self.objects
+                    .get(legacy_current(&r.record)?.sha256())
+                    .ok_or(CHANGED)?
+                    .stamp,
+            );
+        }
+        Ok(())
+    }
     fn account_available(&self, token: &str, account: &Account) -> Result<()> {
         if self.records.iter().any(|(t, r)| {
             t != token
-                && (r.record.account.name == account.name
-                    || r.record.account.uid == account.uid
-                    || r.record.account.gid == account.gid)
+                && (r.record.account().name == account.name
+                    || r.record.account().uid == account.uid
+                    || r.record.account().gid == account.gid)
         }) {
             return Err("dedicated service account is already claimed by another service".into());
         }
         Ok(())
     }
+}
+
+// Byte-exact legacy witness tuple used by the S2 plan and InstalledAuthority.
+// The latter has always included the binary raw record digest; the S2 plan
+// has not. Keep their original domains, ordering and framing unchanged.
+fn frame_legacy_registration(
+    h: &mut Witness,
+    token: &str,
+    record: Stamp,
+    record_bytes: Option<&[u8]>,
+    data: Stamp,
+    data_metadata_only: bool,
+    config: Stamp,
+    object: Stamp,
+) {
+    h.field(token.as_bytes());
+    h.file(record);
+    if let Some(bytes) = record_bytes {
+        h.field(&Sha256::digest(bytes));
+    }
+    if data_metadata_only {
+        h.identity(data);
+    } else {
+        h.dir(data);
+    }
+    h.dir(config);
+    h.dir(object);
 }
 
 struct Witness(Sha256);
@@ -691,15 +788,16 @@ impl Observation {
         let artifact_sha256 = hex(&materialize::source_sha(verified)?);
         let action = if let Some(r) = inventory.records.get(&t) {
             let v = &r.record;
-            if v.id != manifest.id
-                || v.sha256 != digest
-                || v.publisher != publisher
-                || v.account != account.account
-                || v.manifest_sha256 != manifest_sha256
-                || v.artifact_sha256 != artifact_sha256
+            let current = legacy_current(v)?;
+            if v.id() != manifest.id
+                || current.sha256() != digest
+                || current.publisher() != publisher
+                || v.account() != &account.account
+                || current.manifest_sha256() != manifest_sha256
+                || current.artifact_sha256() != artifact_sha256
                 // The historical nofile limit is an activation-policy value, not
                 // installed code identity. Current approval still binds fresh limits.
-                || v.effective.resources != effective.resources
+                || current.resources() != &effective.resources
             {
                 return Err("existing service record differs from exact requested installation; use explicit lifecycle operations".into());
             }
@@ -715,6 +813,13 @@ impl Observation {
         } else {
             if inventory.records.len() >= MAX_RECORDS {
                 return Err("service record capacity reached".into());
+            }
+            // A retained metadata claim is not a free digest even if the
+            // object were missing. Legacy physical custody is still required.
+            if inventory.reserved_digests.contains(&digest) {
+                return Err(
+                    "service destination already exists; unknown objects are not adopted".into(),
+                );
             }
             native::ensure_absent(&root.objects.file, &native::name(&digest)?)?;
             native::ensure_absent(&root.data.file, &native::name(&t)?)?;
@@ -739,24 +844,7 @@ impl Observation {
         h.file(policy.stamp);
         h.file(account.passwd_stamp);
         h.file(account.group_stamp);
-        for (t, r) in &inventory.records {
-            h.field(t.as_bytes());
-            h.file(r.stamp);
-            let data = inventory.data.get(t).ok_or(CHANGED)?;
-            if data.data_metadata_only {
-                h.identity(data.stamp)
-            } else {
-                h.dir(data.stamp)
-            }
-            h.dir(inventory.config.get(t).ok_or(CHANGED)?.stamp);
-            h.dir(
-                inventory
-                    .objects
-                    .get(&r.record.sha256)
-                    .ok_or(CHANGED)?
-                    .stamp,
-            );
-        }
+        inventory.frame_legacy_records(&mut h, false)?;
         h.field(action.as_bytes());
         let report = PlanReport::new(Plan {
             schema: 1,
@@ -1157,6 +1245,331 @@ mod tests {
             authority_sha256: "f".repeat(64),
             activation: false,
         }
+    }
+
+    fn registration_facts(id: &str, digest: u64, publisher: u64, uid: u32, gid: u32) -> Record {
+        let t = token(id).unwrap();
+        let plan = candidate();
+        Record {
+            schema: 1,
+            id: id.to_owned(),
+            token: t.clone(),
+            sha256: format!("{digest:064x}"),
+            publisher: format!("{publisher:064x}"),
+            manifest_sha256: plan.manifest_sha256,
+            artifact_sha256: plan.artifact_sha256,
+            policy_sha256: plan.policy_sha256,
+            install_plan_sha256: "f".repeat(64),
+            account: Account {
+                name: policy::account_name(&t).unwrap(),
+                uid,
+                gid,
+            },
+            effective: plan.effective,
+        }
+    }
+    fn registration(record: &Record) -> RevisionRecord {
+        RevisionRecord::decode(&serde_json::to_vec(record).unwrap(), &record.token).unwrap()
+    }
+    fn expected_registration(record: &RevisionRecord) -> revisions::ExpectedCurrent {
+        let current = record.current().unwrap();
+        revisions::ExpectedCurrent::new(
+            record.generation(),
+            revisions::RevisionId::new(current.sha256(), current.publisher()).unwrap(),
+            record.raw_record_sha256(),
+        )
+        .unwrap()
+    }
+    fn updated_registration(record: &RevisionRecord, digest: u64) -> RevisionRecord {
+        let account = record.account();
+        let target = registration_facts(record.id(), digest, 22, account.uid, account.gid);
+        let successor = record
+            .updated(
+                &expected_registration(record),
+                &revisions::RevisionId::new(&target.sha256, &target.publisher).unwrap(),
+                &revisions::MaterializationMetadata::from_install_facts(&target, record.token())
+                    .unwrap(),
+                &revisions::TransitionFacts::new(
+                    &target.policy_sha256,
+                    target.effective.limit_nofile,
+                    &target.install_plan_sha256,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        // Reenter through the production canonical decoder, not a fabricated
+        // in-memory schema-2 registration or operative transition permit.
+        RevisionRecord::decode(successor.canonical_bytes(), successor.token()).unwrap()
+    }
+    fn removed_registration(record: &RevisionRecord) -> RevisionRecord {
+        let successor = record
+            .removed(&expected_registration(record), &"4".repeat(64))
+            .unwrap();
+        RevisionRecord::decode(successor.canonical_bytes(), successor.token()).unwrap()
+    }
+
+    #[test]
+    fn canonical_legacy_registration_and_witness_frames_are_byte_exact() {
+        use native::Identity;
+        let original = registration_facts("org.example.inventory", 1, 11, 1001, 1002);
+        let raw = serde_json::to_vec(&original).unwrap();
+        let typed = registration(&original);
+        let row = legacy_current(&typed).unwrap();
+        assert_eq!(typed.schema(), 1);
+        assert_eq!(typed.generation(), 1);
+        assert_eq!(typed.id(), original.id);
+        assert_eq!(typed.token(), original.token);
+        assert_eq!(typed.account(), &original.account);
+        assert_eq!(typed.canonical_bytes(), &raw);
+        assert_eq!(raw.len(), 816);
+        assert_eq!(
+            typed.raw_record_sha256(),
+            "5f4619266acda08b6b7737b3379c2c782c1fef31a163cb0978a620f2fddcd55e"
+        );
+        assert_eq!(row.sha256(), original.sha256);
+        assert_eq!(row.publisher(), original.publisher);
+        assert_eq!(row.manifest_sha256(), original.manifest_sha256);
+        assert_eq!(row.artifact_sha256(), original.artifact_sha256);
+        assert_eq!(row.materialization_policy_sha256(), original.policy_sha256);
+        assert_eq!(
+            row.materialization_plan_sha256(),
+            original.install_plan_sha256
+        );
+        assert_eq!(
+            row.materialization_limit_nofile(),
+            original.effective.limit_nofile
+        );
+        assert_eq!(row.resources(), &original.effective.resources);
+        let mark = |ino, kind, mode, uid, gid, links, bytes, modified, changed| Stamp {
+            id: Identity {
+                mount: 9,
+                dev: (8, 1),
+                ino,
+                kind,
+            },
+            mode,
+            uid,
+            gid,
+            links,
+            bytes,
+            modified,
+            changed,
+        };
+        let record = mark(
+            12,
+            libc::S_IFREG,
+            0o600,
+            0,
+            0,
+            1,
+            raw.len() as u64,
+            (21, 3),
+            (22, 4),
+        );
+        let data = mark(
+            13,
+            libc::S_IFDIR,
+            0o700,
+            1001,
+            1002,
+            2,
+            4096,
+            (23, 5),
+            (24, 6),
+        );
+        let config = mark(14, libc::S_IFDIR, 0o750, 0, 1002, 2, 4096, (23, 5), (24, 6));
+        let object = mark(15, libc::S_IFDIR, 0o555, 0, 0, 2, 4096, (23, 5), (24, 6));
+        // Golden independently framed from the previous S2 and
+        // InstalledAuthority row algorithms, in each original domain.
+        for (domain, raw_digest, metadata_only, expected) in [
+            (
+                b"Bundle.ServiceInstallAuthority.v1\0".as_slice(),
+                false,
+                false,
+                "55e5a05cd69c40c02ed8cc3a4312d18cea75290cb64e34ce4511a7e485ee240e",
+            ),
+            (
+                b"Bundle.ServiceInstallAuthority.v1\0".as_slice(),
+                false,
+                true,
+                "5c11ac953ae21450679c6492c9441b70ebd02277e277a6305a799d401c8559da",
+            ),
+            (
+                b"Bundle.ServiceInstalledAuthority.v1\0".as_slice(),
+                true,
+                false,
+                "bab33ddf7f2552bfac0c29a16cd8fa51a16d040512b6bd5caca9a8961645ccd6",
+            ),
+            (
+                b"Bundle.ServiceInstalledAuthority.v1\0".as_slice(),
+                true,
+                true,
+                "a1fb642cedfff93e44dcdf4f6e71ab0f8c9f12eb15382e6247229fd2559fdb68",
+            ),
+        ] {
+            let mut h = Witness::with_domain(domain);
+            frame_legacy_registration(
+                &mut h,
+                typed.token(),
+                record,
+                raw_digest.then(|| typed.canonical_bytes()),
+                data,
+                metadata_only,
+                config,
+                object,
+            );
+            assert_eq!(h.finish(), expected);
+        }
+    }
+
+    #[test]
+    fn revision_reservations_cover_current_previous_retired_and_removed_without_objects() {
+        let a = registration(&registration_facts(
+            "org.example.inventory",
+            1,
+            11,
+            1001,
+            1002,
+        ));
+        let b = updated_registration(&a, 2);
+        let c = updated_registration(&b, 3);
+        assert_eq!(c.current().unwrap().sha256(), format!("{:064x}", 3));
+        assert_eq!(c.previous().unwrap().sha256(), format!("{:064x}", 2));
+        assert_eq!(c.retired()[0].sha256(), format!("{:064x}", 1));
+        let removed = removed_registration(&c);
+        assert!(removed.current().is_none() && removed.previous().is_none());
+        for record in [&c, &removed] {
+            let mut claims = RegistrationClaims::default();
+            // No filesystem input is supplied: absent previous/retired
+            // objects do not erase their canonical metadata reservations.
+            claims.add(record).unwrap();
+            assert_eq!(
+                claims.digests,
+                (1..=3)
+                    .map(|d| format!("{d:064x}"))
+                    .collect::<BTreeSet<_>>()
+            );
+            assert!(claims.require_legacy().is_err());
+            for digest in 1..=3 {
+                let mut claims = RegistrationClaims::default();
+                claims.add(record).unwrap();
+                let other = registration(&registration_facts(
+                    "org.example.other",
+                    digest,
+                    99,
+                    2001,
+                    2002,
+                ));
+                assert_eq!(
+                    claims.add(&other).unwrap_err().to_string(),
+                    "service records share an object identity"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn removed_registration_reserves_account_name_uid_and_gid() {
+        let a = registration(&registration_facts(
+            "org.example.inventory",
+            1,
+            11,
+            1001,
+            1002,
+        ));
+        let removed = removed_registration(&a);
+        for conflict in [
+            registration_facts("org.example.inventory", 4, 99, 2001, 2002),
+            registration_facts("org.example.other", 4, 99, 1001, 2002),
+            registration_facts("org.example.other", 4, 99, 2001, 1002),
+        ] {
+            let mut claims = RegistrationClaims::default();
+            claims.add(&removed).unwrap();
+            assert_eq!(
+                claims
+                    .add(&registration(&conflict))
+                    .unwrap_err()
+                    .to_string(),
+                "service records have conflicting account claims"
+            );
+        }
+    }
+
+    #[test]
+    fn every_schema2_or_mixed_registration_blocks_legacy_positive_selection() {
+        let a = registration(&registration_facts(
+            "org.example.inventory",
+            1,
+            11,
+            1001,
+            1002,
+        ));
+        let b = updated_registration(&a, 2);
+        let removed = removed_registration(&b);
+        let independent = registration(&registration_facts("org.example.other", 4, 44, 2001, 2002));
+        let mut legacy = RegistrationClaims::default();
+        legacy.add(&a).unwrap();
+        legacy.add(&independent).unwrap();
+        legacy.require_legacy().unwrap();
+        assert!(legacy_current(&independent).is_ok());
+        for v2 in [&b, &removed] {
+            let mut only = RegistrationClaims::default();
+            only.add(v2).unwrap();
+            assert_eq!(
+                only.require_legacy().unwrap_err().to_string(),
+                REVISION_LIFECYCLE_REQUIRED
+            );
+            assert_eq!(
+                legacy_current(v2).unwrap_err().to_string(),
+                REVISION_LIFECYCLE_REQUIRED
+            );
+            for pair in [[&independent, v2], [v2, &independent]] {
+                let mut mixed = RegistrationClaims::default();
+                for record in pair {
+                    mixed.add(record).unwrap();
+                }
+                assert_eq!(
+                    mixed.require_legacy().unwrap_err().to_string(),
+                    REVISION_LIFECYCLE_REQUIRED
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn revision_reservation_capacity_is_bounded_by_canonical_record_capacity() {
+        let mut claims = RegistrationClaims::default();
+        for i in 0..MAX_RECORDS {
+            let id = format!("org.example.inventory-{i}");
+            let first = (i * revisions::MAX_OWNED_REVISIONS_PER_RECORD + 1) as u64;
+            let mut record = registration(&registration_facts(
+                &id,
+                first,
+                11,
+                1000 + i as u32,
+                2000 + i as u32,
+            ));
+            for offset in 1..revisions::MAX_OWNED_REVISIONS_PER_RECORD {
+                record = updated_registration(&record, first + offset as u64);
+            }
+            assert_eq!(
+                record.owned_revisions().count(),
+                revisions::MAX_OWNED_REVISIONS_PER_RECORD
+            );
+            claims.add(&record).unwrap();
+        }
+        assert_eq!(claims.digests.len(), MAX_RESERVED_DIGESTS);
+        let extra = registration(&registration_facts(
+            "org.example.other",
+            MAX_RESERVED_DIGESTS as u64 + 1,
+            99,
+            5001,
+            5002,
+        ));
+        assert_eq!(
+            claims.add(&extra).unwrap_err().to_string(),
+            "service revision reservation capacity reached"
+        );
     }
 
     #[test]

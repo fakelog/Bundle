@@ -1,4 +1,4 @@
-//! Dormant pure service record schema-2 codec and logical transitions.
+//! Pure canonical service registration codec and dormant logical transitions.
 //! This is metadata, NOT an installed/materialized/admitted authority. The
 //! future transaction must independently bind the exact original record,
 //! all retained objects, account/data/config identity, current policy and
@@ -19,6 +19,7 @@ use std::collections::BTreeSet;
 const SCHEMA: u32 = 2;
 const MAX_RETIRED_INSTALLED: usize = 8;
 const MAX_RETIRED_REMOVED: usize = 10;
+pub(super) const MAX_OWNED_REVISIONS_PER_RECORD: usize = MAX_RETIRED_REMOVED;
 const INVALID: &str = "invalid service revision record";
 const STALE: &str = "service revision or original record changed; re-plan explicitly";
 const CAPACITY: &str = "service retired revision capacity reached; explicit cleanup required";
