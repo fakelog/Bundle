@@ -9,7 +9,11 @@
 use super::{
     Leaf, LockState, MAX_RECORD, MAX_RECORDS, Root, StoreLock,
     activation::PublishedDefinition,
-    definition_files::{DefinitionStage, HistoricalFile, PublishedFile},
+    boot::{BootCutRequest, PreparedBoot},
+    definition_files::{
+        BootRecordExchanged, BootRecordStage, CommittedBootRecord, DefinitionStage, HistoricalFile,
+        PublishedFile,
+    },
     definition_targets::LocalDefinitionTargets,
     lifecycle::{FinalLifecycleProof, PreparedRestart, PreparedStart, PreparedStop},
     native::{self, Admin, CHANGED, Stamp},
@@ -20,7 +24,10 @@ use crate::service::{
     activation_plan::ActivationRecord,
     manager::{FileState, Freezer, Job, ServiceOutcome, UnitPhase},
     manager_jobs::Operation as ManagerOperation,
-    manager_transport::{DefinitionObserved, LifecycleFinalObserved, ManagerEpoch, UnitPaths},
+    manager_transport::{
+        BootCutKind, BootCutObserved, BootOperation, DefinitionObserved, LifecycleFinalObserved,
+        Manager, ManagerEpoch, UnitPaths,
+    },
 };
 use bundle_core::Result;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -28,7 +35,7 @@ use sha2::{Digest, Sha256};
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
-    ffi::CString,
+    ffi::{CStr, CString},
     fs::File,
     io::Write,
     os::fd::AsRawFd,
@@ -37,6 +44,7 @@ use std::{
 const OPERATION: &str = "activate_definition";
 const SCHEMA: u32 = 1;
 const LIFECYCLE_SCHEMA: u32 = 2;
+const BOOT_SCHEMA: u32 = 3;
 const MAX_PENDING: u64 = 4096;
 const MAX_INDEX: usize = 2 * MAX_RECORDS + 1;
 const PENDING: &str = "service activation pending or incomplete; inspect before any new operation";
@@ -67,6 +75,28 @@ fn random_nonce() -> Result<String> {
     Ok(value.to_owned())
 }
 
+/// Separate boot-only transition metadata. The legacy schema1/2
+/// encodings contain no field for this versioned exact successor.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BootTransition {
+    predecessor_boot_generation: u64,
+    boot_generation: u64,
+    boot_grant_sha256: String,
+    successor_record_sha256: String,
+}
+fn boot_transition_field<'de, D: Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Option<BootTransition>, D::Error> {
+    struct Named(BootTransition);
+    impl<'de> Deserialize<'de> for Named {
+        fn deserialize<D: Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+            Ok(Self(policy::object(de)?))
+        }
+    }
+    Option::<Named>::deserialize(de).map(|value| value.map(|named| named.0))
+}
+
 /// Canonical bounded metadata only. The manager and boot values are stable
 /// digests from the future authenticated Manager/HostProof epoch (not a
 /// client unique name, connection FD/PID or caller supplied path). They
@@ -87,6 +117,12 @@ struct Body {
     #[serde(skip_serializing_if = "Option::is_none")]
     operation_sha256: Option<String>,
     activation_record_sha256: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "boot_transition_field"
+    )]
+    boot_transition: Option<BootTransition>,
     unit_sha256: String,
     // Schema1: the original definition activation authority. Schema2:
     // exact current operation authority (positive start/restart or
@@ -120,6 +156,7 @@ impl Body {
             activation_plan_sha256: record.plan_sha256().to_owned(),
             operation_sha256: None,
             activation_record_sha256: hex(&Sha256::digest(&bytes)),
+            boot_transition: None,
             unit_sha256: record.unit_sha256().to_owned(),
             authority_sha256: record.authority_sha256().to_owned(),
             manager_epoch_sha256: hex(manager_epoch),
@@ -159,14 +196,79 @@ impl Body {
         body.validate(owned.key().token())?;
         Ok(body)
     }
+    fn from_boot(prepared: &PreparedBoot<'_>, nonce: String) -> Result<Self> {
+        let owned = prepared.owned();
+        let old = owned.record();
+        let successor = prepared.successor();
+        let prior = hex(owned.record_sha256());
+        if old.id() != successor.id()
+            || old.token() != successor.token()
+            || old.plan_sha256() != successor.plan_sha256()
+            || old.digest() != successor.digest()
+            || old.publisher() != successor.publisher()
+            || old.unit_bytes() != successor.unit_bytes()
+            || old.unit_sha256() != successor.unit_sha256()
+            || prior != hex(&Sha256::digest(old.encode()?))
+            || successor.boot_generation() != old.boot_generation().checked_add(1).ok_or(CHANGED)?
+        {
+            return Err(CHANGED.into());
+        }
+        let grant = match prepared.operation() {
+            BootOperation::Enable if old.boot_grant().is_none() => successor.boot_grant(),
+            BootOperation::Disable if successor.boot_grant().is_none() => old.boot_grant(),
+            _ => None,
+        }
+        .ok_or(CHANGED)?;
+        if grant.boot_plan_sha256() != prepared.grant_sha256() {
+            return Err(CHANGED.into());
+        }
+        let mut body = Self::from_record(
+            old,
+            prepared.epoch().sha256(),
+            prepared.epoch().boot_sha256(),
+            nonce,
+        )?;
+        body.schema = BOOT_SCHEMA;
+        body.operation = prepared.operation().name().into();
+        body.operation_sha256 = Some(prepared.operation_sha256().into());
+        body.authority_sha256 = hex(prepared.authority_sha256());
+        body.boot_transition = Some(BootTransition {
+            predecessor_boot_generation: old.boot_generation(),
+            boot_generation: successor.boot_generation(),
+            boot_grant_sha256: grant.boot_plan_sha256().into(),
+            successor_record_sha256: hex(&Sha256::digest(successor.encode()?)),
+        });
+        body.validate(owned.key().token())?;
+        Ok(body)
+    }
     fn validate(&self, expected_token: &str) -> Result<()> {
         let supported = match (
             self.schema,
             self.operation.as_str(),
             self.operation_sha256.as_deref(),
+            &self.boot_transition,
         ) {
-            (SCHEMA, OPERATION, None) => true,
-            (LIFECYCLE_SCHEMA, "start" | "stop" | "restart", Some(sha)) => valid_sha(sha),
+            (SCHEMA, OPERATION, None, None) => true,
+            (LIFECYCLE_SCHEMA, "start" | "stop" | "restart", Some(sha), None) => valid_sha(sha),
+            (BOOT_SCHEMA, operation @ ("enable_boot" | "disable_boot"), Some(sha), Some(boot)) => {
+                let next = boot.predecessor_boot_generation.checked_add(1);
+                let parity = if operation == "enable_boot" {
+                    boot.predecessor_boot_generation % 2 == 0
+                        && boot.boot_generation % 2 == 1
+                        && boot.boot_generation != u64::MAX
+                        && sha == boot.boot_grant_sha256
+                } else {
+                    boot.predecessor_boot_generation % 2 == 1
+                        && boot.boot_generation >= 2
+                        && boot.boot_generation % 2 == 0
+                };
+                next == Some(boot.boot_generation)
+                    && parity
+                    && valid_sha(sha)
+                    && valid_sha(&boot.boot_grant_sha256)
+                    && valid_sha(&boot.successor_record_sha256)
+                    && boot.successor_record_sha256 != self.activation_record_sha256
+            }
             _ => false,
         };
         if !supported
@@ -465,22 +567,80 @@ pub(super) enum DefinitionRecordSlot<'a> {
     Staged(&'a DefinitionStage),
     Published(&'a PublishedFile),
 }
+/// Boot replacement slots are exact original held types, never arbitrary
+/// accepted stage names. The marker's concrete schema3 wrapper and actual
+/// operation permit independently bind original/successor hashes and phase.
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub(super) enum BootRecordSlot<'a> {
+    Original(&'a HistoricalFile),
+    Staged(&'a BootRecordStage<'a>),
+    Exchanged(&'a BootRecordExchanged<'a>),
+    Retired(&'a CommittedBootRecord<'a>),
+}
+#[allow(dead_code)]
+impl<'a> BootRecordSlot<'a> {
+    fn original(self) -> &'a HistoricalFile {
+        match self {
+            Self::Original(record) => record,
+            Self::Staged(stage) => stage.original(),
+            Self::Exchanged(record) => record.original(),
+            Self::Retired(record) => record.original(),
+        }
+    }
+    fn pending_sha256(self) -> Option<&'a [u8; 32]> {
+        match self {
+            Self::Original(_) => None,
+            Self::Staged(stage) => Some(stage.pending_sha256()),
+            Self::Exchanged(record) => Some(record.pending_sha256()),
+            Self::Retired(record) => Some(record.pending_sha256()),
+        }
+    }
+}
 #[derive(Clone, Copy)]
 enum IndexRecord<'a> {
     Published(&'a PublishedFile),
     Historical(&'a HistoricalFile),
+    BootExchanged(&'a BootRecordExchanged<'a>),
+    BootCommitted(&'a CommittedBootRecord<'a>),
 }
 impl IndexRecord<'_> {
     fn leaf(&self) -> &std::ffi::CStr {
         match self {
             Self::Published(f) => f.leaf(),
             Self::Historical(f) => f.leaf(),
+            Self::BootExchanged(f) => f.leaf(),
+            Self::BootCommitted(f) => f.leaf(),
         }
     }
     fn current_record_at(&self, parent: &File, leaf: &std::ffi::CStr) -> Result<()> {
         match self {
             Self::Published(f) => f.current_record_at(parent, leaf),
             Self::Historical(f) => f.current_record_at(parent, leaf),
+            Self::BootExchanged(f) => f.current_record_at(parent, leaf),
+            Self::BootCommitted(f) => f.current_record_at(parent, leaf),
+        }
+    }
+}
+#[derive(Clone, Copy)]
+enum IndexStage<'a> {
+    Definition(&'a DefinitionStage),
+    BootNew(&'a BootRecordStage<'a>),
+    BootDisplaced(&'a BootRecordExchanged<'a>),
+}
+impl IndexStage<'_> {
+    fn leaf(&self) -> &std::ffi::CStr {
+        match self {
+            Self::Definition(stage) => stage.leaf(),
+            Self::BootNew(stage) => stage.leaf(),
+            Self::BootDisplaced(record) => record.displaced_leaf(),
+        }
+    }
+    fn current_record_stage_at(&self, parent: &File, leaf: &std::ffi::CStr) -> Result<()> {
+        match self {
+            Self::Definition(stage) => stage.current_record_stage_at(parent, leaf),
+            Self::BootNew(stage) => stage.current_record_stage_at(parent, leaf),
+            Self::BootDisplaced(record) => record.current_displaced_at(parent, leaf),
         }
     }
 }
@@ -493,6 +653,8 @@ enum Exception<'a> {
     Historical(&'a HistoricalFile),
     HistoricalStage(&'a HistoricalFile, &'a Pin),
     HistoricalMarker(&'a HistoricalFile, &'a Pin),
+    BootMarker(&'a Pin, BootRecordSlot<'a>),
+    BootCleared(&'a CommittedBootRecord<'a>),
 }
 fn registered(admin: &Admin, root: &Root, token: &str) -> Result<()> {
     // The installed authority separately checks the canonical S2 inventory.
@@ -540,7 +702,7 @@ fn check_index(
             Exception::Stage(pin) => (None, Some(pin), None, None),
             Exception::Marker(pin, DefinitionRecordSlot::Absent) => (Some(pin), None, None, None),
             Exception::Marker(pin, DefinitionRecordSlot::Staged(stage)) => {
-                (Some(pin), None, Some(stage), None)
+                (Some(pin), None, Some(IndexStage::Definition(stage)), None)
             }
             Exception::Marker(pin, DefinitionRecordSlot::Published(record)) => {
                 (Some(pin), None, None, Some(IndexRecord::Published(record)))
@@ -556,6 +718,38 @@ fn check_index(
             }
             Exception::HistoricalMarker(record, pin) => {
                 (Some(pin), None, None, Some(IndexRecord::Historical(record)))
+            }
+            Exception::BootMarker(pin, slot) => {
+                let pending: [u8; 32] = Sha256::digest(&pin.bytes).into();
+                if slot.pending_sha256().is_some_and(|sha| sha != &pending) {
+                    return Err(CHANGED.into());
+                }
+                match slot {
+                    BootRecordSlot::Original(record) => {
+                        (Some(pin), None, None, Some(IndexRecord::Historical(record)))
+                    }
+                    BootRecordSlot::Staged(stage) => (
+                        Some(pin),
+                        None,
+                        Some(IndexStage::BootNew(stage)),
+                        Some(IndexRecord::Historical(stage.original())),
+                    ),
+                    BootRecordSlot::Exchanged(record) => (
+                        Some(pin),
+                        None,
+                        Some(IndexStage::BootDisplaced(record)),
+                        Some(IndexRecord::BootExchanged(record)),
+                    ),
+                    BootRecordSlot::Retired(record) => (
+                        Some(pin),
+                        None,
+                        None,
+                        Some(IndexRecord::BootCommitted(record)),
+                    ),
+                }
+            }
+            Exception::BootCleared(record) => {
+                (None, None, None, Some(IndexRecord::BootCommitted(record)))
             }
         };
     let names = native::names(parent, MAX_INDEX)?;
@@ -707,6 +901,33 @@ impl PendingStage {
             Exception::Stage(&self.0),
         )
     }
+    pub(super) fn boot_stage_leaf(&self) -> &CStr {
+        &self.0.leaf
+    }
+    pub(super) fn current_boot_stage(
+        &self,
+        prepared: &PreparedBoot<'_>,
+        pending_sha256: &[u8; 32],
+    ) -> Result<()> {
+        let owned = prepared.owned();
+        let root = boot_root(prepared)?;
+        let (admin, _, parent, record) = owned.pending_parts();
+        root.require_exclusive(admin)?;
+        if self.0.body != Body::from_boot(prepared, self.0.body.nonce.clone())?
+            || &<[u8; 32]>::from(Sha256::digest(&self.0.bytes)) != pending_sha256
+        {
+            return Err(CHANGED.into());
+        }
+        owned.current_boot_unit(prepared.paths())?;
+        check_index(
+            admin,
+            root.registry(),
+            &parent.file,
+            owned.key().token(),
+            Exception::HistoricalStage(record, &self.0),
+        )?;
+        owned.current_boot_unit(prepared.paths())
+    }
     pub(super) fn current_start(
         &self,
         prepared: &PreparedStart<'_>,
@@ -841,6 +1062,37 @@ impl<'a> FenceRoot<'a> {
             _ => false,
         }
     }
+}
+
+fn boot_root<'a>(prepared: &PreparedBoot<'a>) -> Result<FenceRoot<'a>> {
+    let (_, store, _, _) = prepared.owned().pending_parts();
+    let root = match (prepared.operation(), prepared.full_root()) {
+        (BootOperation::Enable, Some(root)) => FenceRoot::Full(root),
+        (BootOperation::Disable, None) => FenceRoot::Historical(store),
+        _ => return Err(CHANGED.into()),
+    };
+    if !std::ptr::eq(root.store(), store) {
+        return Err(CHANGED.into());
+    }
+    Ok(root)
+}
+
+/// Same actual original owned canonical pair/index and exclusive Store
+/// before this concrete boot operation's own pending stage exists.
+pub(super) fn check_boot_unfenced(prepared: &PreparedBoot<'_>) -> Result<()> {
+    let owned = prepared.owned();
+    let root = boot_root(prepared)?;
+    let (admin, _, parent, record) = owned.pending_parts();
+    root.require_exclusive(admin)?;
+    owned.current_pair_for_fence(prepared.paths())?;
+    check_index(
+        admin,
+        root.registry(),
+        &parent.file,
+        owned.key().token(),
+        Exception::Historical(record),
+    )?;
+    owned.current_pair_for_fence(prepared.paths())
 }
 
 /// Private projection of the only concrete operation preparations.
@@ -1026,6 +1278,98 @@ impl<'a> PendingFence<'a> {
         // this exact durable marker and no new operation may adopt it.
         Ok(fence)
     }
+    /// Exact concrete boot configuration. No lock release, no second
+    /// marker, no raw callback permit. Its original marker body/nonce
+    /// is determined before the two actual authenticated one-shot cuts.
+    pub(super) fn begin_boot(
+        prepared: &PreparedBoot<'a>,
+        manager: &mut Manager,
+        progress: &mut FenceProgress,
+    ) -> Result<Self> {
+        if *progress != FenceProgress::Untouched {
+            return Err(UNCERTAIN.into());
+        }
+        let owned = prepared.owned();
+        let root = boot_root(prepared)?;
+        let (admin, store, original, record) = owned.pending_parts();
+        check_boot_unfenced(prepared)?;
+        let body = Body::from_boot(prepared, random_nonce()?)?;
+        let pending_sha256: [u8; 32] = Sha256::digest(body.encode()?).into();
+        let request = BootCutRequest::fence_absent(prepared, pending_sha256);
+        let cut = manager.check_boot_cut(prepared.admin(), &request)?;
+        let parent = Leaf {
+            file: original.file.try_clone()?,
+            stamp: original.stamp,
+            leaf: original.leaf.clone(),
+            data_metadata_only: false,
+        };
+        parent.current(store.var.end())?;
+        check_boot_unfenced(prepared)?;
+        let stage = PendingStage(Pin::create_stage(&parent.file, body, progress, || {
+            request.require_cut(manager, &cut)
+        })?);
+        stage.current_boot_stage(prepared, &pending_sha256)?;
+        let request = BootCutRequest::fence_staged(prepared, &stage, pending_sha256);
+        let cut = manager.check_boot_cut(prepared.admin(), &request)?;
+        request.current_short(cut.paths())?;
+        let slot = request.slot_sha256();
+        // No borrowed stage crosses its own consuming publication. The
+        // already checked actual typed stage fingerprint must match the
+        // retained private latest cut. Pin::publish separately rechecks
+        // the same actual named+held stage and absent destination.
+        drop(request);
+        stage.current_boot_stage(prepared, &pending_sha256)?;
+        parent.current(store.var.end())?;
+        let pin = stage.0.publish(&parent.file, progress, || {
+            Ok(manager.require_boot_cut(
+                &cut,
+                owned.key(),
+                prepared.operation(),
+                prepared.operation_sha256(),
+                &pending_sha256,
+                BootCutKind::FencePublish,
+                &slot,
+            )?)
+        })?;
+        let fence = Self {
+            admin,
+            root,
+            parent,
+            pin,
+            phase: Cell::new(WaitPhase::Held),
+        };
+        fence.current()?;
+        fence.parent.file.sync_all().map_err(|_| UNCERTAIN)?;
+        root.sync_ancestors(admin).map_err(|_| UNCERTAIN)?;
+        fence.check_boot_identity(prepared)?;
+        fence.check_boot_record_slot(owned, BootRecordSlot::Original(record))?;
+        *progress = FenceProgress::Durable;
+        Ok(fence)
+    }
+
+    pub(super) fn check_boot_identity(&self, prepared: &PreparedBoot<'_>) -> Result<()> {
+        let owned = prepared.owned();
+        let (admin, store, parent, _) = owned.pending_parts();
+        if !std::ptr::eq(admin, self.admin)
+            || !self.root.same(boot_root(prepared)?)
+            || !std::ptr::eq(self.root.store(), store)
+            || self.phase.get() != WaitPhase::Held
+            || !self.parent.stamp.dir_authority(Stamp::fd(&parent.file)?)
+            || self.pin.body != Body::from_boot(prepared, self.pin.body.nonce.clone())?
+        {
+            return Err(CHANGED.into());
+        }
+        self.current()
+    }
+    /// Only local actual root/marker/ancestor verification after a record
+    /// namespace attempt. No new manager query, current-policy requirement
+    /// or next mutation on an exhausted budget.
+    pub(super) fn sync_boot_ancestors(&self, prepared: &PreparedBoot<'_>) -> Result<()> {
+        self.check_boot_identity(prepared)?;
+        self.root.sync_ancestors(self.admin)?;
+        self.check_boot_identity(prepared)
+    }
+
     /// Concrete positive Start preparation only. An operation hash or
     /// historical definition alone cannot construct this mutation permit.
     pub(super) fn begin_start(
@@ -1489,6 +1833,88 @@ impl<'a> PendingFence<'a> {
         }
         Ok(())
     }
+    /// Exact record-stage/exchange/retirement index for the SAME concrete
+    /// boot marker and original OwnedDefinition. A prepared operation's
+    /// permit separately checks its complete schema3 body, exact link
+    /// phase, immutable successor and originally approved operation. This
+    /// local slot comparison alone is never a mutation permission.
+    #[allow(dead_code)]
+    pub(super) fn check_boot_record_slot(
+        &self,
+        owned: &OwnedDefinition<'_>,
+        slot: BootRecordSlot<'_>,
+    ) -> Result<()> {
+        let (admin, store, parent, original) = owned.pending_parts();
+        if self.pin.body.schema != BOOT_SCHEMA
+            || self.phase.get() != WaitPhase::Held
+            || !std::ptr::eq(self.admin, admin)
+            || !std::ptr::eq(self.root.store(), store)
+            || !std::ptr::eq(slot.original(), original)
+            || self.pin.body.token != owned.key().token()
+            || !self.parent.stamp.dir_authority(Stamp::fd(&parent.file)?)
+        {
+            return Err(CHANGED.into());
+        }
+        self.current()?;
+        check_index(
+            admin,
+            self.root.registry(),
+            &parent.file,
+            owned.key().token(),
+            Exception::BootMarker(&self.pin, slot),
+        )?;
+        self.current()
+    }
+
+    /// Read-only final local receipt after the actual concrete boot marker
+    /// clear. The same original marker FD must be unlinked and its bytes
+    /// must still match the committed record's exact pending SHA. No
+    /// canonical foreign record or stale inert stage can be adopted.
+    #[allow(dead_code)]
+    pub(super) fn check_boot_cleared_slot(
+        &self,
+        owned: &OwnedDefinition<'_>,
+        committed: &CommittedBootRecord<'_>,
+    ) -> Result<()> {
+        let (admin, store, parent, original) = owned.pending_parts();
+        let pending: [u8; 32] = Sha256::digest(&self.pin.bytes).into();
+        if self.pin.body.schema != BOOT_SCHEMA
+            || self.phase.get() != WaitPhase::Cleared
+            || !std::ptr::eq(self.admin, admin)
+            || !std::ptr::eq(self.root.store(), store)
+            || !std::ptr::eq(committed.original(), original)
+            || committed.pending_sha256() != &pending
+            || self.pin.body.token != owned.key().token()
+            || !self.parent.stamp.dir_authority(Stamp::fd(&parent.file)?)
+        {
+            return Err(CHANGED.into());
+        }
+        self.root.require_exclusive(admin)?;
+        self.parent.current(store.var.end())?;
+        let after = Stamp::fd(&self.pin.file)?;
+        if !unlinked(self.pin.stamp, after)
+            || native::read_exact_bytes(&self.pin.file, after)? != self.pin.bytes
+        {
+            return Err(UNCERTAIN.into());
+        }
+        native::ensure_absent(&parent.file, &self.pin.leaf)?;
+        check_index(
+            admin,
+            self.root.registry(),
+            &parent.file,
+            owned.key().token(),
+            Exception::BootCleared(committed),
+        )?;
+        self.root.require_exclusive(admin)?;
+        self.parent.current(store.var.end())?;
+        native::ensure_absent(&parent.file, &self.pin.leaf)?;
+        if Stamp::fd(&self.pin.file)? != after
+            || native::read_exact_bytes(&self.pin.file, after)? != self.pin.bytes
+        {
+            return Err(UNCERTAIN.into());
+        }
+        Ok(())
+    }
     pub(in crate::service) fn token(&self) -> &str {
         &self.pin.body.token
     }
@@ -1585,15 +2011,43 @@ impl<'a> PendingFence<'a> {
         definition.confirm_clear(self, observed)?;
         self.clear_original(progress, check_live)
     }
-    // Private namespace primitive. Only the verified definition and
-    // lifecycle wrappers call it after their concrete operation-specific
-    // correlated observation/process/cgroup completion. No generic clear.
+    /// Concrete boot completion retains its original exclusive lock from
+    /// beginning to end. Permit only the exact final typed record/link,
+    /// actual quiet cgroup and same private latest manager disk cut.
+    pub(super) fn clear_completed_boot(
+        &self,
+        request: &BootCutRequest<'_, '_>,
+        manager: &mut Manager,
+        cut: &BootCutObserved,
+        progress: &mut FenceProgress,
+    ) -> Result<()> {
+        if request.kind() != BootCutKind::FenceClear
+            || !request.is_original_fence(self)
+            || self.pin.body.schema != BOOT_SCHEMA
+        {
+            return Err(CHANGED.into());
+        }
+        request.current_short(cut.paths())?;
+        self.clear_original_in(WaitPhase::Held, progress, || {
+            request.require_cut(manager, cut)
+        })
+    }
+    // Private namespace primitive. Only verified concrete wrappers call
+    // it after their operation-specific correlated completion. No generic clear.
     fn clear_original(
         &self,
         progress: &mut FenceProgress,
         check_live: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        if self.phase.get() != WaitPhase::Reacquired || *progress != FenceProgress::Durable {
+        self.clear_original_in(WaitPhase::Reacquired, progress, check_live)
+    }
+    fn clear_original_in(
+        &self,
+        expected_phase: WaitPhase,
+        progress: &mut FenceProgress,
+        check_live: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if self.phase.get() != expected_phase || *progress != FenceProgress::Durable {
             return Err(LOCK.into());
         }
         self.current()?;
@@ -1648,6 +2102,7 @@ mod tests {
             activation_plan_sha256: hash(3),
             operation_sha256: None,
             activation_record_sha256: hash(4),
+            boot_transition: None,
             unit_sha256: hash(5),
             authority_sha256: hash(6),
             manager_epoch_sha256: hash(7),
@@ -1757,6 +2212,64 @@ mod tests {
             ] {
                 assert_ne!(bad, text);
                 assert!(Body::decode(bad.as_bytes(), &legacy.token).is_err());
+            }
+        }
+    }
+    #[test]
+    fn schema3_boot_transition_is_strict_and_legacy_bytes_are_unchanged() {
+        for (op, predecessor, generation) in [("enable_boot", 0, 1), ("disable_boot", 1, 2)] {
+            let mut body = fixture();
+            body.schema = BOOT_SCHEMA;
+            body.operation = op.to_owned();
+            body.operation_sha256 = Some(hash(9));
+            body.boot_transition = Some(BootTransition {
+                predecessor_boot_generation: predecessor,
+                boot_generation: generation,
+                boot_grant_sha256: if op == "enable_boot" {
+                    hash(9)
+                } else {
+                    hash(10)
+                },
+                successor_record_sha256: hash(11),
+            });
+            let bytes = body.encode().unwrap();
+            assert_eq!(Body::decode(&bytes, &body.token).unwrap(), body);
+            let mut missing = body.clone();
+            missing.boot_transition = None;
+            assert!(missing.encode().is_err());
+            let mut wrong = body.clone();
+            wrong.boot_transition.as_mut().unwrap().boot_generation += 1;
+            assert!(wrong.encode().is_err());
+            let mut old = body.clone();
+            old.schema = LIFECYCLE_SCHEMA;
+            assert!(old.encode().is_err());
+            let mut same = body.clone();
+            same.boot_transition
+                .as_mut()
+                .unwrap()
+                .successor_record_sha256 = same.activation_record_sha256.clone();
+            assert!(same.encode().is_err());
+            let text = std::str::from_utf8(&bytes).unwrap();
+            for bad in [
+                text.replacen(r#""boot_transition":{"#, r#""boot_transition":[{"#, 1),
+                text.replacen(
+                    r#""boot_transition":{"#,
+                    r#""boot_transition":{"extra":0,"#,
+                    1,
+                ),
+                text.replacen(
+                    &format!(r#""boot_generation":{generation}"#),
+                    &format!(r#""boot_generation":{generation},"boot_generation":{generation}"#),
+                    1,
+                ),
+            ] {
+                assert_ne!(bad, text);
+                assert!(Body::decode(bad.as_bytes(), &body.token).is_err());
+            }
+            if op == "enable_boot" {
+                let mut wrong_b = body.clone();
+                wrong_b.operation_sha256 = Some(hash(77));
+                assert!(wrong_b.encode().is_err());
             }
         }
     }

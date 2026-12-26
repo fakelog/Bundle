@@ -12,7 +12,7 @@ use super::{
     definition_targets::FileRole,
     native::{self, Admin, CHANGED, HistoricalUnitDirectory, Identity, Stamp},
     pending_fence::{self, PendingObservation},
-    unit_evidence::{BootAbsentPin, HistoricalUnitEvidence},
+    unit_evidence::{BootAbsentPin, BootPresentPin, HistoricalUnitEvidence},
 };
 use crate::service::{
     activation_plan::ActivationRecord, manager::UnitKey, manager_transport::UnitPaths,
@@ -229,6 +229,33 @@ impl<'a> OwnedDefinition<'a> {
         let pin = BootAbsentPin::capture(&self.search, &self.units, &self.unit_pin, paths)?;
         self.check_unfenced_index()?;
         Ok(pin)
+    }
+    /// The exact original standing grant and protected held boot link,
+    /// used only for historical reduction. No current policy or code.
+    pub(super) fn boot_presence<'held>(
+        &'held self,
+        paths: &UnitPaths,
+    ) -> Result<BootPresentPin<'a, 'held>> {
+        if self.record.boot_grant().is_none() {
+            return Err(CHANGED.into());
+        }
+        self.check_unfenced_index()?;
+        let pin = BootPresentPin::capture(&self.search, &self.units, &self.unit_pin, paths)?;
+        self.check_unfenced_index()?;
+        Ok(pin)
+    }
+    /// The boot transaction retains this actual immutable original unit
+    /// and its original protected parents after its own exact record
+    /// exchange. Old record canonical-name current() cannot be used
+    /// there; the separate typed record slot must be proved instead.
+    pub(super) fn current_boot_unit(&self, paths: &UnitPaths) -> Result<()> {
+        if !self.search.matches_paths(paths.paths()) {
+            return Err(CHANGED.into());
+        }
+        self.parents()?;
+        self.unit_pin
+            .current_unit_at(self.units.end(), &self.unit_leaf)?;
+        self.parents()
     }
     pub(super) fn current_unfenced(&self, paths: &UnitPaths) -> Result<()> {
         // The exact protected index and native pair bracket a single full

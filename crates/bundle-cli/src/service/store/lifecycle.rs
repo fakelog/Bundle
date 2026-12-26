@@ -1312,7 +1312,7 @@ impl<'a> FinalLifecycleProof<'a> {
 }
 
 #[derive(Serialize)]
-struct LifecycleDiagnostic {
+pub(super) struct LifecycleDiagnostic {
     error: &'static str,
     property: Option<&'static str>,
     job_uncertainty: Option<&'static str>,
@@ -1320,7 +1320,7 @@ struct LifecycleDiagnostic {
     job_result: Option<&'static str>,
 }
 impl LifecycleDiagnostic {
-    fn from_error(e: &TransportError) -> Self {
+    pub(super) fn from_error(e: &TransportError) -> Self {
         use manager_jobs::{ExternalLoss, JobResult, Uncertainty};
         let mut out = Self {
             error: "job_correlation",

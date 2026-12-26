@@ -18,7 +18,9 @@ use super::{
     manager_jobs::{
         self, Before, CorrelationOutcome, Correlator, ExternalLoss, Operation, ReportedDone,
     },
-    store::{Administrator, AdministratorAnchor, HostProof},
+    store::{
+        Administrator, AdministratorAnchor, BootCutRequest, BootDisablePlanningWitness, HostProof,
+    },
 };
 use futures_util::{FutureExt, StreamExt, future::try_join};
 use serde::{Serialize, de::DeserializeOwned};
@@ -1213,6 +1215,7 @@ impl BootShutdownState {
 pub(super) struct BootManagerObservation {
     key: UnitKey,
     epoch: ManagerEpoch,
+    client: String,
     paths: UnitPaths,
     aliases: Vec<String>,
     shutdown: BootShutdownState,
@@ -1223,6 +1226,7 @@ impl BootManagerObservation {
     fn observed(
         key: &UnitKey,
         epoch: ManagerEpoch,
+        client: &str,
         paths: UnitPaths,
         aliases: Vec<String>,
         shutdown: BootShutdownState,
@@ -1256,6 +1260,7 @@ impl BootManagerObservation {
         Self {
             key: key.clone(),
             epoch,
+            client: client.to_owned(),
             paths,
             aliases,
             shutdown,
@@ -1265,6 +1270,7 @@ impl BootManagerObservation {
     fn same(&self, other: &Self) -> bool {
         self.key == other.key
             && self.epoch == other.epoch
+            && self.client == other.client
             && self.paths.paths() == other.paths.paths()
             && self.aliases == other.aliases
             && self.shutdown == other.shutdown
@@ -1289,6 +1295,283 @@ impl BootManagerObservation {
     /// manager write authority). Caller also needs actual local evidence.
     pub(super) fn authority_sha256(&self) -> &[u8; 32] {
         &self.authority_sha256
+    }
+}
+
+/// Fixed boot configuration operations, not manager job requests.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BootOperation {
+    Enable,
+    Disable,
+}
+impl BootOperation {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Enable => "enable_boot",
+            Self::Disable => "disable_boot",
+        }
+    }
+    fn cuts(self) -> &'static [BootCutKind] {
+        use BootCutKind::*;
+        match self {
+            Self::Enable => &[
+                FenceStageCreate,
+                FencePublish,
+                RecordStageCreate,
+                RecordExchange,
+                RecordRetire,
+                LinkCreate,
+                FenceClear,
+            ],
+            Self::Disable => &[
+                FenceStageCreate,
+                FencePublish,
+                LinkRemove,
+                RecordStageCreate,
+                RecordExchange,
+                RecordRetire,
+                FenceClear,
+            ],
+        }
+    }
+    fn disk_enabled(self, cut: BootCutKind) -> Checked<bool> {
+        if !self.cuts().contains(&cut) {
+            return Err(TransportError::UnexpectedState);
+        }
+        Ok(match self {
+            Self::Enable => cut == BootCutKind::FenceClear,
+            Self::Disable => matches!(
+                cut,
+                BootCutKind::FenceStageCreate | BootCutKind::FencePublish | BootCutKind::LinkRemove
+            ),
+        })
+    }
+}
+
+/// Only the separate actual irreversible namespace cuts. The exact
+/// original retained session accepts each once, in operation-specific
+/// order, and never authorizes a manager mutation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BootCutKind {
+    FenceStageCreate,
+    FencePublish,
+    RecordStageCreate,
+    RecordExchange,
+    RecordRetire,
+    LinkCreate,
+    LinkRemove,
+    FenceClear,
+}
+
+struct BootDiskSample {
+    paths: UnitPaths,
+    lookup: UnitLookup,
+    aliases: Vec<String>,
+    shutdown: BootShutdownState,
+}
+impl BootDiskSample {
+    fn same_targets(&self, other: &Self) -> bool {
+        self.paths.paths() == other.paths.paths()
+            && self.aliases == other.aliases
+            && self.shutdown == other.shutdown
+    }
+}
+
+/// Initial actual historical disable observation on the original
+/// authenticated apply session. A genuinely unloaded unit is distinct
+/// from the exact previously captured quiet loaded enabled view.
+pub(super) struct BootDisableObservation {
+    key: UnitKey,
+    epoch: ManagerEpoch,
+    client: String,
+    disk: BootDiskSample,
+    loaded: Option<LoadedObservation>,
+    authority_sha256: [u8; 32],
+}
+impl BootDisableObservation {
+    pub(super) fn authority_sha256(&self) -> &[u8; 32] {
+        &self.authority_sha256
+    }
+    fn from_verified(
+        key: &UnitKey,
+        epoch: ManagerEpoch,
+        client: &str,
+        disk: BootDiskSample,
+        loaded: Option<LoadedObservation>,
+    ) -> Self {
+        let mut h = Sha256::new();
+        h.update(b"Bundle.ServiceDisableBootManagerObservation.v1\0");
+        let mut field = |value: &[u8]| {
+            h.update((value.len() as u64).to_be_bytes());
+            h.update(value);
+        };
+        field(key.token().as_bytes());
+        field(key.name().as_bytes());
+        field(epoch.sha256());
+        field(epoch.boot_sha256());
+        field(&(disk.paths.paths().len() as u64).to_be_bytes());
+        for path in disk.paths.paths() {
+            field(path.as_bytes());
+        }
+        field(&(disk.aliases.len() as u64).to_be_bytes());
+        for alias in &disk.aliases {
+            field(alias.as_bytes());
+        }
+        field(disk.shutdown.label().as_bytes());
+        field(b"enabled_exact_single_persistent_link");
+        match &loaded {
+            None => field(b"not_loaded"),
+            Some(view) => {
+                field(b"exact_quiet_loaded_enabled");
+                field(view.unit().invocation_id());
+                field(match view.unit().phase() {
+                    UnitPhase::Inactive => b"inactive",
+                    UnitPhase::Failed => b"failed",
+                    _ => b"unexpected", // earlier exact quiet check excludes this
+                });
+                field(match view.outcome() {
+                    ServiceOutcome::Success => b"success",
+                    ServiceOutcome::KnownFailure => b"known_failure",
+                });
+                field(&(view.configuration_argv().len() as u64).to_be_bytes());
+                for arg in view.configuration_argv() {
+                    field(arg.as_bytes());
+                }
+                for deps in [
+                    view.unit().dependencies().requires(),
+                    view.unit().dependencies().wants(),
+                ] {
+                    field(&(deps.len() as u64).to_be_bytes());
+                    for name in deps {
+                        field(name.as_bytes());
+                    }
+                }
+            }
+        }
+        Self {
+            key: key.clone(),
+            epoch,
+            client: client.to_owned(),
+            disk,
+            loaded,
+            authority_sha256: h.finalize().into(),
+        }
+    }
+}
+
+/// Both actual baseline types have private constructors on this retained
+/// transport. The positive stable H intentionally excludes the client.
+#[derive(Clone, Copy)]
+pub(super) enum BootBaseline<'a> {
+    Enable(&'a BootManagerObservation),
+    Disable(&'a BootDisableObservation),
+}
+impl<'a> BootBaseline<'a> {
+    fn operation(self) -> BootOperation {
+        match self {
+            Self::Enable(_) => BootOperation::Enable,
+            Self::Disable(_) => BootOperation::Disable,
+        }
+    }
+    fn key(self) -> &'a UnitKey {
+        match self {
+            Self::Enable(value) => &value.key,
+            Self::Disable(value) => &value.key,
+        }
+    }
+    fn epoch(self) -> &'a ManagerEpoch {
+        match self {
+            Self::Enable(value) => &value.epoch,
+            Self::Disable(value) => &value.epoch,
+        }
+    }
+    fn client(self) -> &'a str {
+        match self {
+            Self::Enable(value) => &value.client,
+            Self::Disable(value) => &value.client,
+        }
+    }
+    fn paths(self) -> &'a UnitPaths {
+        match self {
+            Self::Enable(value) => &value.paths,
+            Self::Disable(value) => &value.disk.paths,
+        }
+    }
+    fn aliases(self) -> &'a [String] {
+        match self {
+            Self::Enable(value) => &value.aliases,
+            Self::Disable(value) => &value.disk.aliases,
+        }
+    }
+    fn shutdown(self) -> BootShutdownState {
+        match self {
+            Self::Enable(value) => value.shutdown,
+            Self::Disable(value) => value.disk.shutdown,
+        }
+    }
+    fn loaded(self) -> Option<&'a LoadedObservation> {
+        match self {
+            Self::Enable(_) => None,
+            Self::Disable(value) => value.loaded.as_ref(),
+        }
+    }
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct BootCutIdentity {
+    key: UnitKey,
+    operation: BootOperation,
+    operation_sha256: String,
+    pending_sha256: [u8; 32],
+    epoch: ManagerEpoch,
+    client: String,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct BootCutTag {
+    identity: BootCutIdentity,
+    kind: BootCutKind,
+    index: usize,
+    slot_sha256: [u8; 32],
+}
+struct BootCutReservation {
+    identity: BootCutIdentity,
+    next: usize,
+    latest: Option<BootCutTag>,
+    unloaded_seen: bool,
+}
+/// Actual single-use latest observation of a fixed native cut, never a
+/// reusable stable plan hash or permission from a different session.
+pub(super) struct BootCutObserved {
+    tag: BootCutTag,
+    paths: UnitPaths,
+    loaded_cache: &'static str,
+}
+impl BootCutObserved {
+    pub(super) fn paths(&self) -> &UnitPaths {
+        &self.paths
+    }
+    pub(super) fn key(&self) -> &UnitKey {
+        &self.tag.identity.key
+    }
+    pub(super) fn operation(&self) -> BootOperation {
+        self.tag.identity.operation
+    }
+    pub(super) fn operation_sha256(&self) -> &str {
+        &self.tag.identity.operation_sha256
+    }
+    pub(super) fn pending_sha256(&self) -> &[u8; 32] {
+        &self.tag.identity.pending_sha256
+    }
+    pub(super) fn epoch(&self) -> &ManagerEpoch {
+        &self.tag.identity.epoch
+    }
+    pub(super) fn kind(&self) -> BootCutKind {
+        self.tag.kind
+    }
+    pub(super) fn slot_sha256(&self) -> &[u8; 32] {
+        &self.tag.slot_sha256
+    }
+    pub(super) fn loaded_cache(&self) -> &'static str {
+        self.loaded_cache
     }
 }
 
@@ -1949,6 +2232,7 @@ struct Session {
     start_pidfd_probe_reserved: bool,
     start_pidfd_probed: bool,
     start_dependency_probe: Option<StartDependencyProbe>,
+    boot_cut: Option<BootCutReservation>,
 }
 impl Session {
     async fn open(deadline: Instant, purpose: SessionPurpose) -> Checked<Self> {
@@ -2007,6 +2291,7 @@ impl Session {
             start_pidfd_probe_reserved: false,
             start_pidfd_probed: false,
             start_dependency_probe: None,
+            boot_cut: None,
         };
         session.current(purpose).await?;
         Ok(session)
@@ -3087,10 +3372,271 @@ impl Session {
         Ok(BootManagerObservation::observed(
             key,
             self.epoch.stable,
+            &self.raw.client,
             paths,
             aliases,
             shutdown,
         ))
+    }
+
+    async fn boot_disk_state(&mut self, key: &UnitKey, enabled: bool) -> Checked<()> {
+        if !enabled {
+            return self.definition_disabled_links(key).await;
+        }
+        if self.file_state(key).await? != UnitFileObservation::Enabled
+            || !self.links(key, false).await?
+            || self.links(key, true).await?
+        {
+            return Err(TransportError::UnexpectedState);
+        }
+        Ok(())
+    }
+
+    // Fixed target and fresh own disk/link observation. This is not a
+    // loaded-service proof, and never loads an own unit or calls GetAll
+    // on its Service object before the concrete actual native custody.
+    async fn boot_disk_sample(&mut self, key: &UnitKey, enabled: bool) -> Checked<BootDiskSample> {
+        let paths = self.unit_paths().await?;
+        let lookup = self.lookup(key).await?;
+        let [target, shutdown] = manager::boot_target_keys();
+        let target_reply = self
+            .dependency_reply(&target)
+            .await?
+            .ok_or(TransportError::UnexpectedState)?;
+        let aliases = manager::check_boot_target_reply(&target, &target_reply)?;
+        let shutdown = match self.dependency_reply(&shutdown).await? {
+            None => BootShutdownState::NotLoaded,
+            Some(reply) => {
+                manager::check_start_dependency_reply(&shutdown, &reply)?;
+                BootShutdownState::InactiveIdle
+            }
+        };
+        self.boot_disk_state(key, enabled).await?;
+        if self.lookup(key).await? != lookup || self.unit_paths().await?.paths() != paths.paths() {
+            return Err(TransportError::Stale);
+        }
+        Ok(BootDiskSample {
+            paths,
+            lookup,
+            aliases,
+            shutdown,
+        })
+    }
+
+    // The old loaded Enabled cache is separate from the freshly
+    // observed disk links. Historical Disable is a reduction, not
+    // positive current policy or executable trust. The loaded view may
+    // remain the exact old inactive/failed enabled view after unlink;
+    // never fall back to accepting the opposite cached UnitFileState.
+    async fn quiet_boot_loaded(
+        &mut self,
+        key: &UnitKey,
+        original: &ActivationRecord,
+        paths: &UnitPaths,
+        check_short: impl FnOnce(&UnitPaths) -> bundle_core::Result<()>,
+    ) -> Checked<LoadedObservation> {
+        if FileState::historical(original) != FileState::Enabled {
+            return Err(TransportError::UnexpectedState);
+        }
+        let expectation = original.manager_expectation();
+        let unit = self
+            .unit(key, FileState::Enabled)
+            .await?
+            .ok_or(TransportError::Stale)?;
+        unit.match_expectation(&expectation)?;
+        let fresh_paths = self.unit_paths().await?;
+        if fresh_paths.paths() != paths.paths() {
+            return Err(TransportError::Stale);
+        }
+        // Exact actual original owned fragment/record/link-phase proof.
+        // The historical static predicates below are still mandatory.
+        check_short(&fresh_paths).map_err(|_| TransportError::HostChanged)?;
+        let message = self
+            .raw
+            .call(
+                &self.epoch.owner,
+                key.object_path(),
+                PROPERTIES,
+                "GetAll",
+                &SERVICE,
+            )
+            .await?
+            .required()?;
+        let loaded = manager::check_historical_service_reply(&expectation, unit, &message)?;
+        if !matches!(
+            manager_jobs::before(Operation::Stop, &loaded),
+            manager_jobs::Preflight::NotRunningNeedsEmptyCgroup(_)
+        ) || self.unit(key, FileState::Enabled).await?.as_ref() != Some(loaded.unit())
+        {
+            return Err(TransportError::UnexpectedState);
+        }
+        Ok(loaded)
+    }
+
+    async fn disable_boot_baseline(
+        &mut self,
+        witness: &BootDisablePlanningWitness<'_>,
+    ) -> Checked<BootDisableObservation> {
+        if witness.epoch() != &self.epoch.stable {
+            return Err(TransportError::Stale);
+        }
+        let key = witness.key();
+        let before = self.boot_disk_sample(key, true).await?;
+        witness
+            .current_full(&before.paths)
+            .map_err(|_| TransportError::HostChanged)?;
+        let after = self.boot_disk_sample(key, true).await?;
+        if !before.same_targets(&after)
+            || (before.lookup == UnitLookup::NotLoaded && after.lookup != UnitLookup::NotLoaded)
+        {
+            return Err(TransportError::Stale);
+        }
+        let loaded = if after.lookup == UnitLookup::Loaded {
+            Some(
+                self.quiet_boot_loaded(key, witness.record(), &after.paths, |paths| {
+                    witness.current_short(paths)
+                })
+                .await?,
+            )
+        } else {
+            None
+        };
+        // Only the loaded lane had intervening Unit/Service reads.
+        // For genuine NotLoaded, the already fresh exact after-sample
+        // is the final disk/target observation.
+        let final_disk = if loaded.is_some() {
+            let final_disk = self.boot_disk_sample(key, true).await?;
+            if !after.same_targets(&final_disk) || after.lookup != final_disk.lookup {
+                return Err(TransportError::Stale);
+            }
+            final_disk
+        } else {
+            after
+        };
+        witness
+            .current_short(&final_disk.paths)
+            .map_err(|_| TransportError::HostChanged)?;
+        Ok(BootDisableObservation::from_verified(
+            key,
+            self.epoch.stable,
+            &self.raw.client,
+            final_disk,
+            loaded,
+        ))
+    }
+
+    async fn observe_boot_cut(
+        &mut self,
+        request: &BootCutRequest<'_, '_>,
+    ) -> Checked<BootCutObserved> {
+        let baseline = request.baseline();
+        let key = request.key();
+        let kind = request.kind();
+        let operation = request.operation();
+        if baseline.operation() != operation
+            || baseline.key() != key
+            || baseline.epoch() != &self.epoch.stable
+            || baseline.client() != self.raw.client
+            || request.epoch() != &self.epoch.stable
+            || self.definition_reserved
+            || self.lifecycle_reserved
+            || self.lifecycle_job_reserved
+            || self.raw.job_watch.is_some()
+        {
+            return Err(TransportError::Stale);
+        }
+        let identity = BootCutIdentity {
+            key: key.clone(),
+            operation,
+            operation_sha256: request.operation_sha256().to_owned(),
+            pending_sha256: *request.pending_sha256(),
+            epoch: self.epoch.stable,
+            client: self.raw.client.clone(),
+        };
+        let (index, unloaded_seen) = match &self.boot_cut {
+            None => (0, baseline.loaded().is_none()),
+            Some(state) if state.identity == identity && state.latest.is_none() => {
+                (state.next, state.unloaded_seen)
+            }
+            _ => return Err(TransportError::Stale),
+        };
+        if operation.cuts().get(index) != Some(&kind) {
+            return Err(TransportError::UnexpectedState);
+        }
+        let enabled = operation.disk_enabled(kind)?;
+        let validate = |sample: &BootDiskSample| -> Checked<()> {
+            if sample.paths.paths() != baseline.paths().paths()
+                || sample.aliases != baseline.aliases()
+                || sample.shutdown != baseline.shutdown()
+                || (unloaded_seen && sample.lookup != UnitLookup::NotLoaded)
+            {
+                return Err(TransportError::Stale);
+            }
+            Ok(())
+        };
+        let before = self.boot_disk_sample(key, enabled).await?;
+        validate(&before)?;
+        // One full actual native phase, before any loaded Service read,
+        // between exact fresh authenticated target/disk observations.
+        request
+            .current_full(&before.paths)
+            .map_err(|_| TransportError::HostChanged)?;
+        let after = self.boot_disk_sample(key, enabled).await?;
+        validate(&after)?;
+        if !before.same_targets(&after)
+            || (before.lookup == UnitLookup::NotLoaded && after.lookup != UnitLookup::NotLoaded)
+        {
+            return Err(TransportError::Stale);
+        }
+        if after.lookup == UnitLookup::Loaded {
+            let original = baseline.loaded().ok_or(TransportError::Stale)?;
+            let fresh = self
+                .quiet_boot_loaded(key, request.record(), &after.paths, |paths| {
+                    request.current_short(paths)
+                })
+                .await?;
+            if !same_lifecycle_observation(original, &fresh) {
+                return Err(TransportError::Stale);
+            }
+        }
+        let final_disk = if after.lookup == UnitLookup::Loaded {
+            // The actual loaded historical view needs another fresh
+            // disk/target observation after the intervening Service read.
+            let final_disk = self.boot_disk_sample(key, enabled).await?;
+            validate(&final_disk)?;
+            if !after.same_targets(&final_disk) || after.lookup != final_disk.lookup {
+                return Err(TransportError::Stale);
+            }
+            final_disk
+        } else {
+            // No loaded Service read or intervening action: keep the
+            // already fresh exact NotLoaded after-sample.
+            after
+        };
+        request
+            .current_short(&final_disk.paths)
+            .map_err(|_| TransportError::HostChanged)?;
+        let tag = BootCutTag {
+            identity: identity.clone(),
+            kind,
+            index,
+            slot_sha256: request.slot_sha256(),
+        };
+        self.boot_cut = Some(BootCutReservation {
+            identity,
+            next: index,
+            latest: Some(tag.clone()),
+            unloaded_seen: unloaded_seen || final_disk.lookup == UnitLookup::NotLoaded,
+        });
+        let loaded_cache = match final_disk.lookup {
+            UnitLookup::NotLoaded => "unloaded",
+            UnitLookup::Loaded => "retained_old_enabled",
+        };
+        Ok(BootCutObserved {
+            tag,
+            paths: final_disk.paths,
+            loaded_cache,
+        })
     }
 
     async fn observe_definition<W: definition_gate::Sealed>(
@@ -4369,6 +4915,99 @@ impl Manager {
             Ok(after)
         })
     }
+    pub(super) fn check_disable_boot_observation(
+        &mut self,
+        admin: &Administrator,
+        witness: &BootDisablePlanningWitness<'_>,
+    ) -> Checked<BootDisableObservation> {
+        self.require_lifecycle_live()?;
+        let anchor = self.administrator_anchor(admin)?;
+        self.transact(async |s| {
+            administrator_current(s.epoch.host.proof()?, &anchor).await?;
+            let observed = s.disable_boot_baseline(witness).await?;
+            administrator_current(s.epoch.host.proof()?, &anchor).await?;
+            Ok(observed)
+        })
+    }
+
+    /// Only the concrete caller's original actual prepared operation
+    /// and exact typed marker/record/link phase can request a cut.
+    /// Manager observations are read-only, not the native mutation permit.
+    pub(super) fn check_boot_cut(
+        &mut self,
+        admin: &Administrator,
+        request: &BootCutRequest<'_, '_>,
+    ) -> Checked<BootCutObserved> {
+        self.require_lifecycle_live()?;
+        let anchor = self.administrator_anchor(admin)?;
+        self.transact(async |s| {
+            administrator_current(s.epoch.host.proof()?, &anchor).await?;
+            let observed = s.observe_boot_cut(request).await?;
+            administrator_current(s.epoch.host.proof()?, &anchor).await?;
+            Ok(observed)
+        })
+    }
+
+    /// Consume the exact latest actual single-use cut on the retained
+    /// lifecycle session, drain queued owner changes without a new
+    /// message, and enforce the same original deadline immediately
+    /// before a separate concrete native mutation. No manager mutation.
+    pub(super) fn require_boot_cut(
+        &mut self,
+        cut: &BootCutObserved,
+        key: &UnitKey,
+        operation: BootOperation,
+        operation_sha256: &str,
+        pending_sha256: &[u8; 32],
+        kind: BootCutKind,
+        slot_sha256: &[u8; 32],
+    ) -> Checked<()> {
+        self.require_lifecycle_live()?;
+        if matches!(
+            kind,
+            BootCutKind::FenceStageCreate | BootCutKind::FencePublish
+        ) {
+            self.require_lifecycle_headroom()?;
+        }
+        let result = (|| {
+            let runtime = self.runtime.as_ref().ok_or(TransportError::Stale)?;
+            let session = self.session.as_mut().ok_or(TransportError::Stale)?;
+            let state = session.boot_cut.as_mut().ok_or(TransportError::Stale)?;
+            let identity = &cut.tag.identity;
+            if state.latest.as_ref() != Some(&cut.tag)
+                || state.identity != *identity
+                || state.next != cut.tag.index
+                || identity.key != *key
+                || identity.operation != operation
+                || identity.operation_sha256 != operation_sha256
+                || &identity.pending_sha256 != pending_sha256
+                || identity.epoch != session.epoch.stable
+                || identity.client != session.raw.client
+                || cut.tag.kind != kind
+                || &cut.tag.slot_sha256 != slot_sha256
+                || operation.cuts().get(state.next) != Some(&kind)
+            {
+                return Err(TransportError::Stale);
+            }
+            runtime.block_on(async { session.raw.drain() })?;
+            state.latest = None;
+            state.next += 1;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.poison();
+            return Err(error);
+        }
+        if matches!(
+            kind,
+            BootCutKind::FenceStageCreate | BootCutKind::FencePublish
+        ) {
+            self.require_lifecycle_headroom()
+        } else {
+            self.require_lifecycle_live()
+        }
+    }
+
     /// Group the complete passive manager-negative observation under the
     /// same retained authenticated epoch. The caller must separately prove
     /// native UnitPath target/link absence; these replies alone are not it.
@@ -4495,6 +5134,7 @@ mod tests {
                 BootManagerObservation::observed(
                     key,
                     epoch,
+                    ":1.77",
                     unit_paths(paths.iter().map(|s| s.to_string()).collect()).unwrap(),
                     aliases.iter().map(|s| s.to_string()).collect(),
                     shutdown,
@@ -4503,6 +5143,16 @@ mod tests {
         let before = make(&key, epoch, &paths, &aliases, BootShutdownState::NotLoaded);
         let same = make(&key, epoch, &paths, &aliases, BootShutdownState::NotLoaded);
         assert!(before.same(&same));
+        let other_client = BootManagerObservation::observed(
+            &key,
+            epoch,
+            ":1.78",
+            unit_paths(paths.iter().map(|s| s.to_string()).collect()).unwrap(),
+            aliases.iter().map(|s| s.to_string()).collect(),
+            BootShutdownState::NotLoaded,
+        );
+        assert_eq!(before.authority_sha256(), other_client.authority_sha256());
+        assert!(!before.same(&other_client));
         assert_eq!(before.key(), &key);
         assert_eq!(before.epoch(), &epoch);
         assert_eq!(before.paths().paths(), paths);
@@ -5133,6 +5783,49 @@ mod tests {
             .build(&(SYSTEMD, 1u32))
             .unwrap();
         assert!(state.receive(&malformed, CLIENT).is_err());
+    }
+
+    #[test]
+    fn boot_cut_order_and_expected_disk_are_operation_specific() {
+        use BootCutKind::*;
+        assert_eq!(
+            BootOperation::Enable.cuts(),
+            &[
+                FenceStageCreate,
+                FencePublish,
+                RecordStageCreate,
+                RecordExchange,
+                RecordRetire,
+                LinkCreate,
+                FenceClear,
+            ]
+        );
+        assert_eq!(
+            BootOperation::Disable.cuts(),
+            &[
+                FenceStageCreate,
+                FencePublish,
+                LinkRemove,
+                RecordStageCreate,
+                RecordExchange,
+                RecordRetire,
+                FenceClear,
+            ]
+        );
+        for &cut in BootOperation::Enable.cuts() {
+            assert_eq!(
+                BootOperation::Enable.disk_enabled(cut).unwrap(),
+                cut == FenceClear
+            );
+        }
+        for &cut in BootOperation::Disable.cuts() {
+            assert_eq!(
+                BootOperation::Disable.disk_enabled(cut).unwrap(),
+                matches!(cut, FenceStageCreate | FencePublish | LinkRemove)
+            );
+        }
+        assert!(BootOperation::Enable.disk_enabled(LinkRemove).is_err());
+        assert!(BootOperation::Disable.disk_enabled(LinkCreate).is_err());
     }
 
     #[test]

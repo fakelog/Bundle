@@ -544,8 +544,9 @@ impl UnitDirectory {
 }
 
 /// Historical read-only parent proof may qualify a protected native unit
-/// directory even if its backing mount is RO. It exposes neither sync nor
-/// publication; the exact C3 writer's UnitDirectory::open remains RW-only.
+/// directory even if its backing mount is RO. Only the exact boot link
+/// transition can sync its RW original route; no file publication method.
+/// The exact C3 writer's UnitDirectory::open remains RW-only.
 #[allow(dead_code)]
 pub(super) struct HistoricalUnitDirectory(UnitDirectory);
 #[allow(dead_code)]
@@ -555,6 +556,17 @@ impl HistoricalUnitDirectory {
     }
     pub(super) fn current(&self, admin: &Admin) -> Result<()> {
         self.0.current(admin)
+    }
+    /// Boot link publication/removal syncs this exact retained native
+    /// route, never a reopened writable unit directory. Historical reads
+    /// still permit RO backing; this narrowly requires actual RW flags.
+    pub(super) fn sync_boot_ancestors(&self, admin: &Admin) -> Result<()> {
+        self.current(admin)?;
+        if self.flags() & libc::ST_RDONLY as u64 != 0 {
+            return Err("service boot link requires writable native backing".into());
+        }
+        self.0.route.sync_ancestors()?;
+        self.current(admin)
     }
     pub(super) fn end(&self) -> &File {
         self.0.end()

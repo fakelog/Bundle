@@ -566,7 +566,7 @@ verified schema-2 status or completed Stop includes optional
 `boot_plan_sha256`. This is a configured-disk observation, not current
 positive admission or an assertion of future startup. The existing
 `boot_authorized:false` on lifecycle receipts means the operation itself
-does not grant boot. No new boot-writing commands are included here.
+does not grant boot. Historical status and Stop do not write the standing boot configuration.
 
 A process action requires the actual supported manager's held-PIDFD
 `GetUnitByPIDFD` mapping (no numeric fallback) and qualified native full
@@ -671,11 +671,78 @@ boot target/link and composite actual authority. The exact
 boot-grant approval body, not a hash of the entire JSON presentation.
 The plan reports `configured_on_disk:false`, `start_requested:false`,
 and `boot_authorized:false`. It confers no standing grant, and is not a
-claim about a future boot or service readiness. No enable or disable
-writer is included in this slice.
+claim about a future boot or service readiness. The proposal itself is read-only; only the separate explicit commands below can write a standing grant/link.
 
-A separately committed standing boot grant, when supported, will be
-distinct from one-time manual admission. Editing current policy alone
+A separately committed standing boot grant is distinct from one-time manual admission. Editing current policy alone
 does not revoke an existing standing boot grant/link, and historical
 Stop does not disable it. Explicit reduction of that grant is a separate
 operation. A read-only proposal neither grants nor reduces it.
+
+## Explicit standing boot configuration (B3)
+
+```sh
+bundle service enable-boot org.example.worker --expected-digest D --expected-publisher P --expected-boot-plan-sha256 B --confirm --json
+bundle service disable-boot org.example.worker --expected-digest D --expected-publisher P --expected-activation-plan-sha256 A --expected-boot-plan-sha256 B --confirm --json
+```
+
+Enable requires the fresh exact B2 plan hash B recomputed under the
+same original exclusive Store lock, with the actual exact currently
+admitted v2 artifact/account/resources/guard and fixed quiet disabled
+native/manager target proof. The persisted standing grant is separate
+from the immutable original activation A. Disable requires the exact
+historical D/P/A and standing grant B, the original exact enabled link,
+unit and record, quiet actual own cgroup, and actual fixed manager target
+quiescence. No current package, policy, guard, NSS or payload identity
+is required for this historical reduction. Stop a running service
+separately before disabling. There is no separate disable-plan.
+
+The single durable per-token schema-3 pending marker binds the exact
+original canonical record, exact derived successor, boot generations,
+standing grant and actual operation/manager epoch/nonce. Legacy
+schema-1/2 marker bytes remain unchanged. The same original exclusive
+lock stays held; the existing protected activation/wants directories
+must already exist. Enable publishes the exact derived grant record
+through one same-parent exchange and retirement of the exact original
+displaced inode before one no-replace persistent link create. Disable
+removes only the exact original held link first, then exchanges and
+retires the record to the exact null successor. Each actual cut uses a
+separate single-use original same-session authenticated manager, actual
+native slot, deadline and epoch recheck. Each attempted namespace write
+completes its own readback/durability barrier; an expired deadline must
+prevent the next mutation, not skip the barrier. No cleanup, rollback,
+adoption, retry or automatic marker recovery occurs after uncertainty.
+
+No manager load, reference, job, start, stop, reload, or enablement
+method is requested by these boot configuration commands. The newly
+configured native persistent link is for future boot processing by
+PID1, not a claim of current or future payload readiness, health or
+running state. The same exact old loaded quiet enabled cache can remain
+after disable until manager state is refreshed independently; the
+command independently verifies the fresh configured disk state, not
+a rewritten cache. It does not reload systemd. A root administrator
+can independently alter or act on units outside this cooperating
+transaction. A current manual policy edit alone does not revoke a
+standing committed boot grant; explicitly disable it. Historical Stop
+does not disable or modify it.
+
+A successful `boot_enabled` or `boot_disabled` (exit 0) means exact
+record/link durability, old-record retirement, verified configured disk
+observation and quiet own cgroup, and durable original pending-marker
+clear. The optional `configured_boot` and `boot_authorized` are emitted
+only for verified successful B3 completion, and `loaded_cache` reports
+the actual observed unloaded or retained old enabled quiet cache view.
+The failure statuses distinguish blocked (no attempt, exit 1),
+partial, publication_unknown, boot_configuration_unverified, and
+clear_confirmed_local_unverified (exit 2), with independent record,
+retirement, link, pending durability and pending-clear observations.
+A failure omits configured state rather than implying a possibly
+durable grant/link was not created or removed. The generation and
+successor fields in a failed receipt describe the proposed exact
+successor, not a verified configured state. PID1 does not
+consult Bundle's pending marker: a durable grant and link may permit
+a later boot even if the command failed or an uncertain marker remains.
+Do not retry or recover an uncertain marker automatically. Inspect the
+exact durable configuration and resolve the uncertain operation by
+independent administrator action before any later explicit disable/Stop.
+These receipts never claim that
+a future boot or actual payload launch has been verified.

@@ -1,7 +1,8 @@
 //! Explicit file-only service installation. The root-owned record is the last
 //! publication; an orphan is not an installation and is never auto-adopted.
-//! Definition-only activation is separate; no daemon reload, process start,
-//! boot enablement, account creation or service data-content I/O.
+//! Definition-only activation, process lifecycle and standing boot
+//! configuration are separate. No daemon reload, account creation or
+//! service data-content I/O.
 mod account;
 mod activation;
 mod boot;
@@ -19,7 +20,9 @@ use account::{Account, AccountPin};
 pub(super) use activation::{
     PublishedDefinition, activate as activate_definition, plan as activation_plan,
 };
-pub(super) use boot::enable_boot_plan;
+pub(super) use boot::{
+    BootCutRequest, BootDisablePlanningWitness, disable_boot, enable_boot, enable_boot_plan,
+};
 use bundle_core::{Result, service::Manifest};
 use bundle_format::service::VerifiedServiceSnapshot;
 // Local negative target evidence is one component of exact definition.

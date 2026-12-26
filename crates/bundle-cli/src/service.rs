@@ -1,6 +1,6 @@
 //! Separate service authoring, exact root installation, disabled definition
-//! and explicit fenced process lifecycle. No boot enablement, desktop opener
-//! or trust enrollment.
+//! and explicit fenced process lifecycle/standing boot configuration.
+//! No desktop opener or trust enrollment.
 mod activation_plan;
 mod manager;
 #[allow(dead_code)]
@@ -32,6 +32,8 @@ const HELP: &str =
   bundle service status ID [--json]
   bundle service stop ID --expected-digest D --expected-publisher P --expected-activation-plan-sha256 A --confirm [--json]
   bundle service enable-boot-plan ID [--json]
+  bundle service enable-boot ID --expected-digest D --expected-publisher P --expected-boot-plan-sha256 B --confirm [--json]
+  bundle service disable-boot ID --expected-digest D --expected-publisher P --expected-activation-plan-sha256 A --expected-boot-plan-sha256 B --confirm [--json]
 
 Pack and sign are ordinary non-root authoring operations.
 Verify supports root and ordinary users; verification is sealed in memory.
@@ -46,7 +48,10 @@ signed payload; a stopped unit is never started by restart.
 Status and stop use exact historical ownership; stop requires its activation plan hash.
 A successful start/restart means the actual signed payload was observed running, not ready.
 Enable-boot-plan is a root-only read-only proposal for an exact qualified disabled offline-v2 unit.
-No command enables boot or retries an uncertain operation. See docs/service-v1.md for required administrator provisioning.";
+Enable-boot requires exact fresh B and explicitly grants standing boot configuration, without starting.
+Disable-boot reduces the exact historical A/D/P/B standing configuration without current policy trust.
+Neither boot command loads, starts, stops or reloads a unit. No retry or automatic recovery.
+See docs/service-v1.md for required administrator provisioning.";
 
 fn regular(path: &Path) -> Result<std::fs::File> {
     // Explicit no-symlink regular O_PATH acquisition, native inode stamp,
@@ -264,6 +269,64 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
         }
         [cmd, id, flag] if cmd == "enable-boot-plan" && flag == "--json" => {
             output(&store::enable_boot_plan(super::text(id)?)?, true, 0)?;
+        }
+        [
+            cmd,
+            id,
+            df,
+            digest,
+            pf,
+            publisher,
+            bf,
+            boot_sha,
+            confirm,
+            tail @ ..,
+        ] if cmd == "enable-boot"
+            && df == "--expected-digest"
+            && pf == "--expected-publisher"
+            && bf == "--expected-boot-plan-sha256"
+            && confirm == "--confirm"
+            && (tail.is_empty() || matches!(tail,[flag] if flag=="--json")) =>
+        {
+            let report = store::enable_boot(
+                super::text(id)?,
+                super::text(digest)?,
+                super::text(publisher)?,
+                super::text(boot_sha)?,
+                true,
+            )?;
+            output(&report, !tail.is_empty(), report.exit_code())?;
+        }
+        [
+            cmd,
+            id,
+            df,
+            digest,
+            pf,
+            publisher,
+            af,
+            activation_sha,
+            bf,
+            boot_sha,
+            confirm,
+            tail @ ..,
+        ] if cmd == "disable-boot"
+            && df == "--expected-digest"
+            && pf == "--expected-publisher"
+            && af == "--expected-activation-plan-sha256"
+            && bf == "--expected-boot-plan-sha256"
+            && confirm == "--confirm"
+            && (tail.is_empty() || matches!(tail,[flag] if flag=="--json")) =>
+        {
+            let report = store::disable_boot(
+                super::text(id)?,
+                super::text(digest)?,
+                super::text(publisher)?,
+                super::text(activation_sha)?,
+                super::text(boot_sha)?,
+                true,
+            )?;
+            output(&report, !tail.is_empty(), report.exit_code())?;
         }
         [cmd, id] if cmd == "status" => {
             let report = store::service_status(super::text(id)?)?;

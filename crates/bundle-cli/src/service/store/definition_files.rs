@@ -3,16 +3,23 @@
 //! transaction calls these helpers while holding the original exclusive root.
 use super::{
     LocalDefinitionTargets, Witness,
+    boot::BootRecordPermit,
     definition_targets::{FileRole, inert_stage_name},
     native::{self, Admin, CHANGED, Identity, Stamp},
+    pending_fence::BootRecordSlot,
+    policy::hex,
 };
-use crate::service::activation_plan::{MAX_ACTIVATION_RECORD_BYTES, MAX_DEFINITION_UNIT_BYTES};
+use crate::service::{
+    activation_plan::{ActivationRecord, MAX_ACTIVATION_RECORD_BYTES, MAX_DEFINITION_UNIT_BYTES},
+    manager_transport::{BootCutKind, BootCutObserved, Manager},
+};
 use bundle_core::Result;
 use sha2::{Digest, Sha256};
 use std::{
     ffi::{CStr, CString},
     fs::File,
     io::Write,
+    os::fd::AsRawFd,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -352,9 +359,629 @@ impl HistoricalFile {
     }
 }
 
+const BOOT_RECORD_UNCERTAIN: &str =
+    "service boot record exchange or retirement uncertain; inspect before any new operation";
+
+/// Canonical publication and displaced-old retirement are independent
+/// durable facts. Each namespace attempt is marked before its syscall.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
+pub(super) enum BootRecordProgress {
+    Untouched,
+    StageAttempted,
+    ExchangeAttempted,
+    ExchangeDurable,
+    RetirementAttempted,
+    Durable,
+}
+#[allow(dead_code)]
+impl BootRecordProgress {
+    pub(super) fn record_durability(self) -> &'static str {
+        match self {
+            Self::Untouched | Self::StageAttempted => "not_attempted",
+            Self::ExchangeAttempted => "unknown",
+            Self::ExchangeDurable | Self::RetirementAttempted | Self::Durable => "confirmed",
+        }
+    }
+    pub(super) fn retirement_durability(self) -> &'static str {
+        match self {
+            Self::RetirementAttempted => "unknown",
+            Self::Durable => "confirmed",
+            _ => "not_attempted",
+        }
+    }
+}
+
+fn boot_renamed(before: Stamp, after: Stamp) -> bool {
+    (Stamp {
+        changed: after.changed,
+        ..before
+    }) == after
+}
+fn boot_unlinked(before: Stamp, after: Stamp) -> bool {
+    (Stamp {
+        links: 0,
+        changed: after.changed,
+        ..before
+    }) == after
+}
+
+/// Verify the exact typed codec successor independently from its original
+/// canonical historical bytes. The enclosing concrete permit has already
+/// bound actual approval, manager cut, native link phase and marker; this
+/// pure comparison never supplies a write permit or current trust.
+fn boot_successor_bytes(original: &[u8], successor: &ActivationRecord) -> Result<Vec<u8>> {
+    let prior = ActivationRecord::decode_boot_aware(original, successor.token())?;
+    let predecessor_sha256 = hex(&Sha256::digest(original));
+    let generation = prior.boot_generation();
+    let expected = if let Some(grant) = successor.boot_grant() {
+        prior.with_boot_grant(
+            &predecessor_sha256,
+            generation,
+            grant,
+            grant.boot_plan_sha256(),
+        )?
+    } else {
+        let grant = prior.boot_grant().ok_or(CHANGED)?;
+        prior.without_boot_grant(&predecessor_sha256, generation, grant.boot_plan_sha256())?
+    };
+    let bytes = successor.encode()?;
+    if expected.encode()? != bytes {
+        return Err(CHANGED.into());
+    }
+    Ok(bytes)
+}
+
+/// Exact exclusive inert successor record of the currently held original
+/// boot operation. It retains the same original HistoricalFile, never a
+/// pathname reopen or a substitute record. No generic writer/Drop cleanup.
+#[allow(dead_code)]
+pub(super) struct BootRecordStage<'a> {
+    original: &'a HistoricalFile,
+    pin: PinnedFile,
+    canonical_leaf: CString,
+    pending_sha256: [u8; 32],
+}
+#[allow(dead_code)]
+impl<'a> BootRecordStage<'a> {
+    pub(super) fn create(
+        permit: &BootRecordPermit<'_, 'a>,
+        manager: &mut Manager,
+        cut: &BootCutObserved,
+        progress: &mut BootRecordProgress,
+    ) -> Result<Self> {
+        if *progress != BootRecordProgress::Untouched {
+            return Err(BOOT_RECORD_UNCERTAIN.into());
+        }
+        let (parent, original, successor) = permit.parts();
+        let role = FileRole::ActivationRecord;
+        let canonical_leaf = role.leaf(successor.token())?;
+        let bytes = boot_successor_bytes(original.bytes(), successor)?;
+        if original.0.role != role
+            || original.leaf() != canonical_leaf.as_c_str()
+            || bytes.is_empty()
+            || bytes.len() > bound(role)
+        {
+            return Err(CHANGED.into());
+        }
+        let leaf = native::random_stage()?;
+        if !inert_stage_name(leaf.to_str()?) || leaf == canonical_leaf {
+            return Err(CHANGED.into());
+        }
+        let parent_identity = Stamp::fd(parent)?.id;
+        permit.current_original()?;
+        original.current_record_at(parent, &canonical_leaf)?;
+        native::ensure_absent(parent, &leaf)?;
+        // Actual same-session, one-shot, exact operation-specific cut
+        // after all local checks immediately before O_EXCL. No raw
+        // callback/permit or new connection; failure means no stage attempt.
+        let pending_sha256 = permit.require_adjacent_cut(
+            manager,
+            cut,
+            BootCutKind::RecordStageCreate,
+            BootRecordSlot::Original(original),
+        )?;
+        *progress = BootRecordProgress::StageAttempted;
+        let (mut file, initial) = native::create_file(parent, &leaf)?;
+        if initial.mode & !role.initial_mode() != 0 || initial.id == original.0.stamp.id {
+            return Err(BOOT_RECORD_UNCERTAIN.into());
+        }
+        file.write_all(&bytes)?;
+        let written = Stamp::fd(&file)?;
+        written.regular(0, Some(0), None, parent_identity.mount, bound(role) as u64)?;
+        if written.id != initial.id
+            || written.mode != initial.mode
+            || written.bytes != bytes.len() as u64
+            || native::read_exact_bytes(&file, written)? != bytes
+        {
+            return Err(BOOT_RECORD_UNCERTAIN.into());
+        }
+        written.check_named(parent, &leaf, &file)?;
+        let stamp = native::set_mode(&file, written, role.final_mode())?;
+        stamp.check_named(parent, &leaf, &file)?;
+        file.sync_all()?;
+        let stage = Self {
+            original,
+            pin: PinnedFile {
+                role,
+                parent_identity,
+                leaf,
+                file,
+                stamp,
+                bytes,
+                #[cfg(test)]
+                test_owner: None,
+            },
+            canonical_leaf,
+            pending_sha256,
+        };
+        stage.current_record_stage_at(parent, &stage.canonical_leaf)?;
+        // Post-attempt local custody only. Even if the manager budget has
+        // elapsed, finish verification of this attempt; never exchange
+        // until another separately authorized live cut.
+        permit.current_stage(&stage)?;
+        Ok(stage)
+    }
+    pub(super) fn leaf(&self) -> &CStr {
+        &self.pin.leaf
+    }
+    pub(super) fn original(&self) -> &HistoricalFile {
+        self.original
+    }
+    pub(super) fn pending_sha256(&self) -> &[u8; 32] {
+        &self.pending_sha256
+    }
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.pin.bytes
+    }
+    pub(super) fn sha256(&self) -> [u8; 32] {
+        Sha256::digest(self.bytes()).into()
+    }
+    pub(super) fn current_record_stage_at(
+        &self,
+        parent: &File,
+        canonical_leaf: &CStr,
+    ) -> Result<()> {
+        if self.canonical_leaf.as_c_str() != canonical_leaf
+            || self.original.leaf() != canonical_leaf
+            || self.pin.role != FileRole::ActivationRecord
+            || self.pin.stamp.id == self.original.0.stamp.id
+            || !inert_stage_name(self.pin.leaf.to_str()?)
+            || self.pin.leaf.as_c_str() == canonical_leaf
+        {
+            return Err(CHANGED.into());
+        }
+        self.original.current_record_at(parent, canonical_leaf)?;
+        self.pin.current(parent, &self.pin.leaf)?;
+        self.original.current_record_at(parent, canonical_leaf)
+    }
+
+    /// The sole same-parent exchange, never overwrite, NOREPLACE fallback,
+    /// rollback, retry or a second exchange. Both actual original inodes
+    /// survive, with one exact expected ctime-only change each.
+    pub(super) fn exchange(
+        mut self,
+        permit: &BootRecordPermit<'_, 'a>,
+        manager: &mut Manager,
+        cut: &BootCutObserved,
+        progress: &mut BootRecordProgress,
+    ) -> Result<BootRecordExchanged<'a>> {
+        if *progress != BootRecordProgress::StageAttempted {
+            return Err(BOOT_RECORD_UNCERTAIN.into());
+        }
+        let (parent, original, successor) = permit.parts();
+        if !std::ptr::eq(self.original, original) || successor.encode()? != self.pin.bytes {
+            return Err(CHANGED.into());
+        }
+        let displaced_leaf = self.pin.leaf.clone();
+        permit.current_stage(&self)?;
+        self.current_record_stage_at(parent, &self.canonical_leaf)?;
+        let marker = permit.require_adjacent_cut(
+            manager,
+            cut,
+            BootCutKind::RecordExchange,
+            BootRecordSlot::Staged(&self),
+        )?;
+        if marker != self.pending_sha256 {
+            return Err(CHANGED.into());
+        }
+        *progress = BootRecordProgress::ExchangeAttempted;
+        // Only this exact typed stage/old record and literal same-parent
+        // exchange. No generic replacement helper or fallback rename.
+        if unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                parent.as_raw_fd(),
+                displaced_leaf.as_ptr(),
+                parent.as_raw_fd(),
+                self.canonical_leaf.as_ptr(),
+                libc::RENAME_EXCHANGE,
+            )
+        } != 0
+        {
+            return Err(BOOT_RECORD_UNCERTAIN.into());
+        }
+        let new_stamp = Stamp::fd(&self.pin.file)?;
+        let displaced_stamp = Stamp::fd(&original.0.file)?;
+        if !boot_renamed(self.pin.stamp, new_stamp)
+            || !boot_renamed(original.0.stamp, displaced_stamp)
+            || new_stamp.id == displaced_stamp.id
+        {
+            return Err(BOOT_RECORD_UNCERTAIN.into());
+        }
+        self.pin.stamp = new_stamp;
+        self.pin.leaf = self.canonical_leaf;
+        let exchanged = BootRecordExchanged {
+            original,
+            published: PublishedFile(self.pin),
+            displaced_leaf,
+            displaced_stamp,
+            pending_sha256: self.pending_sha256,
+        };
+        exchanged.current_record_at(parent, exchanged.leaf())?;
+        permit.current_exchange(&exchanged)?;
+        parent.sync_all().map_err(|_| BOOT_RECORD_UNCERTAIN)?;
+        permit.sync_ancestors().map_err(|_| BOOT_RECORD_UNCERTAIN)?;
+        exchanged.current_record_at(parent, exchanged.leaf())?;
+        permit.current_exchange(&exchanged)?;
+        *progress = BootRecordProgress::ExchangeDurable;
+        // The old original is still named at the exact inert stage.
+        // Retirement now needs its own concrete live manager cut.
+        Ok(exchanged)
+    }
+}
+
+/// Exact old/new original inode pair after the one durable exchange. The
+/// old original historical record is displaced to the exact inert stage,
+/// not a newly opened path or any arbitrary other stage.
+#[allow(dead_code)]
+pub(super) struct BootRecordExchanged<'a> {
+    original: &'a HistoricalFile,
+    published: PublishedFile,
+    displaced_leaf: CString,
+    displaced_stamp: Stamp,
+    pending_sha256: [u8; 32],
+}
+#[allow(dead_code)]
+impl<'a> BootRecordExchanged<'a> {
+    pub(super) fn leaf(&self) -> &CStr {
+        self.published.leaf()
+    }
+    pub(super) fn displaced_leaf(&self) -> &CStr {
+        &self.displaced_leaf
+    }
+    pub(super) fn original(&self) -> &HistoricalFile {
+        self.original
+    }
+    pub(super) fn pending_sha256(&self) -> &[u8; 32] {
+        &self.pending_sha256
+    }
+    pub(super) fn bytes(&self) -> &[u8] {
+        self.published.bytes()
+    }
+    pub(super) fn sha256(&self) -> [u8; 32] {
+        self.published.sha256()
+    }
+    fn current_new_at(&self, parent: &File, canonical_leaf: &CStr) -> Result<()> {
+        if self.published.role() != FileRole::ActivationRecord
+            || self.original.0.role != FileRole::ActivationRecord
+            || self.original.leaf() != canonical_leaf
+            || self.published.leaf() != canonical_leaf
+            || self.published.0.stamp.id == self.original.0.stamp.id
+            || Stamp::fd(parent)?.id != self.original.0.parent_identity
+            || !inert_stage_name(self.displaced_leaf.to_str()?)
+            || self.displaced_leaf.as_c_str() == canonical_leaf
+        {
+            return Err(CHANGED.into());
+        }
+        self.published.current_record_at(parent, canonical_leaf)
+    }
+    pub(super) fn current_displaced_at(&self, parent: &File, canonical_leaf: &CStr) -> Result<()> {
+        self.current_new_at(parent, canonical_leaf)?;
+        let original = &self.original.0;
+        let stamp = self.displaced_stamp;
+        if !boot_renamed(original.stamp, stamp)
+            || stamp.bytes != original.bytes.len() as u64
+            || original.bytes.is_empty()
+        {
+            return Err(BOOT_RECORD_UNCERTAIN.into());
+        }
+        stamp.regular(
+            0,
+            Some(0),
+            Some(FileRole::ActivationRecord.final_mode()),
+            original.parent_identity.mount,
+            bound(FileRole::ActivationRecord) as u64,
+        )?;
+        native::native(&original.file)?;
+        stamp.check_named(parent, &self.displaced_leaf, &original.file)?;
+        native::no_acl(&original.file, false)?;
+        if native::read_exact_bytes(&original.file, stamp)? != original.bytes {
+            return Err(BOOT_RECORD_UNCERTAIN.into());
+        }
+        stamp.check_named(parent, &self.displaced_leaf, &original.file)?;
+        self.current_new_at(parent, canonical_leaf)
+    }
+    pub(super) fn current_record_at(&self, parent: &File, canonical_leaf: &CStr) -> Result<()> {
+        // Both exact original inodes must still occupy their expected
+        // names. The private typed pending-index branch permits only this
+        // one displaced old file and this one canonical new record.
+        self.current_displaced_at(parent, canonical_leaf)
+    }
+
+    /// Retire exactly the original displaced record only after confirmed
+    /// durable exchange and its own separately consumed live cut.
+    pub(super) fn retire(
+        self,
+        permit: &BootRecordPermit<'_, 'a>,
+        manager: &mut Manager,
+        cut: &BootCutObserved,
+        progress: &mut BootRecordProgress,
+    ) -> Result<CommittedBootRecord<'a>> {
+        if *progress != BootRecordProgress::ExchangeDurable {
+            return Err(BOOT_RECORD_UNCERTAIN.into());
+        }
+        let (parent, original, successor) = permit.parts();
+        if !std::ptr::eq(self.original, original) || successor.encode()? != self.published.bytes() {
+            return Err(CHANGED.into());
+        }
+        permit.current_exchange(&self)?;
+        self.current_displaced_at(parent, self.leaf())?;
+        let marker = permit.require_adjacent_cut(
+            manager,
+            cut,
+            BootCutKind::RecordRetire,
+            BootRecordSlot::Exchanged(&self),
+        )?;
+        if marker != self.pending_sha256 {
+            return Err(CHANGED.into());
+        }
+        *progress = BootRecordProgress::RetirementAttempted;
+        // Root administrator is the TCB. unlinkat is not kernel CAS; the
+        // immediately adjacent exact held/named checks and same original
+        // exclusive flock protect cooperating writers. No fallback/retry.
+        if unsafe { libc::unlinkat(parent.as_raw_fd(), self.displaced_leaf.as_ptr(), 0) } != 0 {
+            return Err(BOOT_RECORD_UNCERTAIN.into());
+        }
+        let retired_stamp = Stamp::fd(&original.0.file)?;
+        if !boot_unlinked(self.displaced_stamp, retired_stamp) {
+            return Err(BOOT_RECORD_UNCERTAIN.into());
+        }
+        let committed = CommittedBootRecord {
+            exchanged: self,
+            retired_stamp,
+        };
+        committed.current_record_at(parent, committed.leaf())?;
+        permit.current_retired(&committed)?;
+        parent.sync_all().map_err(|_| BOOT_RECORD_UNCERTAIN)?;
+        permit.sync_ancestors().map_err(|_| BOOT_RECORD_UNCERTAIN)?;
+        committed.current_record_at(parent, committed.leaf())?;
+        permit.current_retired(&committed)?;
+        *progress = BootRecordProgress::Durable;
+        Ok(committed)
+    }
+}
+
+/// Canonical new record and exact verified retirement of the original
+/// displaced record, retaining both original FDs. Not a boot-link permit:
+/// only the concrete coordinator may bind it to the same durable marker,
+/// actual native/manager phase and a distinct next cut.
+#[allow(dead_code)]
+pub(super) struct CommittedBootRecord<'a> {
+    exchanged: BootRecordExchanged<'a>,
+    retired_stamp: Stamp,
+}
+#[allow(dead_code)]
+impl CommittedBootRecord<'_> {
+    pub(super) fn leaf(&self) -> &CStr {
+        self.exchanged.leaf()
+    }
+    pub(super) fn original(&self) -> &HistoricalFile {
+        self.exchanged.original()
+    }
+    pub(super) fn pending_sha256(&self) -> &[u8; 32] {
+        self.exchanged.pending_sha256()
+    }
+    pub(super) fn bytes(&self) -> &[u8] {
+        self.exchanged.bytes()
+    }
+    pub(super) fn sha256(&self) -> [u8; 32] {
+        self.exchanged.sha256()
+    }
+    pub(super) fn current_record_at(&self, parent: &File, canonical_leaf: &CStr) -> Result<()> {
+        let exchanged = &self.exchanged;
+        exchanged.current_new_at(parent, canonical_leaf)?;
+        let original = &exchanged.original.0;
+        let stamp = self.retired_stamp;
+        if !boot_renamed(original.stamp, exchanged.displaced_stamp)
+            || !boot_unlinked(exchanged.displaced_stamp, stamp)
+            || stamp.bytes != original.bytes.len() as u64
+            || original.bytes.is_empty()
+            || Stamp::fd(&original.file)? != stamp
+        {
+            return Err(BOOT_RECORD_UNCERTAIN.into());
+        }
+        // The only change since qualified, immutable old inode custody is
+        // removal of its single link and ctime. Keep that very FD; verify
+        // exact bytes with nlink0 and no ACL/capability change, not an
+        // arbitrary absent stage leaf or a reopened replacement.
+        native::native(&original.file)?;
+        native::no_acl(&original.file, false)?;
+        if native::read_exact_bytes(&original.file, stamp)? != original.bytes {
+            return Err(BOOT_RECORD_UNCERTAIN.into());
+        }
+        native::ensure_absent(parent, &exchanged.displaced_leaf)?;
+        exchanged.current_new_at(parent, canonical_leaf)?;
+        if Stamp::fd(&original.file)? != stamp {
+            return Err(BOOT_RECORD_UNCERTAIN.into());
+        }
+        native::ensure_absent(parent, &exchanged.displaced_leaf)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn boot_record_progress_distinguishes_exchange_and_retirement() {
+        use BootRecordProgress::*;
+        for (phase, canonical, retired) in [
+            (Untouched, "not_attempted", "not_attempted"),
+            (StageAttempted, "not_attempted", "not_attempted"),
+            (ExchangeAttempted, "unknown", "not_attempted"),
+            (ExchangeDurable, "confirmed", "not_attempted"),
+            (RetirementAttempted, "confirmed", "unknown"),
+            (Durable, "confirmed", "confirmed"),
+        ] {
+            assert_eq!(phase.record_durability(), canonical);
+            assert_eq!(phase.retirement_durability(), retired);
+        }
+    }
+
+    #[test]
+    fn boot_record_exchange_and_retirement_only_expected_stamp_changes() {
+        let original = Stamp {
+            id: Identity {
+                mount: 10,
+                dev: (8, 1),
+                ino: 100,
+                kind: libc::S_IFREG,
+            },
+            mode: 0o600,
+            uid: 0,
+            gid: 0,
+            links: 1,
+            bytes: 500,
+            modified: (10, 5),
+            changed: (10, 6),
+        };
+        let displaced = Stamp {
+            changed: (11, 7),
+            ..original
+        };
+        let retired = Stamp {
+            links: 0,
+            changed: (12, 8),
+            ..displaced
+        };
+        assert!(boot_renamed(original, displaced));
+        assert!(boot_renamed(original, original)); // coarse timestamp is possible
+        assert!(boot_unlinked(displaced, retired));
+        assert!(!boot_renamed(original, retired));
+        assert!(!boot_unlinked(displaced, displaced));
+        for altered in [
+            Stamp {
+                mode: 0o644,
+                ..displaced
+            },
+            Stamp {
+                uid: 1,
+                ..displaced
+            },
+            Stamp {
+                gid: 1,
+                ..displaced
+            },
+            Stamp {
+                id: Identity {
+                    ino: 101,
+                    ..displaced.id
+                },
+                ..displaced
+            },
+            Stamp {
+                id: Identity {
+                    mount: 11,
+                    ..displaced.id
+                },
+                ..displaced
+            },
+            Stamp {
+                links: 2,
+                ..displaced
+            },
+            Stamp {
+                bytes: 501,
+                ..displaced
+            },
+            Stamp {
+                modified: (11, 0),
+                ..displaced
+            },
+        ] {
+            assert!(!boot_renamed(original, altered));
+        }
+        for altered in [
+            Stamp {
+                mode: 0o644,
+                ..retired
+            },
+            Stamp { uid: 1, ..retired },
+            Stamp { gid: 1, ..retired },
+            Stamp {
+                id: Identity {
+                    ino: 101,
+                    ..retired.id
+                },
+                ..retired
+            },
+            Stamp {
+                id: Identity {
+                    dev: (8, 2),
+                    ..retired.id
+                },
+                ..retired
+            },
+            Stamp {
+                links: 1,
+                ..retired
+            },
+            Stamp {
+                bytes: 501,
+                ..retired
+            },
+            Stamp {
+                modified: (12, 0),
+                ..retired
+            },
+        ] {
+            assert!(!boot_unlinked(displaced, altered));
+        }
+    }
+
+    #[test]
+    fn boot_record_stage_bytes_only_exact_codec_successor() {
+        use crate::service::activation_plan::{test_activation_plan_v2, test_boot_aware_record};
+        // Pure metadata fixture: no permit, file, admin, host or manager.
+        let legacy = ActivationRecord::from_generated(&test_activation_plan_v2()).unwrap();
+        let first = test_boot_aware_record(true);
+        let disabled = test_boot_aware_record(false);
+        let old = legacy.encode().unwrap();
+        let enabled = first.encode().unwrap();
+        let null = disabled.encode().unwrap();
+        assert_eq!(boot_successor_bytes(&old, &first).unwrap(), enabled);
+        assert_eq!(boot_successor_bytes(&enabled, &disabled).unwrap(), null);
+        assert!(boot_successor_bytes(&old, &disabled).is_err());
+        assert!(boot_successor_bytes(&enabled, &first).is_err());
+        assert!(boot_successor_bytes(&null, &first).is_err());
+        assert!(boot_successor_bytes(&null, &legacy).is_err());
+        let prior = hex(&Sha256::digest(&null));
+        let grant = disabled
+            .prepare_boot_grant(&prior, 2, &"1".repeat(64), 4096, &"2".repeat(64))
+            .unwrap();
+        let third = disabled
+            .with_boot_grant(&prior, 2, &grant, grant.boot_plan_sha256())
+            .unwrap();
+        assert_eq!(
+            boot_successor_bytes(&null, &third).unwrap(),
+            third.encode().unwrap()
+        );
+        assert!(boot_successor_bytes(&old, &third).is_err());
+        let mut noncanonical = old;
+        noncanonical.push(b'\n');
+        assert!(boot_successor_bytes(&noncanonical, &first).is_err());
+    }
+
     #[test]
     fn durability_never_claims_absence_after_stage_or_rename_attempt() {
         assert_eq!(FileProgress::Untouched.durability(), "not_attempted");

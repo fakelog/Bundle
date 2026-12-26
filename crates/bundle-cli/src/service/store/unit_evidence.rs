@@ -1,15 +1,16 @@
-//! Dormant, passive local systemd-v257 definition absence evidence. The
-//! future transaction MUST compose this with actual authenticated Manager
-//! UnitPath/GetUnit/UnitFileState, LocalDefinitionTargets and the exclusive
-//! installed/guard/store authority. This module cannot create, load, start,
-//! enable, replace or adopt a unit. It does not read unrelated unit contents.
+//! Local systemd-v257 definition lookup evidence and exact permit-gated
+//! persistent boot-link transitions. The enclosing transaction must supply
+//! actual authenticated Manager observations, original exclusive Store and
+//! exact record/fence authority. No arbitrary unit creation, replacement,
+//! adoption, manager mutation or unrelated unit contents are admitted.
 use super::{
     Witness,
+    boot::{DisableBootLinkPermit, EnableBootLinkPermit},
     definition_files::{HistoricalFile, PublishedFile},
     native::{self, Admin, CHANGED, HistoricalUnitDirectory, Identity, Stamp},
     policy::valid_sha,
 };
-use crate::service::manager_transport::UnitPaths;
+use crate::service::manager_transport::{BootCutObserved, Manager, UnitPaths};
 use bundle_core::Result;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -322,6 +323,49 @@ impl BootLinkPin {
         pin.current(parent, owner, unit, owned)?;
         Ok(pin)
     }
+    fn edge(&self) -> BootEdge<'_> {
+        BootEdge {
+            parent: self.parent,
+            unit_authority: self.unit_authority,
+            wants: &self.wants,
+            link: &self.link,
+        }
+    }
+    fn current(
+        &self,
+        parent: &File,
+        owner: Owner,
+        unit: &str,
+        owned: &HistoricalFile,
+    ) -> Result<()> {
+        self.edge().current(parent, owner, unit, owned)
+    }
+    fn witness(&self, h: &mut Witness) {
+        h.field(BOOT_WANTS.as_bytes());
+        h.u64(self.parent.mount);
+        h.u64(u64::from(self.parent.dev.0));
+        h.u64(u64::from(self.parent.dev.1));
+        h.u64(self.parent.ino);
+        h.u64(u64::from(self.parent.kind));
+        h.field(&self.unit_authority);
+        self.wants.mark.witness(h);
+        h.field(self.link.leaf.as_bytes());
+        h.file(self.link.stamp);
+        h.field(self.link.target.as_bytes());
+    }
+}
+
+/// Private borrowed view of the exact held link evidence, either the
+/// original historical pin or a newly created typed successor. Neither
+/// a raw path nor an unverified name can construct a scan exception.
+#[derive(Clone, Copy)]
+struct BootEdge<'a> {
+    parent: Identity,
+    unit_authority: [u8; 32],
+    wants: &'a DirPin,
+    link: &'a LinkPin,
+}
+impl BootEdge<'_> {
     fn current(
         &self,
         parent: &File,
@@ -345,19 +389,6 @@ impl BootLinkPin {
         self.link.current(&self.wants.file)?;
         self.wants.current(parent, owner)?;
         owned.current_unit_at(parent, &leaf)
-    }
-    fn witness(&self, h: &mut Witness) {
-        h.field(BOOT_WANTS.as_bytes());
-        h.u64(self.parent.mount);
-        h.u64(u64::from(self.parent.dev.0));
-        h.u64(u64::from(self.parent.dev.1));
-        h.u64(self.parent.ino);
-        h.u64(u64::from(self.parent.kind));
-        h.field(&self.unit_authority);
-        self.wants.mark.witness(h);
-        h.field(self.link.leaf.as_bytes());
-        h.file(self.link.stamp);
-        h.field(self.link.target.as_bytes());
     }
 }
 
@@ -908,8 +939,16 @@ impl LocalSearch {
         stamp.check_named(parent, &dir.leaf, &dir.file)?;
         Ok(stamp)
     }
+    #[cfg(test)]
     fn current_boot(&self, owned: Option<OwnedSlot<'_>>) -> Result<()> {
-        if let Some(boot) = &self.boot_link {
+        self.current_boot_edge(owned, self.boot_link.as_ref().map(BootLinkPin::edge))
+    }
+    fn current_boot_edge(
+        &self,
+        owned: Option<OwnedSlot<'_>>,
+        edge: Option<BootEdge<'_>>,
+    ) -> Result<()> {
+        if let Some(boot) = edge {
             let Some(OwnedSlot::Historical(unit)) = owned else {
                 return Err(CHANGED.into());
             };
@@ -924,8 +963,19 @@ impl LocalSearch {
         Ok(())
     }
     fn scan(&self, root: &File, owned: Option<OwnedSlot<'_>>) -> Result<()> {
+        self.scan_with_boot(root, owned, self.boot_link.as_ref().map(BootLinkPin::edge))
+    }
+    // Private shared scanner. Normal history supplies its exact original
+    // edge; only typed Created/Removed proof methods call this with a
+    // transition edge, bracketing each scan with original native custody.
+    fn scan_with_boot(
+        &self,
+        root: &File,
+        owned: Option<OwnedSlot<'_>>,
+        edge: Option<BootEdge<'_>>,
+    ) -> Result<()> {
         self.routes_current(root)?;
-        self.current_boot(owned)?;
+        self.current_boot_edge(owned, edge)?;
         let mut budget = ScanBudget {
             entries: 0,
             children: 0,
@@ -954,10 +1004,8 @@ impl LocalSearch {
                 let leaf = native::name(&entry)?;
                 let stamp = Stamp::at(&dir.file, &leaf)?.ok_or(CHANGED)?;
                 if dep {
-                    let epoch = if let Some(boot) = self
-                        .boot_link
-                        .as_ref()
-                        .filter(|_| route.path == TARGET_PARENT && entry == BOOT_WANTS)
+                    let epoch = if let Some(boot) =
+                        edge.filter(|_| route.path == TARGET_PARENT && entry == BOOT_WANTS)
                     {
                         // Only this exact typed historical boot pin admits
                         // one literal dependency leaf. Never follow a link,
@@ -1011,10 +1059,10 @@ impl LocalSearch {
             }
             self.slots_here(&self.routes[index], &dir.file, owned)?;
         }
-        if self.boot_link.is_some() && !seen_boot {
+        if edge.is_some() && !seen_boot {
             return Err(CHANGED.into());
         }
-        self.current_boot(owned)?;
+        self.current_boot_edge(owned, edge)?;
         if let Some(mask) = mask {
             mask.current(root, self.owner)?;
         }
@@ -1319,6 +1367,360 @@ impl<'admin, 'held> BootAbsentPin<'admin, 'held> {
     }
 }
 
+/// Actual link durability observation only, never write authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BootLinkProgress {
+    Untouched,
+    Attempted,
+    Durable,
+}
+impl BootLinkProgress {
+    pub(super) fn durability(self) -> &'static str {
+        match self {
+            Self::Untouched => "not_attempted",
+            Self::Attempted => "unknown",
+            Self::Durable => "confirmed",
+        }
+    }
+}
+
+/// Original enabled historical edge qualified for a possible reduction.
+/// No link is reopened or adopted: the exact original HistoricalUnitEvidence
+/// owns its BootLinkPin, already selected by the canonical grant.
+pub(super) struct BootPresentPin<'admin, 'held> {
+    search: &'held HistoricalUnitEvidence<'admin>,
+    units: &'held HistoricalUnitDirectory,
+    unit: &'held HistoricalFile,
+    boot: &'held BootLinkPin,
+}
+impl<'admin, 'held> BootPresentPin<'admin, 'held> {
+    pub(super) fn capture(
+        search: &'held HistoricalUnitEvidence<'admin>,
+        units: &'held HistoricalUnitDirectory,
+        unit: &'held HistoricalFile,
+        paths: &UnitPaths,
+    ) -> Result<Self> {
+        search.admin.fd_headroom(FD_RESERVE)?;
+        let boot = search.local.boot_link.as_ref().ok_or(CHANGED)?;
+        let pin = Self {
+            search,
+            units,
+            unit,
+            boot,
+        };
+        pin.current(paths)?;
+        Ok(pin)
+    }
+    pub(super) fn sha256(&self) -> &[u8; 32] {
+        self.search.sha256()
+    }
+    // Same original enabled search, protected actual writable unit/wants
+    // route and held exact owned unit, WITHOUT claiming that the old link
+    // is still named. Used also only by the typed removed successor.
+    fn current_parent(&self, paths: &UnitPaths) -> Result<()> {
+        let admin = self.search.admin;
+        let local = &self.search.local;
+        self.units.current(admin)?;
+        if !local
+            .boot_link
+            .as_ref()
+            .is_some_and(|actual| std::ptr::eq(actual, self.boot))
+            || local.historical_unit != Some(self.unit.authority_sha256())
+            || self.boot.unit_authority != self.unit.authority_sha256()
+            || local.unit.as_bytes() != self.boot.link.leaf.as_bytes()
+            || local.unit_parent != self.boot.parent
+            || Stamp::fd(self.units.end())?.id != self.boot.parent
+            || self.units.flags() & libc::ST_RDONLY as u64 != 0
+            || self.boot.wants.mark.flags != self.units.flags()
+            || self.boot.wants.mark.stamp.id.mount != self.boot.parent.mount
+            || local.ordered_paths.as_slice() != paths.paths()
+            || local.witness() != local.sha256
+        {
+            return Err(CHANGED.into());
+        }
+        self.unit
+            .current_unit_at(self.units.end(), &self.boot.link.leaf)?;
+        self.boot.wants.current(self.units.end(), Owner::ROOT)?;
+        self.unit
+            .current_unit_at(self.units.end(), &self.boot.link.leaf)?;
+        self.units.current(admin)?;
+        admin.check()
+    }
+    pub(super) fn current_custody(&self, paths: &UnitPaths) -> Result<()> {
+        self.current_parent(paths)?;
+        self.boot.current(
+            self.units.end(),
+            Owner::ROOT,
+            &self.search.local.unit,
+            self.unit,
+        )?;
+        self.current_parent(paths)
+    }
+    pub(super) fn current(&self, paths: &UnitPaths) -> Result<()> {
+        self.current_custody(paths)?;
+        self.search.local.current_slot_kind(
+            self.search.admin.root_anchor()?,
+            paths.paths(),
+            self.boot.parent,
+            Some(OwnedSlot::Historical(self.unit)),
+        )?;
+        self.current_custody(paths)
+    }
+
+    /// One exact old-link removal after the concrete original historical
+    /// enablement record and same durable marker/phase have been proved.
+    /// Nothing opens a fresh lookup name in place of the original pin.
+    pub(super) fn remove_link<'pin>(
+        &'pin self,
+        permit: &DisableBootLinkPermit<'_, '_>,
+        manager: &mut Manager,
+        cut: &BootCutObserved,
+        progress: &mut BootLinkProgress,
+    ) -> Result<RemovedBootLink<'admin, 'held, 'pin>> {
+        if *progress != BootLinkProgress::Untouched {
+            return Err(CHANGED.into());
+        }
+        permit.current_remove(self, cut.paths())?;
+        self.current_custody(cut.paths())?;
+        let pending_sha256 = permit.require_adjacent_remove(manager, cut, self)?;
+        // Actual exclusive original marker/record and same-session live
+        // cut consumed by permit. Only the exact old literal leaf. Never
+        // retry an error, remove another object, or roll back.
+        *progress = BootLinkProgress::Attempted;
+        if unsafe {
+            libc::unlinkat(
+                self.boot.wants.file.as_raw_fd(),
+                self.boot.link.leaf.as_ptr(),
+                0,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        let after = Stamp::fd(&self.boot.link.file)?;
+        let removed = RemovedBootLink {
+            original: self,
+            after,
+            pending_sha256,
+        };
+        removed.current_custody(cut.paths())?;
+        self.boot.wants.file.sync_all()?;
+        self.units.sync_boot_ancestors(self.search.admin)?;
+        removed.current_custody(cut.paths())?;
+        *progress = BootLinkProgress::Durable;
+        // Local durability/proof completion after an attempt is allowed
+        // even if the manager deadline has since elapsed. No extra bus
+        // call or mutation here; the enclosing transaction still needs
+        // exact final manager reconciliation before marker clearance.
+        removed.current_search(cut.paths())?;
+        Ok(removed)
+    }
+}
+
+impl<'admin, 'held> BootAbsentPin<'admin, 'held> {
+    /// One exact persistent symlink publication, gated by the concrete
+    /// committed grant successor (old record stage already retired) and
+    /// same original durable marker/phase. symlinkat never replaces.
+    pub(super) fn create_link<'pin>(
+        &'pin self,
+        permit: &EnableBootLinkPermit<'_, '_>,
+        manager: &mut Manager,
+        cut: &BootCutObserved,
+        progress: &mut BootLinkProgress,
+    ) -> Result<CreatedBootLink<'admin, 'held, 'pin>> {
+        if *progress != BootLinkProgress::Untouched {
+            return Err(CHANGED.into());
+        }
+        // Only the already-derived own canonical absolute target and
+        // exact literal own leaf. Build before the adjacent live gate.
+        let target = CString::new(format!("{TARGET_PARENT}/{}", self.search.local.unit))?;
+        permit.current_create(self, cut.paths())?;
+        self.current_custody(cut.paths())?;
+        let pending_sha256 = permit.require_adjacent_create(manager, cut, self)?;
+        *progress = BootLinkProgress::Attempted;
+        if unsafe {
+            libc::symlinkat(
+                target.as_ptr(),
+                self.slot.wants.file.as_raw_fd(),
+                self.slot.leaf.as_ptr(),
+            )
+        } != 0
+        {
+            // Includes EEXIST and EINTR. Never adopt something observed
+            // after a failed/uncertain syscall or retry the publication.
+            return Err(io::Error::last_os_error().into());
+        }
+        // Only immediately after actual successful symlinkat: keep the
+        // exact native same-mount nofollow readback, root0:0/nlink1 and
+        // literal bytes. The original held directory is never reopened.
+        let link = LinkPin::open(&self.slot.wants.file, self.slot.leaf.clone(), Owner::ROOT)?;
+        if link.target.as_bytes() != target.as_bytes()
+            || link.stamp.bytes != target.as_bytes().len() as u64
+        {
+            return Err(CHANGED.into());
+        }
+        let created = CreatedBootLink {
+            original: self,
+            link,
+            pending_sha256,
+        };
+        created.current_custody(cut.paths())?;
+        self.slot.wants.file.sync_all()?;
+        self.units.sync_boot_ancestors(self.search.admin)?;
+        created.current_custody(cut.paths())?;
+        *progress = BootLinkProgress::Durable;
+        created.current_search(cut.paths())?;
+        Ok(created)
+    }
+}
+
+/// Actual newly published link, tied to the original disabled search and
+/// retained original pre-existing wants parent, plus the particular
+/// durable pending nonce. No public constructor or adopted successor.
+pub(super) struct CreatedBootLink<'admin, 'held, 'pin> {
+    original: &'pin BootAbsentPin<'admin, 'held>,
+    link: LinkPin,
+    pending_sha256: [u8; 32],
+}
+impl<'admin, 'held, 'pin> CreatedBootLink<'admin, 'held, 'pin> {
+    pub(super) fn original(&self) -> &'pin BootAbsentPin<'admin, 'held> {
+        self.original
+    }
+    pub(super) fn pending_sha256(&self) -> &[u8; 32] {
+        &self.pending_sha256
+    }
+    fn edge(&self) -> BootEdge<'_> {
+        BootEdge {
+            parent: self.original.slot.parent.stamp.id,
+            unit_authority: self.original.slot.unit_authority,
+            wants: &self.original.slot.wants,
+            link: &self.link,
+        }
+    }
+    pub(super) fn current_custody(&self, paths: &UnitPaths) -> Result<()> {
+        let original = self.original;
+        let admin = original.search.admin;
+        original.units.current(admin)?;
+        if Stamp::fd(original.units.end())?.id != original.slot.parent.stamp.id
+            || original.units.flags() != original.slot.parent.flags
+        {
+            return Err(CHANGED.into());
+        }
+        original
+            .slot
+            .check_disabled_search(&original.search.local, paths.paths())?;
+        original.slot.require_writable_same_mount()?;
+        original
+            .slot
+            .parent
+            .current(original.units.end(), Owner::ROOT)?;
+        self.edge().current(
+            original.units.end(),
+            Owner::ROOT,
+            &original.search.local.unit,
+            original.unit,
+        )?;
+        original
+            .slot
+            .parent
+            .current(original.units.end(), Owner::ROOT)?;
+        original.units.current(admin)?;
+        if original.slot.witness(&original.search.local) != original.sha256 {
+            return Err(CHANGED.into());
+        }
+        admin.check()
+    }
+    pub(super) fn current_search(&self, paths: &UnitPaths) -> Result<()> {
+        self.current_custody(paths)?;
+        let original = self.original;
+        let local = &original.search.local;
+        let admin = original.search.admin;
+        for _ in 0..2 {
+            // Sole exception is this actual new readback edge under the
+            // exact originally held protected parent. All other aliases,
+            // reverse dependency leaves/drop-ins remain forbidden.
+            local.scan_with_boot(
+                admin.root_anchor()?,
+                Some(OwnedSlot::Historical(original.unit)),
+                Some(self.edge()),
+            )?;
+            self.current_custody(paths)?;
+        }
+        Ok(())
+    }
+}
+
+fn unlinked_boot_stamp(before: Stamp, after: Stamp) -> bool {
+    before.id.kind == libc::S_IFLNK
+        && before.links == 1
+        && (Stamp {
+            links: 0,
+            changed: after.changed,
+            ..before
+        }) == after
+}
+
+fn current_unlinked_boot_link(link: &LinkPin, wants: &File, after: Stamp) -> Result<()> {
+    if !unlinked_boot_stamp(link.stamp, after)
+        || Stamp::fd(&link.file)? != after
+        || read_link(&link.file)? != link.target
+    {
+        return Err(CHANGED.into());
+    }
+    native::ensure_absent(wants, &link.leaf)?;
+    if Stamp::fd(&link.file)? != after {
+        return Err(CHANGED.into());
+    }
+    Ok(())
+}
+
+/// Actual original unlinked symlink, not merely an absent pathname.
+/// The old O_PATH descriptor is still held by the original BootLinkPin.
+pub(super) struct RemovedBootLink<'admin, 'held, 'pin> {
+    original: &'pin BootPresentPin<'admin, 'held>,
+    after: Stamp,
+    pending_sha256: [u8; 32],
+}
+impl<'admin, 'held, 'pin> RemovedBootLink<'admin, 'held, 'pin> {
+    pub(super) fn original(&self) -> &'pin BootPresentPin<'admin, 'held> {
+        self.original
+    }
+    pub(super) fn pending_sha256(&self) -> &[u8; 32] {
+        &self.pending_sha256
+    }
+    fn current_unlinked(&self) -> Result<()> {
+        current_unlinked_boot_link(
+            &self.original.boot.link,
+            &self.original.boot.wants.file,
+            self.after,
+        )
+    }
+    pub(super) fn current_custody(&self, paths: &UnitPaths) -> Result<()> {
+        self.original.current_parent(paths)?;
+        self.current_unlinked()?;
+        self.original.current_parent(paths)?;
+        self.current_unlinked()
+    }
+    pub(super) fn current_search(&self, paths: &UnitPaths) -> Result<()> {
+        self.current_custody(paths)?;
+        let original = self.original;
+        let admin = original.search.admin;
+        for _ in 0..2 {
+            // Once the original retained link is proved unlinked, use
+            // the same original enabled search roots with NO exception.
+            // The complete native lookup must now be strictly absent of
+            // every own incoming/reverse edge, not a fresh adoption.
+            original.search.local.scan_with_boot(
+                admin.root_anchor()?,
+                Some(OwnedSlot::Historical(original.unit)),
+                None,
+            )?;
+            self.current_custody(paths)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1571,6 +1973,134 @@ mod tests {
             slot.check_disabled_search(&replacement_search, &paths)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn boot_created_edge_uses_only_original_native_lookup_and_exact_held_link() -> Result<()> {
+        let f = Fixture::make()?;
+        let (parent, owned) = historical_file(&f)?;
+        let wants = f.path(&format!("{TARGET_PARENT}/{BOOT_WANTS}"));
+        let foreign = f.path(&format!("{TARGET_PARENT}/other.target.wants"));
+        for dir in [&wants, &foreign] {
+            fs::create_dir(dir)?;
+        }
+        let paths = paths();
+        let disabled = LocalSearch::prepare_origin(
+            &f.root,
+            f.owner,
+            &paths,
+            &token(),
+            f.parent,
+            Some(&owned),
+        )?;
+        let slot = BootAbsentSlot::capture(&parent, f.owner, &unit(), &owned)?;
+        let target = format!("{TARGET_PARENT}/{}", unit());
+        let leaf = wants.join(unit());
+        // Test-only isolated fixture publication; no fake BootLinkPermit,
+        // manager, Admin, or invocation of the production writer.
+        symlink(&target, &leaf)?;
+        let link = LinkPin::open(&slot.wants.file, slot.leaf.clone(), f.owner)?;
+        let edge = BootEdge {
+            parent: slot.parent.stamp.id,
+            unit_authority: slot.unit_authority,
+            wants: &slot.wants,
+            link: &link,
+        };
+        let scan =
+            || disabled.scan_with_boot(&f.root, Some(OwnedSlot::Historical(&owned)), Some(edge));
+        assert!(slot.current(&parent, f.owner, &owned).is_err());
+        assert!(
+            disabled
+                .current_slot_kind(
+                    &f.root,
+                    &paths,
+                    f.parent,
+                    Some(OwnedSlot::Historical(&owned))
+                )
+                .is_err()
+        );
+        scan()?;
+        scan()?;
+        let reverse = foreign.join(unit());
+        symlink(&target, &reverse)?;
+        assert!(scan().is_err());
+        fs::remove_file(reverse)?;
+        scan()?;
+        fs::remove_file(&leaf)?;
+        assert!(scan().is_err());
+        symlink(target, leaf)?;
+        // Even the same exact target at a new inode is not the created
+        // held link; the old O_PATH descriptor remains live.
+        assert!(scan().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn boot_removed_edge_retains_actual_old_nlink_zero_and_requires_strict_absent_lookup()
+    -> Result<()> {
+        let f = Fixture::make()?;
+        let (parent, owned) = historical_file(&f)?;
+        let wants = f.path(&format!("{TARGET_PARENT}/{BOOT_WANTS}"));
+        let foreign = f.path(&format!("{TARGET_PARENT}/other.target.wants"));
+        for dir in [&wants, &foreign] {
+            fs::create_dir(dir)?;
+        }
+        let target = format!("{TARGET_PARENT}/{}", unit());
+        let leaf = wants.join(unit());
+        symlink(&target, &leaf)?;
+        let enabled = enabled_fixture(&f, &parent, &owned)?;
+        let old = enabled.boot_link.as_ref().ok_or(CHANGED)?;
+        assert!(!unlinked_boot_stamp(old.link.stamp, old.link.stamp));
+        assert!(current_unlinked_boot_link(&old.link, &old.wants.file, old.link.stamp).is_err());
+        // Test-only synthetic unlink, not actual production write.
+        fs::remove_file(&leaf)?;
+        let after = Stamp::fd(&old.link.file)?;
+        assert!(unlinked_boot_stamp(old.link.stamp, after));
+        current_unlinked_boot_link(&old.link, &old.wants.file, after)?;
+        let changed = Stamp {
+            mode: after.mode ^ 1,
+            ..after
+        };
+        assert!(!unlinked_boot_stamp(old.link.stamp, changed));
+        let changed = Stamp {
+            bytes: after.bytes + 1,
+            ..after
+        };
+        assert!(!unlinked_boot_stamp(old.link.stamp, changed));
+        let changed = Stamp { links: 1, ..after };
+        assert!(!unlinked_boot_stamp(old.link.stamp, changed));
+        let mut changed = after;
+        changed.id.ino ^= 1;
+        assert!(!unlinked_boot_stamp(old.link.stamp, changed));
+        assert!(
+            enabled
+                .current_slot_kind(
+                    &f.root,
+                    &paths(),
+                    f.parent,
+                    Some(OwnedSlot::Historical(&owned))
+                )
+                .is_err()
+        );
+        let scan = || enabled.scan_with_boot(&f.root, Some(OwnedSlot::Historical(&owned)), None);
+        current_unlinked_boot_link(&old.link, &old.wants.file, after)?;
+        scan()?;
+        scan()?;
+        let reverse = foreign.join(unit());
+        symlink(&target, &reverse)?;
+        assert!(scan().is_err());
+        fs::remove_file(reverse)?;
+        scan()?;
+        symlink(&target, &leaf)?;
+        assert!(current_unlinked_boot_link(&old.link, &old.wants.file, after).is_err());
+        assert!(scan().is_err());
+        fs::remove_file(&leaf)?;
+        fs::rename(&wants, f.path(&format!("{TARGET_PARENT}/old-wants")))?;
+        fs::create_dir(&wants)?;
+        // The old retained directory must still be named at its original
+        // route; absence in a replacement directory is not proof.
+        assert!(old.wants.current(&parent, f.owner).is_err());
         Ok(())
     }
 

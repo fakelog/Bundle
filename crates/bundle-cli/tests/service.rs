@@ -256,7 +256,8 @@ fn service_cli_pack_sign_verify_are_data_only() {
         assert!(!plan.status.success());
         assert!(String::from_utf8_lossy(&plan.stderr).contains("root UID/GID"));
     }
-    // Boot planning alone is read-only: no confirm or writer grammar.
+    // Boot planning alone is read-only, and incomplete writer grammar
+    // cannot be interpreted as an explicit approval.
     for args in [
         vec![
             p("service"),
@@ -293,6 +294,49 @@ fn service_cli_pack_sign_verify_are_data_only() {
         let out = run(&args);
         assert!(!out.status.success());
         assert!(out.stdout.is_empty());
+    }
+    for (op, historical) in [("enable-boot", false), ("disable-boot", true)] {
+        let mut args = vec![
+            p("service"),
+            p(op),
+            id,
+            p("--expected-digest"),
+            d,
+            p("--expected-publisher"),
+            publisher,
+        ];
+        if historical {
+            args.extend([p("--expected-activation-plan-sha256"), p(&expected)]);
+        }
+        args.extend([
+            p("--expected-boot-plan-sha256"),
+            p(&expected),
+            p("--confirm"),
+            p("--json"),
+        ]);
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(1));
+        let receipt: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(receipt["status"], "blocked");
+        assert_eq!(receipt["phase"], "preflight");
+        for key in [
+            "pending_durability",
+            "record_durability",
+            "retirement_durability",
+            "link_durability",
+            "pending_clear",
+        ] {
+            assert_eq!(receipt[key], "not_attempted");
+        }
+        assert!(receipt.get("boot_authorized").is_none());
+        assert!(receipt.get("configured_boot").is_none());
+        assert_eq!(receipt["start_requested"], false);
+        assert_eq!(receipt["job_attempted"], false);
+        assert_eq!(receipt["reload_requested"], false);
+        args.remove(args.len() - 2);
+        let unconfirmed = run(&args);
+        assert!(!unconfirmed.status.success());
+        assert!(unconfirmed.stdout.is_empty());
     }
     let status = run(&[p("service"), p("status"), id, p("--json")]);
     assert_eq!(status.status.code(), Some(1));
