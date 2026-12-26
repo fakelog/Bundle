@@ -7,8 +7,10 @@ mod activation;
 mod definition_files;
 mod definition_targets;
 mod installed;
+mod lifecycle;
 mod materialize;
 mod native;
+mod owned_definition;
 mod pending_fence;
 mod policy;
 mod unit_evidence;
@@ -23,8 +25,17 @@ pub(super) use definition_targets::LocalDefinitionTargets;
 // Exact positive installed authority is composed with manager state only
 // by the definition transaction; not authority to run a payload.
 pub(super) use installed::{AccountEvidence, InstalledAuthority};
+pub(super) use lifecycle::{
+    FencedLifecycle, FinalLifecycleProof, OwnedObservation, StartPlanningWitness,
+    start as start_service, start_plan as service_start_plan, status as service_status,
+    stop as stop_service,
+};
+#[allow(unused_imports)]
+pub(super) use native::ServiceMainPin;
 use native::{Admin, CHANGED, Route, Stamp};
 pub(super) use native::{AdministratorAnchor, HostProof};
+#[allow(unused_imports)]
+pub(super) use owned_definition::OwnedDefinition;
 use policy::{Effective, PolicyPin, hex, token, valid_sha};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
@@ -63,9 +74,16 @@ enum LockState {
     Released,
     Poisoned,
 }
-struct Root {
+/// One original var-root flock OFD, independent of any current package,
+/// policy, account or code proof. Historical reduction/status never open
+/// the complete positive Root. Full Root owns this same lock (no cloning,
+/// upgrade, or second lock/registry).
+struct StoreLock {
     lock: Cell<LockState>,
     var: Route,
+}
+struct Root {
+    store: StoreLock,
     etc: Route,
     objects: Leaf,
     records: Leaf,
@@ -113,13 +131,13 @@ impl Leaf {
         self.stamp.check_dir_named(parent, &self.leaf, &self.file)
     }
 }
-impl Root {
+impl StoreLock {
     fn open(admin: &Admin, exclusive: bool) -> Result<Self> {
-        admin.check()?;
-        let var = Route::fixed(&["var", "lib", "bundle-services"], true)?;
-        let etc = Route::fixed(&["etc", "bundle-services"], false)?;
-        // The actual held fixed store-root directory is the single cooperating
-        // writer lock. No lock file or root path is created by plan or install.
+        // Historical reduction does not require executable code backing.
+        // The positive Root below separately enforces the exact original
+        // executable mount contract; both use the identical persistent
+        // private var-root directory and actual one flock OFD.
+        let var = Route::fixed_from_admin(admin, &["var", "lib", "bundle-services"], false)?;
         if exclusive {
             var.end().try_lock().map_err(|_| "service store busy")?;
         } else {
@@ -127,18 +145,131 @@ impl Root {
                 .try_lock_shared()
                 .map_err(|_| "service store busy")?;
         }
-        let objects = Leaf::directory(var.end(), "objects", 0, 0, 0o700)?;
-        let records = Leaf::directory(var.end(), "records", 0, 0, 0o700)?;
-        let data = Leaf::directory(var.end(), "data", 0, 0, 0o700)?;
-        let config = Leaf::directory(etc.end(), "config", 0, 0, 0o700)?;
-        let policy = Leaf::directory(etc.end(), "policy", 0, 0, 0o700)?;
-        let r = Self {
+        let lock = Self {
             lock: Cell::new(if exclusive {
                 LockState::Exclusive
             } else {
                 LockState::Shared
             }),
             var,
+        };
+        lock.current(admin)?;
+        Ok(lock)
+    }
+    fn current(&self, admin: &Admin) -> Result<()> {
+        // store_root_anchor already requalifies the original Admin
+        // credentials, proc custody and native slash with S2's existing
+        // ownership/mode contract. Route::current checks its held and named
+        // hierarchy once against that same original slash identity.
+        let actual_root = Stamp::fd(admin.store_root_anchor()?)?.id;
+        if self.var.stamps().next().is_none_or(|s| s.id != actual_root) {
+            return Err(CHANGED.into());
+        }
+        self.var.current()
+    }
+    fn exclusive_phase(&self) -> Result<()> {
+        if self.lock.get() != LockState::Exclusive {
+            return Err("service mutation requires the original held exclusive Store lock".into());
+        }
+        Ok(())
+    }
+    fn require_exclusive(&self, admin: &Admin) -> Result<()> {
+        self.exclusive_phase()?;
+        self.current(admin)
+    }
+    fn require_positive_backing(&self) -> Result<()> {
+        positive_backing_flags(self.var.mount_flags()?)
+    }
+    fn sync_ancestors(&self, admin: &Admin) -> Result<()> {
+        self.require_exclusive(admin)?;
+        self.var.sync_ancestors()?;
+        self.require_exclusive(admin)
+    }
+    /// Actual fixed native mounted prefixes; no code or current policy
+    /// contents needed for a historical unit's mount-dependency check.
+    fn actual_mount_dependencies(&self, admin: &Admin) -> Result<Vec<String>> {
+        self.current(admin)?;
+        let mounted = self.mounted_prefixes()?;
+        self.current(admin)?;
+        Ok(mounted)
+    }
+    // Only an already-qualified current caller may use the captured route
+    // calculation. No fresh lookup or separate Store lock acquisition.
+    fn mounted_prefixes(&self) -> Result<Vec<String>> {
+        let marks = self.var.stamps().collect::<Vec<_>>();
+        let names = [
+            "-.mount",
+            "var.mount",
+            "var-lib.mount",
+            "var-lib-bundle\\x2dservices.mount",
+        ];
+        if marks.len() != names.len() {
+            return Err(CHANGED.into());
+        }
+        let mut mounted = vec![names[0].to_owned()];
+        for index in 1..marks.len() {
+            if marks[index].id.mount != marks[index - 1].id.mount {
+                mounted.push(names[index].to_owned());
+            }
+        }
+        Ok(mounted)
+    }
+}
+fn positive_backing_flags(flags: u64) -> Result<()> {
+    if flags & u64::from(libc::ST_NOEXEC) != 0 {
+        return Err("service backing must allow execution".into());
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod historical_lock_tests {
+    use super::*;
+    #[test]
+    fn historical_store_slash_keeps_s2_group_compatibility_but_not_unsafe_mode() {
+        let slash = Stamp {
+            id: native::Identity {
+                mount: 1,
+                dev: (8, 1),
+                ino: 2,
+                kind: libc::S_IFDIR,
+            },
+            mode: 0o755,
+            uid: 0,
+            gid: 42,
+            links: 2,
+            bytes: 0,
+            modified: (0, 0),
+            changed: (0, 0),
+        };
+        // S2 Store routes accept a protected root-owned slash without
+        // assigning special authority to its group, unlike C3's stricter
+        // original root:root UnitPath/manager anchor. No native host read.
+        assert!(slash.dir(0, None, None, None).is_ok());
+        assert!(slash.dir(0, Some(0), None, None).is_err());
+        let writable = Stamp {
+            mode: 0o775,
+            ..slash
+        };
+        assert!(writable.dir(0, None, None, None).is_err());
+    }
+    #[test]
+    fn positive_c3_and_install_still_reject_noexec_backing() {
+        assert!(positive_backing_flags(u64::from(libc::ST_NOEXEC)).is_err());
+        assert!(positive_backing_flags(0).is_ok());
+    }
+}
+impl Root {
+    fn open(admin: &Admin, exclusive: bool) -> Result<Self> {
+        let store = StoreLock::open(admin, exclusive)?;
+        store.require_positive_backing()?;
+        let etc = Route::fixed_from_admin(admin, &["etc", "bundle-services"], false)?;
+        let objects = Leaf::directory(store.var.end(), "objects", 0, 0, 0o700)?;
+        let records = Leaf::directory(store.var.end(), "records", 0, 0, 0o700)?;
+        let data = Leaf::directory(store.var.end(), "data", 0, 0, 0o700)?;
+        let config = Leaf::directory(etc.end(), "config", 0, 0, 0o700)?;
+        let policy = Leaf::directory(etc.end(), "policy", 0, 0, 0o700)?;
+        let root = Self {
+            store,
             etc,
             objects,
             records,
@@ -146,21 +277,22 @@ impl Root {
             config,
             policy,
         };
-        r.current(admin)?;
-        Ok(r)
+        root.current(admin)?;
+        Ok(root)
+    }
+    fn store_lock(&self) -> &StoreLock {
+        &self.store
     }
     fn require_exclusive(&self, admin: &Admin) -> Result<()> {
-        if self.lock.get() != LockState::Exclusive {
-            return Err("service mutation requires the original held exclusive Store lock".into());
-        }
+        self.store.exclusive_phase()?;
         self.current(admin)
     }
     fn current(&self, admin: &Admin) -> Result<()> {
-        admin.check()?;
-        self.var.current()?;
+        self.store.current(admin)?;
+        self.store.require_positive_backing()?;
         self.etc.current()?;
         for leaf in [&self.objects, &self.records, &self.data] {
-            leaf.current(self.var.end())?;
+            leaf.current(self.store.var.end())?;
         }
         for leaf in [&self.config, &self.policy] {
             leaf.current(self.etc.end())?;
@@ -168,10 +300,10 @@ impl Root {
         Ok(())
     }
     fn sync_ancestors(&self, admin: &Admin) -> Result<()> {
-        self.current(admin)?;
-        self.var.sync_ancestors()?;
+        self.require_exclusive(admin)?;
+        self.store.var.sync_ancestors()?;
         self.etc.sync_ancestors()?;
-        self.current(admin)
+        self.require_exclusive(admin)
     }
 }
 
@@ -582,9 +714,9 @@ impl Observation {
             "install"
         };
         let mut h = Witness::new();
-        h.u64(root.var.mount_flags()?);
+        h.u64(root.store.var.mount_flags()?);
         h.u64(root.etc.mount_flags()?);
-        for s in root.var.stamps().chain(root.etc.stamps()) {
+        for s in root.store.var.stamps().chain(root.etc.stamps()) {
             h.dir(s)
         }
         for l in [

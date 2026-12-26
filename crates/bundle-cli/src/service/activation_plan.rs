@@ -8,7 +8,7 @@ use bundle_core::{
 };
 use bundle_format::service::VerifiedServiceSnapshot;
 use bundle_fs::tree;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use sha2::{Digest, Sha256};
 
 // Strict historical codec: no persisted positive activation authority.
@@ -18,7 +18,57 @@ pub(super) use record::{ActivationRecord, MAX_ACTIVATION_RECORD_BYTES, MAX_DEFIN
 
 const IDENTITY_DOMAIN: &[u8] = b"Bundle.ServiceIdentity.v1\0";
 const PLAN_DOMAIN: &[u8] = b"Bundle.ServiceActivationPlan.v1\0";
-const TEMPLATE: &str = "root-directory-offline-v1";
+// The wire names, frozen renderer and exact manager expectation are
+// historical evidence. Never infer a template from a guard hash or argv.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub(in crate::service) enum Template {
+    #[serde(rename = "root-directory-offline-v1")]
+    OfflineV1,
+    #[serde(rename = "root-directory-offline-v2")]
+    OfflineV2,
+}
+impl<'de> Deserialize<'de> for Template {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        let value = String::deserialize(de)?;
+        match value.as_str() {
+            "root-directory-offline-v1" => Ok(Self::OfflineV1),
+            "root-directory-offline-v2" => Ok(Self::OfflineV2),
+            _ => Err(D::Error::custom("unsupported service activation template")),
+        }
+    }
+}
+impl Template {
+    fn guard_protocol(self) -> &'static str {
+        match self {
+            Self::OfflineV1 => "v1",
+            Self::OfflineV2 => "v2",
+        }
+    }
+    // The exact literal order is shared by the renderer and the typed
+    // systemd getter comparison; no author-selected paths or fallback.
+    pub(super) fn masked_paths(self) -> &'static [&'static str] {
+        match self {
+            Self::OfflineV1 => &[
+                "+/dev/shm",
+                "+/dev/pts",
+                "-+/dev/mqueue",
+                "-+/dev/hugepages",
+            ],
+            Self::OfflineV2 => &[
+                "+/dev/shm",
+                "+/dev/pts",
+                "-+/dev/mqueue",
+                "-+/dev/hugepages",
+                "+/proc/sys",
+                "-+/sys/kernel/security",
+                "-+/sys/fs/pstore",
+                "-+/sys/fs/fuse/connections",
+                "-+/sys/kernel/config",
+                "-+/dev/ptmx",
+            ],
+        }
+    }
+}
 const MEMORY_PAGE_BYTES: u64 = 4096;
 // Frozen v1 historical entry contract: minimum guard/ELF header size and
 // exact S1 empty mount placeholders and required real directories. Their
@@ -98,7 +148,7 @@ struct Account {
 struct PlanBody {
     schema: u32,
     operation: String,
-    template: String,
+    template: Template,
     id: String,
     token: String,
     sha256: String,
@@ -161,6 +211,9 @@ impl ActivationPlan {
 pub(super) struct ManagerExpectation<'a>(&'a PlanBody);
 
 impl ManagerExpectation<'_> {
+    pub(super) fn template(&self) -> Template {
+        self.0.template
+    }
     pub(super) fn id(&self) -> &str {
         &self.0.id
     }
@@ -169,6 +222,27 @@ impl ManagerExpectation<'_> {
     }
     pub(super) fn unit_name(&self) -> &str {
         &self.0.unit_name
+    }
+    pub(super) fn digest(&self) -> &str {
+        &self.0.sha256
+    }
+    pub(super) fn publisher(&self) -> &str {
+        &self.0.publisher
+    }
+    pub(super) fn installed_record_sha256(&self) -> &str {
+        &self.0.installed_record_sha256
+    }
+    pub(super) fn artifact_sha256(&self) -> &str {
+        &self.0.artifact_sha256
+    }
+    pub(super) fn manifest_sha256(&self) -> &str {
+        &self.0.manifest_sha256
+    }
+    pub(super) fn signed_resources(&self) -> &Resources {
+        &self.0.resources
+    }
+    pub(super) fn account_name(&self) -> &str {
+        &self.0.account.name
     }
     pub(super) fn uid(&self) -> u32 {
         self.0.account.uid
@@ -198,8 +272,22 @@ impl ManagerExpectation<'_> {
         self.0.limit_nofile
     }
 
+    pub(super) fn entrypoint(&self) -> &str {
+        &self.0.entrypoint
+    }
+    pub(super) fn entry_sha256(&self) -> &str {
+        &self.0.entry_sha256
+    }
+    pub(super) fn entry_len(&self) -> u64 {
+        self.0.entry_len
+    }
+    pub(super) fn guard_sha256(&self) -> &str {
+        &self.0.guard_sha256
+    }
+
     pub(super) fn argv(&self) -> Vec<String> {
         guard_arguments(
+            self.template(),
             &self.0.sha256,
             &self.0.token,
             self.0.account.uid,
@@ -273,7 +361,10 @@ pub(super) fn generate(
 ) -> Result<ActivationPlan> {
     let signer = snapshot.require_signed()?;
     let package = snapshot.package();
+    // New definitions are always the narrower offline-v2. The older
+    // frozen template remains only for exact historical records.
     render(
+        Template::OfflineV2,
         package.manifest(),
         package.manifest_bytes(),
         package.digest(),
@@ -289,6 +380,7 @@ pub(super) fn generate(
 
 #[allow(clippy::too_many_arguments)]
 fn render(
+    template: Template,
     manifest: &Manifest,
     manifest_bytes: &[u8],
     digest: &[u8; 32],
@@ -380,6 +472,7 @@ fn render(
     let entry_sha256 = hex(file.digest());
     let unit_name = format!("bundle-service-{token}.service");
     let unit_contents = unit(
+        template,
         &manifest.id,
         &digest,
         &token,
@@ -397,7 +490,7 @@ fn render(
     let body = PlanBody {
         schema: 1,
         operation: "service_activation_plan".to_owned(),
-        template: TEMPLATE.to_owned(),
+        template,
         id: manifest.id.clone(),
         token,
         sha256: digest,
@@ -453,20 +546,24 @@ fn activation_entrypoint(entrypoint: &str) -> Result<()> {
     Ok(())
 }
 
-// Frozen v1 unit renderer and argv: historical ActivationRecord validation
-// must retain these exact bytes, even if a later template is introduced.
+// Frozen per-template unit renderer and argv. Historical ActivationRecord
+// validation retains v1 bytes exactly; v2 tightens only the fixed API masks
+// and guard protocol token.
 // Only called after the exact ASCII identifiers, digests, entrypoint and
 // numeric limits have been validated. Every interpolated field has one
 // literal token spelling: no custom unit fragments, user arguments, quotes,
 // escaping, specifiers, environment expansion, path overrides or hooks.
 // The same guarded command is the only ExecStart, even for a trusted key.
 // The headless template masks named shm, pts, mqueue and hugepage paths;
-// the guard must qualify the ptmx-to-pts symlink and actual masked mounts.
+// v2 additionally masks the whole proc/sys tree, four fixed optional
+// sysfs API leaves and ptmx; the guard must qualify actual masks/absence
+// and the safe ptmx alternative, never just these configured names.
 // Deny named SysV/POSIX queue operations explicitly, not all IPC: anonymous
 // pipes, mmap and threads are still supported subject to the actual filter.
 // This is a proposed offline template, not proof of a host information airgap.
 #[allow(clippy::too_many_arguments)]
 fn guard_arguments(
+    template: Template,
     digest: &str,
     token: &str,
     uid: u32,
@@ -482,7 +579,7 @@ fn guard_arguments(
 ) -> [String; 14] {
     [
         "/run/bundle-service-guard".into(),
-        "v1".into(),
+        template.guard_protocol().into(),
         digest.into(),
         token.into(),
         uid.to_string(),
@@ -500,6 +597,7 @@ fn guard_arguments(
 
 #[allow(clippy::too_many_arguments)]
 fn unit(
+    template: Template,
     id: &str,
     digest: &str,
     token: &str,
@@ -516,6 +614,7 @@ fn unit(
     let uid = account.uid;
     let gid = account.gid;
     let argv = guard_arguments(
+        template,
         digest,
         token,
         uid,
@@ -530,6 +629,7 @@ fn unit(
         nofile,
     )
     .join(" ");
+    let masks = template.masked_paths().join(" ");
     format!(
         "[Unit]\n\
 Description=Bundle service {id}\n\
@@ -561,7 +661,7 @@ ProtectHome=yes\n\
 MountAPIVFS=yes\n\
 BindLogSockets=no\n\
 PrivateDevices=yes\n\
-InaccessiblePaths=+/dev/shm +/dev/pts -+/dev/mqueue -+/dev/hugepages\n\
+InaccessiblePaths={masks}\n\
 PrivateMounts=yes\n\
 MountFlags=slave\n\
 PrivateTmp=disconnected\n\
@@ -615,6 +715,10 @@ WantedBy=multi-user.target\n"
 #[cfg(test)]
 pub(super) fn test_activation_plan() -> ActivationPlan {
     tests::sample_plan()
+}
+#[cfg(test)]
+pub(super) fn test_activation_plan_v2() -> ActivationPlan {
+    tests::sample_plan_v2()
 }
 
 #[cfg(test)]
@@ -737,7 +841,17 @@ mod tests {
             current: CurrentPolicyEvidence<'_>,
             guard: &str,
         ) -> Result<ActivationPlan> {
+            self.render_template(Template::OfflineV1, installed, current, guard)
+        }
+        fn render_template(
+            &self,
+            template: Template,
+            installed: InstalledEvidence<'_>,
+            current: CurrentPolicyEvidence<'_>,
+            guard: &str,
+        ) -> Result<ActivationPlan> {
             render(
+                template,
                 &self.manifest,
                 &self.manifest_bytes,
                 &self.digest,
@@ -758,6 +872,17 @@ mod tests {
 
     pub(super) fn sample_plan() -> ActivationPlan {
         Fixture::new().plan()
+    }
+    pub(super) fn sample_plan_v2() -> ActivationPlan {
+        let fixture = Fixture::new();
+        fixture
+            .render_template(
+                Template::OfflineV2,
+                fixture.installed(),
+                fixture.current(),
+                GUARD,
+            )
+            .unwrap()
     }
 
     #[test]
@@ -886,8 +1011,64 @@ mod tests {
         assert_eq!(report["installed_policy_sha256"], OLD_POLICY);
         assert_eq!(report["current_policy_sha256"], NEW_POLICY);
         assert_eq!(report["authority_sha256"], hex(&AUTHORITY));
-        assert_eq!(report["template"], TEMPLATE);
+        assert_eq!(report["template"], "root-directory-offline-v1");
+        // Independent frozen v1 structural fixture bytes, from the old
+        // renderer/ordered JSON frame before introducing the typed enum.
+        assert_eq!(a.unit_contents().len(), 2682);
+        assert_eq!(
+            a.body.unit_sha256,
+            "fbaf4b76ef550711ae84974bd10e61be4927cc9052f02a3661369b80671cdecc"
+        );
+        assert_eq!(
+            a.sha256(),
+            "241bb1cb5936ee5910b58c47c278f2dc48244ead3bbf373899cbaadea50c1dc3"
+        );
+        assert_eq!(
+            sha256(&wire),
+            "5a9f1d7ee0ca77324867c3fed33081e5b8254f857d09a2d19abfaf1cc608f756"
+        );
         assert!(!report["boot_authorized"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn offline_v2_exact_masks_protocol_and_distinct_canonical_hash() {
+        let old = sample_plan();
+        let new = sample_plan_v2();
+        let exact_masks = "+/dev/shm +/dev/pts -+/dev/mqueue -+/dev/hugepages +/proc/sys -+/sys/kernel/security -+/sys/fs/pstore -+/sys/fs/fuse/connections -+/sys/kernel/config -+/dev/ptmx";
+        let existing_masks = "+/dev/shm +/dev/pts -+/dev/mqueue -+/dev/hugepages";
+        let expected = old
+            .unit_contents()
+            .replace(
+                &format!("InaccessiblePaths={existing_masks}\n"),
+                &format!("InaccessiblePaths={exact_masks}\n"),
+            )
+            .replace(
+                "ExecStart=/run/bundle-service-guard v1 ",
+                "ExecStart=/run/bundle-service-guard v2 ",
+            );
+        // Only the fixed masks and the protocol token change in the unit.
+        assert_eq!(new.unit_contents(), expected);
+        let old_expectation = old.manager_expectation();
+        let new_expectation = new.manager_expectation();
+        assert_eq!(old_expectation.template(), Template::OfflineV1);
+        assert_eq!(new_expectation.template(), Template::OfflineV2);
+        assert_eq!(
+            new_expectation.template().masked_paths().join(" "),
+            exact_masks
+        );
+        let mut argv = old_expectation.argv();
+        assert_eq!(argv.len(), 14);
+        assert_eq!(argv[1], "v1");
+        argv[1] = "v2".into();
+        assert_eq!(new_expectation.argv(), argv);
+        assert_ne!(new.sha256(), old.sha256());
+        assert_ne!(new.body.unit_sha256, old.body.unit_sha256);
+        let wire = serde_json::to_vec(&new).unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(report["schema"], 1);
+        assert_eq!(report["template"], "root-directory-offline-v2");
+        assert_eq!(new.sha256(), plan_hash(&new.body).unwrap());
+        assert!(!new.body.boot_authorized);
     }
 
     #[test]
@@ -911,6 +1092,7 @@ mod tests {
         );
         assert_ne!(exact_unit_new_policy.sha256(), original.sha256());
         let replaced_authority = render(
+            Template::OfflineV1,
             &f.manifest,
             &f.manifest_bytes,
             &f.digest,
@@ -1031,6 +1213,7 @@ mod tests {
         let mut installed = f.installed();
         installed.manifest_sha256 = &manifest_hash;
         let err = render(
+            Template::OfflineV1,
             &manifest,
             &bytes,
             &f.digest,
@@ -1119,6 +1302,7 @@ mod tests {
             assert!(bad.validate().is_err());
             assert!(
                 render(
+                    Template::OfflineV1,
                     &bad,
                     &f.manifest_bytes,
                     &f.digest,
@@ -1141,6 +1325,7 @@ mod tests {
         installed.manifest_sha256 = &other_hash;
         assert!(
             render(
+                Template::OfflineV1,
                 &not_in_plan,
                 &other_bytes,
                 &f.digest,
@@ -1165,6 +1350,7 @@ mod tests {
         assert_eq!(long.len(), 1024);
         service::validate_entrypoint(&long).unwrap();
         let max = unit(
+            Template::OfflineV1,
             &f.manifest.id,
             &f.digest_string,
             TOKEN,

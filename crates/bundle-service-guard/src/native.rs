@@ -212,6 +212,149 @@ pub fn dir(parent: &File, name: &CStr) -> Result<File> {
     Ok(file)
 }
 
+// Only the v2 fixed optional sysfs masks use this absence lane. An
+// existing inode (including a symlink), EACCES, ELOOP, ENOTDIR, or any
+// other failure is not absence. No automount or symlink is followed.
+fn sysfs_component_at(parent: &File, name: &CStr, mount: u64) -> Result<Option<Stamp>> {
+    component(name)?;
+    let mut raw = std::mem::MaybeUninit::<libc::statx>::zeroed();
+    // SAFETY: actual retained directory, one literal component and an
+    // initialized local output record; metadata only.
+    let rc = unsafe {
+        libc::statx(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT,
+            MASK,
+            raw.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return if io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+            Ok(None)
+        } else {
+            Err(Fault::Mounts)
+        };
+    }
+    let raw = unsafe { raw.assume_init() };
+    Ok(Some(sysfs_component_stamp(&raw, mount)?))
+}
+
+fn sysfs_component_stamp(s: &libc::statx, mount: u64) -> Result<Stamp> {
+    // Classify a successful name without opening it first. The genuine
+    // VFS statx result reports automount attributes and the mount ID.
+    let automount = libc::STATX_ATTR_AUTOMOUNT as u64;
+    let no_automount = s.stx_attributes_mask & automount != 0 && s.stx_attributes & automount == 0;
+    if s.stx_mask & MASK != MASK
+        || !no_automount
+        || s.stx_mnt_id != mount
+        || u32::from(s.stx_mode) & libc::S_IFMT != libc::S_IFDIR
+        || s.stx_uid != 0
+        || s.stx_gid != 0
+        || s.stx_mode & 0o022 != 0
+    {
+        return Err(Fault::Mounts);
+    }
+    Ok(Stamp {
+        mount: s.stx_mnt_id,
+        dev: (s.stx_dev_major, s.stx_dev_minor),
+        inode: s.stx_ino,
+        mode: u32::from(s.stx_mode),
+        uid: s.stx_uid,
+        gid: s.stx_gid,
+        links: s.stx_nlink,
+        len: s.stx_size,
+        rdev: (s.stx_rdev_major, s.stx_rdev_minor),
+        mtime: (s.stx_mtime.tv_sec, s.stx_mtime.tv_nsec),
+        ctime: (s.stx_ctime.tv_sec, s.stx_ctime.tv_nsec),
+    })
+}
+
+fn sysfs_directory(file: &File, mount: u64) -> Result<Stamp> {
+    let stamp = Stamp::fd(file)?;
+    let flags = vfs(file)?;
+    if !stamp.dir()
+        || stamp.mount != mount
+        || stamp.uid != 0
+        || stamp.gid != 0
+        || stamp.perm() & 0o022 != 0
+        || fs_kind(file)? != SYSFS
+        || !flags.ro
+        || !flags.nodev
+        || !flags.nosuid
+        || !flags.noexec
+    {
+        return Err(Fault::Mounts);
+    }
+    Ok(stamp)
+}
+
+/// Prove absence of a fixed optional v2 mask target (or an exact
+/// missing ancestor) beneath the already qualified genuine RO sysfs.
+/// Every existing parent is held, classified on the original same
+/// sysfs mount, and reselected by the same literal component. A present
+/// target without its exact mask is never accepted. No device or
+/// sysfs file contents, symlinks, directory inventory or automounts.
+#[derive(Debug, Eq, PartialEq)]
+pub struct SysfsAbsence {
+    // Exact original first absent literal and all existing named/held
+    // ancestor stamps, including the original qualified sysfs root.
+    missing_at: usize,
+    parents: Vec<Stamp>,
+}
+pub fn sysfs_literal_absent(base: &File, parts: &[&CStr], mount: u64) -> Result<SysfsAbsence> {
+    if parts.is_empty() {
+        return Err(Fault::Mounts);
+    }
+    let base_stamp = sysfs_directory(base, mount)?;
+    let mut chain: Vec<(&CStr, File, Stamp)> = Vec::new();
+    for (i, &name) in parts.iter().enumerate() {
+        let parent = chain.last().map(|(_, f, _)| f).unwrap_or(base);
+        let before = sysfs_directory(parent, mount)?;
+        let Some(named) = sysfs_component_at(parent, name, mount)? else {
+            if sysfs_directory(base, mount)? != base_stamp {
+                return Err(Fault::Mounts);
+            }
+            let mut ancestor = base;
+            let mut parents = vec![base_stamp];
+            for (component, file, expected) in &chain {
+                if sysfs_directory(file, mount)? != *expected
+                    || sysfs_component_at(ancestor, component, mount)? != Some(*expected)
+                {
+                    return Err(Fault::Mounts);
+                }
+                parents.push(*expected);
+                ancestor = file;
+            }
+            if sysfs_directory(parent, mount)? != before
+                || sysfs_component_at(parent, name, mount)?.is_some()
+                || sysfs_directory(parent, mount)? != before
+            {
+                return Err(Fault::Mounts);
+            }
+            return Ok(SysfsAbsence {
+                missing_at: i,
+                parents,
+            });
+        };
+        if i + 1 == parts.len() {
+            return Err(Fault::Mounts);
+        }
+        // The named successful metadata was a same-mount genuine
+        // non-automount directory before this O_PATH classification.
+        let child = dir(parent, name)?;
+        let child_stamp = sysfs_directory(&child, mount)?;
+        if child_stamp != named
+            || sysfs_component_at(parent, name, mount)? != Some(child_stamp)
+            || sysfs_directory(parent, mount)? != before
+        {
+            return Err(Fault::Mounts);
+        }
+        chain.push((name, child, child_stamp));
+    }
+    Err(Fault::Mounts)
+}
+
 /// O_PATH qualification before any data open, then exact same regular
 /// named and held identity. The parent is already proven read-only host
 /// authority or a genuine kernel API directory; no source path traversal.
@@ -435,4 +578,39 @@ pub fn directory_names(directory: &File, limit: usize) -> Result<Vec<Vec<u8>>> {
         return Err(Fault::Native);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v2_optional_sysfs_ancestor_statx_requires_exact_nonautomount_directory() {
+        fn valid() -> libc::statx {
+            let mut s: libc::statx = unsafe { std::mem::zeroed() };
+            s.stx_mask = MASK;
+            s.stx_attributes_mask = libc::STATX_ATTR_AUTOMOUNT as u64;
+            s.stx_mnt_id = 42;
+            s.stx_mode = (libc::S_IFDIR | 0o755) as u16;
+            s.stx_ino = 1;
+            s
+        }
+        let expected = sysfs_component_stamp(&valid(), 42).unwrap();
+        assert!(expected.dir());
+        assert_eq!(expected.mount, 42);
+        let invalid: [fn(&mut libc::statx); 7] = [
+            |s| s.stx_mask &= !libc::STATX_MNT_ID,
+            |s| s.stx_attributes_mask = 0,
+            |s| s.stx_attributes = libc::STATX_ATTR_AUTOMOUNT as u64,
+            |s| s.stx_mnt_id = 43,
+            |s| s.stx_mode = (libc::S_IFLNK | 0o777) as u16,
+            |s| s.stx_uid = 1,
+            |s| s.stx_mode |= 0o022,
+        ];
+        for change in invalid {
+            let mut s = valid();
+            change(&mut s);
+            assert!(sysfs_component_stamp(&s, 42).is_err());
+        }
+    }
 }

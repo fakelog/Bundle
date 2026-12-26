@@ -6,7 +6,7 @@
 //! recheck both views and local activation authority around each operation.
 use super::activation_plan::{ManagerExpectation, identity_token};
 use serde::{
-    Deserialize, Deserializer,
+    Deserialize, Deserializer, Serialize,
     de::{Error, MapAccess, Visitor},
 };
 use std::{collections::HashMap, fmt};
@@ -403,6 +403,24 @@ fn mount_prefix_units(root: &str) -> Checked<Vec<String>> {
     }
     Ok(names)
 }
+// Same bounded mount-prefix validation for the loaded actual Unit and
+// a genuinely not-loaded historical Start preflight. The names are only
+// candidates; actual native custody comes from the sealed caller.
+fn check_native_mount_candidates(root: &str, actual: &[String]) -> Checked<()> {
+    let possible = mount_prefix_units(root)?;
+    if actual.len() > possible.len()
+        || !actual.iter().any(|name| name == "-.mount")
+        || actual.iter().any(|name| !possible.contains(name))
+    {
+        return Err(CheckError::Mismatch("Wants/native mount boundaries"));
+    }
+    let mut distinct = actual.to_vec();
+    distinct.sort_unstable();
+    if distinct.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(CheckError::Mismatch("Wants/native mount boundaries"));
+    }
+    Ok(())
+}
 fn dependency_candidates(
     p: &mut Properties,
     name: &'static str,
@@ -474,25 +492,131 @@ impl UnitObservation {
     /// reported names. This only compares the two exact typed inventories;
     /// it does not prove active mounts or authorize a manager operation.
     pub(super) fn check_actual_mount_dependencies(&self, actual: &[String]) -> Checked<()> {
-        let possible = mount_prefix_units(&self.wants_mounts_for[0])?;
-        if actual.len() > possible.len()
-            || !actual.iter().any(|name| name == "-.mount")
-            || actual.iter().any(|name| !possible.contains(name))
-            || self
-                .dependencies
-                .wants
-                .iter()
-                .any(|name| !actual.contains(name))
+        check_native_mount_candidates(&self.wants_mounts_for[0], actual)?;
+        if self
+            .dependencies
+            .wants
+            .iter()
+            .any(|name| !actual.contains(name))
         {
-            return Err(CheckError::Mismatch("Wants/native mount boundaries"));
-        }
-        let mut distinct = actual.to_vec();
-        distinct.sort_unstable();
-        if distinct.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(CheckError::Mismatch("Wants/native mount boundaries"));
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DependencyPhase {
+    ActiveTargetOrSlice,
+    ActiveMount,
+    InactiveShutdown,
+}
+/// Only exact fixed direct native mount boundary names and the generated
+/// unit's system.slice/sysinit/shutdown target dependencies can appear.
+/// No arbitrary author/user-provided dependency query.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct DependencyKey {
+    name: String,
+    object_path: String,
+    phase: DependencyPhase,
+}
+impl DependencyKey {
+    fn new(name: String, phase: DependencyPhase) -> Self {
+        let mut path = String::from("/org/freedesktop/systemd1/unit/");
+        // systemd bus_label_escape uses lowercase hex for every
+        // non-alphanumeric byte, including '.' and '-'.
+        for byte in name.bytes() {
+            if byte.is_ascii_alphanumeric() {
+                path.push(char::from(byte));
+            } else {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                path.push('_');
+                path.push(char::from(HEX[usize::from(byte >> 4)]));
+                path.push(char::from(HEX[usize::from(byte & 15)]));
+            }
+        }
+        Self {
+            name,
+            object_path: path,
+            phase,
+        }
+    }
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+    pub(super) fn object_path(&self) -> &str {
+        &self.object_path
+    }
+    pub(super) fn is_shutdown(&self) -> bool {
+        self.phase == DependencyPhase::InactiveShutdown
+    }
+}
+pub(super) fn start_dependency_keys(
+    unit: &UnitObservation,
+    actual_mounts: &[String],
+) -> Checked<Vec<DependencyKey>> {
+    // This first validates the bounded exact native mount-prefix set,
+    // and every reported Wants mount must match an actual boundary.
+    unit.check_actual_mount_dependencies(actual_mounts)?;
+    Ok(validated_direct_start_keys(actual_mounts))
+}
+/// The passive/fresh pre-fence lane may genuinely observe NotLoaded.
+/// Derive exactly the same direct fixed keys from the historical root
+/// and independently held actual native mount boundaries. If loaded,
+/// also validate that typed Unit's exact expected root and Wants set.
+pub(super) fn start_plan_dependency_keys(
+    expectation: &ManagerExpectation<'_>,
+    unit: Option<&UnitObservation>,
+    actual_mounts: &[String],
+) -> Checked<Vec<DependencyKey>> {
+    check_native_mount_candidates(&expectation.root_directory(), actual_mounts)?;
+    if let Some(unit) = unit {
+        unit.match_expectation(expectation)?;
+        unit.check_actual_mount_dependencies(actual_mounts)?;
+    }
+    Ok(validated_direct_start_keys(actual_mounts))
+}
+fn validated_direct_start_keys(actual_mounts: &[String]) -> Vec<DependencyKey> {
+    let mut keys = vec![
+        DependencyKey::new("system.slice".into(), DependencyPhase::ActiveTargetOrSlice),
+        DependencyKey::new(
+            "sysinit.target".into(),
+            DependencyPhase::ActiveTargetOrSlice,
+        ),
+    ];
+    let mut mounts = actual_mounts.to_vec();
+    mounts.sort_unstable();
+    keys.extend(
+        mounts
+            .into_iter()
+            .map(|name| DependencyKey::new(name, DependencyPhase::ActiveMount)),
+    );
+    keys.push(DependencyKey::new(
+        "shutdown.target".into(),
+        DependencyPhase::InactiveShutdown,
+    ));
+    keys
+}
+pub(super) fn check_start_dependency_reply(key: &DependencyKey, reply: &Message) -> Checked<()> {
+    let mut p = Properties::decode(reply)?;
+    p.equal("Id", key.name.clone())?;
+    p.equal("Names", vec![key.name.clone()])?;
+    p.equal("Following", String::new())?;
+    p.equal("LoadState", "loaded".to_owned())?;
+    p.equal("FreezerState", "running".to_owned())?;
+    p.equal("LoadError", (String::new(), String::new()))?;
+    let (id, path): (u32, OwnedObjectPath) = p.take("Job")?;
+    if job(id, path.as_str())? != Job::Idle {
+        return Err(CheckError::Mismatch("Job"));
+    }
+    let (active, sub) = match key.phase {
+        DependencyPhase::ActiveTargetOrSlice => ("active", "active"),
+        DependencyPhase::ActiveMount => ("active", "mounted"),
+        DependencyPhase::InactiveShutdown => ("inactive", "dead"),
+    };
+    p.equal("ActiveState", active.to_owned())?;
+    p.equal("SubState", sub.to_owned())?;
+    Ok(())
 }
 
 pub(super) fn check_unit_reply(
@@ -706,13 +830,6 @@ const EMPTY_PATH_FLAGS: &[&str] = &[
     "CacheDirectorySymlink",
     "LogsDirectorySymlink",
 ];
-const MASKED_PATHS: &[&str] = &[
-    "+/dev/shm",
-    "+/dev/pts",
-    "-+/dev/mqueue",
-    "-+/dev/hugepages",
-];
-
 // The manager returns resolved syscall names, not the text of @groups.
 // Check explicit minimum guard requirements and the forbidden classes in
 // the template. This is not a substitute for exact fragment contents and
@@ -846,6 +963,188 @@ fn service_outcome(value: String) -> Checked<ServiceOutcome> {
     }
 }
 
+/// Fixed diagnostic-only observation of the already authenticated owned
+/// post-job Service/Unit replies. Never part of LoadedObservation equality,
+/// authorization, actual executable identity or fence-clear proof.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub(super) struct PostJobDiagnostic {
+    schema: u8,
+    unit_phase: &'static str,
+    result: Option<&'static str>,
+    main_pid_present: Option<bool>,
+    control_pid_present: Option<bool>,
+    invocation_present: Option<bool>,
+    job_idle: Option<bool>,
+    exec_main_kind: Option<&'static str>,
+    exec_main_code: Option<i32>,
+    exec_main_status: Option<i32>,
+    // A payload can deliberately use the same exit status; never infer
+    // actual guard execution or failure identity from this hint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guard_stage_hint: Option<&'static str>,
+}
+impl PostJobDiagnostic {
+    pub(super) fn not_loaded() -> Self {
+        Self {
+            schema: 1,
+            unit_phase: "not_loaded",
+            result: None,
+            main_pid_present: None,
+            control_pid_present: None,
+            invocation_present: None,
+            job_idle: None,
+            exec_main_kind: None,
+            exec_main_code: None,
+            exec_main_status: None,
+            guard_stage_hint: None,
+        }
+    }
+    // Missing, wrongly typed or invalid optional diagnostic status fields
+    // do not become an additional predicate for the existing checker.
+    // The caller already checked this exact bounded message and Unit.
+    pub(super) fn from_verified_reply(observed: &LoadedObservation, reply: &Message) -> Self {
+        let mut diagnostic = Self {
+            schema: 1,
+            unit_phase: match observed.unit().phase() {
+                UnitPhase::Inactive => "inactive",
+                UnitPhase::Running => "running",
+                UnitPhase::Failed => "failed",
+                UnitPhase::Transitional => "transitional",
+            },
+            result: None,
+            main_pid_present: Some(observed.main_pid() != 0),
+            control_pid_present: Some(observed.control_pid() != 0),
+            invocation_present: Some(*observed.unit().invocation_id() != [0; 16]),
+            job_idle: Some(observed.unit().job() == Job::Idle),
+            exec_main_kind: None,
+            exec_main_code: None,
+            exec_main_status: None,
+            guard_stage_hint: None,
+        };
+        if let Ok(mut p) = Properties::decode(reply) {
+            diagnostic.result = p
+                .take::<String>("Result")
+                .ok()
+                .and_then(|raw| post_job_result(&raw));
+            if let (Ok(code), Ok(status)) = (
+                p.take::<i32>("ExecMainCode"),
+                p.take::<i32>("ExecMainStatus"),
+            ) {
+                if let Some(kind) = post_job_exec_kind(code, status) {
+                    diagnostic.exec_main_kind = Some(kind);
+                    diagnostic.exec_main_code = Some(code);
+                    diagnostic.exec_main_status = Some(status);
+                    if code == libc::CLD_EXITED {
+                        diagnostic.guard_stage_hint = post_job_guard_stage_hint(status);
+                    }
+                }
+            }
+        }
+        diagnostic
+    }
+}
+// Return only fixed known labels, never the actual arbitrary reply text.
+fn post_job_result(value: &str) -> Option<&'static str> {
+    Some(match value {
+        "success" => "success",
+        "resources" => "resources",
+        "protocol" => "protocol",
+        "timeout" => "timeout",
+        "exit-code" => "exit-code",
+        "signal" => "signal",
+        "core-dump" => "core-dump",
+        "watchdog" => "watchdog",
+        "start-limit-hit" => "start-limit-hit",
+        "oom-kill" => "oom-kill",
+        "exec-condition" => "exec-condition",
+        "skipped" => "skipped",
+        _ => return None,
+    })
+}
+fn post_job_exec_kind(code: i32, status: i32) -> Option<&'static str> {
+    // v257 BUS_EXEC_STATUS_VTABLE returns the actual int32 siginfo code
+    // and status. An unset ExecStatus is zero-initialized; a death is
+    // CLD_EXITED/KILLED/DUMPED. Do not report arbitrary integers.
+    match (code, status) {
+        (0, 0) => Some("not_reported"),
+        (libc::CLD_EXITED, 0..=255) => Some("exited"),
+        (libc::CLD_KILLED, 1..=64) => Some("killed"),
+        (libc::CLD_DUMPED, 1..=64) => Some("dumped"),
+        _ => None,
+    }
+}
+
+// Stable diagnostic label map from the guard Stage v1 fixed exit codes.
+// An executed package can return precisely the same code; only a native
+// observed executable pin identifies the guard or payload.
+fn post_job_guard_stage_hint(status: i32) -> Option<&'static str> {
+    Some(match status {
+        64 => "deadline_arm",
+        65 => "arguments",
+        66 => "initial_descriptors",
+        67 => "root",
+        68 => "proc",
+        69 => "initial_credentials",
+        70 => "initial_deadline",
+        71 => "mount_topology",
+        72 => "mount_code",
+        73 => "mount_state",
+        74 => "mount_config",
+        75 => "mount_code_metadata",
+        76 => "mount_state_metadata",
+        77 => "mount_config_metadata",
+        78 => "mount_guard",
+        79 => "mount_distinct",
+        80 => "mount_proc",
+        81 => "mount_sys",
+        82 => "mount_cgroup",
+        83 => "mount_run",
+        84 => "mount_tmp",
+        85 => "mount_dev",
+        86 => "mount_required_masks",
+        87 => "mount_api_inventory",
+        88 => "mount_incoming",
+        89 => "mount_os_release",
+        90 => "mount_run_contents",
+        91 => "mount_device_contents",
+        92 => "mount_epoch",
+        93 => "initial_resources",
+        94 => "inherited_network",
+        95 => "guard_artifact",
+        96 => "entry_artifact",
+        97 => "pre_filter_deadline",
+        98 => "filter_install",
+        99 => "filter_probe",
+        100 => "final_credentials",
+        101 => "final_resources",
+        102 => "final_mount_epoch",
+        103 => "final_code_metadata",
+        104 => "final_state_metadata",
+        105 => "final_config_metadata",
+        106 => "final_os_release",
+        107 => "final_descriptors",
+        108 => "final_deadline",
+        109 => "exec",
+        110 => "mountinfo_read",
+        111 => "mountinfo_bounds",
+        112 => "mount_row_count",
+        113 => "mount_row_grammar",
+        114 => "mount_numeric",
+        115 => "mount_root_path",
+        116 => "mount_target_path",
+        117 => "mount_options",
+        118 => "mount_propagation",
+        119 => "mount_duplicate_id",
+        120 => "mount_duplicate_path",
+        121 => "mount_root_missing",
+        122 => "mount_root_parent",
+        123 => "mount_ancestor",
+        124 => "mount_parent_mismatch",
+        125 => "final_v2_masks",
+        _ => return None,
+    })
+}
+
 /// Loaded config + manager-reported process fields. A running main PID
 /// could still be the launch guard; this does not prove payload identity,
 /// readiness, observed cgroup controls, or successful activation.
@@ -855,6 +1154,19 @@ pub(super) struct LoadedObservation {
     main_pid: u32,
     control_pid: u32,
     outcome: ServiceOutcome,
+    // Exact already-validated guard invocation. All variable directives
+    // in this fixed template derive from these tokens; the other manager
+    // properties were checked separately. No local or payload authority.
+    configuration_argv: Vec<String>,
+    // Retain dynamic manager reports in the historical observation lane.
+    // C3/positive observations preserve their original equality semantics
+    // and independently validate the positive resource ceiling.
+    historical_effective: Option<HistoricalEffective>,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct HistoricalEffective {
+    pub(super) memory_max_bytes: u64,
+    pub(super) tasks_max: u64,
 }
 impl LoadedObservation {
     pub(super) fn unit(&self) -> &UnitObservation {
@@ -869,12 +1181,47 @@ impl LoadedObservation {
     pub(super) fn outcome(&self) -> ServiceOutcome {
         self.outcome
     }
+    pub(super) fn configuration_argv(&self) -> &[String] {
+        &self.configuration_argv
+    }
+    pub(super) fn historical_effective(&self) -> Option<HistoricalEffective> {
+        self.historical_effective
+    }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ServiceObservation {
+    Positive,
+    HistoricalReduction,
+}
 pub(super) fn check_service_reply(
     expectation: &ManagerExpectation<'_>,
     unit: UnitObservation,
     reply: &Message,
+) -> Checked<LoadedObservation> {
+    check_service_reply_inner(expectation, unit, reply, ServiceObservation::Positive)
+}
+/// Passive historical observation/reduction only. A live effective parent
+/// cgroup limit may drift, but must not become a prerequisite to stop the
+/// exact owned invocation. All static template and process identity checks
+/// are identical; actual native ownership/PIDFD/cgroup proof is separate.
+pub(super) fn check_historical_service_reply(
+    expectation: &ManagerExpectation<'_>,
+    unit: UnitObservation,
+    reply: &Message,
+) -> Checked<LoadedObservation> {
+    check_service_reply_inner(
+        expectation,
+        unit,
+        reply,
+        ServiceObservation::HistoricalReduction,
+    )
+}
+fn check_service_reply_inner(
+    expectation: &ManagerExpectation<'_>,
+    unit: UnitObservation,
+    reply: &Message,
+    lane: ServiceObservation,
 ) -> Checked<LoadedObservation> {
     unit.match_expectation(expectation)?;
     let mut p = Properties::decode(reply)?;
@@ -898,10 +1245,13 @@ pub(super) fn check_service_reply(
     p.equal("User", expectation.uid().to_string())?;
     p.equal("Group", expectation.gid().to_string())?;
     let start: Vec<ExecCommand> = p.take("ExecStartEx")?;
-    if !matches!(start.as_slice(), [(path, argv, flags, ..)] if path == GUARD_PATH && *argv == expectation.argv() && flags.is_empty())
-    {
+    let [(path, argv, flags, ..)] = start.as_slice() else {
+        return Err(CheckError::Mismatch("ExecStartEx"));
+    };
+    if path != GUARD_PATH || *argv != expectation.argv() || !flags.is_empty() {
         return Err(CheckError::Mismatch("ExecStartEx"));
     }
+    let configuration_argv = argv.clone();
     p.equal(
         "Environment",
         vec![
@@ -938,7 +1288,9 @@ pub(super) fn check_service_reply(
     p.equal("ReadWritePaths", vec!["+/var/lib/bundle-state".to_owned()])?;
     p.equal(
         "InaccessiblePaths",
-        MASKED_PATHS
+        expectation
+            .template()
+            .masked_paths()
             .iter()
             .map(|s| s.to_string())
             .collect::<Vec<_>>(),
@@ -1004,11 +1356,13 @@ pub(super) fn check_service_reply(
         if cgroup != unit.key.cgroup_path() {
             return Err(CheckError::Mismatch("ControlGroup"));
         }
-        if effective_memory == 0 || effective_memory > expectation.memory_max_bytes() {
-            return Err(CheckError::Mismatch("EffectiveMemoryMax"));
-        }
-        if effective_tasks == 0 || effective_tasks > u64::from(expectation.tasks_max()) {
-            return Err(CheckError::Mismatch("EffectiveTasksMax"));
+        if lane == ServiceObservation::Positive {
+            if effective_memory == 0 || effective_memory > expectation.memory_max_bytes() {
+                return Err(CheckError::Mismatch("EffectiveMemoryMax"));
+            }
+            if effective_tasks == 0 || effective_tasks > u64::from(expectation.tasks_max()) {
+                return Err(CheckError::Mismatch("EffectiveTasksMax"));
+            }
         }
     }
     if matches!(unit.phase, UnitPhase::Inactive | UnitPhase::Failed)
@@ -1022,13 +1376,20 @@ pub(super) fn check_service_reply(
         main_pid,
         control_pid,
         outcome,
+        configuration_argv,
+        historical_effective: (lane == ServiceObservation::HistoricalReduction).then_some(
+            HistoricalEffective {
+                memory_max_bytes: effective_memory,
+                tasks_max: effective_tasks,
+            },
+        ),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::activation_plan::test_activation_plan;
+    use crate::service::activation_plan::{test_activation_plan, test_activation_plan_v2};
     use serde::{Serialize, Serializer, ser::SerializeMap};
     use zbus::Variant;
 
@@ -1199,7 +1560,11 @@ mod tests {
         ];
         put(&mut p, "BindReadOnlyPaths", readonly);
         texts(&mut p, "ReadWritePaths", &["+/var/lib/bundle-state"]);
-        texts(&mut p, "InaccessiblePaths", MASKED_PATHS);
+        texts(
+            &mut p,
+            "InaccessiblePaths",
+            expectation.template().masked_paths(),
+        );
         for name in ["FileDescriptorStoreMax", "NFileDescriptorStore"] {
             put(&mut p, name, 0u32);
         }
@@ -1315,6 +1680,7 @@ mod tests {
         assert_eq!(got.main_pid(), 0);
         assert_eq!(got.control_pid(), 0);
         assert_eq!(got.outcome(), ServiceOutcome::Success);
+        assert_eq!(got.configuration_argv(), expectation.argv());
 
         let other = UnitKey::from_id("org.example.other").unwrap();
         assert_eq!(
@@ -1326,6 +1692,105 @@ mod tests {
             .unwrap_err(),
             CheckError::InvalidIdentity
         );
+    }
+
+    #[test]
+    fn historical_v1_and_v2_manager_expectations_never_mix_masks_or_protocol() {
+        let old = test_activation_plan();
+        let new = test_activation_plan_v2();
+        let v1 = old.manager_expectation();
+        let v2 = new.manager_expectation();
+        let key = UnitKey::from_id(v1.id()).unwrap();
+        for (expected, foreign) in [(&v1, &v2), (&v2, &v1)] {
+            let mut m = service_map(expected);
+            let check =
+                |m: &PropertyMap| check_service_reply(expected, observation(&key), &reply(m));
+            assert!(check(&m).is_ok());
+            texts(
+                &mut m,
+                "InaccessiblePaths",
+                foreign.template().masked_paths(),
+            );
+            assert_eq!(
+                check(&m).unwrap_err(),
+                CheckError::Mismatch("InaccessiblePaths")
+            );
+            let mut m = service_map(expected);
+            let command: ExecCommand = (
+                GUARD_PATH.to_owned(),
+                foreign.argv(),
+                Vec::new(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            );
+            put(&mut m, "ExecStartEx", vec![command]);
+            assert_eq!(check(&m).unwrap_err(), CheckError::Mismatch("ExecStartEx"));
+        }
+    }
+
+    #[test]
+    fn reference_baseline_normalizes_only_fresh_exact_owned_start() {
+        use super::super::{
+            activation_plan::ActivationRecord,
+            manager_jobs::Operation,
+            manager_transport::{ReferenceBaseline, reference_baseline},
+        };
+        let plan = test_activation_plan();
+        let record = ActivationRecord::from_generated(&plan).unwrap();
+        let expectation = record.manager_expectation();
+        let key = UnitKey::from_id(expectation.id()).unwrap();
+        let fresh = check_service_reply(
+            &expectation,
+            observation(&key),
+            &reply(&service_map(&expectation)),
+        )
+        .unwrap();
+        assert_eq!(
+            reference_baseline(&record, Operation::Start, None).unwrap(),
+            ReferenceBaseline::FreshStart
+        );
+        assert_eq!(
+            reference_baseline(&record, Operation::Start, Some(&fresh)).unwrap(),
+            ReferenceBaseline::FreshStart
+        );
+        assert!(reference_baseline(&record, Operation::Stop, None).is_err());
+        assert!(reference_baseline(&record, Operation::Stop, Some(&fresh)).is_err());
+        let mut failed_unit = unit_map(&key, FileState::Disabled);
+        text(&mut failed_unit, "ActiveState", "failed");
+        text(&mut failed_unit, "SubState", "failed");
+        put(&mut failed_unit, "InvocationID", vec![0x33u8; 16]);
+        let failed_unit =
+            check_unit_reply(&key, FileState::Disabled, &reply(&failed_unit)).unwrap();
+        let mut failed_service = service_map(&expectation);
+        text(&mut failed_service, "Result", "exit-code");
+        let failed =
+            check_service_reply(&expectation, failed_unit, &reply(&failed_service)).unwrap();
+        assert!(matches!(
+            reference_baseline(&record, Operation::Start, Some(&failed)).unwrap(),
+            ReferenceBaseline::Exact(_)
+        ));
+        let enabled = check_unit_reply(
+            &key,
+            FileState::Enabled,
+            &reply(&unit_map(&key, FileState::Enabled)),
+        )
+        .unwrap();
+        let enabled =
+            check_service_reply(&expectation, enabled, &reply(&service_map(&expectation))).unwrap();
+        assert!(reference_baseline(&record, Operation::Start, Some(&enabled)).is_err());
+        let mut wrong = check_service_reply(
+            &expectation,
+            observation(&key),
+            &reply(&service_map(&expectation)),
+        )
+        .unwrap();
+        wrong.configuration_argv[1] = "foreign".to_owned();
+        assert!(reference_baseline(&record, Operation::Start, Some(&wrong)).is_err());
     }
 
     #[test]
@@ -1360,6 +1825,107 @@ mod tests {
             check_manager_reply(&reply(&m)),
             Err(CheckError::WrongType("Version"))
         );
+    }
+
+    #[test]
+    fn start_dependency_keys_are_native_bound_and_exact_active_idle() {
+        let plan = test_activation_plan();
+        let key = UnitKey::from_id(plan.manager_expectation().id()).unwrap();
+        let unit = observation(&key);
+        let actual = ["-.mount".to_owned(), "var.mount".to_owned()];
+        let keys = start_dependency_keys(&unit, &actual).unwrap();
+        assert_eq!(
+            start_plan_dependency_keys(&plan.manager_expectation(), None, &actual).unwrap(),
+            keys
+        );
+        assert_eq!(
+            start_plan_dependency_keys(&plan.manager_expectation(), Some(&unit), &actual).unwrap(),
+            keys
+        );
+        assert!(
+            start_plan_dependency_keys(
+                &plan.manager_expectation(),
+                None,
+                &["-.mount".into(), "foreign.mount".into()]
+            )
+            .is_err()
+        );
+        assert!(
+            start_plan_dependency_keys(
+                &plan.manager_expectation(),
+                Some(&unit),
+                &["-.mount".into()]
+            )
+            .is_err()
+        );
+        assert!(keys.last().unwrap().is_shutdown());
+        assert!(keys[..keys.len() - 1].iter().all(|k| !k.is_shutdown()));
+        assert_eq!(
+            keys.iter().map(DependencyKey::name).collect::<Vec<_>>(),
+            [
+                "system.slice",
+                "sysinit.target",
+                "-.mount",
+                "var.mount",
+                "shutdown.target"
+            ]
+        );
+        assert_eq!(
+            keys[2].object_path(),
+            "/org/freedesktop/systemd1/unit/_2d_2emount"
+        );
+        assert!(start_dependency_keys(&unit, &["-.mount".into(), "foreign.mount".into()]).is_err());
+        assert!(start_dependency_keys(&unit, &["-.mount".into()]).is_err());
+        for key in &keys {
+            let mut map = PropertyMap::new();
+            text(&mut map, "Id", key.name());
+            texts(&mut map, "Names", &[key.name()]);
+            text(&mut map, "Following", "");
+            text(&mut map, "LoadState", "loaded");
+            text(&mut map, "FreezerState", "running");
+            put(&mut map, "LoadError", (String::new(), String::new()));
+            put(
+                &mut map,
+                "Job",
+                (0u32, OwnedObjectPath::try_from("/").unwrap()),
+            );
+            let (active, sub) = match key.phase {
+                DependencyPhase::ActiveTargetOrSlice => ("active", "active"),
+                DependencyPhase::ActiveMount => ("active", "mounted"),
+                DependencyPhase::InactiveShutdown => ("inactive", "dead"),
+            };
+            text(&mut map, "ActiveState", active);
+            text(&mut map, "SubState", sub);
+            assert!(check_start_dependency_reply(key, &reply(&map)).is_ok());
+            text(&mut map, "ActiveState", "activating");
+            assert_eq!(
+                check_start_dependency_reply(key, &reply(&map)),
+                Err(CheckError::Mismatch("ActiveState"))
+            );
+            text(&mut map, "ActiveState", active);
+            put(
+                &mut map,
+                "Job",
+                (
+                    8u32,
+                    OwnedObjectPath::try_from("/org/freedesktop/systemd1/job/8").unwrap(),
+                ),
+            );
+            assert_eq!(
+                check_start_dependency_reply(key, &reply(&map)),
+                Err(CheckError::Mismatch("Job"))
+            );
+            put(
+                &mut map,
+                "Job",
+                (0u32, OwnedObjectPath::try_from("/").unwrap()),
+            );
+            texts(&mut map, "Names", &[key.name(), "foreign.target"]);
+            assert_eq!(
+                check_start_dependency_reply(key, &reply(&map)),
+                Err(CheckError::Mismatch("Names"))
+            );
+        }
     }
 
     #[test]
@@ -1567,6 +2133,83 @@ mod tests {
     }
 
     #[test]
+    fn post_job_diagnostic_is_bounded_and_does_not_change_loaded_acceptance() {
+        let plan = test_activation_plan();
+        let expectation = plan.manager_expectation();
+        let key = UnitKey::from_id(expectation.id()).unwrap();
+        let mut u = unit_map(&key, FileState::Disabled);
+        text(&mut u, "ActiveState", "failed");
+        text(&mut u, "SubState", "failed");
+        put(&mut u, "InvocationID", vec![0x55u8; 16]);
+        let observe = |m: &PropertyMap| {
+            let unit = check_unit_reply(&key, FileState::Disabled, &reply(&u)).unwrap();
+            let message = reply(m);
+            let loaded = check_service_reply(&expectation, unit, &message).unwrap();
+            PostJobDiagnostic::from_verified_reply(&loaded, &message)
+        };
+        let mut m = service_map(&expectation);
+        text(&mut m, "Result", "exit-code");
+        put(&mut m, "ExecMainCode", libc::CLD_EXITED);
+        put(&mut m, "ExecMainStatus", 126i32);
+        let failure = observe(&m);
+        assert_eq!(failure.unit_phase, "failed");
+        assert_eq!(failure.result, Some("exit-code"));
+        assert_eq!(failure.main_pid_present, Some(false));
+        assert_eq!(failure.control_pid_present, Some(false));
+        assert_eq!(failure.invocation_present, Some(true));
+        assert_eq!(failure.job_idle, Some(true));
+        assert_eq!(failure.exec_main_kind, Some("exited"));
+        assert_eq!(failure.exec_main_code, Some(libc::CLD_EXITED));
+        assert_eq!(failure.exec_main_status, Some(126));
+        assert!(failure.guard_stage_hint.is_none()); // Historical guard or arbitrary payload.
+        for (status, expected) in [
+            (64, Some("deadline_arm")),
+            (83, Some("mount_run")),
+            (109, Some("exec")),
+            (63, None),
+            (110, Some("mountinfo_read")),
+            (120, Some("mount_duplicate_path")),
+            (124, Some("mount_parent_mismatch")),
+            (125, Some("final_v2_masks")),
+            (126, None),
+        ] {
+            put(&mut m, "ExecMainStatus", status);
+            assert_eq!(observe(&m).guard_stage_hint, expected);
+        }
+        put(&mut m, "ExecMainCode", libc::CLD_KILLED);
+        put(&mut m, "ExecMainStatus", 64i32);
+        assert!(observe(&m).guard_stage_hint.is_none());
+        for (code, status, expected) in [
+            (0, 0, Some("not_reported")),
+            (libc::CLD_EXITED, 255, Some("exited")),
+            (libc::CLD_KILLED, 9, Some("killed")),
+            (libc::CLD_DUMPED, 11, Some("dumped")),
+            (0, 1, None),
+            (libc::CLD_EXITED, -1, None),
+            (libc::CLD_EXITED, 256, None),
+            (libc::CLD_KILLED, 0, None),
+            (libc::CLD_DUMPED, 65, None),
+            (libc::CLD_STOPPED, 19, None),
+        ] {
+            put(&mut m, "ExecMainCode", code);
+            put(&mut m, "ExecMainStatus", status);
+            let got = observe(&m);
+            assert_eq!(got.exec_main_kind, expected);
+            assert_eq!(got.exec_main_code, expected.map(|_| code));
+            assert_eq!(got.exec_main_status, expected.map(|_| status));
+        }
+        // Invalid or missing optional diagnostic fields remain unknown;
+        // the same ordinary owned static checker still accepts the reply.
+        put(&mut m, "ExecMainStatus", 0u32);
+        assert!(observe(&m).exec_main_status.is_none());
+        m.remove("ExecMainCode");
+        assert!(observe(&m).exec_main_code.is_none());
+        assert_eq!(post_job_result("raw value must not escape"), None);
+        assert_eq!(PostJobDiagnostic::not_loaded().unit_phase, "not_loaded");
+        assert!(PostJobDiagnostic::not_loaded().result.is_none());
+    }
+
+    #[test]
     fn watchdog_effective_duration_accepts_only_disabled_sentinels() {
         let plan = test_activation_plan();
         let expectation = plan.manager_expectation();
@@ -1637,6 +2280,7 @@ mod tests {
         let got = check_service_reply(&expectation, get_unit(), &reply(&s)).unwrap();
         assert_eq!(got.unit().phase(), UnitPhase::Running);
         assert_eq!(got.main_pid(), 555);
+        assert_eq!(got.historical_effective(), None);
         put(
             &mut s,
             "EffectiveMemoryMax",
@@ -1646,10 +2290,37 @@ mod tests {
             check_service_reply(&expectation, get_unit(), &reply(&s)).unwrap_err(),
             CheckError::Mismatch("EffectiveMemoryMax")
         );
-        put(&mut s, "UID", 0u32);
+        // Historical exact ownership can still be reduced despite
+        // dynamic effective resource drift. Report it, don't suppress it.
+        put(&mut s, "EffectiveTasksMax", u64::MAX);
+        let historical =
+            check_historical_service_reply(&expectation, get_unit(), &reply(&s)).unwrap();
         assert_eq!(
-            check_service_reply(&expectation, get_unit(), &reply(&s)).unwrap_err(),
-            CheckError::Mismatch("UID/GID")
+            historical.historical_effective(),
+            Some(HistoricalEffective {
+                memory_max_bytes: expectation.memory_max_bytes() + 1,
+                tasks_max: u64::MAX,
+            })
+        );
+        assert_eq!(historical.main_pid(), 555);
+        put(&mut s, "MemoryMax", u64::MAX);
+        assert_eq!(
+            check_historical_service_reply(&expectation, get_unit(), &reply(&s)).unwrap_err(),
+            CheckError::Mismatch("MemoryMax")
+        );
+        put(&mut s, "MemoryMax", expectation.memory_max_bytes());
+        put(&mut s, "UID", 0u32);
+        for check in [check_service_reply, check_historical_service_reply] {
+            assert_eq!(
+                check(&expectation, get_unit(), &reply(&s)).unwrap_err(),
+                CheckError::Mismatch("UID/GID")
+            );
+        }
+        put(&mut s, "UID", expectation.uid());
+        text(&mut s, "ControlGroup", "/foreign");
+        assert_eq!(
+            check_historical_service_reply(&expectation, get_unit(), &reply(&s)).unwrap_err(),
+            CheckError::Mismatch("ControlGroup")
         );
     }
 

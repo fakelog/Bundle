@@ -2,9 +2,9 @@
 //! replacement, cleanup or retry. Only the complete positive definition
 //! transaction calls these helpers while holding the original exclusive root.
 use super::{
-    LocalDefinitionTargets,
+    LocalDefinitionTargets, Witness,
     definition_targets::{FileRole, inert_stage_name},
-    native::{self, CHANGED, Identity, Stamp},
+    native::{self, Admin, CHANGED, Identity, Stamp},
 };
 use crate::service::activation_plan::{MAX_ACTIVATION_RECORD_BYTES, MAX_DEFINITION_UNIT_BYTES};
 use bundle_core::Result;
@@ -257,6 +257,98 @@ impl PublishedFile {
     }
     pub(super) fn sha256(&self) -> [u8; 32] {
         Sha256::digest(&self.0.bytes).into()
+    }
+}
+
+/// Existing historical native file, not a newly published successor and
+/// never a positive admission. Only the exact canonical ActivationRecord
+/// and its own byte-identical unit are opened by OwnedDefinition.
+#[allow(dead_code)]
+pub(super) struct HistoricalFile(PinnedFile);
+#[allow(dead_code)]
+impl HistoricalFile {
+    pub(super) fn read(admin: &Admin, parent: &File, role: FileRole, leaf: &CStr) -> Result<Self> {
+        let (file, stamp) = native::held_regular(
+            admin,
+            parent,
+            leaf,
+            0,
+            Some(0),
+            Some(role.final_mode()),
+            bound(role) as u64,
+        )?;
+        let bytes = native::read_exact_bytes(&file, stamp)?;
+        let proof = Self(PinnedFile {
+            role,
+            parent_identity: Stamp::fd(parent)?.id,
+            leaf: leaf.to_owned(),
+            file,
+            stamp,
+            bytes,
+            #[cfg(test)]
+            test_owner: None,
+        });
+        proof.0.current(parent, leaf)?;
+        Ok(proof)
+    }
+    pub(super) fn current_record_at(&self, parent: &File, leaf: &CStr) -> Result<()> {
+        if self.0.role != FileRole::ActivationRecord {
+            return Err(CHANGED.into());
+        }
+        self.0.current(parent, leaf)
+    }
+    pub(super) fn current_unit_at(&self, parent: &File, leaf: &CStr) -> Result<()> {
+        if self.0.role != FileRole::UnitDefinition {
+            return Err(CHANGED.into());
+        }
+        self.0.current(parent, leaf)
+    }
+    pub(super) fn leaf(&self) -> &CStr {
+        &self.0.leaf
+    }
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.0.bytes
+    }
+    pub(super) fn sha256(&self) -> [u8; 32] {
+        Sha256::digest(&self.0.bytes).into()
+    }
+    pub(super) fn authority_sha256(&self) -> [u8; 32] {
+        let mut h = Witness::with_domain(b"Bundle.ServiceHistoricalDefinitionFile.v1\0");
+        h.field(match self.0.role {
+            FileRole::ActivationRecord => b"historical-record",
+            FileRole::UnitDefinition => b"historical-unit",
+        });
+        h.field(self.0.leaf.as_bytes());
+        let p = self.0.parent_identity;
+        h.u64(p.mount);
+        h.u64(u64::from(p.dev.0));
+        h.u64(u64::from(p.dev.1));
+        h.u64(p.ino);
+        h.u64(u64::from(p.kind));
+        h.file(self.0.stamp);
+        h.field(&self.sha256());
+        h.finish_bytes()
+    }
+    #[cfg(test)]
+    pub(super) fn test_file(
+        parent: &File,
+        role: FileRole,
+        leaf: CString,
+        file: File,
+        bytes: &[u8],
+    ) -> Result<Self> {
+        let stamp = Stamp::fd(&file)?;
+        let proof = Self(PinnedFile {
+            role,
+            parent_identity: Stamp::fd(parent)?.id,
+            leaf,
+            file,
+            stamp,
+            bytes: bytes.to_vec(),
+            test_owner: Some((stamp.uid, stamp.gid)),
+        });
+        proof.0.current(parent, &proof.0.leaf)?;
+        Ok(proof)
     }
 }
 

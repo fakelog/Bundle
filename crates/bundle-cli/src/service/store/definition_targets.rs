@@ -38,7 +38,7 @@ impl FileRole {
             Self::UnitDefinition => 0o644,
         }
     }
-    fn leaf(self, token: &str) -> Result<CString> {
+    pub(super) fn leaf(self, token: &str) -> Result<CString> {
         if !valid_sha(token) {
             return Err("invalid service definition identity token".into());
         }
@@ -107,7 +107,7 @@ impl<'a> LocalDefinitionTargets<'a> {
         root.current(admin)?;
         // This optional S3 directory must have been deliberately provisioned;
         // S2 file install/plan never requires or creates it.
-        let activations = Leaf::directory(root.var.end(), "activations", 0, 0, 0o700)?;
+        let activations = Leaf::directory(root.store.var.end(), "activations", 0, 0, 0o700)?;
         let units = UnitDirectory::open(admin)?;
         let local_sha256 = witness(root, &activations, &units, &names);
         let targets = Self {
@@ -135,7 +135,7 @@ impl<'a> LocalDefinitionTargets<'a> {
     }
     pub(super) fn current_parents(&self) -> Result<()> {
         self.root.current(self.admin)?;
-        self.activations.current(self.root.var.end())?;
+        self.activations.current(self.root.store.var.end())?;
         self.units.current(self.admin)
     }
     pub(super) fn current_unit_parent_identity(&self) -> Result<Identity> {
@@ -148,7 +148,7 @@ impl<'a> LocalDefinitionTargets<'a> {
         match role {
             FileRole::ActivationRecord => {
                 self.activations.file.sync_all()?;
-                self.root.var.sync_ancestors()?;
+                self.root.store.var.sync_ancestors()?;
             }
             FileRole::UnitDefinition => {
                 self.units.sync_ancestors(self.admin)?;
@@ -312,7 +312,7 @@ impl<'a> LocalDefinitionTargets<'a> {
     fn current_absence_impl(&self, index: impl Fn() -> Result<()>) -> Result<()> {
         let parents = || -> Result<()> {
             self.root.current(self.admin)?;
-            self.activations.current(self.root.var.end())?;
+            self.activations.current(self.root.store.var.end())?;
             self.units.current(self.admin)
         };
         let absent = || -> Result<()> {
@@ -333,7 +333,7 @@ impl<'a> LocalDefinitionTargets<'a> {
 
 fn witness(root: &Root, activations: &Leaf, units: &UnitDirectory, names: &Names) -> [u8; 32] {
     let mut h = Witness::with_domain(DOMAIN);
-    for stamp in root.var.stamps() {
+    for stamp in root.store.var.stamps() {
         h.dir(stamp);
     }
     h.dir(activations.stamp);

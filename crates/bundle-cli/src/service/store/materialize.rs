@@ -355,6 +355,150 @@ fn verify_object_inner(
     mark.check_named(parent, leaf, object)?;
     Ok(mark)
 }
+/// Exact signed entrypoint in the same actual held materialized code root.
+/// This is a passive component of positive start/payload evidence, not a
+/// launch capability. Hold the original object, parent chain and actual
+/// native ordinary entry FD; no caller-supplied path or bytes.
+struct EntryDirectory {
+    leaf: CString,
+    file: File,
+    stamp: Stamp,
+}
+pub(super) struct MaterializedEntryPin<'a> {
+    admin: &'a Admin,
+    stored: &'a StoredObject,
+    object_parent: &'a File,
+    object_leaf: &'a std::ffi::CStr,
+    object: &'a File,
+    dirs: Vec<EntryDirectory>,
+    entrypoint: String,
+    leaf: CString,
+    file: File,
+    stamp: Stamp,
+    sha256: [u8; 32],
+}
+impl<'a> MaterializedEntryPin<'a> {
+    pub(super) fn capture(
+        admin: &'a Admin,
+        stored: &'a StoredObject,
+        object_parent: &'a File,
+        object_leaf: &'a std::ffi::CStr,
+        object: &'a File,
+    ) -> Result<Self> {
+        admin.check()?;
+        stored.check_custody(object_parent, object_leaf, object)?;
+        let snapshot = stored.snapshot();
+        snapshot.require_signed()?;
+        let package = snapshot.package();
+        let entrypoint = package.manifest().entrypoint.clone();
+        let range = package
+            .plan()
+            .require_entry(&entrypoint)?
+            .file()
+            .ok_or(CHANGED)?;
+        if !range.executable() || range.is_empty() {
+            return Err(CHANGED.into());
+        }
+        let components: Vec<_> = entrypoint.split('/').collect();
+        let (last, parents) = components.split_last().ok_or(CHANGED)?;
+        admin.fd_headroom(parents.len().checked_add(8).ok_or(CHANGED)?)?;
+        let mut dirs: Vec<EntryDirectory> = Vec::with_capacity(parents.len());
+        for part in parents {
+            let parent = dirs.last().map_or(&stored.root, |d| &d.file);
+            let leaf = native::name(part)?;
+            let (file, stamp) = native::child_dir(parent, &leaf, 0, Some(0), Some(0o555), true)?;
+            if stamp.id.mount != stored.root_stamp.id.mount {
+                return Err(CHANGED.into());
+            }
+            dirs.push(EntryDirectory { leaf, file, stamp });
+        }
+        let parent = dirs.last().map_or(&stored.root, |d| &d.file);
+        let leaf = native::name(last)?;
+        let (file, stamp) =
+            native::held_regular(admin, parent, &leaf, 0, Some(0), Some(0o555), range.len())?;
+        let sha256 = *range.digest();
+        if stamp.bytes != range.len() || stamp.id.mount != stored.root_stamp.id.mount {
+            return Err(CHANGED.into());
+        }
+        let pin = Self {
+            admin,
+            stored,
+            object_parent,
+            object_leaf,
+            object,
+            dirs,
+            entrypoint,
+            leaf,
+            file,
+            stamp,
+            sha256,
+        };
+        pin.current()?;
+        Ok(pin)
+    }
+    pub(super) fn current(&self) -> Result<()> {
+        self.current_custody()?;
+        if native::digest_file(&self.file, self.stamp.bytes)? != self.sha256 {
+            return Err(CHANGED.into());
+        }
+        self.current_custody()
+    }
+    pub(super) fn current_custody(&self) -> Result<()> {
+        self.admin.check()?;
+        self.stored
+            .check_custody(self.object_parent, self.object_leaf, self.object)?;
+        let root = &self.stored.root;
+        let mut parent = root;
+        for d in &self.dirs {
+            d.stamp.dir(
+                0,
+                Some(0),
+                Some(0o555),
+                Some(self.stored.root_stamp.id.mount),
+            )?;
+            native::native(&d.file)?;
+            d.stamp.check_dir_named(parent, &d.leaf, &d.file)?;
+            native::no_acl(&d.file, true)?;
+            d.stamp.check_dir_named(parent, &d.leaf, &d.file)?;
+            parent = &d.file;
+        }
+        self.stamp.regular(
+            0,
+            Some(0),
+            Some(0o555),
+            self.stored.root_stamp.id.mount,
+            self.stamp.bytes,
+        )?;
+        native::native(&self.file)?;
+        self.stamp.check_named(parent, &self.leaf, &self.file)?;
+        native::no_acl(&self.file, false)?;
+        self.stamp.check_named(parent, &self.leaf, &self.file)?;
+        for (i, d) in self.dirs.iter().enumerate().rev() {
+            let parent = if i == 0 { root } else { &self.dirs[i - 1].file };
+            d.stamp.check_dir_named(parent, &d.leaf, &d.file)?;
+        }
+        self.stored
+            .check_custody(self.object_parent, self.object_leaf, self.object)
+    }
+    /// Exact same retained positive StoredObject, not merely equal
+    /// signed entry bytes from another valid installation.
+    pub(super) fn belongs_to(&self, stored: &StoredObject) -> bool {
+        std::ptr::eq(self.stored, stored)
+    }
+    pub(super) fn stamp(&self) -> Stamp {
+        self.stamp
+    }
+    pub(super) fn sha256(&self) -> &[u8; 32] {
+        &self.sha256
+    }
+    pub(super) fn entrypoint(&self) -> &str {
+        &self.entrypoint
+    }
+    pub(super) fn admin(&self) -> &Admin {
+        self.admin
+    }
+}
+
 /// Passive custody of the exact installed package and code-root directory.
 /// This is not an installation nor authority to activate it. The enclosing
 /// InstalledAuthority retains the same store lock and object FD throughout.

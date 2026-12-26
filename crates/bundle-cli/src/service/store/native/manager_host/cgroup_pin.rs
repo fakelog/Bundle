@@ -3,12 +3,16 @@
 //! path reported by systemd alone. No unrelated hierarchy scan, PID signal,
 //! cgroup write, subtree creation or claim about later manager activity.
 #![allow(dead_code)]
+mod lifecycle;
 use super::super::{
     Admin, CHANGED, Identity, Stamp, fs_magic, held_mount_flags, name, native, openat2,
 };
 use super::{MagicPin, Namespace, Namespaces, ProcPin, Process, pidfd_open, read_bounded};
 use crate::service::store::{Witness, policy::valid_sha};
 use bundle_core::Result;
+pub(in crate::service::store) use lifecycle::{
+    ActualResources, LiveCgroup, QuiescentCgroup, StoppedCgroup,
+};
 use std::{
     ffi::{CStr, CString},
     fs::File,
@@ -355,6 +359,9 @@ impl Dir {
 /// unrelated cgroups, or child hierarchy is needed. Only this recognized
 /// exact bounded kernel pseudo-file is read, always from the original FD.
 fn populated_zero(bytes: &[u8]) -> Result<()> {
+    population_matches(bytes, false)
+}
+fn population_matches(bytes: &[u8], occupied: bool) -> Result<()> {
     if bytes.is_empty() || bytes.len() > EVENTS_MAX || !bytes.ends_with(b"\n") {
         return Err(UNAVAILABLE.into());
     }
@@ -378,10 +385,10 @@ fn populated_zero(bytes: &[u8]) -> Result<()> {
         }
         let value: u64 = number(v)?;
         if k == "populated" {
-            if value == 1 {
+            if value == 1 && !occupied {
                 return Err(POPULATED.into());
             }
-            if value != 0 {
+            if value != u64::from(occupied) {
                 return Err(UNAVAILABLE.into());
             }
             populated = true;
@@ -391,7 +398,7 @@ fn populated_zero(bytes: &[u8]) -> Result<()> {
         // Other bounded numerical event counters are not part of the
         // occupancy authority/H. They may evolve independently.
     }
-    if !populated {
+    if !populated || (occupied && !seen.contains("frozen")) {
         return Err(UNAVAILABLE.into());
     }
     Ok(())
@@ -412,6 +419,9 @@ impl Events {
         Ok(())
     }
     fn open(parent: &File) -> Result<Self> {
+        Self::open_population(parent, false)
+    }
+    fn open_population(parent: &File, occupied: bool) -> Result<Self> {
         let observed = Stamp::at(parent, c"cgroup.events")?.ok_or(UNAVAILABLE)?;
         Self::qualify(observed, parent)?;
         // The actual selected kernel regular file is classified before the
@@ -428,10 +438,13 @@ impl Events {
             file,
             stamp: observed,
         };
-        event.zero(parent)?;
+        event.current_population(parent, occupied)?;
         Ok(event)
     }
     fn zero(&self, parent: &File) -> Result<()> {
+        self.current_population(parent, false)
+    }
+    fn current_population(&self, parent: &File, occupied: bool) -> Result<()> {
         let before = Stamp::fd(&self.file)?;
         Self::qualify(before, parent)?;
         if fs_magic(&self.file)? as u32 != CGROUP2
@@ -447,7 +460,7 @@ impl Events {
         file.seek(SeekFrom::Start(0))?;
         let mut bytes = Vec::new();
         file.take(EVENTS_MAX as u64 + 1).read_to_end(&mut bytes)?;
-        populated_zero(&bytes)?;
+        population_matches(&bytes, occupied)?;
         before.check_named(parent, c"cgroup.events", &self.file)
     }
     fn witness(&self, h: &mut Witness) {
@@ -503,12 +516,10 @@ fn native_absent(parent: &File, leaf: &CStr) -> Result<()> {
     Ok(())
 }
 
-/// Retained original root/system.slice/own-cgroup proof. Strict first
-/// service-definition contract: the same absent target or same actual
-/// empty cgroup persists through publication, RefUnit and final checks.
-/// A removed kernfs object's nlink is NOT proof of absence; always inspect
-/// the original protected parent's exact named leaf. No start/stop proof.
-pub(in crate::service::store) struct CgroupPin<'a> {
+/// The one original actual host cgroup2 route and fixed own unit leaf.
+/// Both initial definition and later lifecycle observations borrow this
+/// same native parent proof. There is no target override or cgroup write.
+pub(in crate::service::store) struct LifecycleCgroupRoot<'a> {
     admin: &'a Admin,
     host: Host,
     sys: Dir,
@@ -518,10 +529,8 @@ pub(in crate::service::store) struct CgroupPin<'a> {
     mount_flags: u64,
     slice: Dir,
     unit: CString,
-    slot: Slot,
-    authority_sha256: [u8; 32],
 }
-impl<'a> CgroupPin<'a> {
+impl<'a> LifecycleCgroupRoot<'a> {
     pub(in crate::service::store) fn capture(admin: &'a Admin, token: &str) -> Result<Self> {
         if !valid_sha(token) {
             return Err(UNAVAILABLE.into());
@@ -539,8 +548,7 @@ impl<'a> CgroupPin<'a> {
         // Qualified host system.slice must already be an actual protected
         // directory. Do not infer absence from a missing/wrong ancestor.
         let slice = Dir::open(&cgroup.file, "system.slice", CGROUP2, true)?;
-        let slot = Slot::capture(&slice.file, unit.to_str()?)?;
-        let mut pin = Self {
+        Ok(Self {
             admin,
             host,
             sys,
@@ -550,12 +558,7 @@ impl<'a> CgroupPin<'a> {
             mount_flags,
             slice,
             unit,
-            slot,
-            authority_sha256: [0; 32],
-        };
-        pin.authority_sha256 = pin.witness();
-        pin.current(admin)?;
-        Ok(pin)
+        })
     }
     fn routes(&self, admin: &Admin) -> Result<()> {
         if !std::ptr::eq(self.admin, admin) || self.host.current(admin)? != self.mount {
@@ -571,11 +574,52 @@ impl<'a> CgroupPin<'a> {
         }
         self.slice.current(&self.cgroup.file)
     }
+    fn witness(&self, h: &mut Witness) {
+        // Frozen C3 witness prefix, exact same field order and values.
+        self.host.witness(h);
+        self.sys.witness(h);
+        self.fs.witness(h);
+        self.cgroup.witness(h);
+        h.field(CGROUP_MOUNT.as_bytes());
+        h.field(b"/");
+        h.u64(self.mount.id);
+        h.u64(self.mount.parent);
+        h.u64(u64::from(self.mount.dev.0));
+        h.u64(u64::from(self.mount.dev.1));
+        h.u64(self.mount_flags);
+        self.slice.witness(h);
+        h.field(self.unit.as_bytes());
+    }
+}
+
+/// Retained original root/system.slice/own-cgroup proof. Strict first
+/// service-definition contract: the same absent target or same actual
+/// empty cgroup persists through publication, RefUnit and final checks.
+/// A removed kernfs object's nlink is NOT proof of absence; always inspect
+/// the original protected parent's exact named leaf. No start/stop proof.
+pub(in crate::service::store) struct CgroupPin<'a> {
+    path: LifecycleCgroupRoot<'a>,
+    slot: Slot,
+    authority_sha256: [u8; 32],
+}
+impl<'a> CgroupPin<'a> {
+    pub(in crate::service::store) fn capture(admin: &'a Admin, token: &str) -> Result<Self> {
+        let path = LifecycleCgroupRoot::capture(admin, token)?;
+        let slot = Slot::capture(&path.slice.file, path.unit.to_str()?)?;
+        let mut pin = Self {
+            path,
+            slot,
+            authority_sha256: [0; 32],
+        };
+        pin.authority_sha256 = pin.witness();
+        pin.current(admin)?;
+        Ok(pin)
+    }
     pub(in crate::service::store) fn current(&self, admin: &Admin) -> Result<()> {
-        self.routes(admin)?;
-        self.slot.current(&self.slice.file, &self.unit)?;
-        self.slot.current(&self.slice.file, &self.unit)?;
-        self.routes(admin)?;
+        self.path.routes(admin)?;
+        self.slot.current(&self.path.slice.file, &self.path.unit)?;
+        self.slot.current(&self.path.slice.file, &self.path.unit)?;
+        self.path.routes(admin)?;
         if self.witness() != self.authority_sha256 {
             return Err(CHANGED.into());
         }
@@ -586,19 +630,7 @@ impl<'a> CgroupPin<'a> {
     }
     fn witness(&self) -> [u8; 32] {
         let mut h = Witness::with_domain(DOMAIN);
-        self.host.witness(&mut h);
-        self.sys.witness(&mut h);
-        self.fs.witness(&mut h);
-        self.cgroup.witness(&mut h);
-        h.field(CGROUP_MOUNT.as_bytes());
-        h.field(b"/");
-        h.u64(self.mount.id);
-        h.u64(self.mount.parent);
-        h.u64(u64::from(self.mount.dev.0));
-        h.u64(u64::from(self.mount.dev.1));
-        h.u64(self.mount_flags);
-        self.slice.witness(&mut h);
-        h.field(self.unit.as_bytes());
+        self.path.witness(&mut h);
         self.slot.witness(&mut h);
         h.finish_bytes()
     }

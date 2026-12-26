@@ -58,11 +58,13 @@ occurs here.
 The guard admits only the exact trusted manager-generated argv:
 
 ```text
-/run/bundle-service-guard v1 D64 token64 uid gid entry-relative entrySHA64 entryLen guardSHA64 cpuQuotaPercent effectiveMemoryBytes tasksMax nofile
+/run/bundle-service-guard v2 D64 token64 uid gid entry-relative entrySHA64 entryLen guardSHA64 cpuQuotaPercent effectiveMemoryBytes tasksMax nofile
 ```
 
-All digests/tokens are lowercase hexadecimal; numeric fields have a
-canonical decimal spelling. It consumes no author-supplied arguments or
+Fresh definitions use the exact v2 protocol; the exact v1 protocol
+retains its historical proof. No other version or mixed template is
+accepted. All digests/tokens are lowercase hexadecimal; numeric fields
+have a canonical decimal spelling. It consumes no author-supplied arguments or
 environment. The final payload gets one absolute entrypoint argument and
 only `LANG=C.UTF-8`, `BUNDLE_STATE=/var/lib/bundle-state`,
 `BUNDLE_CONFIG=/etc/bundle-config`. UID/GID must be dedicated nonzero
@@ -94,9 +96,19 @@ os-release stage must contain solely the exact root-owned ordinary
 metadata without reading its contents. PrivateTmp=disconnected's
 two child mounts must be distinct views of the same fresh tmpfs.
 PrivateDevices must be the actual read-only tmpfs with only the known
-minimal pseudo-character devices and exact symlinks; the standard
-`ptmx` symlink points into masked `pts`. Shm, pts, mqueue and hugepages
-are masked or absent where optional: no named shared IPC or PTY.
+minimal pseudo-character devices and exact symlinks. V1 requires the
+standard `ptmx` symlink into masked `pts`; v2 also recognizes the exact
+inaccessible character mask (root-owned mode 000, device 0:0) and its
+fixed 5:2 index link, never the real ptmx device. Shm, pts, mqueue and
+hugepages are masked or absent where optional: no named shared IPC or
+PTY. V2 masks the entire `/proc/sys` subtree to avoid recursive-bind
+duplicate kernel mounts. Its fixed additional sysfs masks are
+`/sys/kernel/security`, `/sys/fs/pstore`,
+`/sys/fs/fuse/connections` and `/sys/kernel/config`; a missing optional
+target is accepted only after a genuine literal ENOENT proof on the
+held qualified sysfs route. The original v2 proc/sys/dev pins,
+mask/absence and device-index identities are rechecked again before exec.
+No unknown or hidden mount is admitted.
 Unsupported kernel/API mount variants fail closed rather than broadening
 the allowlist.
 
@@ -133,8 +145,12 @@ ordinary interruptible validation; it cannot guarantee a bound for
 uninterruptible kernel I/O. Under a deliberately tiny effective CPU
 quota (for example 1%), even a structurally valid large entry may exceed
 this qualified start budget and be refused. Structural acceptance does
-not promise startup within the guard's deadline. Failures report only fixed diagnostic categories. A trusted
-manager must separately verify all artifact bytes and root policy before
+not promise startup within the guard's deadline. Returned admission
+failures exit with a fixed nonzero phase code (64–125) and attempt one
+bounded stderr line containing only the fixed phase and fault labels.
+That line may be unavailable; a later payload can also use the same exit
+codes, so these are diagnostic hints, not proof of guard identity or
+readiness. A trusted manager must separately verify all artifact bytes and root policy before
 creating a unit, and must separately identify the actual retained payload
 MainPID/exe after guarded replacement: systemd Type=exec confirms the
 guard start, not successful payload execution.
@@ -146,6 +162,6 @@ cargo test --offline --locked --target x86_64-unknown-linux-musl -p bundle-servi
 ```
 
 These are pure argument, proc-status, mountinfo, cgroup-number,
-BPF-instruction evaluator, and ELF-header tests. They do not install a
+BPF-instruction evaluator, ELF-header, and fixed failure phase/label tests. They do not install a
 filter, make probes, start a service, run the guard entrypoint, or execute
 a payload. A static build inspection is also not runtime qualification.

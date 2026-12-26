@@ -1,13 +1,15 @@
-# Service Bundle v1: artifact authoring, verification and installation
+# Service Bundle v1: artifact authoring, installation and explicit lifecycle
 
 This is a separate **non-executable** artifact for foreground Linux
 services. It is not a desktop application manifest, a portable executable,
 a systemd unit supplied by a publisher, or permission to install or run.
 The explicit root-only S2 installation materializes the verified files.
 S3c separately defines a disabled systemd unit by explicit administrator
-approval; it does not start the service or authorize boot execution. No new desktop
-permission, publisher trust, application registry, MIME association, runtime
-installation, or runtime update is introduced.
+approval; it does not start the service or authorize boot execution.
+S3d separately supports explicitly approved start and historical stop,
+with passive status. No new desktop permission, publisher trust, application
+registry, MIME association, runtime installation, or runtime update is
+introduced.
 
 ## Strict manifest
 
@@ -384,11 +386,22 @@ The plan is advisory, root-only and passive. It requires both exact local
 record/unit/marker target absence and authenticated manager negative
 observations (`GetUnit` NoSuchUnit, `GetUnitFileState` FileNotFound and
 empty persistent/runtime `GetUnitFileLinks`), not
-just a missing local filename or an unloaded unit. The versioned activation
-plan hash binds actual installed record/code/current-policy/account evidence,
+just a missing local filename or an unloaded unit. Fresh definitions use
+the fixed `root-directory-offline-v2` template and its exact v2 guard
+arguments. The same activation-record schema retains strict historical
+`root-directory-offline-v1` bytes, arguments and hash verification;
+old records and units are not automatically rewritten or adopted.
+The versioned activation plan hash binds the exact template,
+actual installed record/code/current-policy/account evidence,
 actual guard and native path/lookup absence witnesses, actual stable manager
 bus/PID1/boot epoch and ordered paths, genuine own cgroup2 absence/empty
 witness, exact generated unit text and its hash.
+V2 additionally masks the entire `/proc/sys` subtree, the fixed optional
+sysfs leaves `/sys/kernel/security`, `/sys/fs/pstore`,
+`/sys/fs/fuse/connections` and `/sys/kernel/config`, and the ptmx device.
+The actual guard must prove those masks or the exact supported optional
+absence, and the exact safe ptmx symlink into masked pts or inaccessible
+character mask; unknown or hidden mounts are not accepted.
 It does not include a caller's bus unique name, connection FD or process ID.
 It is not a transferable or durable grant. Apply acquires a fresh exclusive
 proof on the original held Store root, recomputes exact D/P/H and checks
@@ -466,6 +479,116 @@ fences do not become authority for this service. The local pair and pending
 stage may remain on partial/unknown results; the operation is not a
 cross-filesystem atomic transaction. Even if a marker clear was attempted,
 uncertain durability is reported as unknown, not success. No automatic
-recovery/removal/start/stop/enable/restart/update/rollback command is introduced
-in this definition-only stage. Future reduction must use its exact historical
-record and actual owned unit, not revived current publisher or policy trust.
+recovery, restart, enable, update, rollback or removal is introduced.
+Lifecycle commands below are separate from definition, and reduction uses
+its exact historical record and actual owned unit, not revived current
+publisher or policy trust.
+
+## Explicit start, passive status and historical stop (S3d)
+
+The disabled definition remains separate from any process action:
+
+```sh
+bundle service start-plan org.example.worker --json
+bundle service start org.example.worker --expected-digest D --expected-publisher P --expected-plan-sha256 H --confirm --json
+bundle service status org.example.worker --json
+bundle service stop org.example.worker --expected-digest D --expected-publisher P --expected-activation-plan-sha256 A --confirm --json
+```
+
+Here **H** is the fresh start plan hash; **A** is the original activation
+plan hash in the exact owned activation record. They are not interchangeable.
+Start re-admits the same installed signed artifact, historical installed
+record, account, resources, exact materialized entry and trusted guard
+under the current independently approved policy. A historical v1 unit
+still requires its exact original guard digest and v1 proof; changing the
+host guard never implicitly re-admits or rewrites that unit. The current nofile ceiling
+must be at least the historical unit's effective value; the report exposes
+the two separately as `current_limit_nofile_ceiling` and `limit_nofile`.
+A raised ceiling does not rewrite the unit or widen its actual process limit.
+A lower ceiling blocks start. The start plan binds the exact historical and
+positive authority, current policy, actual native mount boundaries, quiescent own cgroup, current
+manager epoch and typed baseline. A genuinely not-loaded unit and the exact
+fresh disabled/inactive/idle zero-invocation baseline are equivalent only
+with the actual same quiescent native proof. Other historical baselines are
+distinct. Apply recomputes the plan under a fresh exclusive Store lock;
+a different hash is not approval. No implicit start from a running unit.
+
+Status first observes the exact pending marker, without adopting it or
+loading a unit. With a pending/unknown marker the result is unverified,
+not absence or a safe opportunity to retry. Otherwise status uses the
+protected historical record/unit and the actual authenticated manager,
+independent of current publisher approval. A stopped observation also
+requires genuine native absence or recursive emptiness of its own cgroup.
+A running observation requires the genuine own MainPID PIDFD/cgroup and
+exact unit/invocation mapping; it is not a current payload-signature or
+readiness claim. Effective resource or credential drift may be reported.
+
+Stop requires the exact historical D/P/A and independently rechecks the
+actual owned definition. It does not require the current package, current
+publisher/policy approval, guard, target account NSS, or current code root.
+A genuine manager-quiescent unit with actual absent/recursively empty
+cgroup can return `already_stopped` without a reference, job or marker.
+Running reduction retains the actual original MainPID PIDFD and populated
+own cgroup, verifies exact unit/invocation, and separately proves the old
+PIDFD exited and the original own cgroup is absent or the same now-empty
+leaf. No arbitrary numeric PID signaling or replacement cgroup adoption.
+
+A process action requires the actual supported manager's held-PIDFD
+`GetUnitByPIDFD` mapping (no numeric fallback) and qualified native full
+cgroup2 hierarchy. Before Start the same live session also verifies actual
+direct mount/system.slice/sysinit/shutdown prerequisites. A new operation
+publishes one schema-2 pending marker before any manager mutation, preserving
+the existing schema-1 definition marker format. It then releases the same
+original Store lock, uses one authenticated temporary `RefUnit` and exactly
+one direct `StartUnit` or `StopUnit` job in fail mode, and retains that one
+connection/reference. PID1 still controls normal transitive dependency
+processing from the root-controlled systemd configuration; one direct
+Bundle job does not imply that PID1 never creates dependency jobs.
+The authenticated matching reply and JobRemoved completion alone are not
+proof of start/stop. Start observes the exact
+signed materialized payload as the original actual MainPID; an exact known
+still-running launch guard alone permits a bounded passive wait of at most
+25 seconds, never a second start, new main-PID pin or unknown-executable
+retry. The positive post-proof checks actual root/state/config mounts,
+namespace isolation, process restrictions, cgroup limits and the original
+PIDFD mapping. A stop verifies original process exit and genuine actual
+cgroup emptiness. The same original Store lock is reacquired nonblocking
+once for final correlated manager/native reconciliation and exact marker
+clearance, with a final queued-message check on the same authenticated
+connection immediately before the unlink, without another D-Bus call.
+No global reload, boot enablement, runtime updater or recovery
+operation is requested. A root administrator can still independently
+change or act on units outside this cooperating transaction.
+
+Read-only sessions are bounded at 45 seconds; start/stop use the original
+non-renewable 180-second lifecycle session, with five-second individual
+manager calls, a 40-second job wait, and 90-second pre-marker headroom.
+Native synchronous I/O is not forcibly interrupted by these deadlines;
+an exhausted budget prevents the next actual mutation. Already attempted
+namespace writes complete their exact durability checks. An unknown,
+partial, lost, failed, or unconfirmed action preserves its marker for
+independent administrator diagnosis, never automatic retry or repair.
+
+`started` or `stopped` (exit 0) means the exact job was correlated and
+the final actual native/manager state and durable marker clear were
+confirmed. `already_stopped` means no action was attempted and actual
+quiescence was observed. Start is a point-in-time observation of the signed
+running payload, **not** health, application readiness, or boot authorization.
+`blocked` (1) means no stage was attempted by this command. `partial`,
+`publication_unknown`, `lifecycle_unverified` and
+`clear_confirmed_local_unverified` (2) distinguish incomplete stage,
+unknown publication/clear, unconfirmed operation and confirmed clear
+followed by local drift. Separate pending durability/clear, manager
+reference/job attempt and observed job completion fields and fixed error
+diagnostics never imply an earlier marker was absent or safe to adopt.
+A failed lifecycle receipt may include `last_verified_post_job_diagnostic`,
+the last authenticated owned post-job manager observation as fixed
+phase/result and bounded process exit diagnostics, even if a later
+observation failed. On a failed Start after a correlated job, the separate
+executable observation reports only the last actual native guard or
+signed payload observation, or that no executable was observed. The guard's fixed nonzero phase exit codes (64–125)
+are diagnostic hints only: a later payload can use the same codes, and
+a reported code does not authenticate the guard or establish readiness.
+Status exit 0 is a verified point-in-time running or stopped observation,
+1 a blocked preflight, and 2 an unverified or pending observation. No status
+output authorizes a process action.

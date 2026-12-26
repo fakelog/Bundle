@@ -9,8 +9,16 @@ pub const MAX_ENTRY_BYTES: u64 = 134_217_728;
 pub const MAX_GUARD_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_ARGS_BYTES: usize = 1375;
 
+/// Exact manager-generated guard protocol; each selects one fixed proof.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Protocol {
+    V1,
+    V2,
+}
+
 #[derive(Debug)]
 pub struct Args {
+    pub protocol: Protocol,
     pub bundle: String,
     pub token: String,
     pub uid: u32,
@@ -111,9 +119,14 @@ impl Args {
         else {
             return Err(Fault::Arguments);
         };
-        if prog != GUARD_PATH || version != "v1" || !safe_entry(entry) {
+        if prog != GUARD_PATH || !safe_entry(entry) {
             return Err(Fault::Arguments);
         }
+        let protocol = match version.as_str() {
+            "v1" => Protocol::V1,
+            "v2" => Protocol::V2,
+            _ => return Err(Fault::Arguments),
+        };
         digest(bundle)?;
         digest(token)?;
         let memory = bounded(memory, 16 * 1024 * 1024, 1024 * 1024 * 1024 * 1024)?;
@@ -121,6 +134,7 @@ impl Args {
             return Err(Fault::Arguments);
         }
         Ok(Self {
+            protocol,
             bundle: bundle.clone(),
             token: token.clone(),
             uid: bounded(uid, 1, 65533)? as u32,
@@ -168,6 +182,12 @@ mod tests {
     #[test]
     fn exact_literal_manager_args_only() {
         let args = Args::parse(good()).unwrap();
+        assert_eq!(args.protocol, Protocol::V1);
+        let mut v2 = good();
+        v2[1] = "v2".into();
+        let args_v2 = Args::parse(v2).unwrap();
+        assert_eq!(args_v2.protocol, Protocol::V2);
+        assert_eq!(args_v2.entry_sha, args.entry_sha);
         assert_eq!(args.entry, "bin/worker");
         assert_eq!(args.entry_sha, [0xcc; 32]);
         assert_eq!(
@@ -176,7 +196,8 @@ mod tests {
         );
         for (i, invalid) in [
             (0, "/usr/bin/anything"),
-            (1, "v2"),
+            (1, "v3"),
+            (1, "V2"),
             (2, "ABC"),
             (3, "bb"),
             (4, "0"),

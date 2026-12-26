@@ -6,8 +6,15 @@ mod guard_pin;
 mod manager_host;
 use bundle_core::Result;
 pub(super) use guard_pin::GuardPin;
-pub(in crate::service::store) use manager_host::CgroupPin;
+#[allow(unused_imports)]
+pub(in crate::service) use manager_host::ServiceMainPin;
+#[allow(unused_imports)]
+pub(in crate::service::store) use manager_host::{
+    ActualResources, CgroupPin, LifecycleCgroupRoot, LiveCgroup, QuiescentCgroup, StoppedCgroup,
+};
 pub(in crate::service) use manager_host::{AdministratorAnchor, HostProof};
+#[allow(unused_imports)]
+pub(in crate::service::store) use manager_host::{ExecutableObservation, PayloadPin};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -361,8 +368,15 @@ pub(super) struct Route {
     mount_flags: Option<u64>,
 }
 impl Route {
-    pub(super) fn fixed(parts: &[&str], require_exec: bool) -> Result<Self> {
-        Self::open(parts, true, require_exec)
+    pub(super) fn fixed_from_admin(
+        admin: &Admin,
+        parts: &[&str],
+        require_exec: bool,
+    ) -> Result<Self> {
+        // Borrow+clone only the original authenticated slash descriptor,
+        // never the selected Store var-root flock OFD.
+        let root = admin.store_root_anchor()?.try_clone()?;
+        Self::open_from(root, parts, true, require_exec)
     }
     pub(super) fn account_etc() -> Result<Self> {
         Self::open(&["etc"], false, false)
@@ -450,28 +464,33 @@ pub(super) struct UnitDirectory {
     route: Route,
     root_identity: Identity,
     flags: u64,
+    writable: bool,
 }
 impl UnitDirectory {
     pub(super) fn open(admin: &Admin) -> Result<Self> {
+        Self::open_mode(admin, true)
+    }
+    fn open_mode(admin: &Admin, writable: bool) -> Result<Self> {
         // Walk from the exact original authenticated Administrator root FD,
         // never from an independently reacquired slash or caller path. The
         // clone is not the Store's separately locked var-root descriptor.
         let root = admin.root_anchor()?.try_clone()?;
         let root_identity = admin.root_id;
         let route = Route::open_from(root, &["etc", "systemd", "system"], false, false)?;
-        let flags = Self::qualified_flags(route.end())?;
+        let flags = Self::qualified_flags(route.end(), writable)?;
         let s = Self {
             route,
             root_identity,
             flags,
+            writable,
         };
         s.current(admin)?;
         Ok(s)
     }
-    fn qualified_flags(dir: &File) -> Result<u64> {
+    fn qualified_flags(dir: &File, writable: bool) -> Result<u64> {
         persistent(dir)?;
         let flags = held_mount_flags(dir)?;
-        if flags & libc::ST_RDONLY != 0 {
+        if writable && flags & libc::ST_RDONLY != 0 {
             return Err("service unit directory requires writable persistent local backing".into());
         }
         Ok(flags as u64)
@@ -489,7 +508,7 @@ impl UnitDirectory {
         };
         same_root()?;
         self.route.current()?;
-        if Self::qualified_flags(self.route.end())? != self.flags {
+        if Self::qualified_flags(self.route.end(), self.writable)? != self.flags {
             return Err(CHANGED.into());
         }
         for (dir, stamp) in &self.route.dirs {
@@ -500,12 +519,15 @@ impl UnitDirectory {
             no_acl(dir, true)?;
         }
         self.route.current()?;
-        if Self::qualified_flags(self.route.end())? != self.flags {
+        if Self::qualified_flags(self.route.end(), self.writable)? != self.flags {
             return Err(CHANGED.into());
         }
         same_root()
     }
     pub(super) fn sync_ancestors(&self, admin: &Admin) -> Result<()> {
+        if !self.writable {
+            return Err("historical service unit parent is read-only authority".into());
+        }
         self.current(admin)?;
         self.route.sync_ancestors()?;
         self.current(admin)
@@ -518,6 +540,30 @@ impl UnitDirectory {
     }
     pub(super) fn stamps(&self) -> impl Iterator<Item = Stamp> + '_ {
         self.route.stamps()
+    }
+}
+
+/// Historical read-only parent proof may qualify a protected native unit
+/// directory even if its backing mount is RO. It exposes neither sync nor
+/// publication; the exact C3 writer's UnitDirectory::open remains RW-only.
+#[allow(dead_code)]
+pub(super) struct HistoricalUnitDirectory(UnitDirectory);
+#[allow(dead_code)]
+impl HistoricalUnitDirectory {
+    pub(super) fn open(admin: &Admin) -> Result<Self> {
+        Ok(Self(UnitDirectory::open_mode(admin, false)?))
+    }
+    pub(super) fn current(&self, admin: &Admin) -> Result<()> {
+        self.0.current(admin)
+    }
+    pub(super) fn end(&self) -> &File {
+        self.0.end()
+    }
+    pub(super) fn flags(&self) -> u64 {
+        self.0.flags()
+    }
+    pub(super) fn stamps(&self) -> impl Iterator<Item = Stamp> + '_ {
+        self.0.stamps()
     }
 }
 
@@ -655,8 +701,18 @@ impl Admin {
     /// Borrow the exact original authenticated host root for a passive
     /// qualified load-path walk. No replacement path or new root open.
     pub(super) fn root_anchor(&self) -> Result<&File> {
+        self.route_anchor(Some(0))
+    }
+    /// S2's original fixed Store routes require a root-owned protected
+    /// native slash, but not a particular group on slash. Borrow exactly
+    /// the original authenticated Admin FD without broadening the stricter
+    /// C3/manager/UnitPath root:root anchor above.
+    pub(super) fn store_root_anchor(&self) -> Result<&File> {
+        self.route_anchor(None)
+    }
+    fn route_anchor(&self, group: Option<u32>) -> Result<&File> {
         self.check()?;
-        Stamp::fd(&self.root)?.dir(0, Some(0), None, None)?;
+        Stamp::fd(&self.root)?.dir(0, group, None, None)?;
         native(&self.root)?;
         Ok(&self.root)
     }

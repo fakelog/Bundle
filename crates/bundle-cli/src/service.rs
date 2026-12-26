@@ -1,7 +1,10 @@
-//! Separate service authoring, exact root installation and disabled unit definition.
-//! No process startup, boot enablement, desktop opener or trust enrollment.
+//! Separate service authoring, exact root installation, disabled definition
+//! and explicit fenced process lifecycle. No boot enablement, desktop opener
+//! or trust enrollment.
 mod activation_plan;
 mod manager;
+#[allow(dead_code)]
+mod manager_jobs;
 mod manager_transport;
 mod store;
 use bundle_core::{Result, service::Manifest};
@@ -22,6 +25,10 @@ const HELP: &str =
   bundle service install FILE --expected-digest D --expected-publisher P --expected-plan-sha256 H --confirm [--json]
   bundle service activate-plan ID [--json]
   bundle service activate ID --expected-digest D --expected-publisher P --expected-plan-sha256 H --confirm [--json]
+  bundle service start-plan ID [--json]
+  bundle service start ID --expected-digest D --expected-publisher P --expected-plan-sha256 H --confirm [--json]
+  bundle service status ID [--json]
+  bundle service stop ID --expected-digest D --expected-publisher P --expected-activation-plan-sha256 A --confirm [--json]
 
 Pack and sign are ordinary non-root authoring operations.
 Verify supports root and ordinary users; verification is sealed in memory.
@@ -29,7 +36,11 @@ Unsigned verification is structural only. Plan and install require root, an
 explicit signed-artifact policy and an exact reviewed install plan. Installation
 materializes files only; it never creates units, reloads or starts services.
 Activate-plan/activate are separate root-only disabled unit definition operations.
-They do not start, enable at boot or establish payload readiness. See docs/service-v1.md for required administrator provisioning.";
+They do not start, enable at boot or establish payload readiness.
+Start requires a fresh reviewed start plan and current positive authorization.
+Status and stop use exact historical ownership; stop requires its activation plan hash.
+A successful start means the actual signed payload was observed running, not ready.
+No command enables boot or retries an uncertain operation. See docs/service-v1.md for required administrator provisioning.";
 
 fn regular(path: &Path) -> Result<std::fs::File> {
     // Explicit no-symlink regular O_PATH acquisition, native inode stamp,
@@ -229,6 +240,74 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
                 super::text(plan_sha)?,
                 !tail.is_empty(),
             )?;
+        }
+        [cmd, id] if cmd == "start-plan" => {
+            output(&store::service_start_plan(super::text(id)?)?, false, 0)?;
+        }
+        [cmd, id, flag] if cmd == "start-plan" && flag == "--json" => {
+            output(&store::service_start_plan(super::text(id)?)?, true, 0)?;
+        }
+        [cmd, id] if cmd == "status" => {
+            let report = store::service_status(super::text(id)?)?;
+            output(&report, false, report.exit_code())?;
+        }
+        [cmd, id, flag] if cmd == "status" && flag == "--json" => {
+            let report = store::service_status(super::text(id)?)?;
+            output(&report, true, report.exit_code())?;
+        }
+        [
+            cmd,
+            id,
+            df,
+            digest,
+            pf,
+            publisher,
+            hf,
+            plan_sha,
+            confirm,
+            tail @ ..,
+        ] if cmd == "start"
+            && df == "--expected-digest"
+            && pf == "--expected-publisher"
+            && hf == "--expected-plan-sha256"
+            && confirm == "--confirm"
+            && (tail.is_empty() || matches!(tail,[flag] if flag=="--json")) =>
+        {
+            let report = store::start_service(
+                super::text(id)?,
+                super::text(digest)?,
+                super::text(publisher)?,
+                super::text(plan_sha)?,
+                true,
+            )?;
+            output(&report, !tail.is_empty(), report.exit_code())?;
+        }
+        [
+            cmd,
+            id,
+            df,
+            digest,
+            pf,
+            publisher,
+            hf,
+            activation_sha,
+            confirm,
+            tail @ ..,
+        ] if cmd == "stop"
+            && df == "--expected-digest"
+            && pf == "--expected-publisher"
+            && hf == "--expected-activation-plan-sha256"
+            && confirm == "--confirm"
+            && (tail.is_empty() || matches!(tail,[flag] if flag=="--json")) =>
+        {
+            let report = store::stop_service(
+                super::text(id)?,
+                super::text(digest)?,
+                super::text(publisher)?,
+                super::text(activation_sha)?,
+                true,
+            )?;
+            output(&report, !tail.is_empty(), report.exit_code())?;
         }
         _ => return Err("invalid service command (see bundle service --help)".into()),
     }

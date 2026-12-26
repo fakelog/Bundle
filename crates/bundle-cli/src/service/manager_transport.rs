@@ -10,10 +10,13 @@
 //! bound) before this adapter sees it. The smaller reply/queue limits below
 //! bound validation and retained queue count, not upstream wire allocation.
 use super::{
-    activation_plan::ActivationPlan,
+    activation_plan::{ActivationPlan, ActivationRecord},
     manager::{
         self, FileState, Freezer, Job, LoadedObservation, ServiceOutcome, UnitKey, UnitObservation,
         UnitPhase,
+    },
+    manager_jobs::{
+        self, Before, CorrelationOutcome, Correlator, ExternalLoss, Operation, ReportedDone,
     },
     store::{Administrator, AdministratorAnchor, HostProof},
 };
@@ -21,14 +24,16 @@ use futures_util::{FutureExt, StreamExt, future::try_join};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::{Cell, RefCell},
     fmt,
     num::{NonZeroU32, NonZeroUsize},
     ops::AsyncFnOnce,
+    os::fd::BorrowedFd,
     sync::Arc,
     time::{Duration, Instant},
 };
 use zbus::{
-    Connection, DynamicType, Message, MessageStream, OwnedObjectPath, OwnedVariant,
+    Connection, DynamicType, Fd, Message, MessageStream, OwnedObjectPath, OwnedVariant,
     Type as VariantType,
     connection::{AuthMechanism, Builder as ConnectionBuilder},
     message::{Flags, Type},
@@ -54,6 +59,9 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(45);
 const DEFINITION_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFINITION_HEADROOM: Duration = Duration::from_secs(60);
+const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(180);
+const LIFECYCLE_HEADROOM: Duration = Duration::from_secs(90);
+const JOB_WAIT: Duration = Duration::from_secs(40);
 
 /// Fixed diagnostic classes. Never expose arbitrary bus error messages,
 /// raw paths, manager credentials or the contents of a foreign unit.
@@ -68,6 +76,7 @@ pub(super) enum TransportError {
     InvalidReply,
     UnexpectedState,
     Properties(manager::CheckError),
+    JobCorrelation(manager_jobs::Uncertainty),
 }
 impl fmt::Display for TransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -83,6 +92,7 @@ impl fmt::Display for TransportError {
             Self::InvalidReply => "service manager reply was not authenticated or well-formed",
             Self::UnexpectedState => "service manager state differs from the supported owned unit",
             Self::Properties(e) => return fmt::Display::fmt(e, f),
+            Self::JobCorrelation(_) => "service manager job result is uncertain",
         };
         f.write_str(text)
     }
@@ -219,6 +229,7 @@ impl DefinitionTrace {
             TransportError::Stale => ("stale", None),
             TransportError::InvalidReply => ("invalid_reply", None),
             TransportError::UnexpectedState => ("unexpected_state", None),
+            TransportError::JobCorrelation(_) => ("job_correlation", None),
             TransportError::Properties(property) => match property {
                 CheckError::InvalidIdentity => ("invalid_identity", None),
                 CheckError::InvalidReply => ("invalid_properties_reply", None),
@@ -426,6 +437,69 @@ impl SignalState {
     }
 }
 
+/// Only the fixed held-PIDFD lookup can attach a descriptor. Every
+/// existing request/reply/signal remains under the zero-FD guard above.
+fn pidfd_lookup_request(owner: &str, client: &str, pidfd: BorrowedFd<'_>) -> Checked<Message> {
+    if !unique_name(owner) || !unique_name(client) || owner == client {
+        return Err(TransportError::InvalidReply);
+    }
+    let request = Message::method_call(MANAGER_PATH, "GetUnitByPIDFD")
+        .destination(owner)
+        .sender(client)
+        .interface(MANAGER)
+        .with_flags(Flags::NO_AUTO_START)
+        .build(&Fd::from(pidfd))
+        .map_err(|_| TransportError::InvalidReply)?;
+    // zbus's typed FD serializer duplicates exactly this borrowed original
+    // into the message-owned SCM_RIGHTS list. No caller-supplied body or
+    // descriptor array, raw numeric PID, or additional FD is accepted.
+    if request.data().len() > MAX_SIMPLE_BODY
+        || request.header().unix_fds() != Some(1)
+        || request.data().fds().len() != 1
+        || request.body().len() != 4
+        || request.body().signature() != Fd::SIGNATURE
+        || request.body().validate().is_err()
+    {
+        return Err(TransportError::InvalidReply);
+    }
+    Ok(request)
+}
+
+enum PidfdTarget<'a> {
+    InitScope,
+    Own {
+        key: &'a UnitKey,
+        invocation: &'a [u8; 16],
+    },
+}
+fn check_pidfd_reply(reply: &Message, target: PidfdTarget<'_>) -> Checked<()> {
+    let (path, name, invocation): (OwnedObjectPath, String, Vec<u8>) =
+        body(reply, MAX_SIMPLE_BODY)?;
+    let invocation: [u8; 16] = invocation
+        .try_into()
+        .map_err(|_| TransportError::InvalidReply)?;
+    let matches = match target {
+        PidfdTarget::InitScope => {
+            // PID1 already belongs to this actual host's init.scope.
+            // Early manager initialization may report a zero invocation.
+            path.as_str() == "/org/freedesktop/systemd1/unit/init_2escope" && name == "init.scope"
+        }
+        PidfdTarget::Own {
+            key,
+            invocation: expected,
+        } => {
+            *expected != [0; 16]
+                && path.as_str() == key.object_path()
+                && name == key.name()
+                && invocation == *expected
+        }
+    };
+    if !matches {
+        return Err(TransportError::UnexpectedState);
+    }
+    Ok(())
+}
+
 enum RawReply {
     Return(Message),
     NoSuchUnit,
@@ -440,6 +514,63 @@ impl RawReply {
     }
 }
 
+// A single target-specific watch is reserved before its AddMatch.
+// Nothing accepts a manager signal before the actual correlated send;
+// the existing strict SignalState rejects it during every other call.
+struct JobWatch {
+    owner: String,
+    key: UnitKey,
+    subscribed: bool,
+    reserved: bool,
+}
+fn job_match(owner: &str, key: &UnitKey) -> Checked<String> {
+    if !unique_name(owner) {
+        return Err(TransportError::InvalidReply);
+    }
+    // Both values are fixed typed selectors, never a raw caller string.
+    Ok(format!(
+        "type='signal',sender='{owner}',path='{MANAGER_PATH}',interface='{MANAGER}',member='JobRemoved',arg2='{}'",
+        key.name()
+    ))
+}
+fn job_request(owner: &str, client: &str, key: &UnitKey, operation: Operation) -> Checked<Message> {
+    if !unique_name(owner)
+        || !unique_name(client)
+        || owner == client
+        || !matches!(operation, Operation::Start | Operation::Stop)
+    {
+        return Err(TransportError::UnexpectedState);
+    }
+    let request = Message::method_call(MANAGER_PATH, operation.method())
+        .destination(owner)
+        .sender(client)
+        .interface(MANAGER)
+        .with_flags(Flags::NO_AUTO_START)
+        .build(&(key.name(), operation.mode()))
+        .map_err(|_| TransportError::InvalidReply)?;
+    bounded_message(&request)?;
+    Ok(request)
+}
+fn job_receive_deadline(
+    absolute: Instant,
+    reply_deadline: Instant,
+    attempt_at: Option<Instant>,
+    replied: bool,
+) -> Checked<Instant> {
+    if replied {
+        let at = attempt_at.ok_or(TransportError::Stale)?;
+        Ok(absolute.min(at + JOB_WAIT))
+    } else {
+        Ok(absolute.min(reply_deadline))
+    }
+}
+fn external_job_loss(error: TransportError) -> ExternalLoss {
+    match error {
+        TransportError::Deadline => ExternalLoss::Deadline,
+        _ => ExternalLoss::StreamClosed,
+    }
+}
+
 // Retain the raw stream from initial handshake. This avoids both a local
 // subscription-insertion gap after AddMatch and zbus's FDO error conversion.
 // One outstanding call only, every preceding signal consumed before reply.
@@ -449,6 +580,7 @@ struct RawBus {
     client: String,
     signals: SignalState,
     deadline: Instant,
+    job_watch: Option<JobWatch>,
 }
 impl RawBus {
     async fn open(stream: std::os::unix::net::UnixStream, deadline: Instant) -> Checked<Self> {
@@ -474,6 +606,7 @@ impl RawBus {
             client,
             signals: SignalState::default(),
             deadline,
+            job_watch: None,
         })
     }
     async fn receive(
@@ -625,6 +758,184 @@ impl RawBus {
         )
         .await?;
         Ok(())
+    }
+    async fn lookup_pidfd(
+        &mut self,
+        owner: &str,
+        pidfd: BorrowedFd<'_>,
+        target: PidfdTarget<'_>,
+    ) -> Checked<()> {
+        self.drain()?;
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err(TransportError::Deadline);
+        }
+        let call_deadline = self.deadline.min(now + CALL_TIMEOUT);
+        let request = pidfd_lookup_request(owner, &self.client, pidfd)?;
+        let serial = request.primary_header().serial_num();
+        let (conn, stream, signals, client) = (
+            &self.conn,
+            &mut self.stream,
+            &mut self.signals,
+            &self.client,
+        );
+        let send = async {
+            if Instant::now() >= call_deadline {
+                return Err(TransportError::Deadline);
+            }
+            // zbus negotiates UNIX_FD on this original connection and
+            // rejects send if unavailable; never fall back to numeric PID.
+            conn.send(&request).await.map_err(|_| TransportError::Stale)
+        };
+        let wait = Self::receive(stream, signals, client, owner, serial);
+        let (_, reply) = tokio::time::timeout_at(call_deadline.into(), try_join(send, wait))
+            .await
+            .map_err(|_| TransportError::Deadline)??;
+        check_pidfd_reply(&reply.required()?, target)?;
+        self.drain()
+    }
+    async fn install_job_watch(&mut self, owner: &str, key: &UnitKey) -> Checked<()> {
+        if self.job_watch.is_some() {
+            return Err(TransportError::Stale);
+        }
+        let rule = job_match(owner, key)?;
+        self.job_watch = Some(JobWatch {
+            owner: owner.to_owned(),
+            key: key.clone(),
+            subscribed: false,
+            reserved: false,
+        });
+        let ack = self
+            .call(DBUS, BUS_PATH, DBUS, "AddMatch", &rule)
+            .await?
+            .required()?;
+        body::<()>(&ack, 0)?;
+        // The initial owner watch already closed its only NameAcquired
+        // exception. Target events before the actual attempt are stale.
+        self.drain()?;
+        let ack = self
+            .call(owner, MANAGER_PATH, MANAGER, "Subscribe", &())
+            .await?
+            .required()?;
+        body::<()>(&ack, 0)?;
+        self.drain()?;
+        self.job_watch
+            .as_mut()
+            .ok_or(TransportError::Stale)?
+            .subscribed = true;
+        Ok(())
+    }
+    /// The only lifecycle job send. A private sealed fenced transaction
+    /// selects this exact Before/target/operation; no generic job method.
+    async fn run_job(
+        &mut self,
+        owner: &str,
+        before: Before,
+        attempted: &mut bool,
+    ) -> Checked<ReportedDone> {
+        self.drain()?;
+        let watch = self.job_watch.as_mut().ok_or(TransportError::Stale)?;
+        if !watch.subscribed || watch.reserved || watch.owner != owner || &watch.key != before.key()
+        {
+            return Err(TransportError::Stale);
+        }
+        watch.reserved = true;
+        let request = job_request(owner, &self.client, before.key(), before.operation())?;
+        let tracker = RefCell::new(
+            Correlator::arm(before, owner, &self.client, &request)
+                .map_err(TransportError::JobCorrelation)?,
+        );
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err(TransportError::Deadline);
+        }
+        let absolute = self.deadline;
+        let reply_deadline = absolute.min(now + CALL_TIMEOUT);
+        let attempt_at: Cell<Option<Instant>> = Cell::new(None);
+        let (conn, stream, signals, client) = (
+            &self.conn,
+            &mut self.stream,
+            &mut self.signals,
+            &self.client,
+        );
+        // This runtime is single-threaded. Tracker borrows are short and
+        // never span an await; reply/event can arrive in either order.
+        // Read while sending to avoid blocking the only bounded stream.
+        let send = async {
+            let now = Instant::now();
+            if now >= reply_deadline {
+                return Err(TransportError::Deadline);
+            }
+            tracker
+                .borrow_mut()
+                .mark_attempted()
+                .map_err(TransportError::JobCorrelation)?;
+            *attempted = true;
+            attempt_at.set(Some(now));
+            tokio::time::timeout_at(reply_deadline.into(), conn.send(&request))
+                .await
+                .map_err(|_| TransportError::Deadline)?
+                .map_err(|_| TransportError::Stale)
+        };
+        let wait = async {
+            let mut replied = false;
+            loop {
+                if tracker.borrow().has_pair_or_fault() {
+                    return Ok(());
+                }
+                let deadline =
+                    job_receive_deadline(absolute, reply_deadline, attempt_at.get(), replied)?;
+                if Instant::now() >= deadline {
+                    return Err(TransportError::Deadline);
+                }
+                let msg = tokio::time::timeout_at(deadline.into(), stream.next())
+                    .await
+                    .map_err(|_| TransportError::Deadline)?
+                    .ok_or(TransportError::Stale)?
+                    .map_err(|_| TransportError::Stale)?;
+                if msg.message_type() == Type::Signal && header_sender(&msg, DBUS) {
+                    if let Err(error) = signals.receive(&msg, client) {
+                        tracker.borrow_mut().invalidate(ExternalLoss::OwnerChanged);
+                        return Err(error);
+                    }
+                    continue;
+                }
+                tracker
+                    .borrow_mut()
+                    .receive(&msg)
+                    .map_err(TransportError::JobCorrelation)?;
+                if msg.message_type() != Type::Signal {
+                    replied = true;
+                }
+            }
+        };
+        let mut result = try_join(send, wait).await.map(|_| ());
+        // Retain the watch for the whole same-session final reconciliation.
+        // Every later target event/reply (including duplicate JobRemoved)
+        // poisons the ordinary strict raw stream rather than being ignored.
+        if result.is_ok() {
+            result = self.drain();
+            if result.is_err() {
+                tracker.borrow_mut().invalidate(ExternalLoss::QueueLoss);
+            }
+        }
+        if let Err(error) = result {
+            // A typed pure correlation fault is already sticky. Transport
+            // loss never becomes a successful pair, even after JobDone.
+            if !matches!(error, TransportError::JobCorrelation(_)) {
+                tracker.borrow_mut().invalidate(external_job_loss(error));
+            }
+        }
+        match tracker.into_inner().finish() {
+            CorrelationOutcome::JobDoneReported(done) if result.is_ok() && *attempted => Ok(done),
+            CorrelationOutcome::AttemptUnknown { reason } => {
+                Err(TransportError::JobCorrelation(reason))
+            }
+            CorrelationOutcome::NotAttempted {
+                reason: Some(reason),
+            } => Err(TransportError::JobCorrelation(reason)),
+            _ => Err(result.err().unwrap_or(TransportError::Stale)),
+        }
     }
     async fn install_owner_watch(&mut self) -> Checked<()> {
         let msg = self
@@ -1036,12 +1347,339 @@ fn fresh_definition_shape(
     }
     Ok(())
 }
+// Historical lifecycle correlation is separate from the original
+// definition-only tag. The old activation H is not a fresh Start grant.
+#[derive(Clone, Eq, PartialEq)]
+struct LifecycleTag {
+    key: UnitKey,
+    operation: Operation,
+    record_sha256: [u8; 32],
+    operation_sha256: String,
+    epoch: ManagerEpoch,
+    client: String,
+    pending_sha256: [u8; 32],
+}
+fn canonical_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+impl LifecycleTag {
+    fn new(
+        record: &ActivationRecord,
+        operation: Operation,
+        operation_sha256: &str,
+        epoch: ManagerEpoch,
+        client: &str,
+        pending_sha256: [u8; 32],
+    ) -> Checked<Self> {
+        if !matches!(operation, Operation::Start | Operation::Stop)
+            || !canonical_sha256(operation_sha256)
+            || !unique_name(client)
+        {
+            return Err(TransportError::UnexpectedState);
+        }
+        let key = UnitKey::from_id(record.id())?;
+        if key.name() != record.unit_name() || key.token() != record.token() {
+            return Err(TransportError::UnexpectedState);
+        }
+        let bytes = record
+            .encode()
+            .map_err(|_| TransportError::UnexpectedState)?;
+        Ok(Self {
+            key,
+            operation,
+            record_sha256: Sha256::digest(bytes).into(),
+            operation_sha256: operation_sha256.to_owned(),
+            epoch,
+            client: client.to_owned(),
+            pending_sha256,
+        })
+    }
+    fn current(
+        &self,
+        record: &ActivationRecord,
+        operation: Operation,
+        operation_sha256: &str,
+        epoch: ManagerEpoch,
+        client: &str,
+        pending: [u8; 32],
+    ) -> Checked<()> {
+        if self != &Self::new(record, operation, operation_sha256, epoch, client, pending)? {
+            return Err(TransportError::Stale);
+        }
+        Ok(())
+    }
+}
+/// Actual same-session reference only, not a Start/Stop permission or fence
+/// clear. No caller can synthesize this from a historical JSON record.
+pub(super) struct LifecycleReferenced {
+    tag: LifecycleTag,
+    before: Before,
+}
+pub(super) enum LifecycleRefOutcome {
+    NotAttempted(TransportError),
+    AttemptUnknown(TransportError),
+    ReferencedObserved(LifecycleReferenced),
+}
+/// Exactly one authenticated job completion in this reference and marker.
+/// This is explicitly not observed payload execution or stopped cgroup.
+pub(super) struct LifecycleJobObserved {
+    tag: LifecycleTag,
+    done: ReportedDone,
+}
+impl LifecycleJobObserved {
+    pub(super) fn reported(&self) -> &ReportedDone {
+        &self.done
+    }
+    pub(super) fn epoch(&self) -> &ManagerEpoch {
+        &self.tag.epoch
+    }
+    pub(super) fn pending_sha256(&self) -> &[u8; 32] {
+        &self.tag.pending_sha256
+    }
+    pub(super) fn key(&self) -> &UnitKey {
+        &self.tag.key
+    }
+    pub(super) fn operation(&self) -> Operation {
+        self.tag.operation
+    }
+    pub(super) fn operation_sha256(&self) -> &str {
+        &self.tag.operation_sha256
+    }
+    pub(super) fn record_sha256(&self) -> &[u8; 32] {
+        &self.tag.record_sha256
+    }
+}
+/// Actual same-session final observation, constructed only after the
+/// concrete post-operation proof, final typed state/held PIDFD and short
+/// cutoff. The outer authenticated transaction must still succeed before
+/// this can be returned. Native fence clear remains a separate exact
+/// original marker/lock/owned proof at the caller.
+pub(super) struct LifecycleFinalObserved {
+    tag: LifecycleTag,
+    job_id: u32,
+    loaded: LoadedObservation,
+    rechecked: bool,
+}
+impl LifecycleFinalObserved {
+    pub(super) fn key(&self) -> &UnitKey {
+        &self.tag.key
+    }
+    pub(super) fn operation(&self) -> Operation {
+        self.tag.operation
+    }
+    pub(super) fn operation_sha256(&self) -> &str {
+        &self.tag.operation_sha256
+    }
+    pub(super) fn record_sha256(&self) -> &[u8; 32] {
+        &self.tag.record_sha256
+    }
+    pub(super) fn epoch(&self) -> &ManagerEpoch {
+        &self.tag.epoch
+    }
+    pub(super) fn pending_sha256(&self) -> &[u8; 32] {
+        &self.tag.pending_sha256
+    }
+    pub(super) fn job_id(&self) -> u32 {
+        self.job_id
+    }
+    pub(super) fn loaded(&self) -> &LoadedObservation {
+        &self.loaded
+    }
+    pub(super) fn is_rechecked(&self) -> bool {
+        self.rechecked
+    }
+}
+pub(super) enum LifecycleJobOutcome {
+    // RefUnit was already observed; this means *job send* not attempted,
+    // not that the transaction had no effects or may clear/retry a fence.
+    JobNotAttempted(TransportError),
+    AttemptUnknown(TransportError),
+    JobDoneReported(LifecycleJobObserved),
+}
+#[derive(Clone, Copy)]
+enum StartDependencyCut {
+    PreFence,
+    BeforeJob,
+}
+impl StartDependencyCut {
+    fn allows_unloaded(self, key: &manager::DependencyKey) -> bool {
+        // Only genuine authenticated NoSuchUnit for shutdown.target in
+        // read-only planning/pre-fence. A missing required unit or any
+        // unknown error never passes. The actual job requires the typed
+        // loaded shutdown target inactive/dead/idle.
+        matches!(self, Self::PreFence) && key.is_shutdown()
+    }
+}
+#[derive(Clone, Copy)]
+enum HistoricalObservationLane {
+    PassiveReduction,
+    PositiveStart,
+}
+impl HistoricalObservationLane {
+    fn for_operation(operation: Operation) -> Checked<Self> {
+        match operation {
+            Operation::Start => Ok(Self::PositiveStart),
+            Operation::Stop => Ok(Self::PassiveReduction),
+            Operation::TryRestart => Err(TransportError::UnexpectedState),
+        }
+    }
+}
+// Historical effective dynamic limits are a truthful observation but
+// do not decide whether exact own historical state can be reduced.
+// All unit identity, phase/invocation, configuration and process fields
+// used for actual lifecycle reconciliation remain exact.
+fn same_lifecycle_observation(a: &LoadedObservation, b: &LoadedObservation) -> bool {
+    a.unit() == b.unit()
+        && a.main_pid() == b.main_pid()
+        && a.control_pid() == b.control_pid()
+        && a.outcome() == b.outcome()
+        && a.configuration_argv() == b.configuration_argv()
+}
+fn lifecycle_before(
+    operation: Operation,
+    observed: Option<&LoadedObservation>,
+) -> Checked<Option<Before>> {
+    match observed {
+        None if operation == Operation::Start => Ok(None),
+        Some(observed) => match manager_jobs::before(operation, observed) {
+            manager_jobs::Preflight::Candidate(before) => Ok(Some(before)),
+            _ => Err(TransportError::UnexpectedState),
+        },
+        None => Err(TransportError::UnexpectedState),
+    }
+}
+
+/// Only an exact fresh quiescent Start can be manager-reported as
+/// genuinely not loaded or as the just-loaded zero-idle state without a
+/// different reference baseline. Actual empty native cgroup, original
+/// marker and owned record/unit/epoch are still independently required.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum ReferenceBaseline {
+    FreshStart,
+    Exact(Before),
+}
+pub(super) fn reference_baseline(
+    record: &ActivationRecord,
+    operation: Operation,
+    observed: Option<&LoadedObservation>,
+) -> Checked<ReferenceBaseline> {
+    let expectation = record.manager_expectation();
+    let key = UnitKey::from_id(expectation.id())?;
+    if key.name() != record.unit_name() || key.token() != record.token() {
+        return Err(TransportError::UnexpectedState);
+    }
+    if let Some(loaded) = observed {
+        loaded.unit().match_expectation(&expectation)?;
+        if loaded.unit().key() != &key
+            || loaded.unit().file_state() != FileState::Disabled
+            || loaded.configuration_argv() != expectation.argv().as_slice()
+        {
+            return Err(TransportError::UnexpectedState);
+        }
+    }
+    match lifecycle_before(operation, observed)? {
+        None => Ok(ReferenceBaseline::FreshStart), // Start only.
+        Some(before) => {
+            if operation == Operation::Start {
+                let loaded = observed.ok_or(TransportError::UnexpectedState)?;
+                if fresh_definition_shape(
+                    loaded.unit().phase(),
+                    loaded.unit().job(),
+                    loaded.unit().freezer(),
+                    loaded.unit().invocation_id(),
+                    loaded.main_pid(),
+                    loaded.control_pid(),
+                    loaded.outcome(),
+                )
+                .is_ok()
+                {
+                    return Ok(ReferenceBaseline::FreshStart);
+                }
+            }
+            // No normalization for failed, nonzero, running/reduction
+            // or any other actual loaded historical invocation.
+            Ok(ReferenceBaseline::Exact(before))
+        }
+    }
+}
+
+// Private same-session reservation of exactly which actual historical
+// unit/native mount set passed the read-only direct prerequisite check.
+// Unlike the generic PID1 capability probe, this evidence must never
+// satisfy a different target, revision or pre-reference baseline.
+#[derive(Eq, PartialEq)]
+struct StartDependencyProbe {
+    key: UnitKey,
+    record_sha256: [u8; 32],
+    baseline: ReferenceBaseline,
+    actual_mounts: Vec<String>,
+}
+impl StartDependencyProbe {
+    fn new(
+        record: &ActivationRecord,
+        baseline: ReferenceBaseline,
+        actual_mounts: Vec<String>,
+    ) -> Checked<Self> {
+        let key = UnitKey::from_id(record.id())?;
+        if key.name() != record.unit_name() || key.token() != record.token() {
+            return Err(TransportError::UnexpectedState);
+        }
+        let bytes = record
+            .encode()
+            .map_err(|_| TransportError::UnexpectedState)?;
+        Ok(Self {
+            key,
+            record_sha256: Sha256::digest(bytes).into(),
+            baseline,
+            actual_mounts,
+        })
+    }
+    fn check_record(&self, record: &ActivationRecord, key: &UnitKey) -> Checked<()> {
+        let bytes = record
+            .encode()
+            .map_err(|_| TransportError::UnexpectedState)?;
+        if &self.key != key || self.record_sha256 != <[u8; 32]>::from(Sha256::digest(bytes)) {
+            return Err(TransportError::Stale);
+        }
+        Ok(())
+    }
+    fn check_identity(
+        &self,
+        record: &ActivationRecord,
+        key: &UnitKey,
+        baseline: &ReferenceBaseline,
+    ) -> Checked<()> {
+        self.check_record(record, key)?;
+        if &self.baseline != baseline {
+            return Err(TransportError::Stale);
+        }
+        Ok(())
+    }
+    fn check_mounts(&self, actual: &[String]) -> Checked<()> {
+        if self.actual_mounts.as_slice() != actual {
+            return Err(TransportError::Stale);
+        }
+        Ok(())
+    }
+}
+
 struct Session {
     raw: RawBus,
     epoch: Epoch,
     definition_reserved: bool,
     definition_reference: Option<DefinitionRefTag>,
     definition_recheck_reserved: bool,
+    lifecycle_reserved: bool,
+    lifecycle_reference: Option<LifecycleTag>,
+    lifecycle_job_reserved: bool,
+    lifecycle_job_id: Option<u32>,
+    lifecycle_final_reserved: bool,
+    start_pidfd_probe_reserved: bool,
+    start_pidfd_probed: bool,
+    start_dependency_probe: Option<StartDependencyProbe>,
 }
 impl Session {
     async fn open(deadline: Instant, purpose: SessionPurpose) -> Checked<Self> {
@@ -1092,6 +1730,14 @@ impl Session {
             definition_reserved: false,
             definition_reference: None,
             definition_recheck_reserved: false,
+            lifecycle_reserved: false,
+            lifecycle_reference: None,
+            lifecycle_job_reserved: false,
+            lifecycle_job_id: None,
+            lifecycle_final_reserved: false,
+            start_pidfd_probe_reserved: false,
+            start_pidfd_probed: false,
+            start_dependency_probe: None,
         };
         session.current(purpose).await?;
         Ok(session)
@@ -1127,7 +1773,7 @@ impl Session {
             .raw
             .manager_property(&self.epoch.owner, "Features", 8192)
             .await?;
-        if purpose == SessionPurpose::Definition {
+        if purpose.requires_host_root() {
             self.require_definition_control_group().await?;
         }
         if version != self.epoch.version
@@ -1157,6 +1803,109 @@ impl Session {
         self.raw.drain()
     }
 
+    async fn preflight_start_pidfd(&mut self, purpose: SessionPurpose) -> Checked<()> {
+        if self.start_pidfd_probe_reserved {
+            return Err(TransportError::Stale);
+        }
+        self.start_pidfd_probe_reserved = true;
+        let host = Arc::clone(self.epoch.host.proof()?);
+        host_current(&host).await?;
+        if purpose == SessionPurpose::Passive {
+            self.require_definition_control_group().await?;
+        }
+        self.raw
+            .lookup_pidfd(
+                &self.epoch.owner,
+                host.manager_pidfd(),
+                PidfdTarget::InitScope,
+            )
+            .await?;
+        host_current(&host).await?;
+        self.start_pidfd_probed = true;
+        Ok(())
+    }
+    /// Positive only: check the actual direct native mount-prefix and
+    /// fixed systemd Unit prerequisites without loading any foreign unit.
+    /// Normal root-configured transitive systemd dependency processing
+    /// remains systemd's responsibility; no exclusive graph claim.
+    async fn start_dependencies(
+        &mut self,
+        loaded: &LoadedObservation,
+        actual_mounts: &[String],
+    ) -> Checked<()> {
+        let keys = manager::start_dependency_keys(loaded.unit(), actual_mounts)?;
+        self.check_start_dependency_keys(&keys, StartDependencyCut::BeforeJob)
+            .await
+    }
+    async fn check_start_dependency_keys(
+        &mut self,
+        keys: &[manager::DependencyKey],
+        cut: StartDependencyCut,
+    ) -> Checked<()> {
+        for dependency in keys {
+            let reply = self
+                .raw
+                .call(
+                    &self.epoch.owner,
+                    MANAGER_PATH,
+                    MANAGER,
+                    "GetUnit",
+                    &dependency.name(),
+                )
+                .await?;
+            if matches!(reply, RawReply::NoSuchUnit) && cut.allows_unloaded(dependency) {
+                continue;
+            }
+            let reply = reply.required()?;
+            let path: OwnedObjectPath = body(&reply, MAX_SIMPLE_BODY)?;
+            if path.as_str() != dependency.object_path() {
+                return Err(TransportError::UnexpectedState);
+            }
+            let reply = self
+                .raw
+                .call(
+                    &self.epoch.owner,
+                    dependency.object_path(),
+                    PROPERTIES,
+                    "GetAll",
+                    &UNIT,
+                )
+                .await?
+                .required()?;
+            manager::check_start_dependency_reply(&dependency, &reply)?;
+        }
+        Ok(())
+    }
+    async fn verify_main_pidfd<W: main_pidfd_gate::Sealed>(
+        &mut self,
+        key: &UnitKey,
+        observed: &LoadedObservation,
+        process: &W,
+    ) -> Checked<()> {
+        let invocation = observed.unit().invocation_id();
+        if observed.unit().key() != key
+            || observed.unit().phase() != UnitPhase::Running
+            || observed.unit().job() != Job::Idle
+            || observed.unit().freezer() != Freezer::Running
+            || observed.main_pid() == 0
+            || observed.control_pid() != 0
+            || observed.main_pid() != process.pid()
+            || process.key() != key
+            || process.invocation_id() != invocation
+            || *invocation == [0; 16]
+        {
+            return Err(TransportError::UnexpectedState);
+        }
+        process.current()?;
+        self.raw
+            .lookup_pidfd(
+                &self.epoch.owner,
+                process.pidfd(),
+                PidfdTarget::Own { key, invocation },
+            )
+            .await?;
+        process.current()
+    }
     async fn lookup(&mut self, key: &UnitKey) -> Checked<UnitLookup> {
         match self
             .raw
@@ -1310,6 +2059,517 @@ impl Session {
             return Err(TransportError::Stale);
         }
         Ok(Some(got))
+    }
+
+    // The existing C3 definition path is unchanged. Historical observation
+    // has the same exact Unit-before-Service/fragment checks but consumes
+    // the frozen historical record, with concrete ownership and, when
+    // fenced, exact actual marker custody in its sealed witness.
+    async fn historical_service<W: lifecycle_gate::Owned>(
+        &mut self,
+        record: &ActivationRecord,
+        witness: &W,
+        lane: HistoricalObservationLane,
+    ) -> Checked<Option<LoadedObservation>> {
+        self.historical_service_observed(record, witness, lane, false)
+            .await
+            .map(|(loaded, _)| loaded)
+    }
+    // Only the already-correlated post-job observation requests the
+    // optional diagnostic. This flag does not select authority, weaken
+    // a property predicate, or add a D-Bus call.
+    async fn historical_service_observed<W: lifecycle_gate::Owned>(
+        &mut self,
+        record: &ActivationRecord,
+        witness: &W,
+        lane: HistoricalObservationLane,
+        post_job: bool,
+    ) -> Checked<(
+        Option<LoadedObservation>,
+        Option<manager::PostJobDiagnostic>,
+    )> {
+        let expectation = record.manager_expectation();
+        let key = UnitKey::from_id(expectation.id())?;
+        let paths = self.unit_paths().await?;
+        witness
+            .current_fragment(&key, record, &self.epoch.stable, &paths)
+            .await?;
+        self.definition_disabled_links(&key).await?;
+        let Some(unit) = self.unit(&key, FileState::Disabled).await? else {
+            let paths = self.unit_paths().await?;
+            witness
+                .current_fragment(&key, record, &self.epoch.stable, &paths)
+                .await?;
+            self.definition_disabled_links(&key).await?;
+            if self.lookup(&key).await? != UnitLookup::NotLoaded {
+                return Err(TransportError::Stale);
+            }
+            return Ok((None, post_job.then(manager::PostJobDiagnostic::not_loaded)));
+        };
+        unit.match_expectation(&expectation)?;
+        let paths = self.unit_paths().await?;
+        witness
+            .current_fragment(&key, record, &self.epoch.stable, &paths)
+            .await?;
+        let message = self
+            .raw
+            .call(
+                &self.epoch.owner,
+                key.object_path(),
+                PROPERTIES,
+                "GetAll",
+                &SERVICE,
+            )
+            .await?
+            .required()?;
+        let got = match lane {
+            HistoricalObservationLane::PassiveReduction => {
+                manager::check_historical_service_reply(&expectation, unit, &message)?
+            }
+            HistoricalObservationLane::PositiveStart => {
+                manager::check_service_reply(&expectation, unit, &message)?
+            }
+        };
+        let paths = self.unit_paths().await?;
+        witness
+            .current_fragment(&key, record, &self.epoch.stable, &paths)
+            .await?;
+        if self.unit(&key, FileState::Disabled).await?.as_ref() != Some(got.unit()) {
+            return Err(TransportError::Stale);
+        }
+        self.definition_disabled_links(&key).await?;
+        let diagnostic =
+            post_job.then(|| manager::PostJobDiagnostic::from_verified_reply(&got, &message));
+        Ok((Some(got), diagnostic))
+    }
+    async fn observe_start_preflight<W: lifecycle_gate::StartPlanning>(
+        &mut self,
+        record: &ActivationRecord,
+        witness: &W,
+    ) -> Checked<Option<LoadedObservation>> {
+        let expectation = record.manager_expectation();
+        let key = UnitKey::from_id(expectation.id())?;
+        if let Some(prior) = &self.start_dependency_probe {
+            // Do not even make native/direct prerequisite queries for
+            // a different target/revision on a reserved session.
+            prior.check_record(record, &key)?;
+        }
+        let paths = self.unit_paths().await?;
+        witness
+            .current_fragment(&key, record, &self.epoch.stable, &paths)
+            .await?;
+        let actual = witness
+            .actual_start_mount_dependencies(&key, record, &self.epoch.stable, &paths)
+            .await?;
+        // Truly NotLoaded has no Unit object yet. Use the exact retained
+        // historical RootDirectory + actual native mount-boundary list,
+        // never a synthetic loaded unit or arbitrary author name.
+        let keys = manager::start_plan_dependency_keys(&expectation, None, &actual)?;
+        self.check_start_dependency_keys(&keys, StartDependencyCut::PreFence)
+            .await?;
+        let observed = self
+            .historical_service(record, witness, HistoricalObservationLane::PositiveStart)
+            .await?;
+        let baseline = reference_baseline(record, Operation::Start, observed.as_ref())?;
+        let fresh_paths = self.unit_paths().await?;
+        if fresh_paths.paths() != paths.paths() {
+            return Err(TransportError::Stale);
+        }
+        // Recheck actual native custody/quiescence and mount candidates
+        // after the typed prerequisite and own target observations.
+        let fresh_actual = witness
+            .actual_start_mount_dependencies(&key, record, &self.epoch.stable, &fresh_paths)
+            .await?;
+        if fresh_actual != actual {
+            return Err(TransportError::Stale);
+        }
+        // If a real own Unit is loaded, its actual reported Wants set
+        // must also correspond to the same native boundaries.
+        if manager::start_plan_dependency_keys(
+            &expectation,
+            observed.as_ref().map(LoadedObservation::unit),
+            &fresh_actual,
+        )? != keys
+        {
+            return Err(TransportError::Stale);
+        }
+        let probe = StartDependencyProbe::new(record, baseline, fresh_actual)?;
+        // Reserve the first exact successful target on this retained
+        // session. A repeated read-only observation must still describe
+        // the identical record, native set and safe baseline.
+        if self
+            .start_dependency_probe
+            .as_ref()
+            .is_some_and(|prior| prior != &probe)
+        {
+            return Err(TransportError::Stale);
+        }
+        self.start_dependency_probe = Some(probe);
+        Ok(observed)
+    }
+    async fn lifecycle_current<W: lifecycle_gate::Fenced>(
+        &mut self,
+        record: &ActivationRecord,
+        witness: &W,
+        tag: &LifecycleTag,
+    ) -> Checked<()> {
+        let paths = self.unit_paths().await?;
+        let pending = witness
+            .current_pending(&tag.key, record, &tag.epoch, &paths)
+            .await?;
+        tag.current(
+            record,
+            witness.operation(),
+            witness.operation_sha256(),
+            self.epoch.stable,
+            &self.raw.client,
+            pending,
+        )
+    }
+    async fn lifecycle_preflight<W: lifecycle_gate::Fenced>(
+        &mut self,
+        record: &ActivationRecord,
+        witness: &W,
+        tag: &LifecycleTag,
+        observed: Option<&LoadedObservation>,
+    ) -> Checked<()> {
+        let paths = self.unit_paths().await?;
+        let pending = witness
+            .current_pending(&tag.key, record, &tag.epoch, &paths)
+            .await?;
+        tag.current(
+            record,
+            witness.operation(),
+            witness.operation_sha256(),
+            self.epoch.stable,
+            &self.raw.client,
+            pending,
+        )?;
+        // Real native pre-state/cgroup/operation-policy proof, no fake
+        // bool or typed manager state treated as local authority.
+        witness
+            .current_preflight(&tag.key, record, &tag.epoch, &paths, observed)
+            .await
+    }
+    async fn lifecycle_pre_attempt<W: lifecycle_gate::Fenced>(
+        &mut self,
+        record: &ActivationRecord,
+        witness: &W,
+        tag: &LifecycleTag,
+        observed: Option<&LoadedObservation>,
+    ) -> Checked<()> {
+        let paths = self.unit_paths().await?;
+        let pending = witness
+            .current_pre_attempt(&tag.key, record, &tag.epoch, &paths, observed)
+            .await?;
+        tag.current(
+            record,
+            witness.operation(),
+            witness.operation_sha256(),
+            self.epoch.stable,
+            &self.raw.client,
+            pending,
+        )?;
+        if Instant::now() >= self.raw.deadline {
+            return Err(TransportError::Deadline);
+        }
+        Ok(())
+    }
+    async fn reference_lifecycle<W: lifecycle_gate::Fenced>(
+        &mut self,
+        record: &ActivationRecord,
+        witness: &W,
+        previous: Option<&LoadedObservation>,
+        wire: &mut DefinitionWireTrace,
+    ) -> Checked<LifecycleReferenced> {
+        if self.lifecycle_reserved {
+            return Err(TransportError::Stale);
+        }
+        self.lifecycle_reserved = true;
+        let operation = witness.operation();
+        let lane = HistoricalObservationLane::for_operation(operation)?;
+        // The actual apply connection, not a previous passive plan, must
+        // have supported the sole held-PIDFD lookup before this start lane.
+        if operation == Operation::Start && !self.start_pidfd_probed {
+            return Err(TransportError::UnexpectedState);
+        }
+        let expected = reference_baseline(record, operation, previous)?;
+        let key = UnitKey::from_id(record.id())?;
+        if operation == Operation::Start {
+            self.start_dependency_probe
+                .as_ref()
+                .ok_or(TransportError::UnexpectedState)?
+                .check_identity(record, &key, &expected)?;
+        }
+        let paths = self.unit_paths().await?;
+        let pending = witness
+            .current_pending(&key, record, &self.epoch.stable, &paths)
+            .await?;
+        if operation == Operation::Start {
+            // Bind the successful pre-fence check to the same actual
+            // native route list now retained by the concrete fenced
+            // witness. Still recheck direct dependencies before the job.
+            let actual = witness
+                .actual_mount_dependencies(&key, record, &self.epoch.stable, &paths)
+                .await?;
+            self.start_dependency_probe
+                .as_ref()
+                .ok_or(TransportError::UnexpectedState)?
+                .check_mounts(&actual)?;
+        }
+        let tag = LifecycleTag::new(
+            record,
+            operation,
+            witness.operation_sha256(),
+            self.epoch.stable,
+            &self.raw.client,
+            pending,
+        )?;
+        let current = self.historical_service(record, witness, lane).await?;
+        if reference_baseline(record, operation, current.as_ref())? != expected {
+            return Err(TransportError::Stale);
+        }
+        self.lifecycle_preflight(record, witness, &tag, current.as_ref())
+            .await?;
+        // One full actual pre-proof, then fresh exact typed manager
+        // state and short current original native/marker custody. No
+        // long rehash after the last target-state observation.
+        let fresh = self.historical_service(record, witness, lane).await?;
+        if reference_baseline(record, operation, fresh.as_ref())? != expected {
+            return Err(TransportError::Stale);
+        }
+        self.lifecycle_pre_attempt(record, witness, &tag, fresh.as_ref())
+            .await?;
+        self.current(SessionPurpose::Lifecycle).await?;
+        // The exact same sole fixed RefUnit raw helper, now gated by a
+        // different actual lifecycle marker and original historical pair.
+        self.raw
+            .reference_definition(&self.epoch.owner, &tag.key, wire)
+            .await?;
+        self.current(SessionPurpose::Lifecycle).await?;
+        self.lifecycle_current(record, witness, &tag).await?;
+        let loaded = self
+            .historical_service(record, witness, lane)
+            .await?
+            .ok_or(TransportError::UnexpectedState)?;
+        if reference_baseline(record, operation, Some(&loaded))? != expected {
+            return Err(TransportError::Stale);
+        }
+        // Freeze the exact loaded candidate now. The sole actual job
+        // must compare this exact Before, never the NotLoaded/zero-idle
+        // normalization (which is only for this reference cutover).
+        let before =
+            lifecycle_before(operation, Some(&loaded))?.ok_or(TransportError::UnexpectedState)?;
+        // FreshStart equivalence still requires the actual native own
+        // quiescent cgroup, not zero manager PIDs alone. This is the same
+        // short current pre-state proof, not another full tree rehash.
+        if expected == ReferenceBaseline::FreshStart {
+            self.lifecycle_pre_attempt(record, witness, &tag, Some(&loaded))
+                .await?;
+        } else {
+            self.lifecycle_current(record, witness, &tag).await?;
+        }
+        // Intermediate post-reference is not operation success or grant;
+        // the actual job has its own complete current preflight.
+        self.lifecycle_reference = Some(tag.clone());
+        Ok(LifecycleReferenced { tag, before })
+    }
+    async fn run_lifecycle_job<W: lifecycle_gate::Fenced>(
+        &mut self,
+        record: &ActivationRecord,
+        witness: &W,
+        previous: &LifecycleReferenced,
+        attempted: &mut bool,
+    ) -> Checked<LifecycleJobObserved> {
+        if self.lifecycle_job_reserved || self.lifecycle_reference.as_ref() != Some(&previous.tag) {
+            return Err(TransportError::Stale);
+        }
+        self.lifecycle_job_reserved = true;
+        let tag = &previous.tag;
+        let lane = HistoricalObservationLane::for_operation(tag.operation)?;
+        self.lifecycle_current(record, witness, tag).await?;
+        // Watch established before Subscribe, and both after durable marker
+        // and exact own reference. Any preattempt target event is stale.
+        self.raw
+            .install_job_watch(&self.epoch.owner, &tag.key)
+            .await?;
+        self.current(SessionPurpose::Lifecycle).await?;
+        let loaded = self
+            .historical_service(record, witness, lane)
+            .await?
+            .ok_or(TransportError::UnexpectedState)?;
+        let before = lifecycle_before(tag.operation, Some(&loaded))?
+            .ok_or(TransportError::UnexpectedState)?;
+        if before != previous.before {
+            return Err(TransportError::Stale);
+        }
+        self.lifecycle_preflight(record, witness, tag, Some(&loaded))
+            .await?;
+        // Exactly one full pre-proof at the actual job cutover. Check
+        // fresh own typed state *after* that expensive native callback.
+        let loaded = self
+            .historical_service(record, witness, lane)
+            .await?
+            .ok_or(TransportError::UnexpectedState)?;
+        let before = lifecycle_before(tag.operation, Some(&loaded))?
+            .ok_or(TransportError::UnexpectedState)?;
+        if before != previous.before {
+            return Err(TransportError::Stale);
+        }
+        match tag.operation {
+            Operation::Start => {
+                let paths = self.unit_paths().await?;
+                let actual = witness
+                    .actual_mount_dependencies(&tag.key, record, &tag.epoch, &paths)
+                    .await?;
+                self.start_dependencies(&loaded, &actual).await?;
+            }
+            Operation::Stop => {
+                let process = witness
+                    .stopping_process()
+                    .ok_or(TransportError::UnexpectedState)?;
+                self.verify_main_pidfd(&tag.key, &loaded, process).await?;
+            }
+            Operation::TryRestart => return Err(TransportError::UnexpectedState),
+        }
+        self.lifecycle_pre_attempt(record, witness, tag, Some(&loaded))
+            .await?;
+        self.current(SessionPurpose::Lifecycle).await?;
+        let done = self
+            .raw
+            .run_job(&self.epoch.owner, before, attempted)
+            .await?;
+        self.current(SessionPurpose::Lifecycle).await?;
+        // Current marker and exact historical pair may now observe the
+        // legitimate native cgroup transition. Pre-state proof no longer
+        // applies; actual postconditions will be proven separately.
+        self.lifecycle_current(record, witness, tag).await?;
+        self.lifecycle_job_id = Some(done.job_id());
+        Ok(LifecycleJobObserved {
+            tag: tag.clone(),
+            done,
+        })
+    }
+    async fn observe_lifecycle_job<W: lifecycle_gate::Fenced>(
+        &mut self,
+        record: &ActivationRecord,
+        witness: &W,
+        result: &LifecycleJobObserved,
+    ) -> Checked<(
+        Option<LoadedObservation>,
+        Option<manager::PostJobDiagnostic>,
+    )> {
+        if self.lifecycle_final_reserved
+            || self.lifecycle_reference.as_ref() != Some(&result.tag)
+            || self.lifecycle_job_id != Some(result.done.job_id())
+        {
+            return Err(TransportError::Stale);
+        }
+        self.lifecycle_current(record, witness, &result.tag).await?;
+        let lane = HistoricalObservationLane::for_operation(result.tag.operation)?;
+        let observed = self
+            .historical_service_observed(record, witness, lane, true)
+            .await?;
+        self.lifecycle_current(record, witness, &result.tag).await?;
+        Ok(observed)
+    }
+    // Final read-only reconciliation on the original retained reference,
+    // under the caller's reacquired original exclusive Store lock. One
+    // attempt, never a second job/reference or an automatic clear.
+    async fn recheck_lifecycle_job<W: lifecycle_gate::Fenced, F: lifecycle_gate::Final>(
+        &mut self,
+        record: &ActivationRecord,
+        witness: &W,
+        result: &LifecycleJobObserved,
+        final_proof: &F,
+    ) -> Checked<LifecycleFinalObserved> {
+        if self.lifecycle_final_reserved
+            || self.lifecycle_reference.as_ref() != Some(&result.tag)
+            || self.lifecycle_job_id != Some(result.done.job_id())
+        {
+            return Err(TransportError::Stale);
+        }
+        self.lifecycle_final_reserved = true;
+        let tag = &result.tag;
+        self.lifecycle_current(record, witness, tag).await?;
+        let lane = HistoricalObservationLane::for_operation(tag.operation)?;
+        let initial = self
+            .historical_service(record, witness, lane)
+            .await?
+            .ok_or(TransportError::UnexpectedState)?;
+        let after = result.done.after(Some(&initial));
+        match (tag.operation, after) {
+            (
+                Operation::Start,
+                manager_jobs::After::RunningNeedsPayloadProof {
+                    operation: Operation::Start,
+                    ..
+                },
+            ) => {
+                if final_proof.started_process().is_none() {
+                    return Err(TransportError::UnexpectedState);
+                }
+            }
+            (Operation::Stop, manager_jobs::After::NotRunningNeedsExitAndEmptyCgroup { .. }) => {
+                if final_proof.started_process().is_some() {
+                    return Err(TransportError::UnexpectedState);
+                }
+            }
+            _ => return Err(TransportError::UnexpectedState),
+        }
+        let paths = self.unit_paths().await?;
+        let pending = final_proof
+            .current_final(&tag.key, record, &tag.epoch, &paths, &initial, &result.done)
+            .await?;
+        tag.current(
+            record,
+            witness.operation(),
+            witness.operation_sha256(),
+            self.epoch.stable,
+            &self.raw.client,
+            pending,
+        )?;
+        if Instant::now() >= self.raw.deadline {
+            return Err(TransportError::Deadline);
+        }
+        // Full actual post proof BEFORE the final fresh manager state,
+        // so a long artifact/payload proof cannot age that observation.
+        let fresh = self
+            .historical_service(record, witness, lane)
+            .await?
+            .ok_or(TransportError::UnexpectedState)?;
+        if !same_lifecycle_observation(&initial, &fresh) || result.done.after(Some(&fresh)) != after
+        {
+            return Err(TransportError::Stale);
+        }
+        if let Some(process) = final_proof.started_process() {
+            // Positive actual payload's original held MainPID PIDFD,
+            // exact own unit+new invocation, no numeric PID fallback.
+            self.verify_main_pidfd(&tag.key, &fresh, process).await?;
+        }
+        let paths = self.unit_paths().await?;
+        let pending = final_proof
+            .current_cutover(&tag.key, record, &tag.epoch, &paths, &fresh, &result.done)
+            .await?;
+        tag.current(
+            record,
+            witness.operation(),
+            witness.operation_sha256(),
+            self.epoch.stable,
+            &self.raw.client,
+            pending,
+        )?;
+        if Instant::now() >= self.raw.deadline {
+            return Err(TransportError::Deadline);
+        }
+        // Last concrete native proof, then outer original Admin/current
+        // root/owner/raw drain on this exact reference before the result.
+        Ok(LifecycleFinalObserved {
+            tag: tag.clone(),
+            job_id: result.done.job_id(),
+            loaded: fresh,
+            rechecked: true,
+        })
     }
 
     async fn definition_current<W: definition_gate::Sealed>(
@@ -1543,9 +2803,290 @@ impl Drop for Session {
     }
 }
 
-// The only concrete implementor owns exact actual root-owned fragment
-// and record bytes, their retained native descriptors and the original
-// durable fence. There is no caller-supplied proof or flag.
+// Only the concrete native retained ServiceMainPin can implement this.
+// No arbitrary File or fixture can become actual process authority.
+mod main_pidfd_gate {
+    use super::*;
+    pub(in crate::service) trait Sealed {
+        fn pid(&self) -> u32;
+        fn key(&self) -> &UnitKey;
+        fn invocation_id(&self) -> &[u8; 16];
+        fn pidfd(&self) -> BorrowedFd<'_>;
+        fn current(&self) -> Checked<()>;
+    }
+}
+// The concrete lifecycle proofs retain the actual root-owned historical
+// pair and, for a mutation, the operation-specific durable fence.
+// No caller raw name, synthetic record/plan or bool supplies authority.
+mod lifecycle_gate {
+    use super::*;
+    pub(in crate::service) trait Owned {
+        async fn current_fragment(
+            &self,
+            key: &UnitKey,
+            record: &ActivationRecord,
+            epoch: &ManagerEpoch,
+            paths: &UnitPaths,
+        ) -> Checked<()>;
+    }
+    // Actual positive planning witness, separately retaining the native
+    // historical root/mount boundaries and current quiescent authority.
+    // No current-policy approval synthesized by the manager, no arbitrary
+    // mount list or status-only witness as a StartPlanning proof.
+    pub(in crate::service) trait StartPlanning: Owned {
+        async fn actual_start_mount_dependencies(
+            &self,
+            key: &UnitKey,
+            record: &ActivationRecord,
+            epoch: &ManagerEpoch,
+            paths: &UnitPaths,
+        ) -> Checked<Vec<String>>;
+    }
+    pub(in crate::service) trait Fenced: Owned {
+        type MainPin: main_pidfd_gate::Sealed;
+        fn operation(&self) -> Operation;
+        fn operation_sha256(&self) -> &str;
+        // Actual canonical held pending bytes SHA, including nonce. The
+        // exact own historical pair/marker remains valid across legitimate
+        // cgroup state transitions; preflight separately proves pre-state.
+        async fn current_pending(
+            &self,
+            key: &UnitKey,
+            record: &ActivationRecord,
+            epoch: &ManagerEpoch,
+            paths: &UnitPaths,
+        ) -> Checked<[u8; 32]>;
+        async fn current_preflight(
+            &self,
+            key: &UnitKey,
+            record: &ActivationRecord,
+            epoch: &ManagerEpoch,
+            paths: &UnitPaths,
+            observed: Option<&LoadedObservation>,
+        ) -> Checked<()>;
+        // Short actual current original marker/pre-state and (Start)
+        // positive policy/account/guard/held artifact custody AFTER
+        // final target state/dependencies or old PIDFD membership.
+        // Stop requires historical own reduction only, no new policy.
+        async fn current_pre_attempt(
+            &self,
+            key: &UnitKey,
+            record: &ActivationRecord,
+            epoch: &ManagerEpoch,
+            paths: &UnitPaths,
+            observed: Option<&LoadedObservation>,
+        ) -> Checked<[u8; 32]>;
+        async fn actual_mount_dependencies(
+            &self,
+            key: &UnitKey,
+            record: &ActivationRecord,
+            epoch: &ManagerEpoch,
+            paths: &UnitPaths,
+        ) -> Checked<Vec<String>>;
+        fn stopping_process(&self) -> Option<&Self::MainPin>;
+    }
+    // A different concrete proof for actual post-operation state, same
+    // original FencedLifecycle and correlated job. No synthetic bool,
+    // process number alone, raw hash, or caller-created FinalObserved.
+    pub(in crate::service) trait Final {
+        type MainPin: main_pidfd_gate::Sealed;
+        fn started_process(&self) -> Option<&Self::MainPin>;
+        // Full actual post: Start current positive+new signed payload,
+        // actual populated cgroup/resource and genuine PIDFD; Stop
+        // original pidfd exit and actual own absent/recursive empty.
+        async fn current_final(
+            &self,
+            key: &UnitKey,
+            record: &ActivationRecord,
+            epoch: &ManagerEpoch,
+            paths: &UnitPaths,
+            observed: &LoadedObservation,
+            job: &ReportedDone,
+        ) -> Checked<[u8; 32]>;
+        // Short actual custody/post-state after fresh typed manager and
+        // PIDFD mapping, no duplicate full tree/hash. Same marker SHA.
+        async fn current_cutover(
+            &self,
+            key: &UnitKey,
+            record: &ActivationRecord,
+            epoch: &ManagerEpoch,
+            paths: &UnitPaths,
+            observed: &LoadedObservation,
+            job: &ReportedDone,
+        ) -> Checked<[u8; 32]>;
+    }
+}
+
+// Sole concrete lifecycle/native adapters. The manager never manufactures
+// a local proof or accepts a digest/boolean as its substitute. Every
+// inherent method validates the actual retained store/process/fence
+// evidence; only the fixed error class crosses the manager boundary.
+impl main_pidfd_gate::Sealed for super::store::ServiceMainPin<'_> {
+    fn pid(&self) -> u32 {
+        super::store::ServiceMainPin::pid(self)
+    }
+    fn key(&self) -> &UnitKey {
+        super::store::ServiceMainPin::key(self)
+    }
+    fn invocation_id(&self) -> &[u8; 16] {
+        super::store::ServiceMainPin::invocation_id(self)
+    }
+    fn pidfd(&self) -> BorrowedFd<'_> {
+        super::store::ServiceMainPin::pidfd(self)
+    }
+    fn current(&self) -> Checked<()> {
+        super::store::ServiceMainPin::current(self).map_err(|_| TransportError::HostChanged)
+    }
+}
+
+impl lifecycle_gate::Owned for super::store::OwnedObservation<'_> {
+    async fn current_fragment(
+        &self,
+        key: &UnitKey,
+        record: &ActivationRecord,
+        epoch: &ManagerEpoch,
+        paths: &UnitPaths,
+    ) -> Checked<()> {
+        super::store::OwnedObservation::current_fragment(self, key, record, epoch, paths)
+            .map_err(|_| TransportError::HostChanged)
+    }
+}
+
+impl lifecycle_gate::Owned for super::store::StartPlanningWitness<'_> {
+    async fn current_fragment(
+        &self,
+        key: &UnitKey,
+        record: &ActivationRecord,
+        epoch: &ManagerEpoch,
+        paths: &UnitPaths,
+    ) -> Checked<()> {
+        super::store::StartPlanningWitness::current_fragment(self, key, record, epoch, paths)
+            .map_err(|_| TransportError::HostChanged)
+    }
+}
+impl lifecycle_gate::StartPlanning for super::store::StartPlanningWitness<'_> {
+    async fn actual_start_mount_dependencies(
+        &self,
+        key: &UnitKey,
+        record: &ActivationRecord,
+        epoch: &ManagerEpoch,
+        paths: &UnitPaths,
+    ) -> Checked<Vec<String>> {
+        super::store::StartPlanningWitness::actual_start_mount_dependencies(
+            self, key, record, epoch, paths,
+        )
+        .map_err(|_| TransportError::HostChanged)
+    }
+}
+
+impl lifecycle_gate::Owned for super::store::FencedLifecycle<'_> {
+    async fn current_fragment(
+        &self,
+        key: &UnitKey,
+        record: &ActivationRecord,
+        epoch: &ManagerEpoch,
+        paths: &UnitPaths,
+    ) -> Checked<()> {
+        super::store::FencedLifecycle::current_fragment(self, key, record, epoch, paths)
+            .map_err(|_| TransportError::HostChanged)
+    }
+}
+impl<'a> lifecycle_gate::Fenced for super::store::FencedLifecycle<'a> {
+    type MainPin = super::store::ServiceMainPin<'a>;
+
+    fn operation(&self) -> Operation {
+        super::store::FencedLifecycle::operation(self)
+    }
+    fn operation_sha256(&self) -> &str {
+        super::store::FencedLifecycle::operation_sha256(self)
+    }
+    async fn current_pending(
+        &self,
+        key: &UnitKey,
+        record: &ActivationRecord,
+        epoch: &ManagerEpoch,
+        paths: &UnitPaths,
+    ) -> Checked<[u8; 32]> {
+        super::store::FencedLifecycle::current_pending(self, key, record, epoch, paths)
+            .map_err(|_| TransportError::HostChanged)
+    }
+    async fn current_preflight(
+        &self,
+        key: &UnitKey,
+        record: &ActivationRecord,
+        epoch: &ManagerEpoch,
+        paths: &UnitPaths,
+        observed: Option<&LoadedObservation>,
+    ) -> Checked<()> {
+        super::store::FencedLifecycle::current_preflight(self, key, record, epoch, paths, observed)
+            .map_err(|_| TransportError::HostChanged)
+    }
+    async fn current_pre_attempt(
+        &self,
+        key: &UnitKey,
+        record: &ActivationRecord,
+        epoch: &ManagerEpoch,
+        paths: &UnitPaths,
+        observed: Option<&LoadedObservation>,
+    ) -> Checked<[u8; 32]> {
+        super::store::FencedLifecycle::current_pre_attempt(
+            self, key, record, epoch, paths, observed,
+        )
+        .map_err(|_| TransportError::HostChanged)
+    }
+    async fn actual_mount_dependencies(
+        &self,
+        key: &UnitKey,
+        record: &ActivationRecord,
+        epoch: &ManagerEpoch,
+        paths: &UnitPaths,
+    ) -> Checked<Vec<String>> {
+        super::store::FencedLifecycle::actual_mount_dependencies(self, key, record, epoch, paths)
+            .map_err(|_| TransportError::HostChanged)
+    }
+    fn stopping_process(&self) -> Option<&Self::MainPin> {
+        super::store::FencedLifecycle::stopping_process(self)
+    }
+}
+
+impl<'a> lifecycle_gate::Final for super::store::FinalLifecycleProof<'a> {
+    type MainPin = super::store::ServiceMainPin<'a>;
+
+    fn started_process(&self) -> Option<&Self::MainPin> {
+        super::store::FinalLifecycleProof::started_process(self)
+    }
+    async fn current_final(
+        &self,
+        key: &UnitKey,
+        record: &ActivationRecord,
+        epoch: &ManagerEpoch,
+        paths: &UnitPaths,
+        observed: &LoadedObservation,
+        job: &ReportedDone,
+    ) -> Checked<[u8; 32]> {
+        super::store::FinalLifecycleProof::current_final(
+            self, key, record, epoch, paths, observed, job,
+        )
+        .map_err(|_| TransportError::HostChanged)
+    }
+    async fn current_cutover(
+        &self,
+        key: &UnitKey,
+        record: &ActivationRecord,
+        epoch: &ManagerEpoch,
+        paths: &UnitPaths,
+        observed: &LoadedObservation,
+        job: &ReportedDone,
+    ) -> Checked<[u8; 32]> {
+        super::store::FinalLifecycleProof::current_cutover(
+            self, key, record, epoch, paths, observed, job,
+        )
+        .map_err(|_| TransportError::HostChanged)
+    }
+}
+
+// The sole definition implementor owns its exact protected record/unit
+// and retained native descriptors with the original durable marker.
 mod fragment_gate {
     use super::*;
     pub(in crate::service) trait Sealed {
@@ -1665,13 +3206,27 @@ impl definition_gate::Sealed for super::store::PublishedDefinition<'_, '_> {
 enum SessionPurpose {
     Passive,
     Definition,
+    Lifecycle,
 }
 impl SessionPurpose {
     fn limit(self) -> Duration {
         match self {
             Self::Passive => TRANSACTION_TIMEOUT,
             Self::Definition => DEFINITION_TIMEOUT,
+            Self::Lifecycle => LIFECYCLE_TIMEOUT,
         }
+    }
+    fn requires_host_root(self) -> bool {
+        matches!(self, Self::Definition | Self::Lifecycle)
+    }
+    fn lifecycle_headroom(self, remaining: Duration) -> Checked<()> {
+        if self != Self::Lifecycle {
+            return Err(TransportError::UnexpectedState);
+        }
+        if remaining < LIFECYCLE_HEADROOM {
+            return Err(TransportError::Deadline);
+        }
+        Ok(())
     }
     fn definition_headroom(self, remaining: Duration) -> Checked<()> {
         if self != Self::Definition {
@@ -1705,6 +3260,10 @@ impl Manager {
     // the original deadline, so no new send can occur after expiry.
     pub(super) fn open_definition() -> Checked<Self> {
         Self::open_for(SessionPurpose::Definition)
+    }
+    #[allow(dead_code)] // Concrete lifecycle caller is not yet wired.
+    pub(super) fn open_lifecycle() -> Checked<Self> {
+        Self::open_for(SessionPurpose::Lifecycle)
     }
     fn open_for(purpose: SessionPurpose) -> Checked<Self> {
         let deadline = Instant::now() + purpose.limit();
@@ -1819,6 +3378,87 @@ impl Manager {
         }
         result
     }
+    /// Actual fixed lifecycle deadline immediately after synchronous
+    /// native proof and before a real marker/publication/clear syscall.
+    /// No renewal, native I/O cancellation, or authorization.
+    #[allow(dead_code)] // Concrete lifecycle caller is not yet wired.
+    pub(super) fn require_lifecycle_live(&mut self) -> Checked<()> {
+        let result = if self.session.is_none() {
+            Err(TransportError::Stale)
+        } else if self.purpose != SessionPurpose::Lifecycle {
+            Err(TransportError::UnexpectedState)
+        } else if Instant::now() >= self.deadline {
+            Err(TransportError::Deadline)
+        } else {
+            Ok(())
+        };
+        if result.is_err() {
+            self.poison();
+        }
+        result
+    }
+    /// Final guarded lifecycle marker unlink only, after the concrete
+    /// same-reference/job/native reconciliation. Reject an already queued
+    /// owner change, target event, unexpected reply or stream loss on
+    /// this original watch. This is not a new D-Bus query or a promise
+    /// that trusted host activity cannot race a later filesystem syscall.
+    pub(super) fn require_lifecycle_clear(
+        &mut self,
+        observed: &LifecycleFinalObserved,
+    ) -> Checked<()> {
+        self.require_lifecycle_live()?;
+        let result = (|| {
+            let runtime = self.runtime.as_ref().ok_or(TransportError::Stale)?;
+            let session = self.session.as_mut().ok_or(TransportError::Stale)?;
+            let tag = session
+                .lifecycle_reference
+                .as_ref()
+                .ok_or(TransportError::Stale)?;
+            let watch = session
+                .raw
+                .job_watch
+                .as_ref()
+                .ok_or(TransportError::Stale)?;
+            if !observed.rechecked
+                || !session.lifecycle_final_reserved
+                || !session.lifecycle_job_reserved
+                || &observed.tag != tag
+                || session.lifecycle_job_id != Some(observed.job_id)
+                || tag.epoch != session.epoch.stable
+                || tag.client != session.raw.client
+                || watch.owner != session.epoch.owner
+                || watch.key != tag.key
+                || !watch.subscribed
+                || !watch.reserved
+            {
+                return Err(TransportError::Stale);
+            }
+            // Exactly the existing bounded, non-waiting queue drain on
+            // the original connection/runtime, after final local custody.
+            runtime.block_on(async { session.raw.drain() })
+        })();
+        if let Err(error) = result {
+            self.poison();
+            return Err(error);
+        }
+        // Keep the original monotonic deadline immediately before unlink.
+        self.require_lifecycle_live()
+    }
+    /// Fixed non-renewable 180s lifecycle session and native fence
+    /// cutover headroom. No proof/authority or timeout extension.
+    #[allow(dead_code)] // Concrete lifecycle caller is not yet wired.
+    pub(super) fn require_lifecycle_headroom(&mut self) -> Checked<()> {
+        let result = if self.session.is_none() {
+            Err(TransportError::Stale)
+        } else {
+            self.purpose
+                .lifecycle_headroom(self.deadline.saturating_duration_since(Instant::now()))
+        };
+        if result.is_err() {
+            self.poison();
+        }
+        result
+    }
     pub(super) fn activation_epoch(&mut self, admin: &Administrator) -> Checked<ManagerEpoch> {
         let anchor = self.administrator_anchor(admin)?;
         let purpose = self.purpose;
@@ -1833,6 +3473,220 @@ impl Manager {
                 s.require_definition_control_group().await?;
             }
             Ok(epoch)
+        })
+    }
+    /// Positive Start feature probe only, before the durable marker.
+    /// Passive status never calls it, and no new descriptor is acquired.
+    #[allow(dead_code)] // S3d concrete caller is not yet wired.
+    pub(super) fn preflight_start_pidfd(&mut self, admin: &Administrator) -> Checked<()> {
+        if self.purpose == SessionPurpose::Definition {
+            self.poison();
+            return Err(TransportError::UnexpectedState);
+        }
+        let anchor = self.administrator_anchor(admin)?;
+        let purpose = self.purpose;
+        self.transact(async |s| {
+            administrator_current(s.epoch.host.proof()?, &anchor).await?;
+            s.preflight_start_pidfd(purpose).await?;
+            administrator_current(s.epoch.host.proof()?, &anchor).await
+        })
+    }
+    /// Bind a previously observed own live MainPID to the exact invocation
+    /// using only the retained genuine native PIDFD; no readiness claim.
+    #[allow(dead_code)] // S3d concrete native pin is not yet wired.
+    pub(super) fn verify_main_pidfd<W: main_pidfd_gate::Sealed>(
+        &mut self,
+        admin: &Administrator,
+        key: &UnitKey,
+        observed: &LoadedObservation,
+        process: &W,
+    ) -> Checked<()> {
+        let anchor = self.administrator_anchor(admin)?;
+        let purpose = self.purpose;
+        self.transact(async |s| {
+            administrator_current(s.epoch.host.proof()?, &anchor).await?;
+            if purpose == SessionPurpose::Passive {
+                s.require_definition_control_group().await?;
+            }
+            s.verify_main_pidfd(key, observed, process).await?;
+            if purpose == SessionPurpose::Passive {
+                s.require_definition_control_group().await?;
+            }
+            administrator_current(s.epoch.host.proof()?, &anchor).await
+        })
+    }
+    /// Passive status/historical inspection: no RefUnit, Subscribe,
+    /// positive policy or PID1 feature probe.
+    #[allow(dead_code)] // Concrete historical caller not yet wired.
+    pub(super) fn observe_historical<W: lifecycle_gate::Owned>(
+        &mut self,
+        admin: &Administrator,
+        record: &ActivationRecord,
+        witness: &W,
+    ) -> Checked<Option<LoadedObservation>> {
+        let anchor = self.administrator_anchor(admin)?;
+        let purpose = self.purpose;
+        self.transact(async |s| {
+            administrator_current(s.epoch.host.proof()?, &anchor).await?;
+            if purpose == SessionPurpose::Passive {
+                s.require_definition_control_group().await?;
+            }
+            let observed = s
+                .historical_service(record, witness, HistoricalObservationLane::PassiveReduction)
+                .await?;
+            if purpose == SessionPurpose::Passive {
+                s.require_definition_control_group().await?;
+            }
+            administrator_current(s.epoch.host.proof()?, &anchor).await?;
+            Ok(observed)
+        })
+    }
+    /// Read-only positive Start planning and actual pre-fence observation.
+    /// One retained authenticated session; no foreign loads, reference,
+    /// job, status PID1 probe, or generic unit name.
+    #[allow(dead_code)] // Concrete planning caller not yet wired.
+    pub(super) fn observe_start_preflight<W: lifecycle_gate::StartPlanning>(
+        &mut self,
+        admin: &Administrator,
+        record: &ActivationRecord,
+        witness: &W,
+    ) -> Checked<Option<LoadedObservation>> {
+        if self.purpose == SessionPurpose::Definition {
+            self.poison();
+            return Err(TransportError::UnexpectedState);
+        }
+        let anchor = self.administrator_anchor(admin)?;
+        let purpose = self.purpose;
+        self.transact(async |s| {
+            administrator_current(s.epoch.host.proof()?, &anchor).await?;
+            if purpose == SessionPurpose::Passive {
+                s.require_definition_control_group().await?;
+            }
+            let observed = s.observe_start_preflight(record, witness).await?;
+            administrator_current(s.epoch.host.proof()?, &anchor).await?;
+            if purpose == SessionPurpose::Passive {
+                s.require_definition_control_group().await?;
+            }
+            Ok(observed)
+        })
+    }
+    #[allow(dead_code)] // Concrete lifecycle caller not yet wired.
+    pub(super) fn reference_lifecycle<W: lifecycle_gate::Fenced>(
+        &mut self,
+        admin: &Administrator,
+        record: &ActivationRecord,
+        witness: &W,
+        previous: Option<&LoadedObservation>,
+    ) -> LifecycleRefOutcome {
+        if let Err(error) = self.require_lifecycle_live() {
+            return LifecycleRefOutcome::NotAttempted(error);
+        }
+        let anchor = match self.administrator_anchor(admin) {
+            Ok(anchor) => anchor,
+            Err(error) => return LifecycleRefOutcome::NotAttempted(error),
+        };
+        let mut wire = DefinitionWireTrace::default();
+        let result = self.transact(async |s| {
+            administrator_current(s.epoch.host.proof()?, &anchor).await?;
+            let observed = s
+                .reference_lifecycle(record, witness, previous, &mut wire)
+                .await?;
+            administrator_current(s.epoch.host.proof()?, &anchor).await?;
+            Ok(observed)
+        });
+        match result {
+            Ok(observed) if wire.attempted => LifecycleRefOutcome::ReferencedObserved(observed),
+            Ok(_) => LifecycleRefOutcome::AttemptUnknown(TransportError::Stale),
+            Err(error) if wire.attempted => LifecycleRefOutcome::AttemptUnknown(error),
+            Err(error) => LifecycleRefOutcome::NotAttempted(error),
+        }
+    }
+    #[allow(dead_code)] // Concrete lifecycle caller not yet wired.
+    pub(super) fn run_lifecycle_job<W: lifecycle_gate::Fenced>(
+        &mut self,
+        admin: &Administrator,
+        record: &ActivationRecord,
+        witness: &W,
+        previous: &LifecycleReferenced,
+    ) -> LifecycleJobOutcome {
+        if let Err(error) = self.require_lifecycle_live() {
+            return LifecycleJobOutcome::JobNotAttempted(error);
+        }
+        let anchor = match self.administrator_anchor(admin) {
+            Ok(anchor) => anchor,
+            Err(error) => return LifecycleJobOutcome::JobNotAttempted(error),
+        };
+        let mut attempted = false;
+        let result = self.transact(async |s| {
+            administrator_current(s.epoch.host.proof()?, &anchor).await?;
+            let observed = s
+                .run_lifecycle_job(record, witness, previous, &mut attempted)
+                .await?;
+            administrator_current(s.epoch.host.proof()?, &anchor).await?;
+            Ok(observed)
+        });
+        match result {
+            Ok(observed) if attempted => LifecycleJobOutcome::JobDoneReported(observed),
+            Ok(_) => LifecycleJobOutcome::AttemptUnknown(TransportError::Stale),
+            Err(error) if attempted => LifecycleJobOutcome::AttemptUnknown(error),
+            Err(error) => LifecycleJobOutcome::JobNotAttempted(error),
+        }
+    }
+    /// Same retained reference and watch, passive actual observation after
+    /// the correlated manager job. The caller still needs actual native
+    /// payload/PIDFD/cgroup or stopped-cgroup proof, final lock reacquire
+    /// and exact locally sealed fence-clear reconciliation. This result
+    /// alone never authorizes marker removal or a retry.
+    #[allow(dead_code)] // Concrete lifecycle caller not yet wired.
+    pub(super) fn observe_lifecycle_job<W: lifecycle_gate::Fenced>(
+        &mut self,
+        admin: &Administrator,
+        record: &ActivationRecord,
+        witness: &W,
+        result: &LifecycleJobObserved,
+        diagnostic: &mut Option<manager::PostJobDiagnostic>,
+    ) -> Checked<Option<LoadedObservation>> {
+        if self.purpose != SessionPurpose::Lifecycle {
+            self.poison();
+            return Err(TransportError::UnexpectedState);
+        }
+        let anchor = self.administrator_anchor(admin)?;
+        let (observed, post_diagnostic) = self.transact(async |s| {
+            administrator_current(s.epoch.host.proof()?, &anchor).await?;
+            let observed = s.observe_lifecycle_job(record, witness, result).await?;
+            administrator_current(s.epoch.host.proof()?, &anchor).await?;
+            Ok(observed)
+        })?;
+        // Retain only actual completed authenticated observations. If a
+        // later observation fails, the caller keeps its prior evidence
+        // as historical, not as a subsequent verified current state.
+        *diagnostic = post_diagnostic;
+        Ok(observed)
+    }
+    /// Final same-reference, same-job, same-marker actual reconciliation.
+    /// Concrete caller retains the original reacquired exclusive lock and
+    /// uses a separate short actual original marker check before unlink.
+    #[allow(dead_code)] // Concrete lifecycle caller not yet wired.
+    pub(super) fn recheck_lifecycle_job<W: lifecycle_gate::Fenced, F: lifecycle_gate::Final>(
+        &mut self,
+        admin: &Administrator,
+        record: &ActivationRecord,
+        witness: &W,
+        result: &LifecycleJobObserved,
+        final_proof: &F,
+    ) -> Checked<LifecycleFinalObserved> {
+        if self.purpose != SessionPurpose::Lifecycle {
+            self.poison();
+            return Err(TransportError::UnexpectedState);
+        }
+        let anchor = self.administrator_anchor(admin)?;
+        self.transact(async |s| {
+            administrator_current(s.epoch.host.proof()?, &anchor).await?;
+            let observed = s
+                .recheck_lifecycle_job(record, witness, result, final_proof)
+                .await?;
+            administrator_current(s.epoch.host.proof()?, &anchor).await?;
+            Ok(observed)
         })
     }
     pub(super) fn reference_definition<W: definition_gate::Sealed>(
@@ -2177,6 +4031,303 @@ mod tests {
             DefinitionExpected::OwnedUnloaded.file_state(),
             UnitFileObservation::Disabled
         );
+    }
+
+    #[test]
+    fn sole_pidfd_lookup_has_one_fd_and_exact_reply_identity() {
+        use std::os::fd::AsFd;
+        // Synthetic descriptor solely for serialization/count; never sent
+        // and never a native process proof. No manager connection.
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let req = pidfd_lookup_request(OWNER, CLIENT, a.as_fd()).unwrap();
+        assert_eq!(req.header().member().unwrap().as_str(), "GetUnitByPIDFD");
+        assert_eq!(req.primary_header().flags(), Flags::NO_AUTO_START);
+        assert_eq!(req.header().unix_fds(), Some(1));
+        assert_eq!(req.data().fds().len(), 1);
+        assert!(bounded_message(&req).is_err());
+        let serial = req.primary_header().serial_num();
+        let initial = returned(
+            &req,
+            OWNER,
+            &(
+                OwnedObjectPath::try_from("/org/freedesktop/systemd1/unit/init_2escope").unwrap(),
+                "init.scope",
+                vec![0u8; 16],
+            ),
+        );
+        assert_eq!(
+            reply_kind(&initial, OWNER, CLIENT, serial),
+            Ok(ReplyKind::Return)
+        );
+        assert_eq!(check_pidfd_reply(&initial, PidfdTarget::InitScope), Ok(()));
+        let key = UnitKey::from_id("org.example.worker").unwrap();
+        let invoke = [0x76u8; 16];
+        let own = returned(
+            &req,
+            OWNER,
+            &(
+                OwnedObjectPath::try_from(key.object_path()).unwrap(),
+                key.name(),
+                invoke.to_vec(),
+            ),
+        );
+        assert_eq!(
+            check_pidfd_reply(
+                &own,
+                PidfdTarget::Own {
+                    key: &key,
+                    invocation: &invoke
+                }
+            ),
+            Ok(())
+        );
+        assert!(
+            check_pidfd_reply(
+                &own,
+                PidfdTarget::Own {
+                    key: &key,
+                    invocation: &[0u8; 16]
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            check_pidfd_reply(
+                &own,
+                PidfdTarget::Own {
+                    key: &key,
+                    invocation: &[1u8; 16]
+                }
+            )
+            .is_err()
+        );
+        assert!(check_pidfd_reply(&own, PidfdTarget::InitScope).is_err());
+        for (name, id) in [
+            (key.name(), vec![0x76u8; 15]),
+            ("foreign.service", invoke.to_vec()),
+        ] {
+            let wrong = returned(
+                &req,
+                OWNER,
+                &(
+                    OwnedObjectPath::try_from(key.object_path()).unwrap(),
+                    name,
+                    id,
+                ),
+            );
+            assert!(
+                check_pidfd_reply(
+                    &wrong,
+                    PidfdTarget::Own {
+                        key: &key,
+                        invocation: &invoke
+                    }
+                )
+                .is_err()
+            );
+        }
+        let foreign = returned(
+            &req,
+            ":1.99",
+            &(
+                OwnedObjectPath::try_from(key.object_path()).unwrap(),
+                key.name(),
+                invoke.to_vec(),
+            ),
+        );
+        assert!(reply_kind(&foreign, OWNER, CLIENT, serial).is_err());
+        // Inbound FDs remain rejected even on this fixed method.
+        let fd_reply = returned(&req, OWNER, &Fd::from(a.as_fd()));
+        assert!(reply_kind(&fd_reply, OWNER, CLIENT, serial).is_err());
+    }
+
+    #[test]
+    fn lifecycle_correlation_binds_exact_historical_record_operation_epoch_client_and_nonce() {
+        let plan = super::super::activation_plan::test_activation_plan();
+        let record = ActivationRecord::from_generated(&plan).unwrap();
+        let epoch = stable_manager_epoch(
+            &[1u8; 32],
+            &[2u8; 32],
+            "0123456789abcdef0123456789abcdef",
+            "abcdef0123456789abcdef0123456789",
+            OWNER,
+            "257.5",
+            "+SECCOMP",
+            257,
+        );
+        let operation_hash = "a".repeat(64);
+        let pending = [0x55u8; 32];
+        let tag = LifecycleTag::new(
+            &record,
+            Operation::Start,
+            &operation_hash,
+            epoch,
+            CLIENT,
+            pending,
+        )
+        .unwrap();
+        assert_eq!(
+            tag.current(
+                &record,
+                Operation::Start,
+                &operation_hash,
+                epoch,
+                CLIENT,
+                pending
+            ),
+            Ok(())
+        );
+        assert_ne!(tag.record_sha256, [0u8; 32]);
+        assert_eq!(tag.key.name(), record.unit_name());
+        for (operation, hash, client, marker) in [
+            (Operation::Stop, operation_hash.as_str(), CLIENT, pending),
+            (Operation::Start, &"b".repeat(64), CLIENT, pending),
+            (Operation::Start, operation_hash.as_str(), ":1.99", pending),
+            (
+                Operation::Start,
+                operation_hash.as_str(),
+                CLIENT,
+                [0x66u8; 32],
+            ),
+        ] {
+            assert!(
+                tag.current(&record, operation, hash, epoch, client, marker)
+                    .is_err()
+            );
+        }
+        assert!(
+            LifecycleTag::new(
+                &record,
+                Operation::TryRestart,
+                &operation_hash,
+                epoch,
+                CLIENT,
+                pending
+            )
+            .is_err()
+        );
+        assert!(
+            LifecycleTag::new(
+                &record,
+                Operation::Start,
+                &"A".repeat(64),
+                epoch,
+                CLIENT,
+                pending
+            )
+            .is_err()
+        );
+        let a = Instant::now();
+        let absolute = a + Duration::from_secs(100);
+        let reply = a + Duration::from_secs(5);
+        assert_eq!(
+            job_receive_deadline(absolute, reply, None, false).unwrap(),
+            reply
+        );
+        assert_eq!(
+            job_receive_deadline(absolute, reply, Some(a), false).unwrap(),
+            reply
+        );
+        assert_eq!(
+            job_receive_deadline(absolute, reply, Some(a), true).unwrap(),
+            a + Duration::from_secs(40)
+        );
+        assert_eq!(
+            job_receive_deadline(a + Duration::from_secs(10), reply, Some(a), true).unwrap(),
+            a + Duration::from_secs(10)
+        );
+        assert!(job_receive_deadline(absolute, reply, None, true).is_err());
+    }
+
+    #[test]
+    fn prereq_probe_is_bound_to_same_historical_target_and_native_mount_set() {
+        let plan = super::super::activation_plan::test_activation_plan();
+        let record = ActivationRecord::from_generated(&plan).unwrap();
+        let key = UnitKey::from_id(record.id()).unwrap();
+        let actual = vec!["-.mount".to_owned(), "var.mount".to_owned()];
+        let probe =
+            StartDependencyProbe::new(&record, ReferenceBaseline::FreshStart, actual.clone())
+                .unwrap();
+        assert_eq!(
+            probe.check_identity(&record, &key, &ReferenceBaseline::FreshStart),
+            Ok(())
+        );
+        assert_eq!(probe.check_mounts(&actual), Ok(()));
+        let other = UnitKey::from_id("org.example.other").unwrap();
+        assert!(
+            probe
+                .check_identity(&record, &other, &ReferenceBaseline::FreshStart)
+                .is_err()
+        );
+        assert!(probe.check_mounts(&["-.mount".to_owned()]).is_err());
+        let mut different =
+            StartDependencyProbe::new(&record, ReferenceBaseline::FreshStart, actual.clone())
+                .unwrap();
+        different.record_sha256[0] ^= 1;
+        assert!(
+            different
+                .check_identity(&record, &key, &ReferenceBaseline::FreshStart)
+                .is_err()
+        );
+        assert!(probe != different);
+    }
+
+    #[test]
+    fn only_prefence_shutdown_target_can_be_genuinely_not_loaded() {
+        let plan = super::super::activation_plan::test_activation_plan();
+        let keys = manager::start_plan_dependency_keys(
+            &plan.manager_expectation(),
+            None,
+            &["-.mount".to_owned()],
+        )
+        .unwrap();
+        for key in &keys {
+            assert_eq!(
+                StartDependencyCut::PreFence.allows_unloaded(key),
+                key.is_shutdown()
+            );
+            assert!(!StartDependencyCut::BeforeJob.allows_unloaded(key));
+        }
+    }
+
+    #[test]
+    fn lifecycle_job_watch_and_request_are_fixed_exact_owner_and_target() {
+        let key = UnitKey::from_id("org.example.worker").unwrap();
+        assert_eq!(
+            job_match(OWNER, &key).unwrap(),
+            format!(
+                "type='signal',sender='{OWNER}',path='{MANAGER_PATH}',interface='{MANAGER}',member='JobRemoved',arg2='{}'",
+                key.name()
+            )
+        );
+        assert!(job_match("org.freedesktop.systemd1", &key).is_err());
+        for op in [Operation::Start, Operation::Stop] {
+            let request = job_request(OWNER, CLIENT, &key, op).unwrap();
+            assert_eq!(request.header().member().unwrap().as_str(), op.method());
+            assert_eq!(request.primary_header().flags(), Flags::NO_AUTO_START);
+            assert_eq!(
+                body::<(String, String)>(&request, MAX_SIMPLE_BODY).unwrap(),
+                (key.name().to_owned(), "fail".to_owned())
+            );
+            assert!(header_sender(&request, CLIENT));
+            assert!(header_destination(&request, OWNER));
+        }
+        assert!(job_request(OWNER, CLIENT, &key, Operation::TryRestart).is_err());
+        assert_eq!(SessionPurpose::Lifecycle.limit(), Duration::from_secs(180));
+        assert_eq!(
+            SessionPurpose::Lifecycle.lifecycle_headroom(Duration::from_secs(90)),
+            Ok(())
+        );
+        assert_eq!(
+            SessionPurpose::Lifecycle.lifecycle_headroom(Duration::from_secs(89)),
+            Err(TransportError::Deadline)
+        );
+        assert_eq!(
+            SessionPurpose::Definition.lifecycle_headroom(Duration::from_secs(180)),
+            Err(TransportError::UnexpectedState)
+        );
+        assert_eq!(JOB_WAIT, Duration::from_secs(40));
+        assert_eq!(CALL_TIMEOUT, Duration::from_secs(5));
     }
 
     #[test]

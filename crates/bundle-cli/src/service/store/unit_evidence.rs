@@ -5,7 +5,7 @@
 //! enable, replace or adopt a unit. It does not read unrelated unit contents.
 use super::{
     Witness,
-    definition_files::PublishedFile,
+    definition_files::{HistoricalFile, PublishedFile},
     native::{self, Admin, CHANGED, Identity, Stamp},
     policy::valid_sha,
 };
@@ -20,6 +20,7 @@ use std::{
 };
 
 const DOMAIN: &[u8] = b"Bundle.ServiceLocalUnitAbsence.v1\0";
+const HISTORICAL_DOMAIN: &[u8] = b"Bundle.ServiceLocalHistoricalUnit.v1\0";
 const CONFLICT: &str =
     "service unit lookup is not provably absent; inspect administrator definitions";
 const UNSUPPORTED: &str = "unsupported service manager UnitPath or local lookup topology";
@@ -425,6 +426,19 @@ impl ScanBudget {
     }
 }
 
+#[derive(Clone, Copy)]
+enum OwnedSlot<'a> {
+    Published(&'a PublishedFile),
+    Historical(&'a HistoricalFile),
+}
+impl OwnedSlot<'_> {
+    fn current_unit_at(self, parent: &File, leaf: &CStr) -> Result<()> {
+        match self {
+            Self::Published(unit) => unit.current_unit_at(parent, leaf),
+            Self::Historical(unit) => unit.current_unit_at(parent, leaf),
+        }
+    }
+}
 struct LocalSearch {
     root: DirMark,
     owner: Owner,
@@ -436,6 +450,7 @@ struct LocalSearch {
     unit: String,
     applicable: Vec<CString>,
     unit_parent: Identity,
+    historical_unit: Option<[u8; 32]>,
     sha256: [u8; 32],
 }
 impl LocalSearch {
@@ -445,6 +460,16 @@ impl LocalSearch {
         paths: &[String],
         token: &str,
         unit_parent: Identity,
+    ) -> Result<Self> {
+        Self::prepare_origin(root, owner, paths, token, unit_parent, None)
+    }
+    fn prepare_origin(
+        root: &File,
+        owner: Owner,
+        paths: &[String],
+        token: &str,
+        unit_parent: Identity,
+        historical: Option<&HistoricalFile>,
     ) -> Result<Self> {
         let has_alias = qualified_paths(paths)?;
         if !valid_sha(token) {
@@ -510,10 +535,16 @@ impl LocalSearch {
             unit,
             applicable,
             unit_parent,
+            historical_unit: historical.map(HistoricalFile::authority_sha256),
             sha256: [0; 32],
         };
         result.sha256 = result.witness();
-        result.current(root, paths, unit_parent)?;
+        result.current_slot_kind(
+            root,
+            paths,
+            unit_parent,
+            historical.map(OwnedSlot::Historical),
+        )?;
         Ok(result)
     }
     fn routes_current(&self, root: &File) -> Result<()> {
@@ -536,7 +567,11 @@ impl LocalSearch {
         self.root.current(root, self.owner)
     }
     fn witness(&self) -> [u8; 32] {
-        let mut h = Witness::with_domain(DOMAIN);
+        let mut h = Witness::with_domain(if self.historical_unit.is_some() {
+            HISTORICAL_DOMAIN
+        } else {
+            DOMAIN
+        });
         self.root.witness(&mut h);
         h.field(self.unit.as_bytes());
         if let Some(alias) = &self.alias {
@@ -561,7 +596,13 @@ impl LocalSearch {
                 .expect("validated path")
                 .witness(&mut h);
         }
-        h.field(b"applicable-local-leaves-absent");
+        if let Some(owned) = self.historical_unit {
+            h.field(b"applicable-local-leaves-absent-except-exact-historical-unit");
+            h.field(&owned);
+        } else {
+            // Frozen C3 absence witness, byte-exact domain and fields.
+            h.field(b"applicable-local-leaves-absent");
+        }
         for leaf in &self.applicable {
             h.field(leaf.as_bytes());
         }
@@ -576,7 +617,7 @@ impl LocalSearch {
         &self,
         route: &LookupRoute,
         dir: &File,
-        owned: Option<&PublishedFile>,
+        owned: Option<OwnedSlot<'_>>,
     ) -> Result<()> {
         for leaf in &self.applicable {
             if let Some(unit) = owned
@@ -684,7 +725,7 @@ impl LocalSearch {
         stamp.check_named(parent, &dir.leaf, &dir.file)?;
         Ok(stamp)
     }
-    fn scan(&self, root: &File, owned: Option<&PublishedFile>) -> Result<()> {
+    fn scan(&self, root: &File, owned: Option<OwnedSlot<'_>>) -> Result<()> {
         self.routes_current(root)?;
         let mut budget = ScanBudget {
             entries: 0,
@@ -764,6 +805,24 @@ impl LocalSearch {
         unit_parent: Identity,
         owned: Option<&PublishedFile>,
     ) -> Result<()> {
+        self.current_slot_kind(root, paths, unit_parent, owned.map(OwnedSlot::Published))
+    }
+    fn current_slot_kind(
+        &self,
+        root: &File,
+        paths: &[String],
+        unit_parent: Identity,
+        owned: Option<OwnedSlot<'_>>,
+    ) -> Result<()> {
+        // The historical lane was captured with an actual existing unit;
+        // it cannot adopt a published successor of a negative proof, or
+        // become absent. C3 negative and owned-successor witnesses remain
+        // separate and byte-identical to e169.
+        match (self.historical_unit, owned) {
+            (Some(h), Some(OwnedSlot::Historical(unit))) if unit.authority_sha256() == h => {}
+            (None, None | Some(OwnedSlot::Published(_))) => {}
+            _ => return Err(CHANGED.into()),
+        }
         if paths != self.ordered_paths
             || unit_parent != self.unit_parent
             || self.witness() != self.sha256
@@ -828,6 +887,63 @@ impl<'a> NegativeUnitEvidence<'a> {
         }
         self.local
             .current_slot(self.admin.root_anchor()?, paths, unit_parent, Some(unit))?;
+        self.admin.check()
+    }
+}
+
+/// Actual pre-existing historical unit lookup proof. Does not synthesize
+/// C3 initial absence or admit a raw owned basename. The original native
+/// HistoricalFile remains necessary at every exact check.
+#[allow(dead_code)]
+pub(super) struct HistoricalUnitEvidence<'a> {
+    admin: &'a Admin,
+    local: LocalSearch,
+}
+#[allow(dead_code)]
+impl<'a> HistoricalUnitEvidence<'a> {
+    pub(super) fn capture(
+        admin: &'a Admin,
+        paths: &[String],
+        token: &str,
+        unit_parent: Identity,
+        unit: &HistoricalFile,
+    ) -> Result<Self> {
+        admin.fd_headroom(FD_RESERVE)?;
+        let local = LocalSearch::prepare_origin(
+            admin.root_anchor()?,
+            Owner::ROOT,
+            paths,
+            token,
+            unit_parent,
+            Some(unit),
+        )?;
+        admin.check()?;
+        Ok(Self { admin, local })
+    }
+    pub(super) fn sha256(&self) -> &[u8; 32] {
+        &self.local.sha256
+    }
+    /// Compare fresh authenticated search order to this original held proof
+    /// without repeating the bounded native directory inventory.
+    pub(super) fn matches_paths(&self, paths: &[String]) -> bool {
+        paths == self.local.ordered_paths
+    }
+    pub(super) fn current(
+        &self,
+        paths: &[String],
+        token: &str,
+        unit_parent: Identity,
+        unit: &HistoricalFile,
+    ) -> Result<()> {
+        if !valid_sha(token) || self.local.unit != format!("bundle-service-{token}.service") {
+            return Err(CHANGED.into());
+        }
+        self.local.current_slot_kind(
+            self.admin.root_anchor()?,
+            paths,
+            unit_parent,
+            Some(OwnedSlot::Historical(unit)),
+        )?;
         self.admin.check()
     }
 }
@@ -974,6 +1090,97 @@ mod tests {
         assert!(
             evidence
                 .current_slot(&f.root, &paths, f.parent, Some(&owned))
+                .is_err()
+        );
+        Ok(())
+    }
+    #[test]
+    fn historical_slot_starts_present_and_never_adopts_negative_or_replacement() -> Result<()> {
+        use super::super::definition_targets::FileRole;
+        let f = Fixture::make()?;
+        let paths = paths();
+        let negative = f.prepare(&paths)?;
+        let leaf = unit();
+        let path = f.path(&format!("{TARGET_PARENT}/{leaf}"));
+        let parent = File::open(f.path(TARGET_PARENT))?;
+        fs::write(&path, b"historical unit bytes")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        let owned = HistoricalFile::test_file(
+            &parent,
+            FileRole::UnitDefinition,
+            native::name(&leaf)?,
+            File::open(&path)?,
+            b"historical unit bytes",
+        )?;
+        let historical = LocalSearch::prepare_origin(
+            &f.root,
+            f.owner,
+            &paths,
+            &token(),
+            f.parent,
+            Some(&owned),
+        )?;
+        assert_ne!(historical.sha256, negative.sha256);
+        historical.current_slot_kind(
+            &f.root,
+            &paths,
+            f.parent,
+            Some(OwnedSlot::Historical(&owned)),
+        )?;
+        assert!(historical.current(&f.root, &paths, f.parent).is_err());
+        assert!(
+            negative
+                .current_slot_kind(
+                    &f.root,
+                    &paths,
+                    f.parent,
+                    Some(OwnedSlot::Historical(&owned))
+                )
+                .is_err()
+        );
+        let foreign = f.path(&format!("{VENDOR}/{leaf}"));
+        fs::write(&foreign, b"historical unit bytes")?;
+        assert!(
+            historical
+                .current_slot_kind(
+                    &f.root,
+                    &paths,
+                    f.parent,
+                    Some(OwnedSlot::Historical(&owned))
+                )
+                .is_err()
+        );
+        fs::remove_file(foreign)?;
+        // Actual original file pin cannot be switched to a freshly opened
+        // byte-identical replacement at the same historical name.
+        fs::rename(&path, f.path(&format!("{TARGET_PARENT}/old")))?;
+        fs::write(&path, b"historical unit bytes")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        let replacement = HistoricalFile::test_file(
+            &parent,
+            FileRole::UnitDefinition,
+            native::name(&leaf)?,
+            File::open(&path)?,
+            b"historical unit bytes",
+        )?;
+        assert!(
+            historical
+                .current_slot_kind(
+                    &f.root,
+                    &paths,
+                    f.parent,
+                    Some(OwnedSlot::Historical(&owned))
+                )
+                .is_err()
+        );
+        assert!(
+            historical
+                .current_slot_kind(
+                    &f.root,
+                    &paths,
+                    f.parent,
+                    Some(OwnedSlot::Historical(&replacement))
+                )
                 .is_err()
         );
         Ok(())

@@ -83,6 +83,80 @@ pub(in crate::service) struct InstalledAuthority<'a> {
     record_sha256: String,
     authority_sha256: [u8; 32],
 }
+/// Passive exact backing directories for the live payload's actual root,
+/// state and config mounts. Borrow the SAME positive installed authority,
+/// never reopen a caller path or read service state/configuration contents.
+pub(super) struct PayloadStoragePin<'a> {
+    installed: &'a InstalledAuthority<'a>,
+}
+impl PayloadStoragePin<'_> {
+    pub(super) fn admin(&self) -> &super::Admin {
+        self.installed.admin()
+    }
+    /// Positive-only composition: the entry and backing directories must
+    /// come from the exact SAME retained installed proof and historical
+    /// signed revision/account. Equal entry bytes in another installed
+    /// image are not a valid code-root/entry pair.
+    pub(super) fn matches_entry(
+        &self,
+        entry: &super::materialize::MaterializedEntryPin<'_>,
+        expected: &crate::service::activation_plan::ManagerExpectation<'_>,
+    ) -> Result<()> {
+        let p = self.installed;
+        let installed = p.installed_evidence()?;
+        if !entry.belongs_to(&p.stored)
+            || !std::ptr::eq(entry.admin(), p.admin())
+            || installed.id != expected.id()
+            || installed.token != expected.token()
+            || installed.sha256 != expected.digest()
+            || installed.publisher != expected.publisher()
+            || installed.record_sha256 != expected.installed_record_sha256()
+            || installed.artifact_sha256 != expected.artifact_sha256()
+            || installed.manifest_sha256 != expected.manifest_sha256()
+            || installed.resources != expected.signed_resources()
+            || installed.account.name != expected.account_name()
+            || installed.account.uid != expected.uid()
+            || installed.account.gid != expected.gid()
+        {
+            return Err(CHANGED.into());
+        }
+        self.current_stamps()?;
+        Ok(())
+    }
+    pub(super) fn current_stamps(&self) -> Result<[super::native::Stamp; 3]> {
+        let p = self.installed;
+        p.root.current(p.admin())?;
+        let object = p.object()?;
+        p.stored
+            .check_custody(&p.root.objects.file, &object.leaf, &object.file)?;
+        let data = p.inventory.data.get(&p.token).ok_or(CHANGED)?;
+        let config = p.inventory.config.get(&p.token).ok_or(CHANGED)?;
+        let account = &p.record_pin()?.record.account;
+        if data.data_metadata_only || config.data_metadata_only {
+            return Err(CHANGED.into());
+        }
+        data.stamp.dir(
+            account.uid,
+            Some(account.gid),
+            Some(0o700),
+            Some(super::native::Stamp::fd(&p.root.data.file)?.id.mount),
+        )?;
+        config.stamp.dir(
+            0,
+            Some(account.gid),
+            Some(0o750),
+            Some(super::native::Stamp::fd(&p.root.config.file)?.id.mount),
+        )?;
+        data.current(&p.root.data.file)?;
+        config.current(&p.root.config.file)?;
+        let code = p.stored.stamps()[2];
+        p.stored
+            .check_custody(&p.root.objects.file, &object.leaf, &object.file)?;
+        p.root.current(p.admin())?;
+        Ok([code, data.stamp, config.stamp])
+    }
+}
+
 impl<'a> InstalledAuthority<'a> {
     /// A passive plan may only acquire the shared lock. Invalid IDs are
     /// rejected before looking up any store paths. Nothing is provisioned.
@@ -163,22 +237,7 @@ impl<'a> InstalledAuthority<'a> {
     /// systemd's fixed path escaping, not caller-supplied unit names.
     pub(super) fn actual_mount_dependencies(&self) -> Result<Vec<String>> {
         self.root.current(&self.admin.0)?;
-        let marks = self.root.var.stamps().collect::<Vec<_>>();
-        let names = [
-            "-.mount",
-            "var.mount",
-            "var-lib.mount",
-            "var-lib-bundle\\x2dservices.mount",
-        ];
-        if marks.len() != names.len() {
-            return Err(CHANGED.into());
-        }
-        let mut mounted = vec![names[0].to_owned()];
-        for index in 1..marks.len() {
-            if marks[index].id.mount != marks[index - 1].id.mount {
-                mounted.push(names[index].to_owned());
-            }
-        }
+        let mounted = self.root.store_lock().mounted_prefixes()?;
         self.root.current(&self.admin.0)?;
         Ok(mounted)
     }
@@ -219,6 +278,26 @@ impl<'a> InstalledAuthority<'a> {
             .require_entry(&package.manifest().entrypoint)?
             .file()
             .ok_or_else(|| CHANGED.into())
+    }
+    /// Passive actual signed materialized entry FD, borrowed from this same
+    /// retained positive installed authority. No caller path.
+    pub(super) fn materialized_entry(
+        &self,
+    ) -> Result<super::materialize::MaterializedEntryPin<'_>> {
+        self.revalidate()?;
+        let object = self.object()?;
+        super::materialize::MaterializedEntryPin::capture(
+            &self.admin.0,
+            &self.stored,
+            &self.root.objects.file,
+            &object.leaf,
+            &object.file,
+        )
+    }
+    pub(super) fn payload_storage(&self) -> Result<PayloadStoragePin<'_>> {
+        let pin = PayloadStoragePin { installed: self };
+        pin.current_stamps()?;
+        Ok(pin)
     }
     pub(in crate::service) fn installed_evidence(&self) -> Result<InstalledEvidence<'_>> {
         let r = &self.record_pin()?.record;
@@ -388,9 +467,9 @@ fn witness(
     record_sha: &str,
 ) -> Result<[u8; 32]> {
     let mut h = Witness::with_domain(DOMAIN);
-    h.u64(root.var.mount_flags()?);
+    h.u64(root.store.var.mount_flags()?);
     h.u64(root.etc.mount_flags()?);
-    for s in root.var.stamps().chain(root.etc.stamps()) {
+    for s in root.store.var.stamps().chain(root.etc.stamps()) {
         h.dir(s);
     }
     for l in [

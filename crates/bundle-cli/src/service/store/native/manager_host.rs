@@ -4,6 +4,8 @@
 //! peer may be the root socket activator or the dedicated bus daemon; neither
 //! is itself authority for systemd. PID1 is separately held and qualified.
 mod cgroup_pin;
+#[allow(dead_code)]
+mod lifecycle_process;
 use super::super::{
     Administrator, Witness,
     account::{Account, MAX_ACCOUNT_FILE, local_accounts},
@@ -13,7 +15,14 @@ use super::{
     no_acl, openat_follow, openat2, pin, proc_kind, read_exact_bytes,
 };
 use bundle_core::Result;
-pub(in crate::service::store) use cgroup_pin::CgroupPin;
+#[allow(unused_imports)]
+pub(in crate::service::store) use cgroup_pin::{
+    ActualResources, CgroupPin, LifecycleCgroupRoot, LiveCgroup, QuiescentCgroup, StoppedCgroup,
+};
+#[allow(unused_imports)]
+pub(in crate::service) use lifecycle_process::ServiceMainPin;
+#[allow(unused_imports)]
+pub(in crate::service::store) use lifecycle_process::{ExecutableObservation, PayloadPin};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::{CStr, CString},
@@ -22,7 +31,7 @@ use std::{
     mem::{MaybeUninit, size_of},
     net::Shutdown,
     os::{
-        fd::{AsRawFd, FromRawFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd},
         unix::net::UnixStream,
     },
     path::PathBuf,
@@ -1187,6 +1196,12 @@ impl HostProof {
     }
     pub(in crate::service) fn caller_pid(&self) -> u32 {
         self.path.caller_pid
+    }
+    /// Exact already-held genuine PID1 descriptor. The service manager
+    /// may use it only for the start capability probe after current
+    /// endpoint/administrator checks; no numeric process reopen.
+    pub(in crate::service) fn manager_pidfd(&self) -> BorrowedFd<'_> {
+        self.path.manager.process.pidfd.as_fd()
     }
     pub(in crate::service) fn caller_current(&self) -> Result<()> {
         main_credentials()?;

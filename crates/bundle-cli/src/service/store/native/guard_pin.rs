@@ -113,6 +113,11 @@ impl GuardPin {
         self.route_current(admin)?;
         self.stamp.check_named(self.route.end(), GUARD, &self.file)
     }
+    /// Actual original classified native backing stamp for the selected
+    /// guard-vs-payload proc-executable observation, not a pathname.
+    pub(in crate::service::store) fn stamp(&self) -> Stamp {
+        self.stamp
+    }
     pub(in crate::service::store) fn sha256(&self) -> &[u8; 32] {
         &self.sha256
     }

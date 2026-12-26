@@ -1,12 +1,12 @@
-//! Frozen v1 historical definition record codec. A decoded record is never
+//! Frozen schema-1 historical definition record codec. A decoded record is never
 //! positive activation authorization: its old authority witness is historical,
 //! and actual ownership must be established with protected native custody of
 //! the record and exact unit. No policy, artifact, manager, account, or file
 //! access is performed here.
 use super::{
     AccountEvidence, ActivationPlan, MAX_NOFILE, MEMORY_PAGE_BYTES, MIN_ENTRY_BYTES, MIN_NOFILE,
-    ManagerExpectation, PlanBody, TEMPLATE, activation_entrypoint, identity_token, plan_hash,
-    sha256, unit, valid_id_number, valid_sha,
+    ManagerExpectation, PlanBody, activation_entrypoint, identity_token, plan_hash, sha256, unit,
+    valid_id_number, valid_sha,
 };
 use bundle_core::{
     Result,
@@ -170,7 +170,6 @@ impl ActivationRecord {
         if self.schema != 1
             || p.schema != 1
             || p.operation != "service_activation_plan"
-            || p.template != TEMPLATE
             || p.boot_authorized
         {
             return Err(
@@ -223,9 +222,11 @@ impl ActivationRecord {
         {
             return Err("invalid service activation record entry or unit bounds".into());
         }
-        // The v1 renderer is the sole source of literal unit bytes. Coherent
-        // recomputed hashes do not make edited or arbitrary unit text safe.
+        // The exact typed historical renderer is the sole source of
+        // unit bytes. Recomputed hashes cannot authorize mixed templates or
+        // edited arbitrary unit text.
         let expected = unit(
+            p.template,
             &p.id,
             &p.sha256,
             &p.token,
@@ -258,7 +259,7 @@ impl ActivationRecord {
 
 #[cfg(test)]
 mod tests {
-    use super::super::hex;
+    use super::super::{Template, hex};
     use super::*;
     fn generated() -> ActivationRecord {
         ActivationRecord::from_generated(&super::super::test_activation_plan()).unwrap()
@@ -268,6 +269,11 @@ mod tests {
         let plan = super::super::test_activation_plan();
         let record = ActivationRecord::from_generated(&plan).unwrap();
         let encoded = record.encode().unwrap();
+        assert_eq!(encoded.len(), 4477);
+        assert_eq!(
+            sha256(&encoded),
+            "f3c492b87d8e68d5a00a737878b5a5f563aaf344eca9aca668e0722c1f9ebafc"
+        );
         let decoded = ActivationRecord::decode(&encoded, record.token()).unwrap();
         assert_eq!(decoded.encode().unwrap(), encoded);
         assert_eq!(decoded.plan_sha256(), plan.sha256());
@@ -283,6 +289,63 @@ mod tests {
         assert!(json["boot"].is_null());
         assert!(ActivationRecord::decode(&encoded, &"0".repeat(64)).is_err());
     }
+    #[test]
+    fn exact_v2_roundtrip_and_no_mixed_or_unknown_historical_template() {
+        let v2 = super::super::test_activation_plan_v2();
+        let record = ActivationRecord::from_generated(&v2).unwrap();
+        let bytes = record.encode().unwrap();
+        let decoded = ActivationRecord::decode(&bytes, record.token()).unwrap();
+        assert_eq!(decoded.encode().unwrap(), bytes);
+        assert_eq!(decoded.plan_sha256(), v2.sha256());
+        assert_eq!(
+            decoded.manager_expectation().template(),
+            Template::OfflineV2
+        );
+        assert_eq!(
+            decoded.manager_expectation().argv(),
+            v2.manager_expectation().argv()
+        );
+        assert_eq!(decoded.unit_bytes(), v2.unit_contents().as_bytes());
+
+        let mut mixed = generated();
+        mixed.plan.template = Template::OfflineV2;
+        mixed.activation_plan_sha256 = plan_hash(&mixed.plan).unwrap();
+        assert!(ActivationRecord::decode(&mixed.encode().unwrap(), mixed.token()).is_err());
+
+        let mut mixed = ActivationRecord::from_generated(&v2).unwrap();
+        mixed.plan.template = Template::OfflineV1;
+        mixed.activation_plan_sha256 = plan_hash(&mixed.plan).unwrap();
+        assert!(ActivationRecord::decode(&mixed.encode().unwrap(), mixed.token()).is_err());
+
+        for (from, to) in [
+            (
+                "ExecStart=/run/bundle-service-guard v2 ",
+                "ExecStart=/run/bundle-service-guard v1 ",
+            ),
+            (" +/proc/sys", ""),
+            (" -+/dev/ptmx", ""),
+        ] {
+            let mut mixed = ActivationRecord::from_generated(&v2).unwrap();
+            mixed.plan.unit_contents = mixed.plan.unit_contents.replace(from, to);
+            mixed.plan.unit_sha256 = sha256(mixed.unit_bytes());
+            mixed.activation_plan_sha256 = plan_hash(&mixed.plan).unwrap();
+            assert!(ActivationRecord::decode(&mixed.encode().unwrap(), mixed.token()).is_err());
+        }
+
+        let wire = String::from_utf8(bytes).unwrap();
+        for invalid in [
+            r#""root-directory-offline-v3""#,
+            r#""ROOT-DIRECTORY-OFFLINE-V2""#,
+            "null",
+            "2",
+            r#"{"root-directory-offline-v2":null}"#,
+        ] {
+            assert!(serde_json::from_str::<Template>(invalid).is_err());
+            let bad = wire.replace(r#""root-directory-offline-v2""#, invalid);
+            assert!(ActivationRecord::decode(bad.as_bytes(), record.token()).is_err());
+        }
+    }
+
     #[test]
     fn strict_canonical_object_and_required_null_boot() {
         let record = generated();
@@ -345,6 +408,7 @@ mod tests {
         let rebuild = |record: &mut ActivationRecord| {
             let p = &mut record.plan;
             p.unit_contents = unit(
+                p.template,
                 &p.id,
                 &p.sha256,
                 &p.token,

@@ -251,7 +251,81 @@ fn service_cli_pack_sign_verify_are_data_only() {
     ]);
     assert!(!unconfirmed.status.success());
     assert!(unconfirmed.stdout.is_empty());
-    for absent_cmd in ["start", "enable", "reload"] {
-        assert!(!run(&[p("service"), p(absent_cmd), id]).status.success());
+    let start_plan = run(&[p("service"), p("start-plan"), id, p("--json")]);
+    assert!(!start_plan.status.success());
+    assert!(String::from_utf8_lossy(&start_plan.stderr).contains("root UID/GID"));
+    let status = run(&[p("service"), p("status"), id, p("--json")]);
+    assert_eq!(status.status.code(), Some(1));
+    let state: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(state["status"], "blocked");
+    assert_eq!(state["pending"], "unverified");
+    assert_eq!(state["main_process_identity_observed"], false);
+    for (operation, hash_flag) in [
+        ("start", "--expected-plan-sha256"),
+        ("stop", "--expected-activation-plan-sha256"),
+    ] {
+        let out = run(&[
+            p("service"),
+            p(operation),
+            id,
+            p("--expected-digest"),
+            d,
+            p("--expected-publisher"),
+            publisher,
+            p(hash_flag),
+            p(&expected),
+            p("--confirm"),
+            p("--json"),
+        ]);
+        assert_eq!(out.status.code(), Some(1));
+        let receipt: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(receipt["status"], "blocked");
+        assert_eq!(receipt["phase"], "preflight");
+        assert_eq!(receipt["pending_durability"], "not_attempted");
+        for key in [
+            "manager_reference_attempted",
+            "job_attempted",
+            "job_done_reported",
+            "readiness_claimed",
+            "boot_authorized",
+        ] {
+            assert_eq!(receipt[key], false);
+        }
+        let unconfirmed = run(&[
+            p("service"),
+            p(operation),
+            id,
+            p("--expected-digest"),
+            d,
+            p("--expected-publisher"),
+            publisher,
+            p(hash_flag),
+            p(&expected),
+            p("--json"),
+        ]);
+        assert!(!unconfirmed.status.success());
+        assert!(unconfirmed.stdout.is_empty());
+    }
+    let wrong_stop_hash = run(&[
+        p("service"),
+        p("stop"),
+        id,
+        p("--expected-digest"),
+        d,
+        p("--expected-publisher"),
+        publisher,
+        p("--expected-plan-sha256"),
+        p(&expected),
+        p("--confirm"),
+        p("--json"),
+    ]);
+    assert!(!wrong_stop_hash.status.success());
+    assert!(wrong_stop_hash.stdout.is_empty());
+    for incomplete_or_absent_cmd in ["start", "stop", "enable", "reload", "restart"] {
+        assert!(
+            !run(&[p("service"), p(incomplete_or_absent_cmd), id])
+                .status
+                .success()
+        );
     }
 }
