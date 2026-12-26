@@ -35,6 +35,8 @@ use std::time::{Duration, Instant};
 
 const START_AUTH: &[u8] = b"Bundle.ServiceStartAuthority.v1\0";
 const START_PLAN: &[u8] = b"Bundle.ServiceStartPlan.v1\0";
+const RESTART_AUTH: &[u8] = b"Bundle.ServiceRestartAuthority.v1\0";
+const RESTART_PLAN: &[u8] = b"Bundle.ServiceRestartPlan.v1\0";
 const STOP_AUTH: &[u8] = b"Bundle.ServiceStopAuthority.v1\0";
 const STOP_OPERATION: &[u8] = b"Bundle.ServiceStopOperation.v1\0";
 const BLOCKED: &str = "service lifecycle proof unavailable or changed";
@@ -237,6 +239,50 @@ impl StartPlanningWitness<'_> {
     }
 }
 
+/// Positive restart preflight binds the original live signed payload,
+/// actual old MainPID and same original manager/owned definition. It
+/// cannot normalize an unloaded or idle target into a new start.
+pub(in crate::service) struct RestartPlanningWitness<'a> {
+    positive: &'a StartPositive<'a>,
+    main: &'a ServiceMainPin<'a>,
+    payload: &'a PayloadPin<'a>,
+    epoch: &'a ManagerEpoch,
+    staged: Option<(&'a PendingStage, &'a PreparedRestart<'a>)>,
+}
+impl<'a> RestartPlanningWitness<'a> {
+    pub(in crate::service) fn current_fragment(
+        &self,
+        key: &UnitKey,
+        record: &ActivationRecord,
+        epoch: &ManagerEpoch,
+        paths: &UnitPaths,
+    ) -> Result<()> {
+        exact_context(self.positive.owned, self.epoch, key, record, epoch)?;
+        match self.staged {
+            None => self.positive.owned.current_unfenced(paths),
+            Some((stage, prepared)) => stage.current_restart(prepared, paths),
+        }
+    }
+    pub(in crate::service) fn actual_start_mount_dependencies(
+        &self,
+        key: &UnitKey,
+        record: &ActivationRecord,
+        epoch: &ManagerEpoch,
+        paths: &UnitPaths,
+    ) -> Result<Vec<String>> {
+        self.current_fragment(key, record, epoch, paths)?;
+        if !std::ptr::eq(self.main, self.payload.main()) || self.main.key() != key {
+            return Err(CHANGED.into());
+        }
+        self.positive.current_short()?;
+        self.payload.current_custody()?;
+        self.positive.actual_mounts()
+    }
+    pub(in crate::service) fn restarting_process(&self) -> Option<&ServiceMainPin<'a>> {
+        Some(self.main)
+    }
+}
+
 #[derive(Serialize)]
 struct BaselineReport {
     kind: &'static str,
@@ -353,12 +399,39 @@ fn start_plan_for(
     mounts: Vec<String>,
 ) -> Result<(StartPlan, [u8; 32])> {
     let authority = start_authority(positive, quiet, epoch);
+    let body = positive_plan_body(
+        positive,
+        "service_start_plan",
+        &authority,
+        baseline,
+        observed,
+        mounts,
+    )?;
+    let hash = framed_hash(START_PLAN, &serde_json::to_vec(&body)?)?;
+    Ok((
+        StartPlan {
+            body,
+            plan_sha256: hex(&hash),
+            hash,
+        },
+        authority,
+    ))
+}
+
+fn positive_plan_body(
+    positive: &StartPositive<'_>,
+    operation: &'static str,
+    authority: &[u8; 32],
+    baseline: &ReferenceBaseline,
+    observed: Option<&LoadedObservation>,
+    mounts: Vec<String>,
+) -> Result<StartBody> {
     let r = positive.owned.record();
     let expected = r.manager_expectation();
     let policy = positive.installed.current_policy_evidence()?;
-    let body = StartBody {
+    Ok(StartBody {
         schema: 1,
-        operation: "service_start_plan",
+        operation,
         id: r.id().into(),
         token: r.token().into(),
         sha256: r.digest().into(),
@@ -380,13 +453,71 @@ fn start_plan_for(
         current_limit_nofile_ceiling: policy.limit_nofile,
         manager_baseline: baseline_report(baseline, observed)?,
         actual_mount_dependencies: mounts,
-        authority_sha256: hex(&authority),
+        authority_sha256: hex(authority),
         boot_authorized: false,
         readiness_claimed: false,
+    })
+}
+
+#[derive(Serialize)]
+struct RestartBody {
+    #[serde(flatten)]
+    positive: StartBody,
+    previous_cgroup_authority_sha256: String,
+    previous_main_authority_sha256: String,
+}
+#[derive(Serialize)]
+pub(in crate::service) struct RestartPlan {
+    #[serde(flatten)]
+    body: RestartBody,
+    plan_sha256: String,
+    #[serde(skip)]
+    hash: [u8; 32],
+}
+fn restart_authority(
+    positive: &StartPositive<'_>,
+    live: &LiveCgroup<'_>,
+    main: &ServiceMainPin<'_>,
+    epoch: &ManagerEpoch,
+) -> [u8; 32] {
+    let mut h = Witness::with_domain(RESTART_AUTH);
+    h.field(positive.installed.store_authority_sha256());
+    h.field(positive.owned.authority_sha256());
+    h.field(positive.owned.record_sha256());
+    h.field(positive.owned.unit_sha256());
+    h.field(positive.guard.authority_sha256());
+    h.file(positive.entry.stamp());
+    h.field(positive.entry.sha256());
+    h.field(live.authority_sha256());
+    h.field(main.authority_sha256());
+    frame_epoch(&mut h, epoch);
+    h.finish_bytes()
+}
+fn restart_plan_for(
+    positive: &StartPositive<'_>,
+    live: &LiveCgroup<'_>,
+    main: &ServiceMainPin<'_>,
+    epoch: &ManagerEpoch,
+    baseline: &ReferenceBaseline,
+    observed: &LoadedObservation,
+    mounts: Vec<String>,
+) -> Result<(RestartPlan, [u8; 32])> {
+    let authority = restart_authority(positive, live, main, epoch);
+    let body = RestartBody {
+        positive: positive_plan_body(
+            positive,
+            "service_restart_plan",
+            &authority,
+            baseline,
+            Some(observed),
+            mounts,
+        )?,
+        previous_cgroup_authority_sha256: hex(live.authority_sha256()),
+        previous_main_authority_sha256: hex(main.authority_sha256()),
     };
-    let hash = framed_hash(START_PLAN, &serde_json::to_vec(&body)?)?;
+    let hash = framed_hash(RESTART_PLAN, &serde_json::to_vec(&body)?)?;
     Ok((
-        StartPlan {
+        RestartPlan {
             body,
             plan_sha256: hex(&hash),
             hash,
@@ -492,6 +623,160 @@ impl<'a> PreparedStart<'a> {
             &planning,
         )?;
         self.current_prestate(seen.as_ref(), false)?;
+        manager.require_lifecycle_headroom()?;
+        Ok(())
+    }
+}
+
+/// Fresh actual positive restart evidence is bound to the old exact
+/// running signed payload and its original retained MainPID/PIDFD.
+/// Neither the old activation hash nor a no-PID baseline permits it.
+pub(in crate::service::store) struct PreparedRestart<'a> {
+    positive: &'a StartPositive<'a>,
+    live: &'a LiveCgroup<'a>,
+    main: &'a ServiceMainPin<'a>,
+    payload: &'a PayloadPin<'a>,
+    epoch: &'a ManagerEpoch,
+    paths: &'a UnitPaths,
+    observed: LoadedObservation,
+    baseline: ReferenceBaseline,
+    plan: RestartPlan,
+    authority: [u8; 32],
+}
+impl<'a> PreparedRestart<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn capture(
+        positive: &'a StartPositive<'a>,
+        live: &'a LiveCgroup<'a>,
+        main: &'a ServiceMainPin<'a>,
+        payload: &'a PayloadPin<'a>,
+        original: LoadedObservation,
+        epoch: &'a ManagerEpoch,
+        paths: &'a UnitPaths,
+        manager: &mut Manager,
+    ) -> Result<Self> {
+        if !std::ptr::eq(main, payload.main())
+            || main.key() != positive.owned.key()
+            || original.outcome() != ServiceOutcome::Success
+            || original.main_pid() != main.pid()
+            || original.unit().invocation_id() != main.invocation_id()
+        {
+            return Err(CHANGED.into());
+        }
+        let baseline = reference_baseline(
+            positive.owned.record(),
+            Operation::TryRestart,
+            Some(&original),
+        )?;
+        if !matches!(baseline, ReferenceBaseline::Exact(_)) {
+            return Err(CHANGED.into());
+        }
+        positive.current_full()?;
+        live.current()?;
+        payload.current()?;
+        let planning = RestartPlanningWitness {
+            positive,
+            main,
+            payload,
+            epoch,
+            staged: None,
+        };
+        let observed = manager.observe_restart_preflight(
+            positive.installed.administrator(),
+            positive.owned.record(),
+            &planning,
+        )?;
+        if observed.outcome() != ServiceOutcome::Success
+            || !same_observation(&original, &observed)
+            || reference_baseline(
+                positive.owned.record(),
+                Operation::TryRestart,
+                Some(&observed),
+            )? != baseline
+        {
+            return Err(CHANGED.into());
+        }
+        positive.current_short()?;
+        live.current()?;
+        payload.current_custody()?;
+        let mounts = positive.actual_mounts()?;
+        let (plan, authority) =
+            restart_plan_for(positive, live, main, epoch, &baseline, &observed, mounts)?;
+        let prepared = Self {
+            positive,
+            live,
+            main,
+            payload,
+            epoch,
+            paths,
+            observed,
+            baseline,
+            plan,
+            authority,
+        };
+        prepared.current_prestate(Some(&prepared.observed), false)?;
+        Ok(prepared)
+    }
+    pub(super) fn owned(&self) -> &OwnedDefinition<'a> {
+        self.positive.owned
+    }
+    pub(super) fn root(&self) -> &'a Root {
+        self.positive.installed.root()
+    }
+    pub(super) fn paths(&self) -> &UnitPaths {
+        self.paths
+    }
+    pub(super) fn epoch(&self) -> &ManagerEpoch {
+        self.epoch
+    }
+    pub(super) fn operation_sha256(&self) -> &[u8; 32] {
+        &self.plan.hash
+    }
+    pub(super) fn authority_sha256(&self) -> &[u8; 32] {
+        &self.authority
+    }
+    fn current_prestate(&self, observed: Option<&LoadedObservation>, full: bool) -> Result<()> {
+        let o = observed.ok_or(CHANGED)?;
+        if !std::ptr::eq(self.main, self.payload.main())
+            || o.outcome() != ServiceOutcome::Success
+            || !same_observation(&self.observed, o)
+            || o.main_pid() != self.main.pid()
+            || o.unit().invocation_id() != self.main.invocation_id()
+            || reference_baseline(self.owned().record(), Operation::TryRestart, Some(o))?
+                != self.baseline
+        {
+            return Err(CHANGED.into());
+        }
+        if full {
+            self.positive.current_full()?;
+            self.payload.current()?;
+        } else {
+            self.positive.current_short()?;
+            self.payload.current_custody()?;
+        }
+        self.live.current()?;
+        if self.positive.actual_mounts()? != self.plan.body.positive.actual_mount_dependencies
+            || restart_authority(self.positive, self.live, self.main, self.epoch) != self.authority
+        {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+    fn stage_preflight(&self, manager: &mut Manager, stage: &PendingStage) -> Result<()> {
+        self.current_prestate(Some(&self.observed), true)?;
+        let planning = RestartPlanningWitness {
+            positive: self.positive,
+            main: self.main,
+            payload: self.payload,
+            epoch: self.epoch,
+            staged: Some((stage, self)),
+        };
+        let seen = manager.observe_restart_preflight(
+            self.positive.installed.administrator(),
+            self.owned().record(),
+            &planning,
+        )?;
+        self.current_prestate(Some(&seen), false)?;
         manager.require_lifecycle_headroom()?;
         Ok(())
     }
@@ -610,42 +895,49 @@ impl<'a> PreparedStop<'a> {
 enum Prepared<'a> {
     Start(&'a PreparedStart<'a>),
     Stop(&'a PreparedStop<'a>),
+    Restart(&'a PreparedRestart<'a>),
 }
 impl<'a> Prepared<'a> {
     fn owned(self) -> &'a OwnedDefinition<'a> {
         match self {
             Self::Start(p) => p.positive.owned,
             Self::Stop(p) => p.owned,
+            Self::Restart(p) => p.positive.owned,
         }
     }
     fn epoch(self) -> &'a ManagerEpoch {
         match self {
             Self::Start(p) => p.epoch,
             Self::Stop(p) => p.epoch,
+            Self::Restart(p) => p.epoch,
         }
     }
     fn paths(self) -> &'a UnitPaths {
         match self {
             Self::Start(p) => p.paths,
             Self::Stop(p) => p.paths,
+            Self::Restart(p) => p.paths,
         }
     }
     fn operation(self) -> Operation {
         match self {
             Self::Start(_) => Operation::Start,
             Self::Stop(_) => Operation::Stop,
+            Self::Restart(_) => Operation::TryRestart,
         }
     }
     fn operation_hex(self) -> &'a str {
         match self {
             Self::Start(p) => &p.plan.plan_sha256,
             Self::Stop(p) => &p.operation_hex,
+            Self::Restart(p) => &p.plan.plan_sha256,
         }
     }
     fn observed(self) -> Option<&'a LoadedObservation> {
         match self {
             Self::Start(p) => p.observed.as_ref(),
             Self::Stop(p) => Some(&p.observed),
+            Self::Restart(p) => Some(&p.observed),
         }
     }
 }
@@ -681,6 +973,8 @@ impl<'a> FencedLifecycle<'a> {
             (Prepared::Start(p), false) => self.fence.current_start_custody(p, paths),
             (Prepared::Stop(p), true) => self.fence.current_stop(p, paths),
             (Prepared::Stop(p), false) => self.fence.current_stop_custody(p, paths),
+            (Prepared::Restart(p), true) => self.fence.current_restart(p, paths),
+            (Prepared::Restart(p), false) => self.fence.current_restart_custody(p, paths),
         }
     }
     pub(in crate::service) fn current_fragment(
@@ -715,6 +1009,7 @@ impl<'a> FencedLifecycle<'a> {
         match self.prepared {
             Prepared::Start(p) => p.current_prestate(observed, true)?,
             Prepared::Stop(p) => p.current_prestate(observed)?,
+            Prepared::Restart(p) => p.current_prestate(observed, true)?,
         }
         self.marker(paths, false)?;
         Ok(())
@@ -732,6 +1027,7 @@ impl<'a> FencedLifecycle<'a> {
         match self.prepared {
             Prepared::Start(p) => p.current_prestate(observed, false)?,
             Prepared::Stop(p) => p.current_prestate(observed)?,
+            Prepared::Restart(p) => p.current_prestate(observed, false)?,
         }
         self.marker(paths, false)
     }
@@ -751,6 +1047,13 @@ impl<'a> FencedLifecycle<'a> {
                 }
                 Ok(mounts)
             }
+            Prepared::Restart(p) => {
+                let mounts = p.positive.actual_mounts()?;
+                if mounts != p.plan.body.positive.actual_mount_dependencies {
+                    return Err(CHANGED.into());
+                }
+                Ok(mounts)
+            }
             Prepared::Stop(_) => Err(CHANGED.into()),
         }
     }
@@ -758,6 +1061,7 @@ impl<'a> FencedLifecycle<'a> {
         match self.prepared {
             Prepared::Start(_) => None,
             Prepared::Stop(p) => Some(p.main),
+            Prepared::Restart(p) => Some(p.main),
         }
     }
     fn check_job(&self, job: &LifecycleJobObserved, pending: &[u8; 32]) -> Result<()> {
@@ -777,6 +1081,7 @@ impl<'a> FencedLifecycle<'a> {
         match self.prepared {
             Prepared::Start(p) => self.fence.check_cleared_start(p, p.paths()),
             Prepared::Stop(p) => self.fence.check_cleared_stop(p, p.paths()),
+            Prepared::Restart(p) => self.fence.check_cleared_restart(p, p.paths()),
         }
     }
 }
@@ -790,6 +1095,11 @@ enum PostState<'a> {
         original: &'a ServiceMainPin<'a>,
         stopped: &'a StoppedCgroup<'a>,
     },
+    Restarted {
+        original: &'a ServiceMainPin<'a>,
+        main: &'a ServiceMainPin<'a>,
+        payload: &'a PayloadPin<'a>,
+    },
 }
 /// The final proof borrows the actual original fenced operation, exact
 /// correlated job and kernel evidence. Only this concrete type can
@@ -802,7 +1112,7 @@ pub(in crate::service) struct FinalLifecycleProof<'a> {
 impl<'a> FinalLifecycleProof<'a> {
     pub(in crate::service) fn started_process(&self) -> Option<&ServiceMainPin<'a>> {
         match self.post {
-            PostState::Started { main, .. } => Some(main),
+            PostState::Started { main, .. } | PostState::Restarted { main, .. } => Some(main),
             PostState::Stopped { .. } => None,
         }
     }
@@ -836,6 +1146,53 @@ impl<'a> FinalLifecycleProof<'a> {
                     p.positive.current_short()?;
                     payload.current_custody()
                 }
+            }
+            (
+                Prepared::Restart(p),
+                PostState::Restarted {
+                    original,
+                    main,
+                    payload,
+                },
+                After::RunningNeedsPayloadProof {
+                    operation: Operation::TryRestart,
+                    main_pid,
+                    invocation,
+                    previous_main_pid,
+                    previous_invocation,
+                },
+            ) => {
+                if !std::ptr::eq(*original, p.main)
+                    || !std::ptr::eq(*original, p.payload.main())
+                    || original.pid() != previous_main_pid
+                    || original.invocation_id() != &previous_invocation
+                    || original.key() != p.owned().key()
+                    || !original.exited()?
+                    || std::ptr::eq(*original, *main)
+                    || main.pid() != main_pid
+                    || main.invocation_id() != &invocation
+                    || main.invocation_id() == original.invocation_id()
+                    || main.key() != p.owned().key()
+                    || !std::ptr::eq(*main, payload.main())
+                    || !main.same_cgroup_root(original)
+                {
+                    return Err(CHANGED.into());
+                }
+                // Only the newly observed actual live PIDFD and signed
+                // payload qualify as the positive restart successor.
+                // The old original PIDFD remains held and exited; a
+                // reused numeric PID cannot stand in for either proof.
+                if full {
+                    p.positive.current_full()?;
+                    payload.current()?;
+                } else {
+                    p.positive.current_short()?;
+                    payload.current_custody()?;
+                }
+                if !original.exited()? {
+                    return Err(CHANGED.into());
+                }
+                Ok(())
             }
             (
                 Prepared::Stop(p),
@@ -1062,7 +1419,7 @@ pub(in crate::service) struct LifecycleReceipt {
 impl LifecycleReceipt {
     pub(in crate::service) fn exit_code(&self) -> i32 {
         match self.status {
-            "started" | "stopped" | "already_stopped" => 0,
+            "started" | "restarted" | "stopped" | "already_stopped" => 0,
             "blocked" => 1,
             _ => 2,
         }
@@ -1136,6 +1493,7 @@ impl Progress {
         {
             match (op, self.observation) {
                 (Operation::Start, "payload_running_observed") => "started",
+                (Operation::TryRestart, "payload_running_observed") => "restarted",
                 (Operation::Stop, "stopped_observed") => "stopped",
                 _ => "clear_confirmed_local_unverified",
             }
@@ -1150,7 +1508,10 @@ impl Progress {
                 FenceProgress::Durable => "lifecycle_unverified",
             }
         };
-        let success = matches!(status, "started" | "stopped" | "already_stopped");
+        let success = matches!(
+            status,
+            "started" | "restarted" | "stopped" | "already_stopped"
+        );
         let manager_diagnostic = result
             .as_ref()
             .err()
@@ -1181,10 +1542,10 @@ impl Progress {
         };
         LifecycleReceipt {
             schema: 1,
-            operation: if op == Operation::Start {
-                "service_start"
-            } else {
-                "service_stop"
+            operation: match op {
+                Operation::Start => "service_start",
+                Operation::Stop => "service_stop",
+                Operation::TryRestart => "service_restart",
             },
             status,
             id: id.into(),
@@ -1217,7 +1578,10 @@ impl Progress {
             } else {
                 self.last_verified_post_job_diagnostic
             },
-            observed_executable: if !success && op == Operation::Start && self.job_id.is_some() {
+            observed_executable: if !success
+                && matches!(op, Operation::Start | Operation::TryRestart)
+                && self.job_id.is_some()
+            {
                 Some(self.observed_executable)
             } else {
                 None
@@ -1404,6 +1768,77 @@ pub(in crate::service) fn start_plan(id: &str) -> Result<StartPlan> {
     Ok(prepared.plan)
 }
 
+fn restart_origin_observed(
+    admin: &Administrator,
+    manager: &mut Manager,
+    owned: &OwnedDefinition<'_>,
+    epoch: &ManagerEpoch,
+) -> Result<LoadedObservation> {
+    let witness = OwnedObservation {
+        owned,
+        epoch,
+        staged: None,
+    };
+    let observed = manager
+        .observe_historical(admin, owned.record(), &witness)?
+        .ok_or(BLOCKED)?;
+    if observed.outcome() != ServiceOutcome::Success
+        || !matches!(
+            reference_baseline(owned.record(), Operation::TryRestart, Some(&observed))?,
+            ReferenceBaseline::Exact(_)
+        )
+    {
+        return Err(BLOCKED.into());
+    }
+    Ok(observed)
+}
+
+fn restart_origin_payload<'a>(
+    positive: &'a StartPositive<'a>,
+    main: &'a ServiceMainPin<'a>,
+) -> Result<PayloadPin<'a>> {
+    let expected = positive.owned.record().manager_expectation();
+    match PayloadPin::observe(
+        main,
+        &positive.entry,
+        &positive.storage,
+        &positive.guard,
+        &expected,
+    )? {
+        ExecutableObservation::Payload(payload) => Ok(payload),
+        // The old Type=exec guard is not a running signed payload and
+        // cannot be approved for a positive restart. No preflight wait.
+        ExecutableObservation::Guard => Err(BLOCKED.into()),
+    }
+}
+
+pub(in crate::service) fn restart_plan(id: &str) -> Result<RestartPlan> {
+    bundle_core::service::validate_id(id)?;
+    let admin = Administrator::acquire()?;
+    let installed = InstalledAuthority::open(&admin, id)?;
+    let mut manager = Manager::open()?;
+    let epoch = manager.activation_epoch(&admin)?;
+    let paths = manager.unit_paths()?;
+    let owned = OwnedDefinition::capture(&admin, installed.root().store_lock(), id, &paths)?;
+    let positive = StartPositive::capture(&installed, &owned)?;
+    let observed = restart_origin_observed(&admin, &mut manager, &owned, &epoch)?;
+    let group = LifecycleCgroupRoot::capture(&admin.0, owned.key().token())?;
+    let live = group.running()?;
+    let main = ServiceMainPin::capture(&live, &observed, &owned.record().manager_expectation())?;
+    let payload = restart_origin_payload(&positive, &main)?;
+    let prepared = PreparedRestart::capture(
+        &positive,
+        &live,
+        &main,
+        &payload,
+        observed,
+        &epoch,
+        &paths,
+        &mut manager,
+    )?;
+    Ok(prepared.plan)
+}
+
 fn run_one_job(
     admin: &Administrator,
     manager: &mut Manager,
@@ -1469,13 +1904,83 @@ fn finish_job(
         })?;
     progress.phase = "final_local";
     proof.current_after_clear(&observed)?;
-    progress.observation = if fenced.operation() == Operation::Start {
-        "payload_running_observed"
-    } else {
-        "stopped_observed"
+    progress.observation = match fenced.operation() {
+        Operation::Start | Operation::TryRestart => "payload_running_observed",
+        Operation::Stop => "stopped_observed",
     };
     progress.phase = "complete";
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn new_payload_after_job<'a>(
+    admin: &Administrator,
+    manager: &mut Manager,
+    positive: &'a StartPositive<'a>,
+    main: &'a ServiceMainPin<'a>,
+    first: &LoadedObservation,
+    fenced: &FencedLifecycle<'_>,
+    job: &LifecycleJobObserved,
+    guard_deadline: Instant,
+    progress: &mut Progress,
+) -> Result<PayloadPin<'a>> {
+    let expected = positive.owned.record().manager_expectation();
+    // Type=exec may acknowledge the trusted guard, not the signed entry.
+    // Only an exact known original guard allows a short passive wait.
+    // No new PIDFD, replacement main, second job, or error-based retry.
+    let mut waited_for_guard = false;
+    progress.phase = "post_payload";
+    loop {
+        if waited_for_guard && Instant::now() >= guard_deadline {
+            return Err(BLOCKED.into());
+        }
+        manager.require_lifecycle_live()?;
+        progress.phase = "post_payload";
+        match PayloadPin::observe(
+            main,
+            &positive.entry,
+            &positive.storage,
+            &positive.guard,
+            &expected,
+        )? {
+            ExecutableObservation::Payload(payload) => {
+                progress.observed_executable = "signed_payload";
+                if waited_for_guard && Instant::now() >= guard_deadline {
+                    return Err(BLOCKED.into());
+                }
+                return Ok(payload);
+            }
+            ExecutableObservation::Guard => {
+                progress.observed_executable = "guard";
+                progress.phase = "guard_wait";
+                waited_for_guard = true;
+                let now = Instant::now();
+                if now >= guard_deadline {
+                    return Err(BLOCKED.into());
+                }
+                std::thread::sleep(GUARD_POLL.min(guard_deadline.saturating_duration_since(now)));
+                if Instant::now() >= guard_deadline {
+                    return Err(BLOCKED.into());
+                }
+                let current = manager
+                    .observe_lifecycle_job(
+                        admin,
+                        positive.owned.record(),
+                        fenced,
+                        job,
+                        &mut progress.last_verified_post_job_diagnostic,
+                    )?
+                    .ok_or(CHANGED)?;
+                if !same_observation(first, &current)
+                    || main.pid() != current.main_pid()
+                    || main.invocation_id() != current.unit().invocation_id()
+                {
+                    return Err(CHANGED.into());
+                }
+                main.current()?;
+            }
+        }
+    }
 }
 
 fn apply_start(id: &str, d: &str, p: &str, h: &str, progress: &mut Progress) -> Result<()> {
@@ -1538,62 +2043,17 @@ fn apply_start(id: &str, d: &str, p: &str, h: &str, progress: &mut Progress) -> 
     progress.phase = "post_main";
     let main = ServiceMainPin::capture(&live, &first, &expected)?;
     manager.verify_main_pidfd(&admin, owned.key(), &first, &main)?;
-    // Type=exec may acknowledge the trusted guard, not the signed entry.
-    // Only an exact known original guard allows a short passive wait.
-    // No new PIDFD, replacement main, second job, or error-based retry.
-    let mut waited_for_guard = false;
-    progress.phase = "post_payload";
-    let payload = loop {
-        if waited_for_guard && Instant::now() >= guard_deadline {
-            return Err(BLOCKED.into());
-        }
-        manager.require_lifecycle_live()?;
-        progress.phase = "post_payload";
-        match PayloadPin::observe(
-            &main,
-            &positive.entry,
-            &positive.storage,
-            &positive.guard,
-            &expected,
-        )? {
-            ExecutableObservation::Payload(payload) => {
-                progress.observed_executable = "signed_payload";
-                if waited_for_guard && Instant::now() >= guard_deadline {
-                    return Err(BLOCKED.into());
-                }
-                break payload;
-            }
-            ExecutableObservation::Guard => {
-                progress.observed_executable = "guard";
-                progress.phase = "guard_wait";
-                waited_for_guard = true;
-                let now = Instant::now();
-                if now >= guard_deadline {
-                    return Err(BLOCKED.into());
-                }
-                std::thread::sleep(GUARD_POLL.min(guard_deadline.saturating_duration_since(now)));
-                if Instant::now() >= guard_deadline {
-                    return Err(BLOCKED.into());
-                }
-                let current = manager
-                    .observe_lifecycle_job(
-                        &admin,
-                        owned.record(),
-                        &fenced,
-                        &job,
-                        &mut progress.last_verified_post_job_diagnostic,
-                    )?
-                    .ok_or(CHANGED)?;
-                if !same_observation(&first, &current)
-                    || main.pid() != current.main_pid()
-                    || main.invocation_id() != current.unit().invocation_id()
-                {
-                    return Err(CHANGED.into());
-                }
-                main.current()?;
-            }
-        }
-    };
+    let payload = new_payload_after_job(
+        &admin,
+        &mut manager,
+        &positive,
+        &main,
+        &first,
+        &fenced,
+        &job,
+        guard_deadline,
+        progress,
+    )?;
     let proof = FinalLifecycleProof {
         fenced: &fenced,
         job: &job,
@@ -1617,6 +2077,129 @@ pub(in crate::service) fn start(
     progress.operation_hash = Some(h.into());
     let result = apply_start(id, d, p, h, &mut progress);
     Ok(progress.receipt(Operation::Start, id, t, d, p, result))
+}
+
+fn apply_restart(id: &str, d: &str, p: &str, h: &str, progress: &mut Progress) -> Result<()> {
+    let admin = Administrator::acquire()?;
+    let installed = InstalledAuthority::open_exclusive(&admin, id)?;
+    let mut manager = Manager::open_lifecycle()?;
+    let epoch = manager.activation_epoch(&admin)?;
+    let paths = manager.unit_paths()?;
+    let owned = OwnedDefinition::capture(&admin, installed.root().store_lock(), id, &paths)?;
+    match_revision(&owned, d, p)?;
+    progress.activation_hash = Some(owned.record().plan_sha256().into());
+    progress.operation_hash = Some(h.into());
+    let positive = StartPositive::capture(&installed, &owned)?;
+    let observed = restart_origin_observed(&admin, &mut manager, &owned, &epoch)?;
+    let group = LifecycleCgroupRoot::capture(&admin.0, owned.key().token())?;
+    let old_live = group.running()?;
+    let expected = owned.record().manager_expectation();
+    let old_main = ServiceMainPin::capture(&old_live, &observed, &expected)?;
+    let old_payload = restart_origin_payload(&positive, &old_main)?;
+    let prepared = PreparedRestart::capture(
+        &positive,
+        &old_live,
+        &old_main,
+        &old_payload,
+        observed,
+        &epoch,
+        &paths,
+        &mut manager,
+    )?;
+    if prepared.plan.plan_sha256 != h {
+        return Err(BLOCKED.into());
+    }
+    manager.require_lifecycle_headroom()?;
+    progress.phase = "fence";
+    let fence = PendingFence::begin_restart(&prepared, &mut progress.fence, |phase| match phase {
+        LifecyclePreflight::Unfenced => {
+            prepared.current_prestate(Some(&prepared.observed), false)?;
+            Ok(manager.require_lifecycle_headroom()?)
+        }
+        LifecyclePreflight::Staged(stage) => prepared.stage_preflight(&mut manager, stage),
+        LifecyclePreflight::CreateNow | LifecyclePreflight::PublishNow => {
+            Ok(manager.require_lifecycle_headroom()?)
+        }
+    })?;
+    let fenced = FencedLifecycle {
+        prepared: Prepared::Restart(&prepared),
+        fence: &fence,
+    };
+    let job = run_one_job(&admin, &mut manager, &fenced, progress)?;
+    progress.phase = "post_manager";
+    let guard_deadline = Instant::now() + GUARD_WAIT;
+    let first = manager
+        .observe_lifecycle_job(
+            &admin,
+            owned.record(),
+            &fenced,
+            &job,
+            &mut progress.last_verified_post_job_diagnostic,
+        )?
+        .ok_or(CHANGED)?;
+    match job.reported().after(Some(&first)) {
+        After::RunningNeedsPayloadProof {
+            operation: Operation::TryRestart,
+            previous_main_pid,
+            previous_invocation,
+            ..
+        } if previous_main_pid == old_main.pid()
+            && &previous_invocation == old_main.invocation_id() => {}
+        _ => return Err(CHANGED.into()),
+    }
+    progress.phase = "post_exit";
+    if !old_main.exited()? {
+        return Err(CHANGED.into());
+    }
+    // The same original qualified Root/slice may now contain a recreated
+    // populated own leaf. Capture only the correlated new invocation,
+    // never the old numeric PID as a substitute or a second job.
+    progress.phase = "post_cgroup";
+    let live = group.running()?;
+    progress.phase = "post_main";
+    let main = ServiceMainPin::capture(&live, &first, &expected)?;
+    if !main.same_cgroup_root(&old_main)
+        || main.invocation_id() == old_main.invocation_id()
+        || !old_main.exited()?
+    {
+        return Err(CHANGED.into());
+    }
+    manager.verify_main_pidfd(&admin, owned.key(), &first, &main)?;
+    let payload = new_payload_after_job(
+        &admin,
+        &mut manager,
+        &positive,
+        &main,
+        &first,
+        &fenced,
+        &job,
+        guard_deadline,
+        progress,
+    )?;
+    let proof = FinalLifecycleProof {
+        fenced: &fenced,
+        job: &job,
+        post: PostState::Restarted {
+            original: &old_main,
+            main: &main,
+            payload: &payload,
+        },
+    };
+    finish_job(&admin, &mut manager, &proof, progress)
+}
+pub(in crate::service) fn restart(
+    id: &str,
+    d: &str,
+    p: &str,
+    h: &str,
+    confirm: bool,
+) -> Result<LifecycleReceipt> {
+    validate_approval(id, d, p, h, confirm)?;
+    let t = token(id)?;
+    let mut progress = Progress::new();
+    progress.operation_hash = Some(h.into());
+    let result = apply_restart(id, d, p, h, &mut progress);
+    Ok(progress.receipt(Operation::TryRestart, id, t, d, p, result))
 }
 
 fn apply_stop(id: &str, d: &str, p: &str, a: &str, progress: &mut Progress) -> Result<()> {
@@ -1819,6 +2402,63 @@ mod tests {
             assert_eq!(r.pending_durability, "confirmed");
             assert_eq!(r.pending_clear, "not_attempted");
         }
+    }
+
+    #[test]
+    fn restart_receipt_never_reports_a_no_call_or_uncleared_job_as_success() {
+        let h = "b".repeat(64);
+        let mut blocked = Progress::new();
+        blocked.no_call = true;
+        blocked.observation = "stopped_observed";
+        let report = blocked.receipt(
+            Operation::TryRestart,
+            "org.example.worker",
+            h.clone(),
+            &h,
+            &h,
+            Ok(()),
+        );
+        assert_eq!(report.operation, "service_restart");
+        assert_eq!(report.status, "blocked");
+        assert_eq!(report.exit_code(), 1);
+        let mut unknown = Progress::new();
+        unknown.fence = FenceProgress::Durable;
+        unknown.reference_attempted = true;
+        unknown.job_attempted = true;
+        unknown.job_id = Some(77);
+        unknown.observation = "payload_running_observed";
+        let report = unknown.receipt(
+            Operation::TryRestart,
+            "org.example.worker",
+            h.clone(),
+            &h,
+            &h,
+            Err(CHANGED.into()),
+        );
+        assert_eq!(report.status, "lifecycle_unverified");
+        assert_eq!(report.pending_clear, "not_attempted");
+        assert_eq!(report.exit_code(), 2);
+        let mut success = Progress::new();
+        success.fence = FenceProgress::Cleared;
+        success.reference_attempted = true;
+        success.job_attempted = true;
+        success.job_id = Some(77);
+        success.observation = "payload_running_observed";
+        let report = success.receipt(
+            Operation::TryRestart,
+            "org.example.worker",
+            h.clone(),
+            &h,
+            &h,
+            Ok(()),
+        );
+        assert_eq!(report.status, "restarted");
+        assert_eq!(report.exit_code(), 0);
+        assert!(!report.readiness_claimed && !report.boot_authorized);
+        assert_ne!(
+            framed_hash(START_PLAN, b"same").unwrap(),
+            framed_hash(RESTART_PLAN, b"same").unwrap()
+        );
     }
 
     #[test]

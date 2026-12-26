@@ -1,16 +1,17 @@
 //! One durable operation fence per service. A pending marker is an
 //! exclusion/uncertainty record, never permission to load/start/retry a unit.
 //! Definition activation has the original schema1 and exact positive and
-//! negative authority. Schema2 is only a concrete prepared Start or Stop,
-//! preserving the original definition and same Store lock. Both persist the
-//! marker before any external manager mutation. No automatic recovery/replay
+//! negative authority. Schema2 is only a concrete prepared Start, Stop or
+//! positive running Restart, preserving the same original definition and
+//! Store lock. All persist the marker before external manager mutation.
+//! No automatic recovery/replay
 //! or arbitrary clear operation is provided here.
 use super::{
     Leaf, LockState, MAX_RECORD, MAX_RECORDS, Root, StoreLock,
     activation::PublishedDefinition,
     definition_files::{DefinitionStage, HistoricalFile, PublishedFile},
     definition_targets::LocalDefinitionTargets,
-    lifecycle::{FinalLifecycleProof, PreparedStart, PreparedStop},
+    lifecycle::{FinalLifecycleProof, PreparedRestart, PreparedStart, PreparedStop},
     native::{self, Admin, CHANGED, Stamp},
     owned_definition::OwnedDefinition,
     policy::{self, hex, valid_sha},
@@ -80,7 +81,7 @@ struct Body {
     sha256: String,
     publisher: String,
     activation_plan_sha256: String,
-    // Schema1 byte order is frozen. Only schema2 start/stop has this
+    // Schema1 byte order is frozen. Only schema2 start/stop/restart has this
     // required exact operation hash; explicit null/noncanonical/missing
     // schema2 will fail validation/canonical parsing below.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -88,9 +89,9 @@ struct Body {
     activation_record_sha256: String,
     unit_sha256: String,
     // Schema1: the original definition activation authority. Schema2:
-    // exact current operation authority (positive start or historical
-    // stop), not a rewrite of the old activation authority. The exact
-    // raw activation_record_sha256 still binds that original authority.
+    // exact current operation authority (positive start/restart or
+    // historical stop), not a rewrite of the old activation authority.
+    // The exact raw activation_record_sha256 binds that original authority.
     authority_sha256: String,
     manager_epoch_sha256: String,
     boot_sha256: String,
@@ -129,8 +130,8 @@ impl Body {
         Ok(body)
     }
     /// Metadata from the concrete future prepared operation. PRIVATE: no
-    /// raw operation hash grants authority. The later exact typed start or
-    /// stop wrapper must compute/recheck the actual operation witness,
+    /// raw operation hash grants authority. The concrete typed lifecycle
+    /// wrapper must compute/recheck the actual operation witness,
     /// manager+boot and native ownership before invoking this builder.
     #[allow(dead_code)]
     fn from_lifecycle(
@@ -165,7 +166,7 @@ impl Body {
             self.operation_sha256.as_deref(),
         ) {
             (SCHEMA, OPERATION, None) => true,
-            (LIFECYCLE_SCHEMA, "start" | "stop", Some(sha)) => valid_sha(sha),
+            (LIFECYCLE_SCHEMA, "start" | "stop" | "restart", Some(sha)) => valid_sha(sha),
             _ => false,
         };
         if !supported
@@ -225,12 +226,14 @@ impl Body {
 pub(super) enum LifecycleOperation {
     Start,
     Stop,
+    Restart,
 }
 impl LifecycleOperation {
     fn name(self) -> &'static str {
         match self {
             Self::Start => "start",
             Self::Stop => "stop",
+            Self::Restart => "restart",
         }
     }
 }
@@ -718,6 +721,13 @@ impl PendingStage {
     ) -> Result<()> {
         self.current_lifecycle(LifecycleFacts::stop(prepared), paths)
     }
+    pub(super) fn current_restart(
+        &self,
+        prepared: &PreparedRestart<'_>,
+        paths: &UnitPaths,
+    ) -> Result<()> {
+        self.current_lifecycle(LifecycleFacts::restart(prepared), paths)
+    }
     fn current_lifecycle(&self, facts: LifecycleFacts<'_, '_>, paths: &UnitPaths) -> Result<()> {
         self.current_lifecycle_slots(facts, paths)?;
         facts.owned.current(paths)?;
@@ -833,10 +843,10 @@ impl<'a> FenceRoot<'a> {
     }
 }
 
-/// Private projection of the only two concrete operation preparations.
-/// No external constructor from a raw operation, hash, paths or Root. The
-/// positive Start lends its same full Root; Stop lends the same original
-/// minimal historical StoreLock, with no current admission prerequisites.
+/// Private projection of the only concrete operation preparations.
+/// No external constructor from a raw operation, hash, paths or Root.
+/// Positive Start/Restart lend their same full Root; Stop lends the same
+/// original minimal historical StoreLock, without current admission prerequisites.
 #[derive(Clone, Copy)]
 struct LifecycleFacts<'p, 'a> {
     owned: &'p OwnedDefinition<'a>,
@@ -872,13 +882,26 @@ impl<'p, 'a> LifecycleFacts<'p, 'a> {
             epoch: prepared.epoch(),
         }
     }
+    fn restart(prepared: &'p PreparedRestart<'a>) -> Self {
+        Self {
+            owned: prepared.owned(),
+            root: FenceRoot::Full(prepared.root()),
+            paths: prepared.paths(),
+            operation: LifecycleOperation::Restart,
+            operation_sha: prepared.operation_sha256(),
+            authority: prepared.authority_sha256(),
+            epoch: prepared.epoch(),
+        }
+    }
     fn check_binding(self) -> Result<()> {
         let (_, store, _, _) = self.owned.pending_parts();
         if !std::ptr::eq(self.root.store(), store)
             || !matches!(
                 (self.root, self.operation),
-                (FenceRoot::Full(_), LifecycleOperation::Start)
-                    | (FenceRoot::Historical(_), LifecycleOperation::Stop)
+                (
+                    FenceRoot::Full(_),
+                    LifecycleOperation::Start | LifecycleOperation::Restart
+                ) | (FenceRoot::Historical(_), LifecycleOperation::Stop)
             )
         {
             return Err(CHANGED.into());
@@ -908,7 +931,7 @@ impl<'p, 'a> LifecycleFacts<'p, 'a> {
         let (admin, _, parent, record) = self.owned.pending_parts();
         self.root.require_exclusive(admin)?;
         self.current_pair(self.paths)?;
-        // Positive Start always uses the full registered-token metadata
+        // Positive Start/Restart always use the full registered-token metadata
         // check; historical Stop uses only the original historical store.
         check_index(
             admin,
@@ -1021,6 +1044,16 @@ impl<'a> PendingFence<'a> {
     ) -> Result<Self> {
         Self::begin_lifecycle_inner(LifecycleFacts::stop(prepared), progress, before_publish)
     }
+    /// Concrete positive running Restart only. The prepared operation
+    /// binds fresh approval, current positive admission and the original
+    /// running invocation/PIDFD. Never synthesize stop then start.
+    pub(super) fn begin_restart(
+        prepared: &PreparedRestart<'a>,
+        progress: &mut FenceProgress,
+        before_publish: impl FnMut(LifecyclePreflight<'_>) -> Result<()>,
+    ) -> Result<Self> {
+        Self::begin_lifecycle_inner(LifecycleFacts::restart(prepared), progress, before_publish)
+    }
     /// One marker, exact prepared initial proof, short custody before the
     /// inert stage, full concrete operation proof after syncing that exact
     /// stage, and the actual deadline immediately before the two syscalls.
@@ -1089,6 +1122,13 @@ impl<'a> PendingFence<'a> {
     ) -> Result<[u8; 32]> {
         self.current_lifecycle(LifecycleFacts::stop(prepared), paths)
     }
+    pub(super) fn current_restart(
+        &self,
+        prepared: &PreparedRestart<'_>,
+        paths: &UnitPaths,
+    ) -> Result<[u8; 32]> {
+        self.current_lifecycle(LifecycleFacts::restart(prepared), paths)
+    }
     /// Short exact original pair/index/marker and ordered paths after
     /// the final full authenticated native/manager operation proof. No
     /// duplicate full scan and no positive trust introduced for Stop.
@@ -1105,6 +1145,13 @@ impl<'a> PendingFence<'a> {
         paths: &UnitPaths,
     ) -> Result<[u8; 32]> {
         self.current_lifecycle_slots(LifecycleFacts::stop(prepared), paths)
+    }
+    pub(super) fn current_restart_custody(
+        &self,
+        prepared: &PreparedRestart<'_>,
+        paths: &UnitPaths,
+    ) -> Result<[u8; 32]> {
+        self.current_lifecycle_slots(LifecycleFacts::restart(prepared), paths)
     }
     fn current_lifecycle(
         &self,
@@ -1166,6 +1213,13 @@ impl<'a> PendingFence<'a> {
         paths: &UnitPaths,
     ) -> Result<()> {
         self.check_lifecycle_cleared(LifecycleFacts::stop(prepared), paths)
+    }
+    pub(super) fn check_cleared_restart(
+        &self,
+        prepared: &PreparedRestart<'_>,
+        paths: &UnitPaths,
+    ) -> Result<()> {
+        self.check_lifecycle_cleared(LifecycleFacts::restart(prepared), paths)
     }
     fn check_lifecycle_cleared(
         &self,
@@ -1249,7 +1303,13 @@ impl<'a> PendingFence<'a> {
                     && matches!(unit.phase(), UnitPhase::Inactive | UnitPhase::Failed)
                     && loaded.main_pid() == 0
             }
-            ManagerOperation::TryRestart => false,
+            ManagerOperation::TryRestart => {
+                body.operation == LifecycleOperation::Restart.name()
+                    && unit.phase() == UnitPhase::Running
+                    && *unit.invocation_id() != [0; 16]
+                    && loaded.main_pid() != 0
+                    && loaded.outcome() == ServiceOutcome::Success
+            }
         };
         if !final_shape
             || !observed.is_rechecked()
@@ -1271,7 +1331,9 @@ impl<'a> PendingFence<'a> {
         }
         // This concrete proof correlates the actual original job and
         // marker (including complete body/record/unit/authority) and
-        // repeats the short native post-state under the same held lock.
+        // repeats short native post-state under the same held lock. For
+        // Restart it must prove original old PIDFD exit and distinct new
+        // invocation/PIDFD of the exact verified payload, not just running.
         proof.confirm_clear(self, observed)?;
         self.clear_original(progress, check_live)
     }
@@ -1517,10 +1579,9 @@ impl<'a> PendingFence<'a> {
         definition.confirm_clear(self, observed)?;
         self.clear_original(progress, check_live)
     }
-    // Private namespace primitive. Only the verified C3 wrapper calls it
-    // today. Future start/stop wrappers must first validate their concrete
-    // operation-specific correlated job/process/cgroup completion; no
-    // lifecycle caller or generic clear is exposed by this slice.
+    // Private namespace primitive. Only the verified definition and
+    // lifecycle wrappers call it after their concrete operation-specific
+    // correlated observation/process/cgroup completion. No generic clear.
     fn clear_original(
         &self,
         progress: &mut FenceProgress,
@@ -1632,7 +1693,11 @@ mod tests {
         let mut legacy_bad = legacy.clone();
         legacy_bad.operation_sha256 = Some(hash(9));
         assert!(legacy_bad.encode().is_err());
-        for op in [LifecycleOperation::Start, LifecycleOperation::Stop] {
+        for op in [
+            LifecycleOperation::Start,
+            LifecycleOperation::Stop,
+            LifecycleOperation::Restart,
+        ] {
             let mut body = legacy.clone();
             body.schema = LIFECYCLE_SCHEMA;
             body.operation = op.name().to_owned();
@@ -1642,7 +1707,21 @@ mod tests {
             assert_eq!(body.activation_plan_sha256, legacy.activation_plan_sha256);
             let text = std::str::from_utf8(&bytes).unwrap();
             let exact_op = format!("\"operation_sha256\":\"{}\"", hash(9));
-            assert!(text.contains(&exact_op));
+            // Preserve the precise schema1 field order; all lifecycle
+            // operations add only the required operation hash and literal.
+            let expected_v2 = expected
+                .replacen("\"schema\":1", "\"schema\":2", 1)
+                .replacen(
+                    "\"operation\":\"activate_definition\"",
+                    &format!("\"operation\":\"{}\"", op.name()),
+                    1,
+                )
+                .replacen(
+                    "\"activation_record_sha256\"",
+                    &format!("{exact_op},\"activation_record_sha256\""),
+                    1,
+                );
+            assert_eq!(text, expected_v2);
             for bad in [
                 text.replacen(&format!(",{exact_op}"), "", 1),
                 text.replacen(&exact_op, "\"operation_sha256\":null", 1),
@@ -1655,7 +1734,17 @@ mod tests {
                 text.replacen("\"schema\":2", "\"schema\":2,\"extra\":true", 1),
                 text.replacen(
                     &format!("\"operation\":\"{}\"", op.name()),
-                    "\"operation\":\"restart\"",
+                    "\"operation\":\"try_restart\"",
+                    1,
+                ),
+                text.replacen(
+                    &format!("\"operation\":\"{}\"", op.name()),
+                    "\"operation\":\"try-restart\"",
+                    1,
+                ),
+                text.replacen(
+                    &format!("\"operation\":\"{}\"", op.name()),
+                    "\"operation\":\"Restart\"",
                     1,
                 ),
                 text.replacen("\"schema\":2", "\"schema\":1", 1),

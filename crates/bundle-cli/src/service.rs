@@ -27,6 +27,8 @@ const HELP: &str =
   bundle service activate ID --expected-digest D --expected-publisher P --expected-plan-sha256 H --confirm [--json]
   bundle service start-plan ID [--json]
   bundle service start ID --expected-digest D --expected-publisher P --expected-plan-sha256 H --confirm [--json]
+  bundle service restart-plan ID [--json]
+  bundle service restart ID --expected-digest D --expected-publisher P --expected-plan-sha256 H --confirm [--json]
   bundle service status ID [--json]
   bundle service stop ID --expected-digest D --expected-publisher P --expected-activation-plan-sha256 A --confirm [--json]
 
@@ -38,8 +40,10 @@ materializes files only; it never creates units, reloads or starts services.
 Activate-plan/activate are separate root-only disabled unit definition operations.
 They do not start, enable at boot or establish payload readiness.
 Start requires a fresh reviewed start plan and current positive authorization.
+Restart additionally requires a fresh restart plan and the actual currently running
+signed payload; a stopped unit is never started by restart.
 Status and stop use exact historical ownership; stop requires its activation plan hash.
-A successful start means the actual signed payload was observed running, not ready.
+A successful start/restart means the actual signed payload was observed running, not ready.
 No command enables boot or retries an uncertain operation. See docs/service-v1.md for required administrator provisioning.";
 
 fn regular(path: &Path) -> Result<std::fs::File> {
@@ -247,6 +251,12 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
         [cmd, id, flag] if cmd == "start-plan" && flag == "--json" => {
             output(&store::service_start_plan(super::text(id)?)?, true, 0)?;
         }
+        [cmd, id] if cmd == "restart-plan" => {
+            output(&store::service_restart_plan(super::text(id)?)?, false, 0)?;
+        }
+        [cmd, id, flag] if cmd == "restart-plan" && flag == "--json" => {
+            output(&store::service_restart_plan(super::text(id)?)?, true, 0)?;
+        }
         [cmd, id] if cmd == "status" => {
             let report = store::service_status(super::text(id)?)?;
             output(&report, false, report.exit_code())?;
@@ -266,20 +276,22 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
             plan_sha,
             confirm,
             tail @ ..,
-        ] if cmd == "start"
+        ] if (cmd == "start" || cmd == "restart")
             && df == "--expected-digest"
             && pf == "--expected-publisher"
             && hf == "--expected-plan-sha256"
             && confirm == "--confirm"
             && (tail.is_empty() || matches!(tail,[flag] if flag=="--json")) =>
         {
-            let report = store::start_service(
-                super::text(id)?,
-                super::text(digest)?,
-                super::text(publisher)?,
-                super::text(plan_sha)?,
-                true,
-            )?;
+            let id = super::text(id)?;
+            let digest = super::text(digest)?;
+            let publisher = super::text(publisher)?;
+            let plan_sha = super::text(plan_sha)?;
+            let report = if cmd == "start" {
+                store::start_service(id, digest, publisher, plan_sha, true)?
+            } else {
+                store::restart_service(id, digest, publisher, plan_sha, true)?
+            };
             output(&report, !tail.is_empty(), report.exit_code())?;
         }
         [

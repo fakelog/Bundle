@@ -26,7 +26,8 @@ pub(super) use definition_targets::LocalDefinitionTargets;
 // by the definition transaction; not authority to run a payload.
 pub(super) use installed::{AccountEvidence, InstalledAuthority};
 pub(super) use lifecycle::{
-    FencedLifecycle, FinalLifecycleProof, OwnedObservation, StartPlanningWitness,
+    FencedLifecycle, FinalLifecycleProof, OwnedObservation, RestartPlanningWitness,
+    StartPlanningWitness, restart as restart_service, restart_plan as service_restart_plan,
     start as start_service, start_plan as service_start_plan, status as service_status,
     stop as stop_service,
 };

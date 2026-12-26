@@ -6,8 +6,8 @@ a systemd unit supplied by a publisher, or permission to install or run.
 The explicit root-only S2 installation materializes the verified files.
 S3c separately defines a disabled systemd unit by explicit administrator
 approval; it does not start the service or authorize boot execution.
-S3d separately supports explicitly approved start and historical stop,
-with passive status. No new desktop permission, publisher trust, application
+S3d separately supports explicitly approved start and restart, historical
+stop, and passive status. No new desktop permission, publisher trust, application
 registry, MIME association, runtime installation, or runtime update is
 introduced.
 
@@ -484,19 +484,22 @@ Lifecycle commands below are separate from definition, and reduction uses
 its exact historical record and actual owned unit, not revived current
 publisher or policy trust.
 
-## Explicit start, passive status and historical stop (S3d)
+## Explicit start and restart, passive status and historical stop (S3d)
 
 The disabled definition remains separate from any process action:
 
 ```sh
 bundle service start-plan org.example.worker --json
 bundle service start org.example.worker --expected-digest D --expected-publisher P --expected-plan-sha256 H --confirm --json
+bundle service restart-plan org.example.worker --json
+bundle service restart org.example.worker --expected-digest D --expected-publisher P --expected-plan-sha256 R --confirm --json
 bundle service status org.example.worker --json
 bundle service stop org.example.worker --expected-digest D --expected-publisher P --expected-activation-plan-sha256 A --confirm --json
 ```
 
-Here **H** is the fresh start plan hash; **A** is the original activation
-plan hash in the exact owned activation record. They are not interchangeable.
+Here **H** is the fresh start plan hash, **R** is the fresh restart
+plan hash, and **A** is the original activation plan hash in the exact
+owned activation record. They are not interchangeable.
 Start re-admits the same installed signed artifact, historical installed
 record, account, resources, exact materialized entry and trusted guard
 under the current independently approved policy. A historical v1 unit
@@ -512,6 +515,16 @@ fresh disabled/inactive/idle zero-invocation baseline are equivalent only
 with the actual same quiescent native proof. Other historical baselines are
 distinct. Apply recomputes the plan under a fresh exclusive Store lock;
 a different hash is not approval. No implicit start from a running unit.
+
+Restart additionally requires the actual original stable, idle, thawed,
+successful running invocation, its exact current signed payload (not the
+launch guard), and its original verified MainPID PIDFD and live native
+cgroup. The fresh restart plan binds that old invocation/process/cgroup,
+exact current positive admission, owned definition and actual manager
+epoch and native prerequisites. It cannot normalize a stopped, failed,
+unloaded or transitional unit into a start. Apply requires the exact
+fresh restart hash and retains the original old PIDFD through the one
+correlated restart. No separate stop/start or ordinary RestartUnit fallback.
 
 Status first observes the exact pending marker, without adopting it or
 loading a unit. With a pending/unknown marker the result is unverified,
@@ -535,24 +548,31 @@ leaf. No arbitrary numeric PID signaling or replacement cgroup adoption.
 
 A process action requires the actual supported manager's held-PIDFD
 `GetUnitByPIDFD` mapping (no numeric fallback) and qualified native full
-cgroup2 hierarchy. Before Start the same live session also verifies actual
-direct mount/system.slice/sysinit/shutdown prerequisites. A new operation
-publishes one schema-2 pending marker before any manager mutation, preserving
-the existing schema-1 definition marker format. It then releases the same
-original Store lock, uses one authenticated temporary `RefUnit` and exactly
-one direct `StartUnit` or `StopUnit` job in fail mode, and retains that one
-connection/reference. PID1 still controls normal transitive dependency
+cgroup2 hierarchy. Before Start or Restart the same live session also
+verifies actual direct mount/system.slice/sysinit/shutdown prerequisites.
+A new operation publishes one schema-2 pending marker before any manager
+mutation, preserving the existing schema-1 definition marker format.
+Restart has the exact marker operation `restart`. It then releases the
+same original Store lock, uses one authenticated temporary `RefUnit` and
+exactly one direct `StartUnit`, `TryRestartUnit` or `StopUnit` job in fail
+mode, and retains that one connection/reference. PID1 still controls normal transitive dependency
 processing from the root-controlled systemd configuration; one direct
 Bundle job does not imply that PID1 never creates dependency jobs.
 The authenticated matching reply and JobRemoved completion alone are not
-proof of start/stop. Start observes the exact
-signed materialized payload as the original actual MainPID; an exact known
+proof of start/restart/stop. A positive successor must observe the exact
+signed materialized payload as the newly captured actual MainPID; an exact known
 still-running launch guard alone permits a bounded passive wait of at most
 25 seconds, never a second start, new main-PID pin or unknown-executable
 retry. The positive post-proof checks actual root/state/config mounts,
 namespace isolation, process restrictions, cgroup limits and the original
-PIDFD mapping. A stop verifies original process exit and genuine actual
-cgroup emptiness. The same original Store lock is reacquired nonblocking
+PIDFD mapping. Restart separately proves original old PIDFD exit and a
+distinct new invocation with its actual held new MainPID PIDFD and signed
+payload, in the same retained native cgroup root/slice (the own leaf may
+legitimately be recreated). Numeric PID reuse cannot substitute for
+either actual proof. This does not assert old-descendant absence in a
+populated restarted cgroup or rollback of service data. A stop verifies
+original process exit and genuine actual cgroup emptiness.
+The same original Store lock is reacquired nonblocking
 once for final correlated manager/native reconciliation and exact marker
 clearance, with a final queued-message check on the same authenticated
 connection immediately before the unlink, without another D-Bus call.
@@ -560,7 +580,7 @@ No global reload, boot enablement, runtime updater or recovery
 operation is requested. A root administrator can still independently
 change or act on units outside this cooperating transaction.
 
-Read-only sessions are bounded at 45 seconds; start/stop use the original
+Read-only sessions are bounded at 45 seconds; start/restart/stop use the original
 non-renewable 180-second lifecycle session, with five-second individual
 manager calls, a 40-second job wait, and 90-second pre-marker headroom.
 Native synchronous I/O is not forcibly interrupted by these deadlines;
@@ -569,11 +589,12 @@ namespace writes complete their exact durability checks. An unknown,
 partial, lost, failed, or unconfirmed action preserves its marker for
 independent administrator diagnosis, never automatic retry or repair.
 
-`started` or `stopped` (exit 0) means the exact job was correlated and
+`started`, `restarted` or `stopped` (exit 0) means the exact job was correlated and
 the final actual native/manager state and durable marker clear were
 confirmed. `already_stopped` means no action was attempted and actual
-quiescence was observed. Start is a point-in-time observation of the signed
-running payload, **not** health, application readiness, or boot authorization.
+quiescence was observed. Start and restart are point-in-time observations
+of the signed running payload, **not** health, application readiness, or
+boot authorization.
 `blocked` (1) means no stage was attempted by this command. `partial`,
 `publication_unknown`, `lifecycle_unverified` and
 `clear_confirmed_local_unverified` (2) distinguish incomplete stage,
@@ -584,7 +605,7 @@ diagnostics never imply an earlier marker was absent or safe to adopt.
 A failed lifecycle receipt may include `last_verified_post_job_diagnostic`,
 the last authenticated owned post-job manager observation as fixed
 phase/result and bounded process exit diagnostics, even if a later
-observation failed. On a failed Start after a correlated job, the separate
+observation failed. On a failed Start or Restart after a correlated job, the separate
 executable observation reports only the last actual native guard or
 signed payload observation, or that no executable was observed. The guard's fixed nonzero phase exit codes (64–125)
 are diagnostic hints only: a later payload can use the same codes, and

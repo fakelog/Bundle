@@ -251,9 +251,11 @@ fn service_cli_pack_sign_verify_are_data_only() {
     ]);
     assert!(!unconfirmed.status.success());
     assert!(unconfirmed.stdout.is_empty());
-    let start_plan = run(&[p("service"), p("start-plan"), id, p("--json")]);
-    assert!(!start_plan.status.success());
-    assert!(String::from_utf8_lossy(&start_plan.stderr).contains("root UID/GID"));
+    for command in ["start-plan", "restart-plan"] {
+        let plan = run(&[p("service"), p(command), id, p("--json")]);
+        assert!(!plan.status.success());
+        assert!(String::from_utf8_lossy(&plan.stderr).contains("root UID/GID"));
+    }
     let status = run(&[p("service"), p("status"), id, p("--json")]);
     assert_eq!(status.status.code(), Some(1));
     let state: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
@@ -262,6 +264,7 @@ fn service_cli_pack_sign_verify_are_data_only() {
     assert_eq!(state["main_process_identity_observed"], false);
     for (operation, hash_flag) in [
         ("start", "--expected-plan-sha256"),
+        ("restart", "--expected-plan-sha256"),
         ("stop", "--expected-activation-plan-sha256"),
     ] {
         let out = run(&[
@@ -321,6 +324,21 @@ fn service_cli_pack_sign_verify_are_data_only() {
     ]);
     assert!(!wrong_stop_hash.status.success());
     assert!(wrong_stop_hash.stdout.is_empty());
+    let wrong_restart_hash = run(&[
+        p("service"),
+        p("restart"),
+        id,
+        p("--expected-digest"),
+        d,
+        p("--expected-publisher"),
+        publisher,
+        p("--expected-activation-plan-sha256"),
+        p(&expected),
+        p("--confirm"),
+        p("--json"),
+    ]);
+    assert!(!wrong_restart_hash.status.success());
+    assert!(wrong_restart_hash.stdout.is_empty());
     for incomplete_or_absent_cmd in ["start", "stop", "enable", "reload", "restart"] {
         assert!(
             !run(&[p("service"), p(incomplete_or_absent_cmd), id])

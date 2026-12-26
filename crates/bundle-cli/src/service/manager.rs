@@ -1760,6 +1760,48 @@ mod tests {
         );
         assert!(reference_baseline(&record, Operation::Stop, None).is_err());
         assert!(reference_baseline(&record, Operation::Stop, Some(&fresh)).is_err());
+        assert!(reference_baseline(&record, Operation::TryRestart, None).is_err());
+        assert!(reference_baseline(&record, Operation::TryRestart, Some(&fresh)).is_err());
+        let mut running_unit = unit_map(&key, FileState::Disabled);
+        text(&mut running_unit, "ActiveState", "active");
+        text(&mut running_unit, "SubState", "running");
+        put(&mut running_unit, "InvocationID", vec![0x44u8; 16]);
+        let running_unit_reply = reply(&running_unit);
+        let running_unit =
+            check_unit_reply(&key, FileState::Disabled, &running_unit_reply).unwrap();
+        let mut running_service = service_map(&expectation);
+        put(&mut running_service, "MainPID", 1234u32);
+        put(&mut running_service, "UID", expectation.uid());
+        put(&mut running_service, "GID", expectation.gid());
+        text(&mut running_service, "ControlGroup", &key.cgroup_path());
+        put(
+            &mut running_service,
+            "EffectiveMemoryMax",
+            expectation.memory_max_bytes(),
+        );
+        put(
+            &mut running_service,
+            "EffectiveTasksMax",
+            u64::from(expectation.tasks_max()),
+        );
+        let running =
+            check_service_reply(&expectation, running_unit, &reply(&running_service)).unwrap();
+        assert!(matches!(
+            reference_baseline(&record, Operation::TryRestart, Some(&running)).unwrap(),
+            ReferenceBaseline::Exact(_)
+        ));
+        super::super::manager_transport::check_restart_reservation_fixture(&record, &running);
+        // A known failed Result cannot be positive restart authority even
+        // when the rest of the typed manager process shape is running.
+        text(&mut running_service, "Result", "exit-code");
+        let failed_running = check_service_reply(
+            &expectation,
+            check_unit_reply(&key, FileState::Disabled, &running_unit_reply).unwrap(),
+            &reply(&running_service),
+        )
+        .unwrap();
+        assert!(reference_baseline(&record, Operation::TryRestart, Some(&failed_running)).is_err());
+        assert!(reference_baseline(&record, Operation::Stop, Some(&failed_running)).is_ok());
         let mut failed_unit = unit_map(&key, FileState::Disabled);
         text(&mut failed_unit, "ActiveState", "failed");
         text(&mut failed_unit, "SubState", "failed");
@@ -1774,6 +1816,7 @@ mod tests {
             reference_baseline(&record, Operation::Start, Some(&failed)).unwrap(),
             ReferenceBaseline::Exact(_)
         ));
+        assert!(reference_baseline(&record, Operation::TryRestart, Some(&failed)).is_err());
         let enabled = check_unit_reply(
             &key,
             FileState::Enabled,

@@ -106,6 +106,11 @@ impl LiveCgroup<'_> {
     pub(in crate::service::store) fn authority_sha256(&self) -> &[u8; 32] {
         &self.sha256
     }
+    /// Restart may replace the own leaf, but not the original retained
+    /// actual cgroup root/slice authority from which it was observed.
+    pub(in crate::service::store::native::manager_host) fn same_root(&self, other: &Self) -> bool {
+        std::ptr::eq(self.path, other.path)
+    }
     pub(in crate::service::store) fn unit_name(&self) -> Result<&str> {
         Ok(self.path.unit.to_str()?)
     }

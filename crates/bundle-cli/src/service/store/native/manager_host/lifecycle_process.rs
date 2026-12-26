@@ -326,7 +326,11 @@ impl<'a> ServiceMainPin<'a> {
             && self.historical_gid == expectation.gid()
             && !self.credential_drift()
     }
-    pub(in crate::service::store) fn authority_sha256(&self) -> &[u8; 32] {
+    pub(in crate::service::store) fn same_cgroup_root(&self, other: &Self) -> bool {
+        self.live.same_root(other.live)
+    }
+
+    pub(in crate::service) fn authority_sha256(&self) -> &[u8; 32] {
         &self.sha256
     }
 

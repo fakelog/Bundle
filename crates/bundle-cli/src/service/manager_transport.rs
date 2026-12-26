@@ -1,10 +1,10 @@
 //! Authenticated system manager transport. One actual fixed
 //! native AF_UNIX endpoint, one EXTERNAL connection, one unique systemd
 //! owner and one raw bounded message stream for an absolute deadline.
-//! Passive observations plus one sealed, exact RefUnit definition
-//! reference. No environment address, autolaunch, reconnect, generic
-//! public method call, LoadUnit/UnrefUnit, reload, job, enablement or
-//! filesystem publication.
+//! Passive observations, one sealed exact RefUnit reference and one
+//! correlated own lifecycle job. No environment address, autolaunch,
+//! reconnect, generic public method call, LoadUnit/UnrefUnit, reload,
+//! enablement or filesystem publication.
 //!
 //! The zbus decoder may allocate a protocol frame (up to its own 128 MiB
 //! bound) before this adapter sees it. The smaller reply/queue limits below
@@ -537,7 +537,10 @@ fn job_request(owner: &str, client: &str, key: &UnitKey, operation: Operation) -
     if !unique_name(owner)
         || !unique_name(client)
         || owner == client
-        || !matches!(operation, Operation::Start | Operation::Stop)
+        || !matches!(
+            operation,
+            Operation::Start | Operation::Stop | Operation::TryRestart
+        )
     {
         return Err(TransportError::UnexpectedState);
     }
@@ -1374,8 +1377,10 @@ impl LifecycleTag {
         client: &str,
         pending_sha256: [u8; 32],
     ) -> Checked<Self> {
-        if !matches!(operation, Operation::Start | Operation::Stop)
-            || !canonical_sha256(operation_sha256)
+        if !matches!(
+            operation,
+            Operation::Start | Operation::Stop | Operation::TryRestart
+        ) || !canonical_sha256(operation_sha256)
             || !unique_name(client)
         {
             return Err(TransportError::UnexpectedState);
@@ -1521,9 +1526,8 @@ enum HistoricalObservationLane {
 impl HistoricalObservationLane {
     fn for_operation(operation: Operation) -> Checked<Self> {
         match operation {
-            Operation::Start => Ok(Self::PositiveStart),
+            Operation::Start | Operation::TryRestart => Ok(Self::PositiveStart),
             Operation::Stop => Ok(Self::PassiveReduction),
-            Operation::TryRestart => Err(TransportError::UnexpectedState),
         }
     }
 }
@@ -1544,6 +1548,12 @@ fn lifecycle_before(
 ) -> Checked<Option<Before>> {
     match observed {
         None if operation == Operation::Start => Ok(None),
+        Some(observed)
+            if operation == Operation::TryRestart
+                && observed.outcome() != ServiceOutcome::Success =>
+        {
+            Err(TransportError::UnexpectedState)
+        }
         Some(observed) => match manager_jobs::before(operation, observed) {
             manager_jobs::Preflight::Candidate(before) => Ok(Some(before)),
             _ => Err(TransportError::UnexpectedState),
@@ -1606,6 +1616,32 @@ pub(super) fn reference_baseline(
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct RestartOrigin {
+    key: UnitKey,
+    pid: u32,
+    invocation: [u8; 16],
+    authority_sha256: [u8; 32],
+}
+impl RestartOrigin {
+    fn from_process<P: main_pidfd_gate::Sealed>(process: &P) -> Self {
+        Self {
+            key: process.key().clone(),
+            pid: process.pid(),
+            invocation: *process.invocation_id(),
+            authority_sha256: *process.authority_sha256(),
+        }
+    }
+    fn matches_before(&self, before: &Before) -> bool {
+        before.operation() == Operation::TryRestart
+            && &self.key == before.key()
+            && self.pid != 0
+            && self.pid == before.previous_main_pid()
+            && self.invocation != [0; 16]
+            && &self.invocation == before.previous_invocation()
+    }
+}
+
 // Private same-session reservation of exactly which actual historical
 // unit/native mount set passed the read-only direct prerequisite check.
 // Unlike the generic PID1 capability probe, this evidence must never
@@ -1616,16 +1652,28 @@ struct StartDependencyProbe {
     record_sha256: [u8; 32],
     baseline: ReferenceBaseline,
     actual_mounts: Vec<String>,
+    operation: Operation,
+    restart_origin: Option<RestartOrigin>,
 }
 impl StartDependencyProbe {
     fn new(
         record: &ActivationRecord,
         baseline: ReferenceBaseline,
         actual_mounts: Vec<String>,
+        operation: Operation,
+        restart_origin: Option<RestartOrigin>,
     ) -> Checked<Self> {
         let key = UnitKey::from_id(record.id())?;
         if key.name() != record.unit_name() || key.token() != record.token() {
             return Err(TransportError::UnexpectedState);
+        }
+        match (&baseline, operation, &restart_origin) {
+            (ReferenceBaseline::FreshStart, Operation::Start, None) => {}
+            (ReferenceBaseline::Exact(before), Operation::Start, None)
+                if before.operation() == Operation::Start && before.key() == &key => {}
+            (ReferenceBaseline::Exact(before), Operation::TryRestart, Some(origin))
+                if origin.matches_before(before) && before.key() == &key => {}
+            _ => return Err(TransportError::UnexpectedState),
         }
         let bytes = record
             .encode()
@@ -1635,7 +1683,19 @@ impl StartDependencyProbe {
             record_sha256: Sha256::digest(bytes).into(),
             baseline,
             actual_mounts,
+            operation,
+            restart_origin,
         })
+    }
+    fn check_operation(
+        &self,
+        operation: Operation,
+        restart_origin: &Option<RestartOrigin>,
+    ) -> Checked<()> {
+        if self.operation != operation || &self.restart_origin != restart_origin {
+            return Err(TransportError::Stale);
+        }
+        Ok(())
     }
     fn check_record(&self, record: &ActivationRecord, key: &UnitKey) -> Checked<()> {
         let bytes = record
@@ -1664,6 +1724,90 @@ impl StartDependencyProbe {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub(super) fn check_restart_reservation_fixture(
+    record: &ActivationRecord,
+    observed: &LoadedObservation,
+) {
+    let key = UnitKey::from_id(record.id()).unwrap();
+    let baseline = || reference_baseline(record, Operation::TryRestart, Some(observed)).unwrap();
+    let mounts = vec!["-.mount".to_owned(), "var.mount".to_owned()];
+    let origin = || RestartOrigin {
+        key: key.clone(),
+        pid: observed.main_pid(),
+        invocation: *observed.unit().invocation_id(),
+        authority_sha256: [0x55; 32],
+    };
+    let probe = StartDependencyProbe::new(
+        record,
+        baseline(),
+        mounts.clone(),
+        Operation::TryRestart,
+        Some(origin()),
+    )
+    .unwrap();
+    assert_eq!(probe.check_identity(record, &key, &baseline()), Ok(()));
+    assert_eq!(
+        probe.check_operation(Operation::TryRestart, &Some(origin())),
+        Ok(())
+    );
+    assert!(probe.check_operation(Operation::Start, &None).is_err());
+    assert!(probe.check_operation(Operation::TryRestart, &None).is_err());
+    assert!(
+        probe
+            .check_identity(record, &key, &ReferenceBaseline::FreshStart)
+            .is_err()
+    );
+    assert!(probe.check_mounts(&["-.mount".to_owned()]).is_err());
+    let mut different = origin();
+    different.authority_sha256[0] ^= 1;
+    assert!(
+        probe
+            .check_operation(Operation::TryRestart, &Some(different))
+            .is_err()
+    );
+    for wrong in [
+        RestartOrigin { pid: 0, ..origin() },
+        RestartOrigin {
+            pid: observed.main_pid() + 1,
+            ..origin()
+        },
+        RestartOrigin {
+            invocation: [0; 16],
+            ..origin()
+        },
+        RestartOrigin {
+            key: UnitKey::from_id("org.example.other").unwrap(),
+            ..origin()
+        },
+    ] {
+        assert!(
+            StartDependencyProbe::new(
+                record,
+                baseline(),
+                mounts.clone(),
+                Operation::TryRestart,
+                Some(wrong)
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        StartDependencyProbe::new(record, baseline(), mounts.clone(), Operation::Start, None)
+            .is_err()
+    );
+    assert!(
+        StartDependencyProbe::new(
+            record,
+            ReferenceBaseline::FreshStart,
+            mounts,
+            Operation::TryRestart,
+            Some(origin())
+        )
+        .is_err()
+    );
 }
 
 struct Session {
@@ -2142,17 +2286,25 @@ impl Session {
             post_job.then(|| manager::PostJobDiagnostic::from_verified_reply(&got, &message));
         Ok((Some(got), diagnostic))
     }
-    async fn observe_start_preflight<W: lifecycle_gate::StartPlanning>(
+    async fn observe_positive_preflight<W: lifecycle_gate::StartPlanning>(
         &mut self,
         record: &ActivationRecord,
         witness: &W,
+        operation: Operation,
     ) -> Checked<Option<LoadedObservation>> {
+        let restart_process = match (operation, witness.restarting_process()) {
+            (Operation::Start, None) => None,
+            (Operation::TryRestart, Some(process)) => Some(process),
+            _ => return Err(TransportError::UnexpectedState),
+        };
+        let restart_origin = restart_process.map(RestartOrigin::from_process);
         let expectation = record.manager_expectation();
         let key = UnitKey::from_id(expectation.id())?;
         if let Some(prior) = &self.start_dependency_probe {
             // Do not even make native/direct prerequisite queries for
             // a different target/revision on a reserved session.
             prior.check_record(record, &key)?;
+            prior.check_operation(operation, &restart_origin)?;
         }
         let paths = self.unit_paths().await?;
         witness
@@ -2170,7 +2322,17 @@ impl Session {
         let observed = self
             .historical_service(record, witness, HistoricalObservationLane::PositiveStart)
             .await?;
-        let baseline = reference_baseline(record, Operation::Start, observed.as_ref())?;
+        let baseline = reference_baseline(record, operation, observed.as_ref())?;
+        if let Some(process) = restart_process {
+            // The old actual own PIDFD already proves support for the
+            // sole typed method; no separate PID1 probe is needed.
+            self.verify_main_pidfd(
+                &key,
+                observed.as_ref().ok_or(TransportError::UnexpectedState)?,
+                process,
+            )
+            .await?;
+        }
         let fresh_paths = self.unit_paths().await?;
         if fresh_paths.paths() != paths.paths() {
             return Err(TransportError::Stale);
@@ -2193,7 +2355,8 @@ impl Session {
         {
             return Err(TransportError::Stale);
         }
-        let probe = StartDependencyProbe::new(record, baseline, fresh_actual)?;
+        let probe =
+            StartDependencyProbe::new(record, baseline, fresh_actual, operation, restart_origin)?;
         // Reserve the first exact successful target on this retained
         // session. A repeated read-only observation must still describe
         // the identical record, native set and safe baseline.
@@ -2275,6 +2438,38 @@ impl Session {
         }
         Ok(())
     }
+    fn check_restart_process<'a, W: lifecycle_gate::Fenced>(
+        &self,
+        witness: &'a W,
+    ) -> Checked<&'a W::MainPin> {
+        let process = witness
+            .stopping_process()
+            .ok_or(TransportError::UnexpectedState)?;
+        self.start_dependency_probe
+            .as_ref()
+            .ok_or(TransportError::UnexpectedState)?
+            .check_operation(
+                Operation::TryRestart,
+                &Some(RestartOrigin::from_process(process)),
+            )?;
+        Ok(process)
+    }
+    fn require_restart_origin_exited<W: lifecycle_gate::Fenced>(
+        &self,
+        witness: &W,
+        done: &ReportedDone,
+    ) -> Checked<()> {
+        let process = self.check_restart_process(witness)?;
+        if main_pidfd_gate::Sealed::key(process) != done.key()
+            || main_pidfd_gate::Sealed::pid(process) != done.previous_main_pid()
+            || main_pidfd_gate::Sealed::invocation_id(process) != done.previous_invocation()
+            || !main_pidfd_gate::Sealed::exited(process)?
+        {
+            return Err(TransportError::Stale);
+        }
+        Ok(())
+    }
+
     async fn reference_lifecycle<W: lifecycle_gate::Fenced>(
         &mut self,
         record: &ActivationRecord,
@@ -2295,17 +2490,23 @@ impl Session {
         }
         let expected = reference_baseline(record, operation, previous)?;
         let key = UnitKey::from_id(record.id())?;
-        if operation == Operation::Start {
-            self.start_dependency_probe
+        if matches!(operation, Operation::Start | Operation::TryRestart) {
+            let probe = self
+                .start_dependency_probe
                 .as_ref()
-                .ok_or(TransportError::UnexpectedState)?
-                .check_identity(record, &key, &expected)?;
+                .ok_or(TransportError::UnexpectedState)?;
+            probe.check_identity(record, &key, &expected)?;
+            if operation == Operation::TryRestart {
+                self.check_restart_process(witness)?;
+            } else {
+                probe.check_operation(operation, &None)?;
+            }
         }
         let paths = self.unit_paths().await?;
         let pending = witness
             .current_pending(&key, record, &self.epoch.stable, &paths)
             .await?;
-        if operation == Operation::Start {
+        if matches!(operation, Operation::Start | Operation::TryRestart) {
             // Bind the successful pre-fence check to the same actual
             // native route list now retained by the concrete fenced
             // witness. Still recheck direct dependencies before the job.
@@ -2338,6 +2539,15 @@ impl Session {
         if reference_baseline(record, operation, fresh.as_ref())? != expected {
             return Err(TransportError::Stale);
         }
+        if operation == Operation::TryRestart {
+            let process = self.check_restart_process(witness)?;
+            self.verify_main_pidfd(
+                &tag.key,
+                fresh.as_ref().ok_or(TransportError::UnexpectedState)?,
+                process,
+            )
+            .await?;
+        }
         self.lifecycle_pre_attempt(record, witness, &tag, fresh.as_ref())
             .await?;
         self.current(SessionPurpose::Lifecycle).await?;
@@ -2360,10 +2570,10 @@ impl Session {
         // normalization (which is only for this reference cutover).
         let before =
             lifecycle_before(operation, Some(&loaded))?.ok_or(TransportError::UnexpectedState)?;
-        // FreshStart equivalence still requires the actual native own
-        // quiescent cgroup, not zero manager PIDs alone. This is the same
+        // FreshStart still requires actual own quiescence; a restart
+        // must retain the exact original running native process. Same
         // short current pre-state proof, not another full tree rehash.
-        if expected == ReferenceBaseline::FreshStart {
+        if expected == ReferenceBaseline::FreshStart || operation == Operation::TryRestart {
             self.lifecycle_pre_attempt(record, witness, &tag, Some(&loaded))
                 .await?;
         } else {
@@ -2417,12 +2627,22 @@ impl Session {
             return Err(TransportError::Stale);
         }
         match tag.operation {
-            Operation::Start => {
+            Operation::Start | Operation::TryRestart => {
                 let paths = self.unit_paths().await?;
                 let actual = witness
                     .actual_mount_dependencies(&tag.key, record, &tag.epoch, &paths)
                     .await?;
+                if tag.operation == Operation::TryRestart {
+                    self.start_dependency_probe
+                        .as_ref()
+                        .ok_or(TransportError::UnexpectedState)?
+                        .check_mounts(&actual)?;
+                }
                 self.start_dependencies(&loaded, &actual).await?;
+                if tag.operation == Operation::TryRestart {
+                    let process = self.check_restart_process(witness)?;
+                    self.verify_main_pidfd(&tag.key, &loaded, process).await?;
+                }
             }
             Operation::Stop => {
                 let process = witness
@@ -2430,7 +2650,6 @@ impl Session {
                     .ok_or(TransportError::UnexpectedState)?;
                 self.verify_main_pidfd(&tag.key, &loaded, process).await?;
             }
-            Operation::TryRestart => return Err(TransportError::UnexpectedState),
         }
         self.lifecycle_pre_attempt(record, witness, tag, Some(&loaded))
             .await?;
@@ -2500,14 +2719,16 @@ impl Session {
         let after = result.done.after(Some(&initial));
         match (tag.operation, after) {
             (
-                Operation::Start,
+                operation @ (Operation::Start | Operation::TryRestart),
                 manager_jobs::After::RunningNeedsPayloadProof {
-                    operation: Operation::Start,
-                    ..
+                    operation: actual, ..
                 },
-            ) => {
+            ) if operation == actual => {
                 if final_proof.started_process().is_none() {
                     return Err(TransportError::UnexpectedState);
+                }
+                if operation == Operation::TryRestart {
+                    self.require_restart_origin_exited(witness, &result.done)?;
                 }
             }
             (Operation::Stop, manager_jobs::After::NotRunningNeedsExitAndEmptyCgroup { .. }) => {
@@ -2551,6 +2772,9 @@ impl Session {
         let pending = final_proof
             .current_cutover(&tag.key, record, &tag.epoch, &paths, &fresh, &result.done)
             .await?;
+        if tag.operation == Operation::TryRestart {
+            self.require_restart_origin_exited(witness, &result.done)?;
+        }
         tag.current(
             record,
             witness.operation(),
@@ -2813,6 +3037,8 @@ mod main_pidfd_gate {
         fn invocation_id(&self) -> &[u8; 16];
         fn pidfd(&self) -> BorrowedFd<'_>;
         fn current(&self) -> Checked<()>;
+        fn authority_sha256(&self) -> &[u8; 32];
+        fn exited(&self) -> Checked<bool>;
     }
 }
 // The concrete lifecycle proofs retain the actual root-owned historical
@@ -2830,10 +3056,13 @@ mod lifecycle_gate {
         ) -> Checked<()>;
     }
     // Actual positive planning witness, separately retaining the native
-    // historical root/mount boundaries and current quiescent authority.
+    // historical root/mount boundaries and either quiescence for Start
+    // or the current exact own running signed payload for TryRestart.
     // No current-policy approval synthesized by the manager, no arbitrary
     // mount list or status-only witness as a StartPlanning proof.
     pub(in crate::service) trait StartPlanning: Owned {
+        type MainPin: main_pidfd_gate::Sealed;
+        fn restarting_process(&self) -> Option<&Self::MainPin>;
         async fn actual_start_mount_dependencies(
             &self,
             key: &UnitKey,
@@ -2937,6 +3166,12 @@ impl main_pidfd_gate::Sealed for super::store::ServiceMainPin<'_> {
     fn current(&self) -> Checked<()> {
         super::store::ServiceMainPin::current(self).map_err(|_| TransportError::HostChanged)
     }
+    fn authority_sha256(&self) -> &[u8; 32] {
+        super::store::ServiceMainPin::authority_sha256(self)
+    }
+    fn exited(&self) -> Checked<bool> {
+        super::store::ServiceMainPin::exited(self).map_err(|_| TransportError::HostChanged)
+    }
 }
 
 impl lifecycle_gate::Owned for super::store::OwnedObservation<'_> {
@@ -2964,7 +3199,11 @@ impl lifecycle_gate::Owned for super::store::StartPlanningWitness<'_> {
             .map_err(|_| TransportError::HostChanged)
     }
 }
-impl lifecycle_gate::StartPlanning for super::store::StartPlanningWitness<'_> {
+impl<'a> lifecycle_gate::StartPlanning for super::store::StartPlanningWitness<'a> {
+    type MainPin = super::store::ServiceMainPin<'a>;
+    fn restarting_process(&self) -> Option<&Self::MainPin> {
+        None
+    }
     async fn actual_start_mount_dependencies(
         &self,
         key: &UnitKey,
@@ -2973,6 +3212,37 @@ impl lifecycle_gate::StartPlanning for super::store::StartPlanningWitness<'_> {
         paths: &UnitPaths,
     ) -> Checked<Vec<String>> {
         super::store::StartPlanningWitness::actual_start_mount_dependencies(
+            self, key, record, epoch, paths,
+        )
+        .map_err(|_| TransportError::HostChanged)
+    }
+}
+
+impl lifecycle_gate::Owned for super::store::RestartPlanningWitness<'_> {
+    async fn current_fragment(
+        &self,
+        key: &UnitKey,
+        record: &ActivationRecord,
+        epoch: &ManagerEpoch,
+        paths: &UnitPaths,
+    ) -> Checked<()> {
+        super::store::RestartPlanningWitness::current_fragment(self, key, record, epoch, paths)
+            .map_err(|_| TransportError::HostChanged)
+    }
+}
+impl<'a> lifecycle_gate::StartPlanning for super::store::RestartPlanningWitness<'a> {
+    type MainPin = super::store::ServiceMainPin<'a>;
+    fn restarting_process(&self) -> Option<&Self::MainPin> {
+        super::store::RestartPlanningWitness::restarting_process(self)
+    }
+    async fn actual_start_mount_dependencies(
+        &self,
+        key: &UnitKey,
+        record: &ActivationRecord,
+        epoch: &ManagerEpoch,
+        paths: &UnitPaths,
+    ) -> Checked<Vec<String>> {
+        super::store::RestartPlanningWitness::actual_start_mount_dependencies(
             self, key, record, epoch, paths,
         )
         .map_err(|_| TransportError::HostChanged)
@@ -3545,11 +3815,33 @@ impl Manager {
     /// One retained authenticated session; no foreign loads, reference,
     /// job, status PID1 probe, or generic unit name.
     #[allow(dead_code)] // Concrete planning caller not yet wired.
-    pub(super) fn observe_start_preflight<W: lifecycle_gate::StartPlanning>(
+    pub(super) fn observe_start_preflight(
+        &mut self,
+        admin: &Administrator,
+        record: &ActivationRecord,
+        witness: &super::store::StartPlanningWitness<'_>,
+    ) -> Checked<Option<LoadedObservation>> {
+        self.observe_positive_preflight(admin, record, witness, Operation::Start)
+    }
+
+    /// Read-only positive restart, never normalize an unloaded/zero-idle
+    /// target; original actual running MainPID pin is required.
+    pub(super) fn observe_restart_preflight(
+        &mut self,
+        admin: &Administrator,
+        record: &ActivationRecord,
+        witness: &super::store::RestartPlanningWitness<'_>,
+    ) -> Checked<LoadedObservation> {
+        self.observe_positive_preflight(admin, record, witness, Operation::TryRestart)?
+            .ok_or(TransportError::UnexpectedState)
+    }
+
+    fn observe_positive_preflight<W: lifecycle_gate::StartPlanning>(
         &mut self,
         admin: &Administrator,
         record: &ActivationRecord,
         witness: &W,
+        operation: Operation,
     ) -> Checked<Option<LoadedObservation>> {
         if self.purpose == SessionPurpose::Definition {
             self.poison();
@@ -3562,7 +3854,9 @@ impl Manager {
             if purpose == SessionPurpose::Passive {
                 s.require_definition_control_group().await?;
             }
-            let observed = s.observe_start_preflight(record, witness).await?;
+            let observed = s
+                .observe_positive_preflight(record, witness, operation)
+                .await?;
             administrator_current(s.epoch.host.proof()?, &anchor).await?;
             if purpose == SessionPurpose::Passive {
                 s.require_definition_control_group().await?;
@@ -4181,6 +4475,12 @@ mod tests {
         assert_eq!(tag.key.name(), record.unit_name());
         for (operation, hash, client, marker) in [
             (Operation::Stop, operation_hash.as_str(), CLIENT, pending),
+            (
+                Operation::TryRestart,
+                operation_hash.as_str(),
+                CLIENT,
+                pending,
+            ),
             (Operation::Start, &"b".repeat(64), CLIENT, pending),
             (Operation::Start, operation_hash.as_str(), ":1.99", pending),
             (
@@ -4195,16 +4495,37 @@ mod tests {
                     .is_err()
             );
         }
-        assert!(
-            LifecycleTag::new(
+        let restart = LifecycleTag::new(
+            &record,
+            Operation::TryRestart,
+            &operation_hash,
+            epoch,
+            CLIENT,
+            pending,
+        )
+        .unwrap();
+        assert_eq!(
+            restart.current(
                 &record,
                 Operation::TryRestart,
                 &operation_hash,
                 epoch,
                 CLIENT,
                 pending
-            )
-            .is_err()
+            ),
+            Ok(())
+        );
+        assert!(
+            restart
+                .current(
+                    &record,
+                    Operation::Start,
+                    &operation_hash,
+                    epoch,
+                    CLIENT,
+                    pending
+                )
+                .is_err()
         );
         assert!(
             LifecycleTag::new(
@@ -4245,9 +4566,14 @@ mod tests {
         let record = ActivationRecord::from_generated(&plan).unwrap();
         let key = UnitKey::from_id(record.id()).unwrap();
         let actual = vec!["-.mount".to_owned(), "var.mount".to_owned()];
-        let probe =
-            StartDependencyProbe::new(&record, ReferenceBaseline::FreshStart, actual.clone())
-                .unwrap();
+        let probe = StartDependencyProbe::new(
+            &record,
+            ReferenceBaseline::FreshStart,
+            actual.clone(),
+            Operation::Start,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             probe.check_identity(&record, &key, &ReferenceBaseline::FreshStart),
             Ok(())
@@ -4260,9 +4586,14 @@ mod tests {
                 .is_err()
         );
         assert!(probe.check_mounts(&["-.mount".to_owned()]).is_err());
-        let mut different =
-            StartDependencyProbe::new(&record, ReferenceBaseline::FreshStart, actual.clone())
-                .unwrap();
+        let mut different = StartDependencyProbe::new(
+            &record,
+            ReferenceBaseline::FreshStart,
+            actual.clone(),
+            Operation::Start,
+            None,
+        )
+        .unwrap();
         different.record_sha256[0] ^= 1;
         assert!(
             different
@@ -4301,7 +4632,7 @@ mod tests {
             )
         );
         assert!(job_match("org.freedesktop.systemd1", &key).is_err());
-        for op in [Operation::Start, Operation::Stop] {
+        for op in [Operation::Start, Operation::Stop, Operation::TryRestart] {
             let request = job_request(OWNER, CLIENT, &key, op).unwrap();
             assert_eq!(request.header().member().unwrap().as_str(), op.method());
             assert_eq!(request.primary_header().flags(), Flags::NO_AUTO_START);
@@ -4312,7 +4643,15 @@ mod tests {
             assert!(header_sender(&request, CLIENT));
             assert!(header_destination(&request, OWNER));
         }
-        assert!(job_request(OWNER, CLIENT, &key, Operation::TryRestart).is_err());
+        assert_eq!(
+            job_request(OWNER, CLIENT, &key, Operation::TryRestart)
+                .unwrap()
+                .header()
+                .member()
+                .unwrap()
+                .as_str(),
+            "TryRestartUnit"
+        );
         assert_eq!(SessionPurpose::Lifecycle.limit(), Duration::from_secs(180));
         assert_eq!(
             SessionPurpose::Lifecycle.lifecycle_headroom(Duration::from_secs(90)),
