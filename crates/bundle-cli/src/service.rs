@@ -34,6 +34,8 @@ const HELP: &str =
   bundle service enable-boot-plan ID [--json]
   bundle service enable-boot ID --expected-digest D --expected-publisher P --expected-boot-plan-sha256 B --confirm [--json]
   bundle service disable-boot ID --expected-digest D --expected-publisher P --expected-activation-plan-sha256 A --expected-boot-plan-sha256 B --confirm [--json]
+  bundle service deactivate-plan ID [--json]
+  bundle service deactivate ID --expected-digest D --expected-publisher P --expected-deactivation-plan-sha256 R --confirm [--json]
 
 Pack and sign are ordinary non-root authoring operations.
 Verify supports root and ordinary users; verification is sealed in memory.
@@ -51,6 +53,9 @@ Enable-boot-plan is a root-only read-only proposal for an exact qualified disabl
 Enable-boot requires exact fresh B and explicitly grants standing boot configuration, without starting.
 Disable-boot reduces the exact historical A/D/P/B standing configuration without current policy trust.
 Neither boot command loads, starts, stops or reloads a unit. No retry or automatic recovery.
+Deactivate-plan observes exact historical disabled, unloaded and quiet ownership.
+Deactivate requires fresh R and removes only the old generated unit and activation record.
+It never implicitly stops/disables a service or removes installed code, data or config.
 See docs/service-v1.md for required administrator provisioning.";
 
 fn regular(path: &Path) -> Result<std::fs::File> {
@@ -324,6 +329,39 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
                 super::text(publisher)?,
                 super::text(activation_sha)?,
                 super::text(boot_sha)?,
+                true,
+            )?;
+            output(&report, !tail.is_empty(), report.exit_code())?;
+        }
+        [cmd, id] if cmd == "deactivate-plan" => {
+            output(&store::deactivate_plan(super::text(id)?)?, false, 0)?;
+        }
+        [cmd, id, flag] if cmd == "deactivate-plan" && flag == "--json" => {
+            output(&store::deactivate_plan(super::text(id)?)?, true, 0)?;
+        }
+        [
+            cmd,
+            id,
+            df,
+            digest,
+            pf,
+            publisher,
+            rf,
+            removal_sha,
+            confirm,
+            tail @ ..,
+        ] if cmd == "deactivate"
+            && df == "--expected-digest"
+            && pf == "--expected-publisher"
+            && rf == "--expected-deactivation-plan-sha256"
+            && confirm == "--confirm"
+            && (tail.is_empty() || matches!(tail,[flag] if flag=="--json")) =>
+        {
+            let report = store::deactivate(
+                super::text(id)?,
+                super::text(digest)?,
+                super::text(publisher)?,
+                super::text(removal_sha)?,
                 true,
             )?;
             output(&report, !tail.is_empty(), report.exit_code())?;

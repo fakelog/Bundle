@@ -19,7 +19,8 @@ use super::{
         self, Before, CorrelationOutcome, Correlator, ExternalLoss, Operation, ReportedDone,
     },
     store::{
-        Administrator, AdministratorAnchor, BootCutRequest, BootDisablePlanningWitness, HostProof,
+        Administrator, AdministratorAnchor, BootCutRequest, BootDisablePlanningWitness,
+        DeactivationCutRequest, HostProof,
     },
 };
 use futures_util::{FutureExt, StreamExt, future::try_join};
@@ -1575,6 +1576,136 @@ impl BootCutObserved {
     }
 }
 
+/// Actual read-only disabled/unloaded historical definition observation.
+/// Its stable digest forms only part of the proposed removal plan; the
+/// private original client and epoch are necessary for apply's cuts.
+pub(super) struct DeactivationBaseline {
+    key: UnitKey,
+    epoch: ManagerEpoch,
+    client: String,
+    paths: UnitPaths,
+    authority_sha256: [u8; 32],
+}
+impl DeactivationBaseline {
+    fn observed(key: &UnitKey, epoch: ManagerEpoch, client: &str, paths: UnitPaths) -> Self {
+        let mut h = Sha256::new();
+        h.update(b"Bundle.ServiceDeactivationManagerObservation.v1\0");
+        let mut field = |value: &[u8]| {
+            h.update((value.len() as u64).to_be_bytes());
+            h.update(value);
+        };
+        field(key.token().as_bytes());
+        field(key.name().as_bytes());
+        field(epoch.sha256());
+        field(epoch.boot_sha256());
+        field(&(paths.paths().len() as u64).to_be_bytes());
+        for path in paths.paths() {
+            field(path.as_bytes());
+        }
+        field(b"not_loaded");
+        field(b"disabled");
+        field(b"persistent_links_empty");
+        field(b"runtime_links_empty");
+        Self {
+            key: key.clone(),
+            epoch,
+            client: client.to_owned(),
+            paths,
+            authority_sha256: h.finalize().into(),
+        }
+    }
+    pub(super) fn key(&self) -> &UnitKey {
+        &self.key
+    }
+    pub(super) fn epoch(&self) -> &ManagerEpoch {
+        &self.epoch
+    }
+    pub(super) fn paths(&self) -> &UnitPaths {
+        &self.paths
+    }
+    pub(super) fn authority_sha256(&self) -> &[u8; 32] {
+        &self.authority_sha256
+    }
+}
+
+/// Deactivation only removes the exact owned definition, not a job or a
+/// boot setting. Keep the successful boot-specific reservation unchanged.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DeactivationCutKind {
+    FenceStageCreate,
+    FencePublish,
+    UnitUnlink,
+    RecordUnlink,
+    FenceClear,
+}
+const DEACTIVATION_CUTS: &[DeactivationCutKind] = &[
+    DeactivationCutKind::FenceStageCreate,
+    DeactivationCutKind::FencePublish,
+    DeactivationCutKind::UnitUnlink,
+    DeactivationCutKind::RecordUnlink,
+    DeactivationCutKind::FenceClear,
+];
+impl DeactivationCutKind {
+    fn expected(self) -> DefinitionExpected {
+        match self {
+            Self::FenceStageCreate | Self::FencePublish | Self::UnitUnlink => {
+                DefinitionExpected::OwnedUnloaded
+            }
+            Self::RecordUnlink | Self::FenceClear => DefinitionExpected::Absent,
+        }
+    }
+    fn marker_cut(self) -> bool {
+        matches!(self, Self::FenceStageCreate | Self::FencePublish)
+    }
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DeactivationCutIdentity {
+    key: UnitKey,
+    operation_sha256: String,
+    pending_sha256: [u8; 32],
+    epoch: ManagerEpoch,
+    client: String,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DeactivationCutTag {
+    identity: DeactivationCutIdentity,
+    kind: DeactivationCutKind,
+    index: usize,
+    slot_sha256: [u8; 32],
+}
+struct DeactivationCutReservation {
+    identity: DeactivationCutIdentity,
+    next: usize,
+    latest: Option<DeactivationCutTag>,
+}
+pub(super) struct DeactivationCutObserved {
+    tag: DeactivationCutTag,
+    paths: UnitPaths,
+}
+impl DeactivationCutObserved {
+    pub(super) fn paths(&self) -> &UnitPaths {
+        &self.paths
+    }
+    pub(super) fn key(&self) -> &UnitKey {
+        &self.tag.identity.key
+    }
+    pub(super) fn epoch(&self) -> &ManagerEpoch {
+        &self.tag.identity.epoch
+    }
+    pub(super) fn operation_sha256(&self) -> &str {
+        &self.tag.identity.operation_sha256
+    }
+    pub(super) fn pending_sha256(&self) -> &[u8; 32] {
+        &self.tag.identity.pending_sha256
+    }
+    pub(super) fn kind(&self) -> DeactivationCutKind {
+        self.tag.kind
+    }
+    pub(super) fn slot_sha256(&self) -> &[u8; 32] {
+        &self.tag.slot_sha256
+    }
+}
+
 struct HostCustody(Option<Arc<HostProof>>);
 impl HostCustody {
     fn proof(&self) -> Checked<&Arc<HostProof>> {
@@ -2233,6 +2364,7 @@ struct Session {
     start_pidfd_probed: bool,
     start_dependency_probe: Option<StartDependencyProbe>,
     boot_cut: Option<BootCutReservation>,
+    deactivation_cut: Option<DeactivationCutReservation>,
 }
 impl Session {
     async fn open(deadline: Instant, purpose: SessionPurpose) -> Checked<Self> {
@@ -2292,6 +2424,7 @@ impl Session {
             start_pidfd_probed: false,
             start_dependency_probe: None,
             boot_cut: None,
+            deactivation_cut: None,
         };
         session.current(purpose).await?;
         Ok(session)
@@ -2905,7 +3038,7 @@ impl Session {
         previous: Option<&LoadedObservation>,
         wire: &mut DefinitionWireTrace,
     ) -> Checked<LifecycleReferenced> {
-        if self.lifecycle_reserved {
+        if self.lifecycle_reserved || self.deactivation_cut.is_some() {
             return Err(TransportError::Stale);
         }
         self.lifecycle_reserved = true;
@@ -3542,6 +3675,7 @@ impl Session {
             || self.lifecycle_reserved
             || self.lifecycle_job_reserved
             || self.raw.job_watch.is_some()
+            || self.deactivation_cut.is_some()
         {
             return Err(TransportError::Stale);
         }
@@ -3639,6 +3773,76 @@ impl Session {
         })
     }
 
+    async fn observe_deactivation_cut(
+        &mut self,
+        request: &DeactivationCutRequest<'_, '_>,
+    ) -> Checked<DeactivationCutObserved> {
+        let baseline = request.baseline();
+        let key = request.key();
+        let kind = request.kind();
+        if baseline.key() != key
+            || baseline.epoch() != &self.epoch.stable
+            || baseline.client != self.raw.client
+            || request.epoch() != &self.epoch.stable
+            || self.definition_reserved
+            || self.lifecycle_reserved
+            || self.lifecycle_job_reserved
+            || self.raw.job_watch.is_some()
+            || self.boot_cut.is_some()
+        {
+            return Err(TransportError::Stale);
+        }
+        let identity = DeactivationCutIdentity {
+            key: key.clone(),
+            operation_sha256: request.operation_sha256().into(),
+            pending_sha256: *request.pending_sha256(),
+            epoch: self.epoch.stable,
+            client: self.raw.client.clone(),
+        };
+        let index = match &self.deactivation_cut {
+            None => 0,
+            Some(state) if state.identity == identity && state.latest.is_none() => state.next,
+            _ => return Err(TransportError::Stale),
+        };
+        if DEACTIVATION_CUTS.get(index) != Some(&kind) {
+            return Err(TransportError::UnexpectedState);
+        }
+        let expected = kind.expected().file_state();
+        let before = self
+            .definition_unloaded(key, expected, SessionPurpose::Lifecycle)
+            .await?;
+        if before.paths() != baseline.paths().paths() {
+            return Err(TransportError::Stale);
+        }
+        request
+            .current_full(&before)
+            .map_err(|_| TransportError::HostChanged)?;
+        if Instant::now() >= self.raw.deadline {
+            return Err(TransportError::Deadline);
+        }
+        let after = self
+            .definition_unloaded(key, expected, SessionPurpose::Lifecycle)
+            .await?;
+        if after.paths() != before.paths() || self.epoch.stable != identity.epoch {
+            return Err(TransportError::Stale);
+        }
+        request
+            .current_short(&after)
+            .map_err(|_| TransportError::HostChanged)?;
+        let tag = DeactivationCutTag {
+            identity: identity.clone(),
+            kind,
+            index,
+            slot_sha256: request.slot_sha256(),
+        };
+        self.deactivation_cut = Some(DeactivationCutReservation {
+            identity,
+            next: index,
+            latest: Some(tag.clone()),
+        });
+        Ok(DeactivationCutObserved { tag, paths: after })
+    }
+
     async fn observe_definition<W: definition_gate::Sealed>(
         &mut self,
         plan: &ActivationPlan,
@@ -3690,7 +3894,7 @@ impl Session {
         witness: &W,
         trace: &mut DefinitionTrace,
     ) -> Checked<DefinitionObserved> {
-        if self.definition_reserved {
+        if self.definition_reserved || self.deactivation_cut.is_some() {
             return Err(TransportError::Stale);
         }
         // One-shot reservation consumed even if a preflight check fails.
@@ -5011,6 +5215,124 @@ impl Manager {
     /// Group the complete passive manager-negative observation under the
     /// same retained authenticated epoch. The caller must separately prove
     /// native UnitPath target/link absence; these replies alone are not it.
+    /// Original retained passive/apply historical negative observation.
+    /// The stable result is plan evidence, never a cut or write authority.
+    pub(super) fn check_deactivation_baseline(
+        &mut self,
+        admin: &Administrator,
+        key: &UnitKey,
+        expected_epoch: &ManagerEpoch,
+        native_full: impl FnOnce(&UnitPaths) -> bundle_core::Result<()>,
+        native_short: impl FnOnce(&UnitPaths) -> bundle_core::Result<()>,
+    ) -> Checked<DeactivationBaseline> {
+        let anchor = self.administrator_anchor(admin)?;
+        let purpose = self.purpose;
+        if !matches!(purpose, SessionPurpose::Passive | SessionPurpose::Lifecycle) {
+            return Err(TransportError::UnexpectedState);
+        }
+        self.transact(async |s| {
+            administrator_current(s.epoch.host.proof()?, &anchor).await?;
+            if &s.epoch.stable != expected_epoch
+                || s.boot_cut.is_some()
+                || s.deactivation_cut.is_some()
+            {
+                return Err(TransportError::Stale);
+            }
+            let before = s
+                .definition_unloaded(key, UnitFileObservation::Disabled, purpose)
+                .await?;
+            native_full(&before).map_err(|_| TransportError::HostChanged)?;
+            if Instant::now() >= s.raw.deadline {
+                return Err(TransportError::Deadline);
+            }
+            let after = s
+                .definition_unloaded(key, UnitFileObservation::Disabled, purpose)
+                .await?;
+            if after.paths() != before.paths() || &s.epoch.stable != expected_epoch {
+                return Err(TransportError::Stale);
+            }
+            native_short(&after).map_err(|_| TransportError::HostChanged)?;
+            administrator_current(s.epoch.host.proof()?, &anchor).await?;
+            if purpose == SessionPurpose::Passive {
+                s.require_definition_control_group().await?;
+            }
+            Ok(DeactivationBaseline::observed(
+                key,
+                s.epoch.stable,
+                &s.raw.client,
+                after,
+            ))
+        })
+    }
+    /// The only mutating-service coordinator requesting this read-only
+    /// observed cut presents a concrete original typed native phase.
+    pub(super) fn check_deactivation_cut(
+        &mut self,
+        admin: &Administrator,
+        request: &DeactivationCutRequest<'_, '_>,
+    ) -> Checked<DeactivationCutObserved> {
+        self.require_lifecycle_live()?;
+        let anchor = self.administrator_anchor(admin)?;
+        self.transact(async |s| {
+            administrator_current(s.epoch.host.proof()?, &anchor).await?;
+            let observed = s.observe_deactivation_cut(request).await?;
+            administrator_current(s.epoch.host.proof()?, &anchor).await?;
+            Ok(observed)
+        })
+    }
+    /// Same latest single-use retained client/epoch/key/R+pending+typed
+    /// slot cut, raw nonwaiting drain, original deadline before syscall.
+    pub(super) fn require_deactivation_cut(
+        &mut self,
+        cut: &DeactivationCutObserved,
+        key: &UnitKey,
+        operation_sha256: &str,
+        pending_sha256: &[u8; 32],
+        kind: DeactivationCutKind,
+        slot_sha256: &[u8; 32],
+    ) -> Checked<()> {
+        self.require_lifecycle_live()?;
+        if kind.marker_cut() {
+            self.require_lifecycle_headroom()?;
+        }
+        let result = (|| {
+            let runtime = self.runtime.as_ref().ok_or(TransportError::Stale)?;
+            let session = self.session.as_mut().ok_or(TransportError::Stale)?;
+            let state = session
+                .deactivation_cut
+                .as_mut()
+                .ok_or(TransportError::Stale)?;
+            let identity = &cut.tag.identity;
+            if state.latest.as_ref() != Some(&cut.tag)
+                || state.identity != *identity
+                || state.next != cut.tag.index
+                || identity.key != *key
+                || identity.operation_sha256 != operation_sha256
+                || &identity.pending_sha256 != pending_sha256
+                || identity.epoch != session.epoch.stable
+                || identity.client != session.raw.client
+                || cut.tag.kind != kind
+                || &cut.tag.slot_sha256 != slot_sha256
+                || DEACTIVATION_CUTS.get(state.next) != Some(&kind)
+            {
+                return Err(TransportError::Stale);
+            }
+            runtime.block_on(async { session.raw.drain() })?;
+            state.latest = None;
+            state.next += 1;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.poison();
+            return Err(error);
+        }
+        if kind.marker_cut() {
+            self.require_lifecycle_headroom()
+        } else {
+            self.require_lifecycle_live()
+        }
+    }
+
     pub(super) fn definition_absent(&mut self, key: &UnitKey) -> Checked<UnitPaths> {
         let purpose = self.purpose;
         self.transact(async |s| {
@@ -5783,6 +6105,60 @@ mod tests {
             .build(&(SYSTEMD, 1u32))
             .unwrap();
         assert!(state.receive(&malformed, CLIENT).is_err());
+    }
+
+    #[test]
+    fn deactivation_baseline_stable_digest_is_not_private_client_identity() {
+        let key = UnitKey::from_id("org.example.worker").unwrap();
+        let epoch = ManagerEpoch {
+            sha256: [1; 32],
+            boot_sha256: [2; 32],
+        };
+        let paths = || {
+            unit_paths(vec![
+                "/etc/systemd/system".into(),
+                "/usr/lib/systemd/system".into(),
+            ])
+            .unwrap()
+        };
+        let a = DeactivationBaseline::observed(&key, epoch, ":1.7", paths());
+        let b = DeactivationBaseline::observed(&key, epoch, ":1.8", paths());
+        assert_eq!(a.authority_sha256(), b.authority_sha256());
+        assert_ne!(a.client, b.client);
+        let c = DeactivationBaseline::observed(
+            &key,
+            epoch,
+            ":1.7",
+            unit_paths(vec![
+                "/usr/lib/systemd/system".into(),
+                "/etc/systemd/system".into(),
+            ])
+            .unwrap(),
+        );
+        assert_ne!(a.authority_sha256(), c.authority_sha256());
+    }
+
+    #[test]
+    fn deactivation_cut_order_and_expected_disk_are_exact() {
+        use DeactivationCutKind::*;
+        assert_eq!(
+            DEACTIVATION_CUTS,
+            &[
+                FenceStageCreate,
+                FencePublish,
+                UnitUnlink,
+                RecordUnlink,
+                FenceClear
+            ]
+        );
+        for kind in [FenceStageCreate, FencePublish, UnitUnlink] {
+            assert_eq!(kind.expected(), DefinitionExpected::OwnedUnloaded);
+        }
+        for kind in [RecordUnlink, FenceClear] {
+            assert_eq!(kind.expected(), DefinitionExpected::Absent);
+        }
+        assert!(FenceStageCreate.marker_cut() && FencePublish.marker_cut());
+        assert!(!UnitUnlink.marker_cut() && !RecordUnlink.marker_cut() && !FenceClear.marker_cut());
     }
 
     #[test]

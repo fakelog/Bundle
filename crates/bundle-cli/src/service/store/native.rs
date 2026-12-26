@@ -568,6 +568,17 @@ impl HistoricalUnitDirectory {
         self.0.route.sync_ancestors()?;
         self.current(admin)
     }
+    /// Definition removal syncs only this original held protected native
+    /// historical route after the concrete exact unlink. No writable
+    /// route is reacquired and no other file publication is admitted.
+    pub(super) fn sync_deactivation_ancestors(&self, admin: &Admin) -> Result<()> {
+        self.current(admin)?;
+        if self.flags() & libc::ST_RDONLY as u64 != 0 {
+            return Err("service deactivation requires writable native unit backing".into());
+        }
+        self.0.route.sync_ancestors()?;
+        self.current(admin)
+    }
     pub(super) fn end(&self) -> &File {
         self.0.end()
     }

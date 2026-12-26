@@ -4,6 +4,7 @@
 use super::{
     LocalDefinitionTargets, Witness,
     boot::BootRecordPermit,
+    deactivation::DeactivateRecordPermit,
     definition_targets::{FileRole, inert_stage_name},
     native::{self, Admin, CHANGED, Identity, Stamp},
     pending_fence::BootRecordSlot,
@@ -11,7 +12,9 @@ use super::{
 };
 use crate::service::{
     activation_plan::{ActivationRecord, MAX_ACTIVATION_RECORD_BYTES, MAX_DEFINITION_UNIT_BYTES},
-    manager_transport::{BootCutKind, BootCutObserved, Manager},
+    manager_transport::{
+        BootCutKind, BootCutObserved, DeactivationCutKind, DeactivationCutObserved, Manager,
+    },
 };
 use bundle_core::Result;
 use sha2::{Digest, Sha256};
@@ -309,6 +312,71 @@ impl HistoricalFile {
             return Err(CHANGED.into());
         }
         self.0.current(parent, leaf)
+    }
+    /// Only passive original held-file observation. The actual unit
+    /// unlink belongs to the concrete native unit permit and one manager
+    /// cut; this does not expose a file descriptor or namespace writer.
+    pub(super) fn unlinked_unit_stamp(&self, parent: &File, leaf: &CStr) -> Result<Stamp> {
+        self.unlinked_stamp_at(parent, leaf, FileRole::UnitDefinition)
+    }
+    pub(super) fn current_unlinked_unit_at(
+        &self,
+        parent: &File,
+        leaf: &CStr,
+        after: Stamp,
+    ) -> Result<()> {
+        self.current_unlinked_at(parent, leaf, FileRole::UnitDefinition, after)
+    }
+    fn unlinked_stamp_at(&self, parent: &File, leaf: &CStr, role: FileRole) -> Result<Stamp> {
+        let after = Stamp::fd(&self.0.file)?;
+        self.current_unlinked_at(parent, leaf, role, after)?;
+        Ok(after)
+    }
+    fn current_unlinked_at(
+        &self,
+        parent: &File,
+        leaf: &CStr,
+        role: FileRole,
+        after: Stamp,
+    ) -> Result<()> {
+        let pin = &self.0;
+        if pin.role != role
+            || pin.leaf.as_c_str() != leaf
+            || Stamp::fd(parent)?.id != pin.parent_identity
+        {
+            return Err(CHANGED.into());
+        }
+        #[cfg(not(test))]
+        let (owner, group) = (0, 0);
+        #[cfg(test)]
+        let (owner, group) = pin.test_owner.unwrap_or((0, 0));
+        // Qualify the original single-linked native regular file's
+        // ownership/mode/bounds; the after stamp must differ only in its
+        // link count (zero) and ctime. No pathname reopen or substitute.
+        pin.stamp.regular(
+            owner,
+            Some(group),
+            Some(role.final_mode()),
+            pin.parent_identity.mount,
+            bound(role) as u64,
+        )?;
+        if pin.bytes.is_empty()
+            || pin.stamp.bytes != pin.bytes.len() as u64
+            || !historical_unlinked(pin.stamp, after)
+            || Stamp::fd(&pin.file)? != after
+        {
+            return Err(CHANGED.into());
+        }
+        native::ensure_absent(parent, leaf)?;
+        native::native(&pin.file)?;
+        native::no_acl(&pin.file, false)?;
+        if native::read_exact_bytes(&pin.file, after)? != pin.bytes
+            || Stamp::fd(parent)?.id != pin.parent_identity
+            || Stamp::fd(&pin.file)? != after
+        {
+            return Err(CHANGED.into());
+        }
+        native::ensure_absent(parent, leaf)
     }
     pub(super) fn leaf(&self) -> &CStr {
         &self.0.leaf
@@ -819,9 +887,255 @@ impl CommittedBootRecord<'_> {
     }
 }
 
+const RECORD_REMOVAL_UNCERTAIN: &str =
+    "service activation record removal uncertain; inspect before any new operation";
+
+/// One final record namespace operation; only the completed, rechecked
+/// parent/ancestor sync confirms durability. Nothing is retried.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
+pub(super) enum RecordRemovalProgress {
+    Untouched,
+    RemovalAttempted,
+    Durable,
+}
+#[allow(dead_code)]
+impl RecordRemovalProgress {
+    pub(super) fn durability(self) -> &'static str {
+        match self {
+            Self::Untouched => "not_attempted",
+            Self::RemovalAttempted => "unknown",
+            Self::Durable => "confirmed",
+        }
+    }
+}
+fn historical_unlinked(before: Stamp, after: Stamp) -> bool {
+    before.links == 1
+        && (Stamp {
+            links: 0,
+            changed: after.changed,
+            ..before
+        }) == after
+}
+
+/// The exact original activation record's retained unlinked inode and
+/// literal canonical-name absence. Constructed exclusively by the
+/// concrete historical deactivation permit, after its own confirmed
+/// durable unit removal. Both operations use the same original fence
+/// and held exclusive Store, but distinct adjacent manager cuts.
+#[allow(dead_code)]
+pub(super) struct RemovedActivationRecord<'a> {
+    original: &'a HistoricalFile,
+    after: Stamp,
+    pending_sha256: [u8; 32],
+}
+#[allow(dead_code)]
+impl<'a> RemovedActivationRecord<'a> {
+    pub(super) fn original(&self) -> &'a HistoricalFile {
+        self.original
+    }
+    pub(super) fn pending_sha256(&self) -> &[u8; 32] {
+        &self.pending_sha256
+    }
+    pub(super) fn current_record_absent_at(&self, parent: &File, leaf: &CStr) -> Result<()> {
+        self.original
+            .current_unlinked_at(parent, leaf, FileRole::ActivationRecord, self.after)
+    }
+    pub(super) fn remove(
+        permit: &DeactivateRecordPermit<'_, 'a>,
+        manager: &mut Manager,
+        cut: &DeactivationCutObserved,
+        progress: &mut RecordRemovalProgress,
+    ) -> Result<Self> {
+        if *progress != RecordRemovalProgress::Untouched {
+            return Err(CHANGED.into());
+        }
+        let (parent, original) = permit.parts();
+        let leaf = original.leaf();
+        // This concrete permit binds the old historical pair, durable
+        // removed unit, exact pending body/epoch/cgroup, original lock and
+        // actual current manager absence. The latest cut rechecks that
+        // very slot with a single adjacent drain/deadline check.
+        original.current_record_at(parent, leaf)?;
+        permit.current_original()?;
+        let pending_sha256 =
+            permit.require_adjacent_cut(manager, cut, DeactivationCutKind::RecordUnlink)?;
+        *progress = RecordRemovalProgress::RemovalAttempted;
+        // Root administrator is the TCB; unlinkat itself is not a CAS.
+        // The exact prior held/named check under the original flock and
+        // adjacent typed cut protect cooperating writers. No fallback.
+        if unsafe { libc::unlinkat(parent.as_raw_fd(), leaf.as_ptr(), 0) } != 0 {
+            return Err(RECORD_REMOVAL_UNCERTAIN.into());
+        }
+        let after = original
+            .unlinked_stamp_at(parent, leaf, FileRole::ActivationRecord)
+            .map_err(|_| RECORD_REMOVAL_UNCERTAIN)?;
+        let removed = Self {
+            original,
+            after,
+            pending_sha256,
+        };
+        // Local custody only after the actual attempt. Do not veto its
+        // durability because the manager deadline elapsed. This temporary
+        // value is not returned, nor can a next permit be minted here.
+        permit
+            .current_removed(&removed)
+            .map_err(|_| RECORD_REMOVAL_UNCERTAIN)?;
+        parent.sync_all().map_err(|_| RECORD_REMOVAL_UNCERTAIN)?;
+        permit
+            .sync_ancestors()
+            .map_err(|_| RECORD_REMOVAL_UNCERTAIN)?;
+        removed
+            .current_record_absent_at(parent, leaf)
+            .map_err(|_| RECORD_REMOVAL_UNCERTAIN)?;
+        permit
+            .current_removed(&removed)
+            .map_err(|_| RECORD_REMOVAL_UNCERTAIN)?;
+        *progress = RecordRemovalProgress::Durable;
+        Ok(removed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn record_removal_progress_only_confirms_after_durable_absence() {
+        use RecordRemovalProgress::*;
+        assert_eq!(Untouched.durability(), "not_attempted");
+        assert_eq!(RemovalAttempted.durability(), "unknown");
+        assert_eq!(Durable.durability(), "confirmed");
+    }
+
+    #[test]
+    fn historical_unlinked_requires_original_one_link_and_only_expected_delta() {
+        let before = Stamp {
+            id: Identity {
+                mount: 7,
+                dev: (8, 1),
+                ino: 10,
+                kind: libc::S_IFREG,
+            },
+            mode: 0o600,
+            uid: 0,
+            gid: 0,
+            links: 1,
+            bytes: 250,
+            modified: (1, 2),
+            changed: (2, 3),
+        };
+        let after = Stamp {
+            links: 0,
+            changed: (3, 4),
+            ..before
+        };
+        assert!(historical_unlinked(before, after));
+        assert!(historical_unlinked(
+            before,
+            Stamp {
+                changed: before.changed,
+                ..after
+            }
+        ));
+        assert!(!historical_unlinked(before, before));
+        assert!(!historical_unlinked(after, after));
+        assert!(!historical_unlinked(Stamp { links: 2, ..before }, after));
+        for changed in [
+            Stamp {
+                mode: 0o644,
+                ..after
+            },
+            Stamp { uid: 1, ..after },
+            Stamp { gid: 1, ..after },
+            Stamp {
+                bytes: 251,
+                ..after
+            },
+            Stamp {
+                modified: (5, 6),
+                ..after
+            },
+            Stamp {
+                id: Identity {
+                    ino: 11,
+                    ..after.id
+                },
+                ..after
+            },
+            Stamp {
+                id: Identity {
+                    mount: 8,
+                    ..after.id
+                },
+                ..after
+            },
+        ] {
+            assert!(!historical_unlinked(before, changed));
+        }
+    }
+
+    #[test]
+    fn original_unlinked_historical_file_proof_never_adopts_a_new_name() -> Result<()> {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        // Private synthetic files only: exercise the shared *passive*
+        // post-unlink proof, never construct a production removal permit.
+        let tmp = tempfile::tempdir()?;
+        let parent = File::open(tmp.path())?;
+        let record_leaf = native::name("record.json")?;
+        let record_path = tmp.path().join("record.json");
+        let bytes = b"synthetic original activation bytes";
+        fs::write(&record_path, bytes)?;
+        fs::set_permissions(&record_path, fs::Permissions::from_mode(0o600))?;
+        let record = HistoricalFile::test_file(
+            &parent,
+            FileRole::ActivationRecord,
+            record_leaf.clone(),
+            File::open(&record_path)?,
+            bytes,
+        )?;
+        assert!(
+            record
+                .unlinked_stamp_at(&parent, &record_leaf, FileRole::ActivationRecord)
+                .is_err()
+        );
+        fs::remove_file(&record_path)?;
+        let after = record.unlinked_stamp_at(&parent, &record_leaf, FileRole::ActivationRecord)?;
+        record.current_unlinked_at(&parent, &record_leaf, FileRole::ActivationRecord, after)?;
+        assert!(
+            record
+                .current_unlinked_unit_at(&parent, &record_leaf, after)
+                .is_err()
+        );
+        assert!(
+            record
+                .current_unlinked_at(
+                    &parent,
+                    &native::name("other.json")?,
+                    FileRole::ActivationRecord,
+                    after
+                )
+                .is_err()
+        );
+        let other = tempfile::tempdir()?;
+        assert!(
+            record
+                .current_unlinked_at(
+                    &File::open(other.path())?,
+                    &record_leaf,
+                    FileRole::ActivationRecord,
+                    after
+                )
+                .is_err()
+        );
+        fs::write(&record_path, bytes)?;
+        fs::set_permissions(&record_path, fs::Permissions::from_mode(0o600))?;
+        assert!(
+            record
+                .current_unlinked_at(&parent, &record_leaf, FileRole::ActivationRecord, after)
+                .is_err()
+        );
+        Ok(())
+    }
     #[test]
     fn boot_record_progress_distinguishes_exchange_and_retirement() {
         use BootRecordProgress::*;

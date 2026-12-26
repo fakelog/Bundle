@@ -746,3 +746,68 @@ exact durable configuration and resolve the uncertain operation by
 independent administrator action before any later explicit disable/Stop.
 These receipts never claim that
 a future boot or actual payload launch has been verified.
+
+
+## Explicit historical definition deactivation
+
+```sh
+bundle service deactivate-plan org.example.worker --json
+bundle service deactivate org.example.worker --expected-digest D --expected-publisher P --expected-deactivation-plan-sha256 R --confirm --json
+```
+
+The proposal is root-only and read-only. It identifies the original exact
+historical activation A, original canonical raw activation record (including
+its boot generation), unit bytes, same physical owned record and unit plus
+native UnitPath proof, actual recursively quiet or absent own cgroup,
+and same authenticated manager epoch and ordered search paths. The distinct
+framed deactivation plan hash R covers these actual facts; it is not a
+hash of the entire report and confers no mutation authority. The explicit
+apply recomputes R under the same original exclusive Store lock and checks
+D/P/R/confirmation before any pending stage. No current package, policy,
+guard, target-account NSS or code/state/config contents are required.
+
+Only an exact historical activation with no standing boot grant (legacy or
+schema2-disabled) is eligible. Its actual native unit route must be protected,
+persistent and writable. The manager must report genuinely NotLoaded,
+disabled, and empty persistent and runtime link inventories. The actual
+own native cgroup must remain absent or recursively empty, and the complete
+original UnitPath search must show no other alias, drop-in or reverse
+dependency. A loaded inactive unit is not equivalent: stop it and wait
+until the manager actually unloads it through its normal handling, or use
+an independently planned reboot. Explicitly disable an existing standing
+boot grant first. Deactivation never implicitly stops, disables, unloads,
+loads, references, starts or reloads systemd.
+
+Apply creates the exact original durable per-token marker first, then
+unlinks only the original held root-owned generated unit, confirms exact
+old retained inode/name absence and native parent/ancestor durability,
+then separately unlinks the exact original activation record and confirms
+its retained inode/name absence and parent/ancestor durability. Each
+namespace cut has a fresh authenticated same retained-session observation
+and one single-use latest phase check; the original deadline is not
+renewed. After unit removal the manager must actually report NotLoaded and
+FileNotFound with both link inventories still empty. Only the exact durable
+unit/record removal, actual quiet cgroup, strict same original native
+absence search/index and final manager observation can clear the original
+marker. No automatic rollback, repair, retry, orphan adoption, or clear of
+an old pending marker is attempted.
+
+Exit 0 `deactivated` means the original unit and activation record were
+durably removed, manager absence verified at the final cut, pending
+marker durably cleared, and exact local absence/current quiet checked.
+The installed artifact/registration/code, account, persistent state and
+config are untouched; this is not logical removal of an installed
+revision. Exit 1 `blocked` means no namespace attempt. Exit 2 distinguishes
+partial/unknown removal, definition-removal unverified or confirmed clear
+followed by local drift. Independent pending, unit-removal,
+record-removal and clear durability fields describe only actual confirmed
+barriers; do not infer that a failed command retained the unit or marker.
+Inspect uncertain state rather than retrying. A new explicit activation
+is a separate positive admission, never an automatic consequence of
+deactivation.
+
+The existing historical `status` command requires an owned definition
+pair. After removal it may report `status_unverified` with the pending
+marker absent, not a claim of a running or installed service. The exact
+successful deactivation receipt supplies this operation's verified absence
+observation. Registration-aware status is a separate future feature.

@@ -12,7 +12,7 @@ use super::{
     definition_targets::FileRole,
     native::{self, Admin, CHANGED, HistoricalUnitDirectory, Identity, Stamp},
     pending_fence::{self, PendingObservation},
-    unit_evidence::{BootAbsentPin, BootPresentPin, HistoricalUnitEvidence},
+    unit_evidence::{BootAbsentPin, BootPresentPin, DeactivationUnitPin, HistoricalUnitEvidence},
 };
 use crate::service::{
     activation_plan::ActivationRecord, manager::UnitKey, manager_transport::UnitPaths,
@@ -229,6 +229,23 @@ impl<'a> OwnedDefinition<'a> {
         let pin = BootAbsentPin::capture(&self.search, &self.units, &self.unit_pin, paths)?;
         self.check_unfenced_index()?;
         Ok(pin)
+    }
+    /// Retain original owned disabled unit/lookup and actual writable
+    /// historical route for explicit definition removal only. A standing
+    /// grant is not selected by this lane, regardless of current trust.
+    pub(super) fn deactivation_unit<'held>(
+        &'held self,
+        paths: &UnitPaths,
+    ) -> Result<DeactivationUnitPin<'a, 'held>> {
+        if self.record.boot_grant().is_some() {
+            return Err(
+                "service deactivation requires boot to be explicitly disabled first".into(),
+            );
+        }
+        self.check_unfenced_index()?;
+        let unit = DeactivationUnitPin::capture(&self.search, &self.units, &self.unit_pin, paths)?;
+        self.check_unfenced_index()?;
+        Ok(unit)
     }
     /// The exact original standing grant and protected held boot link,
     /// used only for historical reduction. No current policy or code.

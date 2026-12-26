@@ -6,11 +6,14 @@
 use super::{
     Witness,
     boot::{DisableBootLinkPermit, EnableBootLinkPermit},
+    deactivation::DeactivateUnitPermit,
     definition_files::{HistoricalFile, PublishedFile},
     native::{self, Admin, CHANGED, HistoricalUnitDirectory, Identity, Stamp},
     policy::valid_sha,
 };
-use crate::service::manager_transport::{BootCutObserved, Manager, UnitPaths};
+use crate::service::manager_transport::{
+    BootCutObserved, DeactivationCutObserved, Manager, UnitPaths,
+};
 use bundle_core::Result;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -25,6 +28,7 @@ const DOMAIN: &[u8] = b"Bundle.ServiceLocalUnitAbsence.v1\0";
 const HISTORICAL_DOMAIN: &[u8] = b"Bundle.ServiceLocalHistoricalUnit.v1\0";
 const ENABLED_DOMAIN: &[u8] = b"Bundle.ServiceLocalHistoricalEnabledUnit.v1\0";
 const BOOT_ABSENT_DOMAIN: &[u8] = b"Bundle.ServiceHistoricalBootAbsent.v1\0";
+const DEACTIVATION_UNIT_DOMAIN: &[u8] = b"Bundle.ServiceHistoricalUnitRemoval.v1\0";
 const CONFLICT: &str =
     "service unit lookup is not provably absent; inspect administrator definitions";
 const UNSUPPORTED: &str = "unsupported service manager UnitPath or local lookup topology";
@@ -1275,6 +1279,282 @@ impl<'a> HistoricalUnitEvidence<'a> {
     }
 }
 
+/// Exact original disabled historical slot and native parent. The full
+/// historical lookup stays held separately. No generic absent slot or
+/// writable directory capability is constructed here.
+struct DeactivationUnitSlot {
+    parent: DirMark,
+    leaf: CString,
+    unit_authority: [u8; 32],
+}
+impl DeactivationUnitSlot {
+    fn capture(
+        parent: &File,
+        owner: Owner,
+        local: &LocalSearch,
+        unit: &HistoricalFile,
+        paths: &[String],
+    ) -> Result<Self> {
+        let slot = Self {
+            parent: DirMark::capture(parent, owner)?,
+            leaf: native::name(&local.unit)?,
+            unit_authority: unit.authority_sha256(),
+        };
+        slot.current_named(parent, owner, local, unit, paths)?;
+        Ok(slot)
+    }
+    fn current_parent(
+        &self,
+        parent: &File,
+        owner: Owner,
+        local: &LocalSearch,
+        unit: &HistoricalFile,
+        paths: &[String],
+    ) -> Result<()> {
+        if local.boot_link.is_some()
+            || local.historical_unit != Some(self.unit_authority)
+            || unit.authority_sha256() != self.unit_authority
+            || unit.leaf() != self.leaf.as_c_str()
+            || self.leaf.as_bytes() != local.unit.as_bytes()
+            || self.parent.stamp.id != local.unit_parent
+            || self.parent.flags & libc::ST_RDONLY as u64 != 0
+            || local.ordered_paths.as_slice() != paths
+            || local.witness() != local.sha256
+        {
+            return Err(CHANGED.into());
+        }
+        self.parent.current(parent, owner)
+    }
+    fn current_named(
+        &self,
+        parent: &File,
+        owner: Owner,
+        local: &LocalSearch,
+        unit: &HistoricalFile,
+        paths: &[String],
+    ) -> Result<()> {
+        self.current_parent(parent, owner, local, unit, paths)?;
+        unit.current_unit_at(parent, &self.leaf)?;
+        self.current_parent(parent, owner, local, unit, paths)
+    }
+    fn current_unlinked(
+        &self,
+        parent: &File,
+        owner: Owner,
+        local: &LocalSearch,
+        unit: &HistoricalFile,
+        paths: &[String],
+        after: Stamp,
+    ) -> Result<()> {
+        self.current_parent(parent, owner, local, unit, paths)?;
+        unit.current_unlinked_unit_at(parent, &self.leaf, after)?;
+        self.current_parent(parent, owner, local, unit, paths)?;
+        unit.current_unlinked_unit_at(parent, &self.leaf, after)
+    }
+    fn witness(&self, local: &LocalSearch) -> [u8; 32] {
+        let mut h = Witness::with_domain(DEACTIVATION_UNIT_DOMAIN);
+        h.field(&local.sha256);
+        self.parent.witness(&mut h);
+        h.field(self.leaf.as_bytes());
+        h.field(&self.unit_authority);
+        h.finish_bytes()
+    }
+}
+
+/// Original disabled historical unit qualified for an explicit definition
+/// reduction. Borrow the exact original native directory, old file and
+/// complete lookup evidence. This pin alone gives no mutation authority.
+pub(super) struct DeactivationUnitPin<'admin, 'held> {
+    search: &'held HistoricalUnitEvidence<'admin>,
+    units: &'held HistoricalUnitDirectory,
+    unit: &'held HistoricalFile,
+    slot: DeactivationUnitSlot,
+    sha256: [u8; 32],
+}
+impl<'admin, 'held> DeactivationUnitPin<'admin, 'held> {
+    pub(super) fn capture(
+        search: &'held HistoricalUnitEvidence<'admin>,
+        units: &'held HistoricalUnitDirectory,
+        unit: &'held HistoricalFile,
+        paths: &UnitPaths,
+    ) -> Result<Self> {
+        let admin = search.admin;
+        admin.fd_headroom(FD_RESERVE)?;
+        units.current(admin)?;
+        if units.flags() & libc::ST_RDONLY as u64 != 0 {
+            return Err("service deactivation requires writable native unit backing".into());
+        }
+        let slot = DeactivationUnitSlot::capture(
+            units.end(),
+            Owner::ROOT,
+            &search.local,
+            unit,
+            paths.paths(),
+        )?;
+        let sha256 = slot.witness(&search.local);
+        let pin = Self {
+            search,
+            units,
+            unit,
+            slot,
+            sha256,
+        };
+        pin.current(paths)?;
+        Ok(pin)
+    }
+    pub(super) fn sha256(&self) -> &[u8; 32] {
+        &self.sha256
+    }
+    // Also valid after our own exact unlink; this proves only the same
+    // original parent/lookup authority, not the old named file.
+    fn current_parent(&self, paths: &UnitPaths) -> Result<()> {
+        let admin = self.search.admin;
+        self.units.current(admin)?;
+        if self.units.flags() != self.slot.parent.flags
+            || self.slot.witness(&self.search.local) != self.sha256
+        {
+            return Err(CHANGED.into());
+        }
+        self.slot.current_parent(
+            self.units.end(),
+            Owner::ROOT,
+            &self.search.local,
+            self.unit,
+            paths.paths(),
+        )?;
+        self.units.current(admin)?;
+        admin.check()
+    }
+    /// Short exact original parent and still named old file. Use together
+    /// with the coordinator's original full search and actual manager cut.
+    pub(super) fn current_custody(&self, paths: &UnitPaths) -> Result<()> {
+        self.current_parent(paths)?;
+        self.slot.current_named(
+            self.units.end(),
+            Owner::ROOT,
+            &self.search.local,
+            self.unit,
+            paths.paths(),
+        )?;
+        self.current_parent(paths)
+    }
+    pub(super) fn current(&self, paths: &UnitPaths) -> Result<()> {
+        self.current_custody(paths)?;
+        self.search.local.current_slot_kind(
+            self.search.admin.root_anchor()?,
+            paths.paths(),
+            self.slot.parent.stamp.id,
+            Some(OwnedSlot::Historical(self.unit)),
+        )?;
+        self.current_custody(paths)
+    }
+    /// Exactly one old canonical unit removal, after the concrete sealed
+    /// same original historical pair, durable marker and exclusive Store,
+    /// and one latest authenticated same-session UnitUnlink cut.
+    pub(super) fn remove_unit<'pin>(
+        &'pin self,
+        permit: &DeactivateUnitPermit<'_, '_>,
+        manager: &mut Manager,
+        cut: &DeactivationCutObserved,
+        progress: &mut UnitRemovalProgress,
+    ) -> Result<RemovedHistoricalUnit<'admin, 'held, 'pin>> {
+        if *progress != UnitRemovalProgress::Untouched {
+            return Err(CHANGED.into());
+        }
+        permit.current_remove(self, cut.paths())?;
+        self.current_custody(cut.paths())?;
+        let pending_sha256 = permit.require_adjacent_remove(manager, cut, self)?;
+        // No further fallible work between the consumed actual live cut
+        // and this attempted exact unlink. No retry, adoption or rollback.
+        *progress = UnitRemovalProgress::Attempted;
+        if unsafe { libc::unlinkat(self.units.end().as_raw_fd(), self.slot.leaf.as_ptr(), 0) } != 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        // Keep the actual original file descriptor. Role-specific proof
+        // requires single link -> zero, only ctime changing, unchanged
+        // native file bytes/ACL/capability state and literal name absence.
+        let after = self
+            .unit
+            .unlinked_unit_stamp(self.units.end(), &self.slot.leaf)?;
+        let removed = RemovedHistoricalUnit {
+            original: self,
+            after,
+            pending_sha256,
+        };
+        removed.current_custody(cut.paths())?;
+        self.units.sync_deactivation_ancestors(self.search.admin)?;
+        removed.current_custody(cut.paths())?;
+        *progress = UnitRemovalProgress::Durable;
+        // Finish actual local durability/strict scan even after deadline.
+        // Only coordinator can authorize another operation/clear the fence.
+        removed.current_search(cut.paths())?;
+        Ok(removed)
+    }
+}
+
+/// Local durability observation, never permission to remove any file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum UnitRemovalProgress {
+    Untouched,
+    Attempted,
+    Durable,
+}
+impl UnitRemovalProgress {
+    pub(super) fn durability(self) -> &'static str {
+        match self {
+            Self::Untouched => "not_attempted",
+            Self::Attempted => "unknown",
+            Self::Durable => "confirmed",
+        }
+    }
+}
+
+/// Actual removed original historical unit, never a newly captured
+/// absence proof. Original old retained inode + exact pending nonce and
+/// its actual original UnitPath remain mandatory at every transition.
+pub(super) struct RemovedHistoricalUnit<'admin, 'held, 'pin> {
+    original: &'pin DeactivationUnitPin<'admin, 'held>,
+    after: Stamp,
+    pending_sha256: [u8; 32],
+}
+impl<'admin, 'held, 'pin> RemovedHistoricalUnit<'admin, 'held, 'pin> {
+    pub(super) fn original(&self) -> &'pin DeactivationUnitPin<'admin, 'held> {
+        self.original
+    }
+    pub(super) fn pending_sha256(&self) -> &[u8; 32] {
+        &self.pending_sha256
+    }
+    pub(super) fn current_custody(&self, paths: &UnitPaths) -> Result<()> {
+        let p = self.original;
+        p.current_parent(paths)?;
+        p.slot.current_unlinked(
+            p.units.end(),
+            Owner::ROOT,
+            &p.search.local,
+            p.unit,
+            paths.paths(),
+            self.after,
+        )?;
+        p.current_parent(paths)
+    }
+    pub(super) fn current_search(&self, paths: &UnitPaths) -> Result<()> {
+        self.current_custody(paths)?;
+        let p = self.original;
+        for _ in 0..2 {
+            // Sole typed removal transition. The old historical search
+            // cannot otherwise become absent via current_slot_kind(None).
+            // All applicable leaves, aliases, reverse dependency edges
+            // and boot edges must now be absent on these original routes.
+            p.search
+                .local
+                .scan_with_boot(p.search.admin.root_anchor()?, None, None)?;
+            self.current_custody(paths)?;
+        }
+        Ok(())
+    }
+}
+
 /// Disabled historical boot absence under the original native search,
 /// exact owned unit and original protected parent. This is passive local
 /// evidence only; no enablement grant or mutation API. The future writer
@@ -1804,6 +2084,154 @@ mod tests {
             Some(boot),
         )
     }
+    #[test]
+    fn deactivation_slot_requires_exact_original_disabled_native_history() -> Result<()> {
+        let f = Fixture::make()?;
+        let paths = paths();
+        let negative = f.prepare(&paths)?;
+        let (parent, owned) = historical_file(&f)?;
+        let disabled = LocalSearch::prepare_origin(
+            &f.root,
+            f.owner,
+            &paths,
+            &token(),
+            f.parent,
+            Some(&owned),
+        )?;
+        let slot = DeactivationUnitSlot::capture(&parent, f.owner, &disabled, &owned, &paths)?;
+        let witness = slot.witness(&disabled);
+        assert!(
+            DeactivationUnitSlot::capture(&parent, f.owner, &negative, &owned, &paths).is_err()
+        );
+        let mut other_paths = paths.clone();
+        other_paths.swap(0, 1);
+        assert!(
+            slot.current_named(&parent, f.owner, &disabled, &owned, &other_paths)
+                .is_err()
+        );
+        let vendor = File::open(f.path(VENDOR))?;
+        assert!(
+            slot.current_named(&vendor, f.owner, &disabled, &owned, &paths)
+                .is_err()
+        );
+        let wants = f.path(&format!("{TARGET_PARENT}/{BOOT_WANTS}"));
+        fs::create_dir(&wants)?;
+        symlink(format!("{TARGET_PARENT}/{}", unit()), wants.join(unit()))?;
+        let enabled = enabled_fixture(&f, &parent, &owned)?;
+        assert!(DeactivationUnitSlot::capture(&parent, f.owner, &enabled, &owned, &paths).is_err());
+        fs::remove_file(wants.join(unit()))?;
+        slot.current_named(&parent, f.owner, &disabled, &owned, &paths)?;
+        assert_eq!(witness, slot.witness(&disabled));
+        // Identical data at a new inode must not be adopted by the old pin.
+        fs::rename(
+            f.path(&format!("{TARGET_PARENT}/{}", unit())),
+            f.path(&format!("{TARGET_PARENT}/old-unit")),
+        )?;
+        let (_, replacement) = historical_file(&f)?;
+        assert!(
+            slot.current_named(&parent, f.owner, &disabled, &replacement, &paths)
+                .is_err()
+        );
+        assert!(
+            slot.current_named(&parent, f.owner, &disabled, &owned, &paths)
+                .is_err()
+        );
+        Ok(())
+    }
+    #[test]
+    fn deactivation_retained_unlinked_unit_requires_strict_original_lookup() -> Result<()> {
+        let f = Fixture::make()?;
+        let paths = paths();
+        let (parent, owned) = historical_file(&f)?;
+        let disabled = LocalSearch::prepare_origin(
+            &f.root,
+            f.owner,
+            &paths,
+            &token(),
+            f.parent,
+            Some(&owned),
+        )?;
+        let slot = DeactivationUnitSlot::capture(&parent, f.owner, &disabled, &owned, &paths)?;
+        assert!(owned.unlinked_unit_stamp(&parent, &slot.leaf).is_err());
+        let named = f.path(&format!("{TARGET_PARENT}/{}", unit()));
+        // This is a synthetic isolated fixture, NOT the production writer.
+        fs::remove_file(&named)?;
+        let after = owned.unlinked_unit_stamp(&parent, &slot.leaf)?;
+        slot.current_unlinked(&parent, f.owner, &disabled, &owned, &paths, after)?;
+        assert!(
+            slot.current_named(&parent, f.owner, &disabled, &owned, &paths)
+                .is_err()
+        );
+        assert!(
+            disabled
+                .current_slot_kind(&f.root, &paths, f.parent, None)
+                .is_err()
+        );
+        let scan = || disabled.scan_with_boot(&f.root, None, None);
+        scan()?;
+        scan()?;
+        // The exact same original complete lookup, not a fresh negative
+        // capture, must reject all foreign same-name/reverse edges.
+        let foreign = f.path(&format!("{VENDOR}/{}", unit()));
+        fs::write(&foreign, b"historical unit bytes")?;
+        assert!(scan().is_err());
+        fs::remove_file(foreign)?;
+        let wants = f.path(&format!("{TARGET_PARENT}/other.target.wants"));
+        fs::create_dir(&wants)?;
+        let reverse = wants.join(unit());
+        symlink(format!("{TARGET_PARENT}/{}", unit()), &reverse)?;
+        assert!(scan().is_err());
+        fs::remove_file(reverse)?;
+        fs::write(&named, b"historical unit bytes")?;
+        fs::set_permissions(&named, fs::Permissions::from_mode(0o644))?;
+        assert!(
+            slot.current_unlinked(&parent, f.owner, &disabled, &owned, &paths, after)
+                .is_err()
+        );
+        assert!(scan().is_err());
+        fs::remove_file(named)?;
+        slot.current_unlinked(&parent, f.owner, &disabled, &owned, &paths, after)?;
+        scan()?;
+        fs::rename(f.path(TARGET_PARENT), f.path("/etc/systemd/old-system"))?;
+        fs::create_dir(f.path(TARGET_PARENT))?;
+        assert!(scan().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn deactivation_never_treats_unlinked_name_with_remaining_inode_link_as_removed() -> Result<()>
+    {
+        let f = Fixture::make()?;
+        let paths = paths();
+        let (parent, owned) = historical_file(&f)?;
+        let disabled = LocalSearch::prepare_origin(
+            &f.root,
+            f.owner,
+            &paths,
+            &token(),
+            f.parent,
+            Some(&owned),
+        )?;
+        let slot = DeactivationUnitSlot::capture(&parent, f.owner, &disabled, &owned, &paths)?;
+        let named = f.path(&format!("{TARGET_PARENT}/{}", unit()));
+        let other = f.path(&format!("{TARGET_PARENT}/other-hardlink"));
+        fs::hard_link(&named, &other)?;
+        assert!(
+            slot.current_named(&parent, f.owner, &disabled, &owned, &paths)
+                .is_err()
+        );
+        fs::remove_file(&named)?;
+        // Name absence alone is insufficient: the originally held inode
+        // still has a link and its original stamp has changed.
+        assert!(owned.unlinked_unit_stamp(&parent, &slot.leaf).is_err());
+        assert!(
+            disabled
+                .current_slot_kind(&f.root, &paths, f.parent, None)
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn boot_absence_requires_preexisting_protected_wants_and_actual_nofollow_absence() -> Result<()>
     {

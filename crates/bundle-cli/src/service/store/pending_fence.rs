@@ -1,18 +1,19 @@
 //! One durable operation fence per service. A pending marker is an
 //! exclusion/uncertainty record, never permission to load/start/retry a unit.
 //! Definition activation has the original schema1 and exact positive and
-//! negative authority. Schema2 is only a concrete prepared Start, Stop or
-//! positive running Restart, preserving the same original definition and
-//! Store lock. All persist the marker before external manager mutation.
+//! negative authority. Schema2 identifies concrete Start, Stop, positive
+//! running Restart or historical definition removal. All retain the same
+//! original Store lock and persist the marker before their operation.
 //! No automatic recovery/replay
 //! or arbitrary clear operation is provided here.
 use super::{
     Leaf, LockState, MAX_RECORD, MAX_RECORDS, Root, StoreLock,
     activation::PublishedDefinition,
     boot::{BootCutRequest, PreparedBoot},
+    deactivation::{DeactivationCutRequest, PreparedDeactivation},
     definition_files::{
         BootRecordExchanged, BootRecordStage, CommittedBootRecord, DefinitionStage, HistoricalFile,
-        PublishedFile,
+        PublishedFile, RemovedActivationRecord,
     },
     definition_targets::LocalDefinitionTargets,
     lifecycle::{FinalLifecycleProof, PreparedRestart, PreparedStart, PreparedStop},
@@ -25,8 +26,8 @@ use crate::service::{
     manager::{FileState, Freezer, Job, ServiceOutcome, UnitPhase},
     manager_jobs::Operation as ManagerOperation,
     manager_transport::{
-        BootCutKind, BootCutObserved, BootOperation, DefinitionObserved, LifecycleFinalObserved,
-        Manager, ManagerEpoch, UnitPaths,
+        BootCutKind, BootCutObserved, BootOperation, DeactivationCutKind, DeactivationCutObserved,
+        DefinitionObserved, LifecycleFinalObserved, Manager, ManagerEpoch, UnitPaths,
     },
 };
 use bundle_core::Result;
@@ -42,6 +43,7 @@ use std::{
 };
 
 const OPERATION: &str = "activate_definition";
+const DEACTIVATION_OPERATION: &str = "deactivate_definition";
 const SCHEMA: u32 = 1;
 const LIFECYCLE_SCHEMA: u32 = 2;
 const BOOT_SCHEMA: u32 = 3;
@@ -111,7 +113,7 @@ struct Body {
     sha256: String,
     publisher: String,
     activation_plan_sha256: String,
-    // Schema1 byte order is frozen. Only schema2 start/stop/restart has this
+    // Schema1 byte order is frozen. Schema2 lifecycle/removal uses this
     // required exact operation hash; explicit null/noncanonical/missing
     // schema2 will fail validation/canonical parsing below.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -196,6 +198,34 @@ impl Body {
         body.validate(owned.key().token())?;
         Ok(body)
     }
+    /// Exact historical definition reduction, not a lifecycle job. The
+    /// same existing schema2 metadata binds the old raw record, R and
+    /// actual same manager/boot epoch and original nonce. No new format
+    /// fields or synthetic job/boot transition are supplied.
+    fn from_deactivation(prepared: &PreparedDeactivation<'_>, nonce: String) -> Result<Self> {
+        let owned = prepared.owned();
+        let record = owned.record();
+        if record.boot_grant().is_some() {
+            return Err(CHANGED.into());
+        }
+        let mut body = Self::from_record(
+            record,
+            prepared.epoch().sha256(),
+            prepared.epoch().boot_sha256(),
+            nonce,
+        )?;
+        if body.activation_record_sha256 != hex(owned.record_sha256())
+            || body.unit_sha256 != hex(owned.unit_sha256())
+        {
+            return Err(CHANGED.into());
+        }
+        body.schema = LIFECYCLE_SCHEMA;
+        body.operation = DEACTIVATION_OPERATION.into();
+        body.operation_sha256 = Some(prepared.operation_sha256().into());
+        body.authority_sha256 = hex(owned.authority_sha256());
+        body.validate(owned.key().token())?;
+        Ok(body)
+    }
     fn from_boot(prepared: &PreparedBoot<'_>, nonce: String) -> Result<Self> {
         let owned = prepared.owned();
         let old = owned.record();
@@ -249,7 +279,12 @@ impl Body {
             &self.boot_transition,
         ) {
             (SCHEMA, OPERATION, None, None) => true,
-            (LIFECYCLE_SCHEMA, "start" | "stop" | "restart", Some(sha), None) => valid_sha(sha),
+            (
+                LIFECYCLE_SCHEMA,
+                "start" | "stop" | "restart" | DEACTIVATION_OPERATION,
+                Some(sha),
+                None,
+            ) => valid_sha(sha),
             (BOOT_SCHEMA, operation @ ("enable_boot" | "disable_boot"), Some(sha), Some(boot)) => {
                 let next = boot.predecessor_boot_generation.checked_add(1);
                 let parity = if operation == "enable_boot" {
@@ -597,6 +632,30 @@ impl<'a> BootRecordSlot<'a> {
         }
     }
 }
+/// Only the actual original canonical historical record or its exact
+/// durable removed successor. The concrete deactivation coordinator also
+/// binds the original unit proof, complete marker body, and latest cut.
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub(super) enum DeactivationRecordSlot<'a> {
+    Original(&'a HistoricalFile),
+    Removed(&'a RemovedActivationRecord<'a>),
+}
+#[allow(dead_code)]
+impl<'a> DeactivationRecordSlot<'a> {
+    fn original(self) -> &'a HistoricalFile {
+        match self {
+            Self::Original(record) => record,
+            Self::Removed(record) => record.original(),
+        }
+    }
+    fn pending_sha256(self) -> Option<&'a [u8; 32]> {
+        match self {
+            Self::Original(_) => None,
+            Self::Removed(record) => Some(record.pending_sha256()),
+        }
+    }
+}
 #[derive(Clone, Copy)]
 enum IndexRecord<'a> {
     Published(&'a PublishedFile),
@@ -655,6 +714,8 @@ enum Exception<'a> {
     HistoricalMarker(&'a HistoricalFile, &'a Pin),
     BootMarker(&'a Pin, BootRecordSlot<'a>),
     BootCleared(&'a CommittedBootRecord<'a>),
+    DeactivationMarker(&'a Pin, DeactivationRecordSlot<'a>),
+    DeactivationCleared(&'a RemovedActivationRecord<'a>),
 }
 fn registered(admin: &Admin, root: &Root, token: &str) -> Result<()> {
     // The installed authority separately checks the canonical S2 inventory.
@@ -751,7 +812,31 @@ fn check_index(
             Exception::BootCleared(record) => {
                 (None, None, None, Some(IndexRecord::BootCommitted(record)))
             }
+            Exception::DeactivationMarker(pin, slot) => {
+                let pending: [u8; 32] = Sha256::digest(&pin.bytes).into();
+                if slot.pending_sha256().is_some_and(|sha| sha != &pending) {
+                    return Err(CHANGED.into());
+                }
+                match slot {
+                    DeactivationRecordSlot::Original(record) => {
+                        (Some(pin), None, None, Some(IndexRecord::Historical(record)))
+                    }
+                    DeactivationRecordSlot::Removed(_) => (Some(pin), None, None, None),
+                }
+            }
+            Exception::DeactivationCleared(_) => (None, None, None, None),
         };
+    // A removed-record slot is not the C3 new-target absence surrogate:
+    // retain and verify the exact original unlinked inode as well as
+    // literal canonical-record absence, before and after the index scan.
+    let removed_record = match exception {
+        Exception::DeactivationMarker(_, DeactivationRecordSlot::Removed(record))
+        | Exception::DeactivationCleared(record) => Some(record),
+        _ => None,
+    };
+    if let Some(record) = removed_record {
+        record.current_record_absent_at(parent, &record_name)?;
+    }
     let names = native::names(parent, MAX_INDEX)?;
     let mut tokens = BTreeSet::new();
     let mut marker_epochs = BTreeMap::new();
@@ -843,6 +928,9 @@ fn check_index(
     } else {
         native::ensure_absent(parent, &record_name)?;
     }
+    if let Some(record) = removed_record {
+        record.current_record_absent_at(parent, &record_name)?;
+    }
     Ok(())
 }
 
@@ -903,6 +991,32 @@ impl PendingStage {
     }
     pub(super) fn boot_stage_leaf(&self) -> &CStr {
         &self.0.leaf
+    }
+    pub(super) fn deactivation_stage_leaf(&self) -> &CStr {
+        &self.0.leaf
+    }
+    pub(super) fn current_deactivation_stage(
+        &self,
+        prepared: &PreparedDeactivation<'_>,
+        pending_sha256: &[u8; 32],
+    ) -> Result<()> {
+        let owned = prepared.owned();
+        let (admin, store, parent, record) = owned.pending_parts();
+        store.require_exclusive(admin)?;
+        if self.0.body != Body::from_deactivation(prepared, self.0.body.nonce.clone())?
+            || &<[u8; 32]>::from(Sha256::digest(&self.0.bytes)) != pending_sha256
+        {
+            return Err(CHANGED.into());
+        }
+        prepared.current_original_custody(prepared.paths())?;
+        check_index(
+            admin,
+            Registry::Historical(store),
+            &parent.file,
+            owned.key().token(),
+            Exception::HistoricalStage(record, &self.0),
+        )?;
+        prepared.current_original_custody(prepared.paths())
     }
     pub(super) fn current_boot_stage(
         &self,
@@ -1278,6 +1392,95 @@ impl<'a> PendingFence<'a> {
         // this exact durable marker and no new operation may adopt it.
         Ok(fence)
     }
+    /// Exact historical definition removal with the same held original
+    /// Store from beginning to end. The original planned canonical marker
+    /// body/nonce is bound to both latest actual one-shot manager cuts.
+    pub(super) fn begin_deactivation(
+        prepared: &PreparedDeactivation<'a>,
+        manager: &mut Manager,
+        progress: &mut FenceProgress,
+    ) -> Result<Self> {
+        if *progress != FenceProgress::Untouched {
+            return Err(UNCERTAIN.into());
+        }
+        let owned = prepared.owned();
+        let (admin, store, original, record) = owned.pending_parts();
+        let root = FenceRoot::Historical(store);
+        prepared.current_before_fence()?;
+        let body = Body::from_deactivation(prepared, random_nonce()?)?;
+        let pending_sha256: [u8; 32] = Sha256::digest(body.encode()?).into();
+        let request = DeactivationCutRequest::fence_absent(prepared, pending_sha256);
+        let cut = manager.check_deactivation_cut(prepared.admin(), &request)?;
+        let parent = Leaf {
+            file: original.file.try_clone()?,
+            stamp: original.stamp,
+            leaf: original.leaf.clone(),
+            data_metadata_only: false,
+        };
+        parent.current(store.var.end())?;
+        prepared.current_before_fence()?;
+        let stage = PendingStage(Pin::create_stage(&parent.file, body, progress, || {
+            request.require_cut(manager, &cut)
+        })?);
+        stage.current_deactivation_stage(prepared, &pending_sha256)?;
+        let request = DeactivationCutRequest::fence_staged(prepared, &stage, pending_sha256);
+        let cut = manager.check_deactivation_cut(prepared.admin(), &request)?;
+        request.current_short(cut.paths())?;
+        let slot = request.slot_sha256();
+        // The same original stage is consumed, never another pin with
+        // matching bytes. Recheck its exact named/held identity and all
+        // current historical custody immediately before the live cut.
+        drop(request);
+        stage.current_deactivation_stage(prepared, &pending_sha256)?;
+        prepared.current_quiet()?;
+        parent.current(store.var.end())?;
+        let pin = stage.0.publish(&parent.file, progress, || {
+            Ok(manager.require_deactivation_cut(
+                &cut,
+                owned.key(),
+                prepared.operation_sha256(),
+                &pending_sha256,
+                DeactivationCutKind::FencePublish,
+                &slot,
+            )?)
+        })?;
+        let fence = Self {
+            admin,
+            root,
+            parent,
+            pin,
+            phase: Cell::new(WaitPhase::Held),
+        };
+        // Once attempted, finish the exact durability barrier without a
+        // later time gate or retry. Every following unlink needs its own
+        // current native proof and latest manager cut.
+        fence.current()?;
+        fence.parent.file.sync_all().map_err(|_| UNCERTAIN)?;
+        root.sync_ancestors(admin).map_err(|_| UNCERTAIN)?;
+        fence.check_deactivation_identity(prepared)?;
+        fence.check_deactivation_record_slot(owned, DeactivationRecordSlot::Original(record))?;
+        prepared.current_original_custody(prepared.paths())?;
+        *progress = FenceProgress::Durable;
+        Ok(fence)
+    }
+    pub(super) fn check_deactivation_identity(
+        &self,
+        prepared: &PreparedDeactivation<'_>,
+    ) -> Result<()> {
+        let owned = prepared.owned();
+        let (admin, store, parent, _) = owned.pending_parts();
+        if !std::ptr::eq(admin, self.admin)
+            || !self.root.same(FenceRoot::Historical(store))
+            || !std::ptr::eq(self.root.store(), store)
+            || self.phase.get() != WaitPhase::Held
+            || !self.parent.stamp.dir_authority(Stamp::fd(&parent.file)?)
+            || self.pin.body != Body::from_deactivation(prepared, self.pin.body.nonce.clone())?
+        {
+            return Err(CHANGED.into());
+        }
+        self.current()
+    }
+
     /// Exact concrete boot configuration. No lock release, no second
     /// marker, no raw callback permit. Its original marker body/nonce
     /// is determined before the two actual authenticated one-shot cuts.
@@ -1915,6 +2118,116 @@ impl<'a> PendingFence<'a> {
         }
         Ok(())
     }
+    /// Same historical operation carrier, not a general missing-record
+    /// allowance. The concrete prepared coordinator independently
+    /// regenerates the complete Body (operation R, original manager/boot
+    /// epoch and nonce) and checks exact unit removal/cgroup/manager cut.
+    fn check_deactivation_record_identity(
+        &self,
+        owned: &OwnedDefinition<'_>,
+        record: &HistoricalFile,
+    ) -> Result<()> {
+        let (admin, store, parent, original) = owned.pending_parts();
+        let body = &self.pin.body;
+        let old = owned.record();
+        if body.schema != LIFECYCLE_SCHEMA
+            || body.operation != DEACTIVATION_OPERATION
+            || body.operation_sha256.is_none()
+            || body.boot_transition.is_some()
+            || old.boot_grant().is_some()
+            || !std::ptr::eq(self.admin, admin)
+            || !self.root.same(FenceRoot::Historical(store))
+            || !std::ptr::eq(record, original)
+            || !self.parent.stamp.dir_authority(Stamp::fd(&parent.file)?)
+            || body.id != old.id()
+            || body.token != owned.key().token()
+            || body.sha256 != old.digest()
+            || body.publisher != old.publisher()
+            || body.activation_plan_sha256 != old.plan_sha256()
+            || body.activation_record_sha256 != hex(owned.record_sha256())
+            || body.activation_record_sha256 != hex(&original.sha256())
+            || body.unit_sha256 != hex(owned.unit_sha256())
+            || body.authority_sha256 != hex(owned.authority_sha256())
+        {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+
+    /// Only this concrete deactivation's original marker and exact current
+    /// original/removed record slot. The Store remains continuously held;
+    /// no generic raw stage/name exception or current-policy dependency.
+    #[allow(dead_code)]
+    pub(super) fn check_deactivation_record_slot(
+        &self,
+        owned: &OwnedDefinition<'_>,
+        slot: DeactivationRecordSlot<'_>,
+    ) -> Result<()> {
+        if self.phase.get() != WaitPhase::Held {
+            return Err(LOCK.into());
+        }
+        self.check_deactivation_record_identity(owned, slot.original())?;
+        let (admin, store, parent, _) = owned.pending_parts();
+        self.current()?;
+        check_index(
+            admin,
+            Registry::Historical(store),
+            &parent.file,
+            owned.key().token(),
+            Exception::DeactivationMarker(&self.pin, slot),
+        )?;
+        self.current()
+    }
+
+    /// Passive final local receipt after the one concrete marker clear.
+    /// Both original unlinked file FDs and literal canonical-name
+    /// absences are verified; no new empty destination or stale foreign
+    /// transaction is treated as completed deactivation.
+    #[allow(dead_code)]
+    pub(super) fn check_deactivation_cleared_slot(
+        &self,
+        owned: &OwnedDefinition<'_>,
+        removed: &RemovedActivationRecord<'_>,
+    ) -> Result<()> {
+        // canonical_sha256() deliberately requires an observed *named*
+        // marker, so after clear compare the retained exact byte hash and
+        // separately prove that original inode is now unlinked.
+        let pending: [u8; 32] = Sha256::digest(&self.pin.bytes).into();
+        if self.phase.get() != WaitPhase::Cleared || removed.pending_sha256() != &pending {
+            return Err(CHANGED.into());
+        }
+        self.check_deactivation_record_identity(owned, removed.original())?;
+        let (admin, store, parent, _) = owned.pending_parts();
+        self.root.require_exclusive(admin)?;
+        self.parent.current(store.var.end())?;
+        let after = Stamp::fd(&self.pin.file)?;
+        if self.pin.stamp.links != 1 || !unlinked(self.pin.stamp, after) {
+            return Err(UNCERTAIN.into());
+        }
+        native::native(&self.pin.file)?;
+        native::no_acl(&self.pin.file, false)?;
+        if native::read_exact_bytes(&self.pin.file, after)? != self.pin.bytes {
+            return Err(UNCERTAIN.into());
+        }
+        native::ensure_absent(&parent.file, &self.pin.leaf)?;
+        check_index(
+            admin,
+            Registry::Historical(store),
+            &parent.file,
+            owned.key().token(),
+            Exception::DeactivationCleared(removed),
+        )?;
+        self.root.require_exclusive(admin)?;
+        self.parent.current(store.var.end())?;
+        native::ensure_absent(&parent.file, &self.pin.leaf)?;
+        native::no_acl(&self.pin.file, false)?;
+        if Stamp::fd(&self.pin.file)? != after
+            || native::read_exact_bytes(&self.pin.file, after)? != self.pin.bytes
+        {
+            return Err(UNCERTAIN.into());
+        }
+        Ok(())
+    }
     pub(in crate::service) fn token(&self) -> &str {
         &self.pin.body.token
     }
@@ -2024,6 +2337,28 @@ impl<'a> PendingFence<'a> {
         if request.kind() != BootCutKind::FenceClear
             || !request.is_original_fence(self)
             || self.pin.body.schema != BOOT_SCHEMA
+        {
+            return Err(CHANGED.into());
+        }
+        request.current_short(cut.paths())?;
+        self.clear_original_in(WaitPhase::Held, progress, || {
+            request.require_cut(manager, cut)
+        })
+    }
+    /// Only the final actual original unit and record removals, same
+    /// held historical lock, exact pending marker and latest actual
+    /// manager absence observation can authorize this clear.
+    pub(super) fn clear_completed_deactivation(
+        &self,
+        request: &DeactivationCutRequest<'_, '_>,
+        manager: &mut Manager,
+        cut: &DeactivationCutObserved,
+        progress: &mut FenceProgress,
+    ) -> Result<()> {
+        if request.kind() != DeactivationCutKind::FenceClear
+            || !request.is_original_fence(self)
+            || self.pin.body.schema != LIFECYCLE_SCHEMA
+            || self.pin.body.operation != DEACTIVATION_OPERATION
         {
             return Err(CHANGED.into());
         }
@@ -2214,6 +2549,27 @@ mod tests {
                 assert!(Body::decode(bad.as_bytes(), &legacy.token).is_err());
             }
         }
+    }
+    #[test]
+    fn deactivation_marker_is_exact_schema2_and_requires_operation_hash() {
+        let mut body = fixture();
+        body.schema = LIFECYCLE_SCHEMA;
+        body.operation = DEACTIVATION_OPERATION.to_owned();
+        body.operation_sha256 = Some(hash(11));
+        let bytes = body.encode().unwrap();
+        assert_eq!(Body::decode(&bytes, &body.token).unwrap(), body);
+        let mut bad = body.clone();
+        bad.operation_sha256 = None;
+        assert!(bad.encode().is_err());
+        bad = body.clone();
+        bad.schema = SCHEMA;
+        assert!(bad.encode().is_err());
+        bad = body.clone();
+        bad.schema = BOOT_SCHEMA;
+        assert!(bad.encode().is_err());
+        bad = body.clone();
+        bad.operation = "deactivate-definition".into();
+        assert!(bad.encode().is_err());
     }
     #[test]
     fn schema3_boot_transition_is_strict_and_legacy_bytes_are_unchanged() {

@@ -6,6 +6,7 @@
 mod account;
 mod activation;
 mod boot;
+mod deactivation;
 mod definition_files;
 mod definition_targets;
 mod installed;
@@ -25,6 +26,7 @@ pub(super) use boot::{
 };
 use bundle_core::{Result, service::Manifest};
 use bundle_format::service::VerifiedServiceSnapshot;
+pub(super) use deactivation::{DeactivationCutRequest, deactivate, deactivate_plan};
 // Local negative target evidence is one component of exact definition.
 pub(super) use definition_targets::LocalDefinitionTargets;
 // Exact positive installed authority is composed with manager state only

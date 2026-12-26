@@ -251,7 +251,12 @@ fn service_cli_pack_sign_verify_are_data_only() {
     ]);
     assert!(!unconfirmed.status.success());
     assert!(unconfirmed.stdout.is_empty());
-    for command in ["start-plan", "restart-plan", "enable-boot-plan"] {
+    for command in [
+        "start-plan",
+        "restart-plan",
+        "enable-boot-plan",
+        "deactivate-plan",
+    ] {
         let plan = run(&[p("service"), p(command), id, p("--json")]);
         assert!(!plan.status.success());
         assert!(String::from_utf8_lossy(&plan.stderr).contains("root UID/GID"));
@@ -338,6 +343,51 @@ fn service_cli_pack_sign_verify_are_data_only() {
         assert!(!unconfirmed.status.success());
         assert!(unconfirmed.stdout.is_empty());
     }
+    // Historical definition removal is explicitly root-only and needs
+    // its fresh distinct R, not a stale activation/boot/start approval.
+    let mut remove = vec![
+        p("service"),
+        p("deactivate"),
+        id,
+        p("--expected-digest"),
+        d,
+        p("--expected-publisher"),
+        publisher,
+        p("--expected-deactivation-plan-sha256"),
+        p(&expected),
+        p("--confirm"),
+        p("--json"),
+    ];
+    let out = run(&remove);
+    assert_eq!(out.status.code(), Some(1));
+    let receipt: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["status"], "blocked");
+    assert_eq!(receipt["phase"], "preflight");
+    for key in [
+        "pending_durability",
+        "pending_clear",
+        "unit_removal_durability",
+        "record_removal_durability",
+    ] {
+        assert_eq!(receipt[key], "not_attempted");
+    }
+    for key in [
+        "job_attempted",
+        "start_requested",
+        "stop_requested",
+        "reload_requested",
+        "installed_revision_changed",
+        "data_or_config_changed",
+    ] {
+        assert_eq!(receipt[key], false);
+    }
+    remove[7] = p("--expected-activation-plan-sha256");
+    let wrong_hash = run(&remove);
+    assert!(!wrong_hash.status.success() && wrong_hash.stdout.is_empty());
+    remove[7] = p("--expected-deactivation-plan-sha256");
+    remove.remove(remove.len() - 2);
+    let unconfirmed = run(&remove);
+    assert!(!unconfirmed.status.success() && unconfirmed.stdout.is_empty());
     let status = run(&[p("service"), p("status"), id, p("--json")]);
     assert_eq!(status.status.code(), Some(1));
     let state: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
