@@ -190,4 +190,4 @@ The project is released under the [MIT License](LICENSE).
 
 ### Service Bundle v1 (v0.5.0-service branch)
 
-A separate non-executable artifact: [strict manifest, pack, sign, verify and explicit root-only file installation](docs/service-v1.md). Installation requires administrator-provisioned local storage, account and exact signed-artifact approval; it does not activate or start services. Desktop Bundle rejects service artifacts.
+A separate non-executable artifact: [strict manifest, pack, sign, verify and explicit root-only file installation](docs/service-v1.md). Installation requires administrator-provisioned local storage, account and exact signed-artifact approval. A separate explicit root-only definition plan creates only a disabled systemd unit; no service process start or boot enablement. Desktop Bundle rejects service artifacts.

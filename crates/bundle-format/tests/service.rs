@@ -248,6 +248,31 @@ fn wire_manifest_must_be_canonical_even_with_valid_outer_checksum() {
 }
 
 #[test]
+fn plain_guard_elf_uses_the_same_bounded_static_contract() {
+    let bytes = elf();
+    service::check_static_service_guard(&file(&bytes), bytes.len() as u64).unwrap();
+    assert!(service::check_static_service_guard(&file(&bytes), 63).is_err());
+    assert!(service::check_static_service_guard(&file(&bytes), 64).is_err());
+    for (offset, value) in [
+        (16, 3u16.to_le_bytes().to_vec()),
+        (64, 2u32.to_le_bytes().to_vec()),
+        (64, 3u32.to_le_bytes().to_vec()),
+    ] {
+        let mut bad = bytes.clone();
+        bad[offset..offset + value.len()].copy_from_slice(&value);
+        assert!(service::check_static_service_guard(&file(&bad), bad.len() as u64).is_err());
+    }
+    let oversize = file(&[]);
+    oversize
+        .set_len(service::MAX_SERVICE_GUARD_BYTES + 1)
+        .unwrap();
+    assert!(
+        service::check_static_service_guard(&oversize, service::MAX_SERVICE_GUARD_BYTES + 1)
+            .is_err()
+    );
+}
+
+#[test]
 fn exact_static_entry_and_reserved_mount_directories() {
     assert!(assemble(image(elf(), false, None, None)).is_err());
     assert!(assemble(image(elf(), true, Some("dev"), None)).is_err());

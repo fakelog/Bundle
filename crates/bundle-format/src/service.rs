@@ -354,8 +354,38 @@ fn read_range(file: &File, range: &tree::FileRange, relative: u64, bytes: &mut [
 /// deliberately narrow profile admits conventional static ET_EXEC only;
 /// static PIE and dynamic relocation/linker metadata are not supported.
 fn check_static_entry(file: &File, range: &tree::FileRange) -> Result<()> {
+    check_static_elf(range.len(), |relative, bytes| {
+        read_range(file, range, relative, bytes)
+    })
+}
+
+/// Bound matches the installed guard staging and its own admission check.
+pub const MAX_SERVICE_GUARD_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Structural check of an ordinary held static guard file, not a path
+/// lookup, signature, ownership proof or launch authority. Callers separately
+/// authenticate the exact native original FD, stamp, mode, hash and mount.
+/// The service image's existing range reader uses the same ELF validator.
+pub fn check_static_service_guard(file: &File, len: u64) -> Result<()> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() != len || !(64..=MAX_SERVICE_GUARD_BYTES).contains(&len) {
+        return Err(ELF.into());
+    }
+    check_static_elf(len, |relative, bytes| {
+        if relative
+            .checked_add(bytes.len() as u64)
+            .is_none_or(|end| end > len)
+        {
+            return Err(ELF.into());
+        }
+        file.read_exact_at(bytes, relative)?;
+        Ok(())
+    })
+}
+
+fn check_static_elf(len: u64, mut read: impl FnMut(u64, &mut [u8]) -> Result<()>) -> Result<()> {
     let mut header = [0; 64];
-    read_range(file, range, 0, &mut header).map_err(|_| ELF)?;
+    read(0, &mut header).map_err(|_| ELF)?;
     if &header[..7] != b"\x7fELF\x02\x01\x01"
         || !matches!(header[7], 0 | 3)
         || header[8] != 0
@@ -373,16 +403,14 @@ fn check_static_entry(file: &File, range: &tree::FileRange) -> Result<()> {
     let phnum = u64::from(u16_at(&header, 56)?);
     if phoff < 64
         || !(1..=128).contains(&phnum)
-        || phoff
-            .checked_add(phnum * 56)
-            .is_none_or(|end| end > range.len())
+        || phoff.checked_add(phnum * 56).is_none_or(|end| end > len)
     {
         return Err(ELF.into());
     }
     let mut exec_entry = false;
     for index in 0..phnum {
         let mut ph = [0; 56];
-        read_range(file, range, phoff + index * 56, &mut ph).map_err(|_| ELF)?;
+        read(phoff + index * 56, &mut ph).map_err(|_| ELF)?;
         let kind = u32_at(&ph, 0)?;
         if matches!(kind, 2 | 3) {
             // PT_DYNAMIC / PT_INTERP
@@ -393,10 +421,7 @@ fn check_static_entry(file: &File, range: &tree::FileRange) -> Result<()> {
         let filesz = u64_at(&ph, 32)?;
         let memsz = u64_at(&ph, 40)?;
         let align = u64_at(&ph, 48)?;
-        if offset
-            .checked_add(filesz)
-            .is_none_or(|end| end > range.len())
-        {
+        if offset.checked_add(filesz).is_none_or(|end| end > len) {
             return Err(ELF.into());
         }
         if kind == 1 {

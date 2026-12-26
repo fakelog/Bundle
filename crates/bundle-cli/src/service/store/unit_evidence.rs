@@ -3,9 +3,9 @@
 //! UnitPath/GetUnit/UnitFileState, LocalDefinitionTargets and the exclusive
 //! installed/guard/store authority. This module cannot create, load, start,
 //! enable, replace or adopt a unit. It does not read unrelated unit contents.
-#![allow(dead_code)]
 use super::{
     Witness,
+    definition_files::PublishedFile,
     native::{self, Admin, CHANGED, Identity, Stamp},
     policy::valid_sha,
 };
@@ -568,9 +568,25 @@ impl LocalSearch {
         h.field(b"bounded-local-incoming-alias-and-reverse-dependency-absent");
         h.finish_bytes()
     }
-    fn absent_here(&self, dir: &File) -> Result<()> {
+    /// The original negative proof may transition only to the exact owned
+    /// published unit in the actual original /etc/systemd/system directory.
+    /// All other same-name locations and applicable leaves remain absent;
+    /// there is no caller-controlled skip or present-name shortcut.
+    fn slots_here(
+        &self,
+        route: &LookupRoute,
+        dir: &File,
+        owned: Option<&PublishedFile>,
+    ) -> Result<()> {
         for leaf in &self.applicable {
-            if Stamp::at(dir, leaf)?.is_some() {
+            if let Some(unit) = owned
+                .filter(|_| route.path == TARGET_PARENT && leaf.as_bytes() == self.unit.as_bytes())
+            {
+                if Stamp::fd(dir)?.id != self.unit_parent {
+                    return Err(CHANGED.into());
+                }
+                unit.current_unit_at(dir, leaf)?;
+            } else if Stamp::at(dir, leaf)?.is_some() {
                 return Err(CONFLICT.into());
             }
         }
@@ -668,7 +684,7 @@ impl LocalSearch {
         stamp.check_named(parent, &dir.leaf, &dir.file)?;
         Ok(stamp)
     }
-    fn scan(&self, root: &File) -> Result<()> {
+    fn scan(&self, root: &File, owned: Option<&PublishedFile>) -> Result<()> {
         self.routes_current(root)?;
         let mut budget = ScanBudget {
             entries: 0,
@@ -686,7 +702,7 @@ impl LocalSearch {
                 continue;
             };
             let before = Stamp::fd(&dir.file)?;
-            self.absent_here(&dir.file)?;
+            self.slots_here(route, &dir.file, owned)?;
             let entries = native::names(&dir.file, MAX_PER_DIR)?;
             budget.entries(entries.len())?;
             for entry in entries {
@@ -713,7 +729,7 @@ impl LocalSearch {
                     self.regular_metadata(stamp, &dir.file)?;
                 }
             }
-            self.absent_here(&dir.file)?;
+            self.slots_here(route, &dir.file, owned)?;
             if Stamp::fd(&dir.file)? != before {
                 return Err(CHANGED.into());
             }
@@ -731,7 +747,7 @@ impl LocalSearch {
             if Stamp::fd(&dir.file)? != epoch {
                 return Err(CHANGED.into());
             }
-            self.absent_here(&dir.file)?;
+            self.slots_here(&self.routes[index], &dir.file, owned)?;
         }
         if let Some(mask) = mask {
             mask.current(root, self.owner)?;
@@ -739,6 +755,15 @@ impl LocalSearch {
         self.routes_current(root)
     }
     fn current(&self, root: &File, paths: &[String], unit_parent: Identity) -> Result<()> {
+        self.current_slot(root, paths, unit_parent, None)
+    }
+    fn current_slot(
+        &self,
+        root: &File,
+        paths: &[String],
+        unit_parent: Identity,
+        owned: Option<&PublishedFile>,
+    ) -> Result<()> {
         if paths != self.ordered_paths
             || unit_parent != self.unit_parent
             || self.witness() != self.sha256
@@ -748,8 +773,8 @@ impl LocalSearch {
         // Two complete bounded metadata passes (no manager or file write)
         // narrow the observation window; root admin remains trusted and
         // may later alter local definitions. No absolute future claim.
-        self.scan(root)?;
-        self.scan(root)
+        self.scan(root, owned)?;
+        self.scan(root, owned)
     }
 }
 
@@ -789,6 +814,20 @@ impl<'a> NegativeUnitEvidence<'a> {
         }
         self.local
             .current(self.admin.root_anchor()?, paths, unit_parent)?;
+        self.admin.check()
+    }
+    pub(super) fn current_owned(
+        &self,
+        paths: &[String],
+        token: &str,
+        unit_parent: Identity,
+        unit: &PublishedFile,
+    ) -> Result<()> {
+        if !valid_sha(token) || self.local.unit != format!("bundle-service-{token}.service") {
+            return Err(CHANGED.into());
+        }
+        self.local
+            .current_slot(self.admin.root_anchor()?, paths, unit_parent, Some(unit))?;
         self.admin.check()
     }
 }
@@ -895,6 +934,48 @@ mod tests {
         fs::create_dir_all(f.path("/run/systemd/generator"))?;
         assert!(evidence.current(&f.root, &p, f.parent).is_err());
         assert_ne!(f.prepare(&p)?.sha256, evidence.sha256);
+        Ok(())
+    }
+    #[test]
+    fn only_exact_owned_successor_at_original_unit_parent_is_admitted() -> Result<()> {
+        let f = Fixture::make()?;
+        let paths = paths();
+        let evidence = f.prepare(&paths)?;
+        let leaf = unit();
+        let path = f.path(&format!("{TARGET_PARENT}/{leaf}"));
+        let parent = File::open(f.path(TARGET_PARENT))?;
+        fs::write(&path, b"owned unit bytes")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        let owned = PublishedFile::test_unit(
+            &parent,
+            native::name(&leaf)?,
+            File::open(&path)?,
+            b"owned unit bytes",
+        )?;
+        evidence.current_slot(&f.root, &paths, f.parent, Some(&owned))?;
+        assert!(evidence.current(&f.root, &paths, f.parent).is_err());
+        let foreign = f.path(&format!("{VENDOR}/{leaf}"));
+        fs::write(&foreign, b"owned unit bytes")?;
+        assert!(
+            evidence
+                .current_slot(&f.root, &paths, f.parent, Some(&owned))
+                .is_err()
+        );
+        fs::remove_file(&foreign)?;
+        let incoming = f.path(&format!("{VENDOR}/incoming.service"));
+        symlink(format!("{TARGET_PARENT}/{leaf}"), &incoming)?;
+        assert!(
+            evidence
+                .current_slot(&f.root, &paths, f.parent, Some(&owned))
+                .is_err()
+        );
+        fs::remove_file(&incoming)?;
+        fs::write(&path, b"changed contents")?;
+        assert!(
+            evidence
+                .current_slot(&f.root, &paths, f.parent, Some(&owned))
+                .is_err()
+        );
         Ok(())
     }
     #[test]

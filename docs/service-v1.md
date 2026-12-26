@@ -3,8 +3,9 @@
 This is a separate **non-executable** artifact for foreground Linux
 services. It is not a desktop application manifest, a portable executable,
 a systemd unit supplied by a publisher, or permission to install or run.
-The explicit root-only S2 installation materializes the verified files;
-service activation and execution are not implemented. No new desktop
+The explicit root-only S2 installation materializes the verified files.
+S3c separately defines a disabled systemd unit by explicit administrator
+approval; it does not start the service or authorize boot execution. No new desktop
 permission, publisher trust, application registry, MIME association, runtime
 installation, or runtime update is introduced.
 
@@ -271,8 +272,9 @@ the current policy still approves it. Changing only the current nofile ceiling
 does not rewrite the historical installation record or restart a service. A
 changed signed revision, missing/corrupt/mismatched materialization, conflicting
 account/UID/GID, revoked approval or unknown/orphaned entry does not become an
-implicit update or repair. No update, rollback, remove or activation command
-exists in S2.
+implicit update or repair. No update, rollback, remove or unit-definition operation is part of this
+S2 installation command. The separate S3c operation below defines only a
+disabled unit; it does not execute it.
 
 ### Outcomes and interrupted operations
 
@@ -296,3 +298,174 @@ adopts an orphan, retries a publication, rolls back across the filesystems, or
 changes any existing service data. No record is inferred from a directory or a
 receipt boolean. This stage does not invoke systemd, so successful file
 installation does not imply service startup or confinement validation.
+
+
+## Explicit disabled service definition (S3c)
+
+`service activate` is deliberately **definition-only**, separate from file
+installation. The operator reviews the exact definition plan and confirms the
+exact installed digest, signer identity and plan hash. It creates the exact
+root-owned activation record and disabled systemd unit; it never requests a
+process start, boot enablement, daemon reload, restart, or runtime updater.
+A successful definition is not an assertion that a service process ran or
+could run on a given system.
+
+### Additional qualified-host prerequisites
+
+The administrator/distribution must deliberately provision
+`/var/lib/bundle-services/activations` root:root 0700 on the same qualified
+persistent native mount as the S2 store. S2 installation/plan does not require
+this directory. The trusted executable `/usr/lib/bundle/bundle-service-guard`
+must be deployed by the distribution as an actual root:root 0755, ordinary
+single-link native local file on an executable mount, with no POSIX ACL or
+file capabilities. The guard is conventional static x86-64 Linux ET_EXEC
+(no PT_INTERP/PT_DYNAMIC), 64 bytes–32 MiB, on a protected, nonsymlink literal
+route; the definition plan pins its actual original FD, metadata and whole
+SHA-256. See `crates/bundle-service-guard/README.md` and the independent
+rootless staging Makefile. Bundle does not install or update the guard.
+
+The actual fixed `/etc/systemd/system` route must be protected root:root native
+local storage, without symlinked or unsafe writable ancestors or ACLs, on a
+writable persistent native mount. It is independent of the S2 code/state
+mount restrictions. The installed artifact, record, account, current policy
+and data/config top-level metadata must still satisfy the S2 native proof;
+current policy must independently approve the exact installed signed digest
+and publisher, with current resource ceilings and nofile value. No data/config
+contents are read, moved, or changed.
+
+The actual system manager must qualify as a supported systemd v257-or-later
+manager with the exact required properties/features over the fixed genuine
+native system bus and authenticated actual PID1/owner. This path requires
+Linux 6.5 or later for the actual connected peer pidfd (`SO_PEERPIDFD`), and
+the same full root UID/GID map, genuine procfs, native namespace and root
+identity as the administrator/Store proof. It never follows an environment
+address, invokes systemctl, or reconnects upon an uncertain result. The
+passive manager session is bounded at 45 seconds; apply uses a fixed
+120-second definition-specific session, with individual manager calls
+bounded at five seconds and a conservative remaining-budget check before
+any fence stage or publication. The same original absolute deadline is
+also checked immediately before each actual inert create, visible
+no-replace rename, lock handoff, manager send and exact marker unlink,
+after their native custody checks. A syscall already attempted still
+completes its exact readback/durability checks; expiry blocks the next
+mutation rather than abandoning a durability barrier. There is no
+connection renewal or reconnection. Synchronous
+native storage proof is not hard-preemptible and may block on slow or stalled
+local I/O; these limits do not assert a hard end-to-end wall-clock bound.
+Actual ordered `UnitPath` must match the supported v257 system default, including
+control/transient/generator/attached paths and vendor directories, with only
+a qualified conventional `/lib`→`/usr/lib` spelling alias. Missing optional
+paths are proven against actual held protected ancestors; ambiguous, foreign,
+unsupported or inaccessible lookup dependencies block the plan. The bounded
+local metadata scan rejects a same-name unit across all actual lookup paths,
+applicable exact/prefix/type-wide drop-ins and dependency directories, masks,
+incoming aliases and literal reverse dependency links. It does not read
+unrelated unit text or claim to prove every possible future root-admin action.
+The host must provide a genuine full cgroup2 mount at `/sys/fs/cgroup`,
+with the actual PID1 mount/cgroup namespace, physical cgroup2 root
+inode 1, genuine held PID1 `/proc/1/cgroup` equal to `0::/init.scope` and
+authenticated manager `ControlGroup` equal to the empty host root.
+A native `system.slice` directory must already be present. Nested or
+remapped manager cgroup roots are unsupported. For the fixed own unit only, the retained native proof requires
+genuine absence or the same actual recursively empty cgroup
+(`cgroup.events` `populated=0`), with no unrelated cgroup scan. That exact
+own proof remains current before each publication, RefUnit, and final clear.
+This cannot establish future service process confinement or health.
+
+### Review and define
+
+```
+bundle service activate-plan org.example.worker --json
+# Review exact installed sha256 D, publisher P, and activation_plan_sha256 H.
+bundle service activate org.example.worker --expected-digest D --expected-publisher P --expected-plan-sha256 H --confirm --json
+```
+
+The plan is advisory, root-only and passive. It requires both exact local
+record/unit/marker target absence and authenticated manager negative
+observations (`GetUnit` NoSuchUnit, `GetUnitFileState` FileNotFound and
+empty persistent/runtime `GetUnitFileLinks`), not
+just a missing local filename or an unloaded unit. The versioned activation
+plan hash binds actual installed record/code/current-policy/account evidence,
+actual guard and native path/lookup absence witnesses, actual stable manager
+bus/PID1/boot epoch and ordered paths, genuine own cgroup2 absence/empty
+witness, exact generated unit text and its hash.
+It does not include a caller's bus unique name, connection FD or process ID.
+It is not a transferable or durable grant. Apply acquires a fresh exclusive
+proof on the original held Store root, recomputes exact D/P/H and checks
+current manager/native absence before any stage. New definition only: an
+existing record/unit, foreign definition, incomplete prior attempt or pending
+marker is not adopted or implicitly repaired.
+
+The operation durably publishes the root-owned mode0600 per-service
+`activations/T.pending` uncertainty fence **first**. It then stages and
+publishes the canonical mode0600 historical `activations/T.json` record,
+followed by exact root:root0644 `/etc/systemd/system/bundle-service-T.service`
+without replacement. The canonical record contains the approved plan body,
+its exact hash, historical and current policy/installed-record audit hashes,
+exact generated unit text and hash, and explicit `boot:null`; it is not a
+current approval. Each file uses an exclusively created inert hidden stage,
+exact original held FD/bytes/metadata and no-replace rename with file/parent/
+ancestor durability checks. The exact fence and record/unit successor pins,
+not a regenerated absence plan, authorize each transition. A single
+complete positive native/trust/manager lookup recheck per visible
+publication verifies the actual tree, current policy and guard, with
+final authenticated same-session observation and short original custody
+immediately before each namespace attempt. Inert stages do not require
+another duplicate content scan. No hook, arbitrary
+unit text, author-supplied host path or foreign unit is accepted.
+
+Only after the durable pair and complete current local proof does Bundle
+release the **same original** exclusive Store lock FD. It performs exactly
+one authenticated systemd `RefUnit` configuration reference on the same
+retained manager connection, then verifies the exact actual unit configuration
+and disabled, inactive, idle (no jobs or PIDs) observation in the same epoch.
+It does not request LoadUnit, daemon-reload, UnrefUnit, StartUnit, EnableUnit,
+or retry a failed/uncertain operation. The connection-bound reference is
+released on connection close; systemd may garbage-collect an inactive loaded
+unit. Bundle attempts one nonblocking reacquisition of the same original
+Store lock and rechecks current positive authority, manager epoch, exact
+original record/unit/fence and local lookup proof before clearing the exact
+owned marker. The final observation is correlated to the same retained
+client reference and the SHA-256 of the original canonical held pending
+marker (including its nonce), not to the stable plan hash alone.
+A final observed disabled/inactive configuration is only a
+point-in-time **definition** result, not a running or ready payload. An
+independent root administrator can change or start units outside Bundle.
+
+### Definition receipts and uncertainty
+
+`definition_ready` (exit 0) means the exact local pair was confirmed durable,
+manager definition was observed disabled/inactive/idle and the original fence
+was confirmed cleared. `blocked` (1) means no stage attempt by this invocation;
+it says nothing about prior objects. `partial`, `publication_unknown`, and
+`definition_written_manager_unverified` (2) distinguish an incomplete staging
+or local publication, an ambiguous publication/durability or marker clear,
+and a durable pair without a fully verified final manager definition/fence
+completion. If the final local observation fails **after confirmed durable
+marker clear**, `definition_clear_confirmed_local_unverified` (2) explicitly
+reports confirmed clear but no complete current definition result; the original
+pending marker is not presumed preserved. No automatic replay is attempted.
+If the fixed remaining time budget is unavailable, the receipt uses
+`definition_time_budget_unavailable` without changing its actual
+phase and recorded durability. The receipt includes fixed phase/reason codes, separate
+`pending_durability`, `pending_clear`, `record_durability`, `unit_durability`,
+`manager_reference_attempted`, `manager_observation`, and false
+`start_requested`, `enable_requested`, `reload_requested`, `boot_authorized`.
+A `not_attempted` or `unknown` durability field never proves path absence.
+A failed manager reference or final manager recheck may additionally report
+`manager_reference_diagnostic` with fixed stage/error codes, a known property
+name when applicable, and separate historical evidence of the wire attempt,
+completed send and authenticated acknowledgement. Acknowledgement is not
+configuration verification, fence clearance or permission to retry.
+
+A pending marker blocks further cooperating lifecycle operations for that
+exact service until explicit independent administrator diagnosis. An unknown
+marker/publication, interrupted operation or ambiguous manager result is never
+replayed, adopted, automatically unlinked or repaired. Other valid per-service
+fences do not become authority for this service. The local pair and pending
+stage may remain on partial/unknown results; the operation is not a
+cross-filesystem atomic transaction. Even if a marker clear was attempted,
+uncertain durability is reported as unknown, not success. No automatic
+recovery/removal/start/stop/enable/restart/update/rollback command is introduced
+in this definition-only stage. Future reduction must use its exact historical
+record and actual owned unit, not revived current publisher or policy trust.

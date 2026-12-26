@@ -4,7 +4,6 @@
 //! When activation is added it must reacquire the actual store exclusively,
 //! recompute this proof and the entire guard/unit/activation-target composite,
 //! and compare the exact user-approved H; never upgrade this shared lock.
-#![allow(dead_code)] // Dormant until the separate activation integration.
 
 use super::{
     Administrator, Inventory, Leaf, Record, RecordPin, Root, Witness,
@@ -88,8 +87,16 @@ impl<'a> InstalledAuthority<'a> {
     /// A passive plan may only acquire the shared lock. Invalid IDs are
     /// rejected before looking up any store paths. Nothing is provisioned.
     pub(in crate::service) fn open(admin: &'a Administrator, id: &str) -> Result<Self> {
+        Self::capture(admin, id, false)
+    }
+    /// Only the internal exact definition transaction may acquire a fresh
+    /// exclusive proof. Never upgrade or reuse a shared plan instance.
+    pub(super) fn open_exclusive(admin: &'a Administrator, id: &str) -> Result<Self> {
+        Self::capture(admin, id, true)
+    }
+    fn capture(admin: &'a Administrator, id: &str, exclusive: bool) -> Result<Self> {
         let token = token(id)?;
-        let root = Root::open(&admin.0, false)?;
+        let root = Root::open(&admin.0, exclusive)?;
         let inventory = Inventory::open(&admin.0, &root, &token, READ_FD_RESERVE)?;
         admin.0.fd_headroom(READ_FD_RESERVE)?;
         let record_pin = inventory
@@ -141,6 +148,40 @@ impl<'a> InstalledAuthority<'a> {
         Ok(proof)
     }
 
+    pub(super) fn root(&self) -> &Root {
+        &self.root
+    }
+    pub(super) fn admin(&self) -> &super::Admin {
+        &self.admin.0
+    }
+    pub(super) fn administrator(&self) -> &Administrator {
+        self.admin
+    }
+    /// Only these actual mounted prefixes can appear as mount-unit
+    /// dependencies for the fixed qualified RootDirectory route. The
+    /// signed object/tree has no foreign nested mounts. The names are
+    /// systemd's fixed path escaping, not caller-supplied unit names.
+    pub(super) fn actual_mount_dependencies(&self) -> Result<Vec<String>> {
+        self.root.current(&self.admin.0)?;
+        let marks = self.root.var.stamps().collect::<Vec<_>>();
+        let names = [
+            "-.mount",
+            "var.mount",
+            "var-lib.mount",
+            "var-lib-bundle\\x2dservices.mount",
+        ];
+        if marks.len() != names.len() {
+            return Err(CHANGED.into());
+        }
+        let mut mounted = vec![names[0].to_owned()];
+        for index in 1..marks.len() {
+            if marks[index].id.mount != marks[index - 1].id.mount {
+                mounted.push(names[index].to_owned());
+            }
+        }
+        self.root.current(&self.admin.0)?;
+        Ok(mounted)
+    }
     fn record_pin(&self) -> Result<&RecordPin> {
         self.inventory
             .records
@@ -217,21 +258,39 @@ impl<'a> InstalledAuthority<'a> {
     /// Never use this method as a substitute for the future exclusive proof.
     pub(in crate::service) fn revalidate(&self) -> Result<()> {
         let admin = &self.admin.0;
-        let stable = || -> Result<()> {
-            self.root.current(admin)?;
-            self.policy.current(&self.root.policy.file)?;
-            self.inventory.current(&self.root, None, None, None)?;
-            self.account.current()?;
-            self.inventory
-                .account_available(&self.token, &self.account.account)?;
-            self.policy.current(&self.root.policy.file)?;
-            self.root.current(admin)
-        };
-        stable()?;
-        let r = self.record_pin()?;
+        self.current_stable()?;
         let o = self.object()?;
         self.stored
             .current(admin, &self.root.objects.file, &o.leaf, &o.file)?;
+        self.current_authorization()?;
+        self.current_stable()?;
+        self.current_custody_witness()
+    }
+
+    /// Immediately after the final authenticated manager drain, recheck
+    /// the same original native objects, record, raw current policy and
+    /// account; a normal concurrent administrative revocation must block
+    /// publication. This is NOT a substitute for the complete immutable
+    /// package/tree byte proof in revalidate() at each actual cutover.
+    pub(super) fn revalidate_custody(&self) -> Result<()> {
+        self.current_stable()?;
+        self.current_authorization()?;
+        self.current_custody_witness()
+    }
+
+    fn current_stable(&self) -> Result<()> {
+        let admin = &self.admin.0;
+        self.root.current(admin)?;
+        self.policy.current(&self.root.policy.file)?;
+        self.inventory.current(&self.root, None, None, None)?;
+        self.account.current()?;
+        self.inventory
+            .account_available(&self.token, &self.account.account)?;
+        self.policy.current(&self.root.policy.file)?;
+        self.root.current(admin)
+    }
+    fn current_authorization(&self) -> Result<()> {
+        let r = self.record_pin()?;
         verify_record(
             &r.record,
             &self.token,
@@ -246,7 +305,10 @@ impl<'a> InstalledAuthority<'a> {
         self.policy
             .policy
             .authorize_with_approval(self.snapshot())?;
-        stable()?;
+        Ok(())
+    }
+    fn current_custody_witness(&self) -> Result<()> {
+        let o = self.object()?;
         self.stored
             .check_custody(&self.root.objects.file, &o.leaf, &o.file)?;
         if witness(

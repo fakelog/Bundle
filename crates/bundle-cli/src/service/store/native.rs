@@ -1,10 +1,13 @@
 //! Descriptor-only native service store authority. Never resolve a caller's
 //! storage root, use a pathname cleanup, or execute package content.
-// Dormant authenticated host endpoint proof; no public command connects.
+// Authenticated native host/manager and distribution guard proofs.
+mod guard_pin;
 #[allow(dead_code)]
 mod manager_host;
-pub(in crate::service) use manager_host::HostProof;
 use bundle_core::Result;
+pub(super) use guard_pin::GuardPin;
+pub(in crate::service::store) use manager_host::CgroupPin;
+pub(in crate::service) use manager_host::{AdministratorAnchor, HostProof};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -501,6 +504,11 @@ impl UnitDirectory {
             return Err(CHANGED.into());
         }
         same_root()
+    }
+    pub(super) fn sync_ancestors(&self, admin: &Admin) -> Result<()> {
+        self.current(admin)?;
+        self.route.sync_ancestors()?;
+        self.current(admin)
     }
     pub(super) fn end(&self) -> &File {
         self.route.end()

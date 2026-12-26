@@ -1,11 +1,7 @@
-//! Separate Service Bundle authoring, verification and exact root installation.
-//! No startup, desktop opener, trust enrollment or service account creation.
-// Dormant pure/observational service components; no command calls them.
-#[allow(dead_code)]
+//! Separate service authoring, exact root installation and disabled unit definition.
+//! No process startup, boot enablement, desktop opener or trust enrollment.
 mod activation_plan;
-#[allow(dead_code)]
 mod manager;
-#[allow(dead_code)]
 mod manager_transport;
 mod store;
 use bundle_core::{Result, service::Manifest};
@@ -24,13 +20,16 @@ const HELP: &str =
   bundle service verify FILE [--json]
   bundle service plan FILE [--json]
   bundle service install FILE --expected-digest D --expected-publisher P --expected-plan-sha256 H --confirm [--json]
+  bundle service activate-plan ID [--json]
+  bundle service activate ID --expected-digest D --expected-publisher P --expected-plan-sha256 H --confirm [--json]
 
 Pack and sign are ordinary non-root authoring operations.
 Verify supports root and ordinary users; verification is sealed in memory.
 Unsigned verification is structural only. Plan and install require root, an
 explicit signed-artifact policy and an exact reviewed install plan. Installation
 materializes files only; it never creates units, reloads or starts services.
-See docs/service-v1.md for required administrator provisioning.";
+Activate-plan/activate are separate root-only disabled unit definition operations.
+They do not start, enable at boot or establish payload readiness. See docs/service-v1.md for required administrator provisioning.";
 
 fn regular(path: &Path) -> Result<std::fs::File> {
     // Explicit no-symlink regular O_PATH acquisition, native inode stamp,
@@ -147,6 +146,14 @@ fn install(path: &Path, digest: &str, publisher: &str, plan_sha: &str, json: boo
     }
 }
 
+fn activation_plan(id: &str, json: bool) -> Result<()> {
+    output(&store::activation_plan(id)?, json, 0)
+}
+fn activate(id: &str, digest: &str, publisher: &str, plan_sha: &str, json: bool) -> Result<()> {
+    let report = store::activate_definition(id, digest, publisher, plan_sha, true)?;
+    output(&report, json, report.exit_code())
+}
+
 pub(super) fn command(args: &[OsString]) -> Result<()> {
     match args {
         [] => println!("{HELP}"),
@@ -187,6 +194,36 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
         {
             install(
                 path.as_ref(),
+                super::text(digest)?,
+                super::text(publisher)?,
+                super::text(plan_sha)?,
+                !tail.is_empty(),
+            )?;
+        }
+        [cmd, id] if cmd == "activate-plan" => activation_plan(super::text(id)?, false)?,
+        [cmd, id, flag] if cmd == "activate-plan" && flag == "--json" => {
+            activation_plan(super::text(id)?, true)?
+        }
+        [
+            cmd,
+            id,
+            df,
+            digest,
+            pf,
+            publisher,
+            hf,
+            plan_sha,
+            confirm,
+            tail @ ..,
+        ] if cmd == "activate"
+            && df == "--expected-digest"
+            && pf == "--expected-publisher"
+            && hf == "--expected-plan-sha256"
+            && confirm == "--confirm"
+            && (tail.is_empty() || matches!(tail,[flag] if flag=="--json")) =>
+        {
+            activate(
+                super::text(id)?,
                 super::text(digest)?,
                 super::text(publisher)?,
                 super::text(plan_sha)?,

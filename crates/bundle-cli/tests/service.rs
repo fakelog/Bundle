@@ -193,4 +193,65 @@ fn service_cli_pack_sign_verify_are_data_only() {
     ]);
     assert!(!missing_confirmation.status.success());
     assert!(missing_confirmation.stdout.is_empty());
+
+    // Definition commands authenticate root before any actual store/guard
+    // or manager work. This fixture is deliberately ordinary non-root.
+    let id = p("org.example.worker");
+    let activate_plan = run(&[p("service"), p("activate-plan"), id, p("--json")]);
+    assert!(!activate_plan.status.success());
+    assert!(String::from_utf8_lossy(&activate_plan.stderr).contains("root UID/GID"));
+    let activate = run(&[
+        p("service"),
+        p("activate"),
+        id,
+        p("--expected-digest"),
+        d,
+        p("--expected-publisher"),
+        publisher,
+        p("--expected-plan-sha256"),
+        p(&expected),
+        p("--confirm"),
+        p("--json"),
+    ]);
+    assert_eq!(activate.status.code(), Some(1));
+    let definition: serde_json::Value = serde_json::from_slice(&activate.stdout).unwrap();
+    assert_eq!(definition["status"], "blocked");
+    assert_eq!(definition["phase"], "preflight");
+    assert_eq!(definition["pending_durability"], "not_attempted");
+    assert_eq!(definition["record_durability"], "not_attempted");
+    assert_eq!(definition["unit_durability"], "not_attempted");
+    for key in [
+        "manager_reference_attempted",
+        "start_requested",
+        "enable_requested",
+        "reload_requested",
+        "boot_authorized",
+    ] {
+        assert_eq!(definition[key], false);
+    }
+    let invalid = run(&[
+        p("service"),
+        p("activate-plan"),
+        p("../foreign"),
+        p("--json"),
+    ]);
+    assert!(!invalid.status.success());
+    assert!(invalid.stdout.is_empty());
+    let unconfirmed = run(&[
+        p("service"),
+        p("activate"),
+        id,
+        p("--expected-digest"),
+        d,
+        p("--expected-publisher"),
+        publisher,
+        p("--expected-plan-sha256"),
+        p(&expected),
+        p("--json"),
+    ]);
+    assert!(!unconfirmed.status.success());
+    assert!(unconfirmed.stdout.is_empty());
+    for absent_cmd in ["start", "enable", "reload"] {
+        assert!(!run(&[p("service"), p(absent_cmd), id]).status.success());
+    }
 }

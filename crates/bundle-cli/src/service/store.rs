@@ -1,7 +1,10 @@
 //! Explicit file-only service installation. The root-owned record is the last
 //! publication; an orphan is not an installation and is never auto-adopted.
-//! No unit, daemon reload, start, enable, service account creation or data I/O.
+//! Definition-only activation is separate; no daemon reload, process start,
+//! boot enablement, account creation or service data-content I/O.
 mod account;
+mod activation;
+mod definition_files;
 mod definition_targets;
 mod installed;
 mod materialize;
@@ -10,19 +13,18 @@ mod pending_fence;
 mod policy;
 mod unit_evidence;
 use account::{Account, AccountPin};
+pub(super) use activation::{
+    PublishedDefinition, activate as activate_definition, plan as activation_plan,
+};
 use bundle_core::{Result, service::Manifest};
 use bundle_format::service::VerifiedServiceSnapshot;
-// Local negative target evidence only; manager/guard and writes are not wired.
-#[allow(unused_imports)]
+// Local negative target evidence is one component of exact definition.
 pub(super) use definition_targets::LocalDefinitionTargets;
-// The positive installed-authority adapter is dormant until a separately
-// reviewed activation transaction composes this held proof with manager state.
-#[allow(unused_imports)]
-pub(super) use installed::{
-    AccountEvidence, CurrentPolicyEvidence, InstalledAuthority, InstalledEvidence,
-};
-pub(super) use native::HostProof;
+// Exact positive installed authority is composed with manager state only
+// by the definition transaction; not authority to run a payload.
+pub(super) use installed::{AccountEvidence, InstalledAuthority};
 use native::{Admin, CHANGED, Route, Stamp};
+pub(super) use native::{AdministratorAnchor, HostProof};
 use policy::{Effective, PolicyPin, hex, token, valid_sha};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};

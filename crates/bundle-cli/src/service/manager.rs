@@ -353,9 +353,11 @@ const UNIT_EMPTY_ARRAYS: &[&str] = &[
 ];
 type Condition = (String, bool, bool, String, i32);
 
-// The generated service has only default dependencies and path-induced
-// mounts. Retain the *actual* candidate mount units for later exact native
-// mount-ancestry validation; a suffix alone cannot authorize a dependency.
+// v257 unit.c adds WorkingDirectory=/ to RequiresMountsFor and the
+// fixed RootDirectory to WantsMountsFor. The generated service cannot
+// choose arbitrary foreign dependencies. Retain candidates for the
+// later exact native mount boundary proof; lexical candidates alone
+// do not establish that these paths are actual mounts.
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct ForwardDependencies {
     requires: Vec<String>,
@@ -369,18 +371,45 @@ impl ForwardDependencies {
         &self.wants
     }
 }
-fn dependency_candidates(p: &mut Properties, name: &'static str) -> Checked<Vec<String>> {
-    let mut units: Vec<String> = p.take(name)?;
-    if units.len() > MAX_DEPENDENCIES
-        || units.iter().any(|unit| {
-            unit.len() > 255
-                || !unit
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b":_.-\\x".contains(&b))
-                || !(matches!(unit.as_str(), "sysinit.target" | "system.slice")
-                    || unit.ends_with(".mount"))
-        })
+fn mount_prefix_units(root: &str) -> Checked<Vec<String>> {
+    let digest = root
+        .strip_prefix("/var/lib/bundle-services/objects/")
+        .and_then(|tail| tail.strip_suffix("/root"))
+        .ok_or(CheckError::Mismatch("WantsMountsFor"))?;
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
+        return Err(CheckError::Mismatch("WantsMountsFor"));
+    }
+    // The validated fixed root path contains only known ASCII components
+    // and a lowercase hex digest. systemd path-unit escaping maps slash to
+    // '-' and escapes a literal '-' as '\x2d' in the unit name.
+    let mut names = vec!["-.mount".to_owned()];
+    let mut prefix = String::new();
+    for component in root[1..].split('/') {
+        if !prefix.is_empty() {
+            prefix.push('-');
+        }
+        for b in component.bytes() {
+            if b == b'-' {
+                prefix.push_str("\\x2d");
+            } else {
+                prefix.push(char::from(b));
+            }
+        }
+        names.push(format!("{prefix}.mount"));
+    }
+    Ok(names)
+}
+fn dependency_candidates(
+    p: &mut Properties,
+    name: &'static str,
+    allowed: &[String],
+) -> Checked<Vec<String>> {
+    let mut units: Vec<String> = p.take(name)?;
+    if units.len() > MAX_DEPENDENCIES || units.iter().any(|unit| !allowed.contains(unit)) {
         return Err(CheckError::Mismatch(name));
     }
     units.sort_unstable();
@@ -401,6 +430,8 @@ pub(super) struct UnitObservation {
     freezer: Freezer,
     job: Job,
     invocation_id: [u8; 16],
+    requires_mounts_for: Vec<String>,
+    wants_mounts_for: Vec<String>,
     dependencies: ForwardDependencies,
 }
 impl UnitObservation {
@@ -424,6 +455,43 @@ impl UnitObservation {
     }
     pub(super) fn dependencies(&self) -> &ForwardDependencies {
         &self.dependencies
+    }
+    pub(super) fn requires_mounts_for(&self) -> &[String] {
+        &self.requires_mounts_for
+    }
+    pub(super) fn wants_mounts_for(&self) -> &[String] {
+        &self.wants_mounts_for
+    }
+    pub(super) fn match_expectation(&self, expectation: &ManagerExpectation<'_>) -> Checked<()> {
+        self.key.match_expectation(expectation)?;
+        if self.wants_mounts_for != [expectation.root_directory()] {
+            return Err(CheckError::Mismatch("WantsMountsFor"));
+        }
+        Ok(())
+    }
+    /// The caller must supply the independently captured actual native
+    /// mount-boundary set from the held installed authority, not these
+    /// reported names. This only compares the two exact typed inventories;
+    /// it does not prove active mounts or authorize a manager operation.
+    pub(super) fn check_actual_mount_dependencies(&self, actual: &[String]) -> Checked<()> {
+        let possible = mount_prefix_units(&self.wants_mounts_for[0])?;
+        if actual.len() > possible.len()
+            || !actual.iter().any(|name| name == "-.mount")
+            || actual.iter().any(|name| !possible.contains(name))
+            || self
+                .dependencies
+                .wants
+                .iter()
+                .any(|name| !actual.contains(name))
+        {
+            return Err(CheckError::Mismatch("Wants/native mount boundaries"));
+        }
+        let mut distinct = actual.to_vec();
+        distinct.sort_unstable();
+        if distinct.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(CheckError::Mismatch("Wants/native mount boundaries"));
+        }
+        Ok(())
     }
 }
 
@@ -450,9 +518,29 @@ pub(super) fn check_unit_reply(
         FileState::Enabled => p.equal("WantedBy", vec!["multi-user.target".to_owned()])?,
     }
     p.equal("Conflicts", vec!["shutdown.target".to_owned()])?;
+    let requires_mounts_for: Vec<String> = p.take("RequiresMountsFor")?;
+    if requires_mounts_for != ["/"] {
+        return Err(CheckError::Mismatch("RequiresMountsFor"));
+    }
+    let wants_mounts_for: Vec<String> = p.take("WantsMountsFor")?;
+    let [wanted_root] = wants_mounts_for.as_slice() else {
+        return Err(CheckError::Mismatch("WantsMountsFor"));
+    };
+    let wanted_candidates = mount_prefix_units(wanted_root)?;
+    let required_candidates = vec![
+        "sysinit.target".to_owned(),
+        "system.slice".to_owned(),
+        "-.mount".to_owned(),
+    ];
+    let requires = dependency_candidates(&mut p, "Requires", &required_candidates)?;
+    if !requires.iter().any(|unit| unit == "sysinit.target")
+        || !requires.iter().any(|unit| unit == "system.slice")
+    {
+        return Err(CheckError::Mismatch("Requires"));
+    }
     let dependencies = ForwardDependencies {
-        requires: dependency_candidates(&mut p, "Requires")?,
-        wants: dependency_candidates(&mut p, "Wants")?,
+        requires,
+        wants: dependency_candidates(&mut p, "Wants", &wanted_candidates)?,
     };
 
     let active: String = p.take("ActiveState")?;
@@ -461,10 +549,21 @@ pub(super) fn check_unit_reply(
     let freezer = freezer(p.take("FreezerState")?)?;
     let (job_id, job_path): (u32, OwnedObjectPath) = p.take("Job")?;
     let job = job(job_id, job_path.as_str())?;
-    let invocation_id: [u8; 16] = p
-        .take::<Vec<u8>>("InvocationID")?
-        .try_into()
-        .map_err(|_| CheckError::Mismatch("InvocationID"))?;
+    // systemd's Unit.InvocationID getter represents a null ID128 by
+    // an empty ay, not by sixteen zero bytes (v257 bus_property_get_id128).
+    // Keep this property decoder distinct from GetUnitByPIDFD's raw ID128.
+    let invocation: Vec<u8> = p.take("InvocationID")?;
+    let invocation_id: [u8; 16] = if invocation.is_empty() {
+        [0; 16]
+    } else {
+        let id: [u8; 16] = invocation
+            .try_into()
+            .map_err(|_| CheckError::Mismatch("InvocationID"))?;
+        if id == [0; 16] {
+            return Err(CheckError::Mismatch("InvocationID"));
+        }
+        id
+    };
     if phase == UnitPhase::Running && invocation_id == [0; 16] {
         return Err(CheckError::Mismatch("InvocationID"));
     }
@@ -475,6 +574,8 @@ pub(super) fn check_unit_reply(
         freezer,
         job,
         invocation_id,
+        requires_mounts_for,
+        wants_mounts_for,
         dependencies,
     })
 }
@@ -775,7 +876,7 @@ pub(super) fn check_service_reply(
     unit: UnitObservation,
     reply: &Message,
 ) -> Checked<LoadedObservation> {
-    unit.key.match_expectation(expectation)?;
+    unit.match_expectation(expectation)?;
     let mut p = Properties::decode(reply)?;
     p.strings(SERVICE_STRINGS)?;
     p.bools(SERVICE_TRUE, true)?;
@@ -868,7 +969,13 @@ pub(super) fn check_service_reply(
     p.equal("TimeoutStopUSec", 20_000_000u64)?;
     p.equal("KillSignal", libc::SIGTERM)?;
     p.equal("FinalKillSignal", libc::SIGKILL)?;
-    p.equal("WatchdogUSec", 0u64)?;
+    // v257 initializes the effective watchdog duration to USEC_INFINITY
+    // until a service actually starts. Both zero and UINT64_MAX disable
+    // the timer (timestamp_is_set); every finite positive duration fails.
+    let watchdog: u64 = p.take("WatchdogUSec")?;
+    if !matches!(watchdog, 0 | u64::MAX) {
+        return Err(CheckError::Mismatch("WatchdogUSec"));
+    }
     // A force-status restart overrides Restart=no in systemd; all three
     // exit-status sets must be the default empty pair.
     for name in [
@@ -986,9 +1093,13 @@ mod tests {
         texts(
             &mut p,
             "Requires",
-            &["system.slice", "sysinit.target", "var.mount"],
+            &["system.slice", "sysinit.target", "-.mount"],
         );
-        texts(&mut p, "Wants", &[]);
+        texts(&mut p, "Wants", &["var.mount"]);
+        texts(&mut p, "RequiresMountsFor", &["/"]);
+        let plan = test_activation_plan();
+        let root = plan.manager_expectation().root_directory();
+        texts(&mut p, "WantsMountsFor", &[&root]);
         text(&mut p, "ActiveState", "inactive");
         text(&mut p, "SubState", "dead");
         text(&mut p, "FreezerState", "running");
@@ -997,7 +1108,7 @@ mod tests {
             "Job",
             (0u32, OwnedObjectPath::try_from("/").unwrap()),
         );
-        put(&mut p, "InvocationID", vec![0u8; 16]);
+        put(&mut p, "InvocationID", Vec::<u8>::new());
         p
     }
     fn syscall_list() -> Vec<String> {
@@ -1127,7 +1238,8 @@ mod tests {
         put(&mut p, "TimeoutStopUSec", 20_000_000u64);
         put(&mut p, "KillSignal", libc::SIGTERM);
         put(&mut p, "FinalKillSignal", libc::SIGKILL);
-        put(&mut p, "WatchdogUSec", 0u64);
+        // Fresh, never-started v257 Service.WatchdogUSec is infinity.
+        put(&mut p, "WatchdogUSec", u64::MAX);
         for name in [
             "RestartForceExitStatus",
             "RestartPreventExitStatus",
@@ -1187,9 +1299,19 @@ mod tests {
         assert_eq!(got.unit().invocation_id(), &[0; 16]);
         assert_eq!(
             got.unit().dependencies().requires(),
-            &["sysinit.target", "system.slice", "var.mount"]
+            &["-.mount", "sysinit.target", "system.slice"]
         );
-        assert!(got.unit().dependencies().wants().is_empty());
+        assert_eq!(got.unit().dependencies().wants(), &["var.mount"]);
+        assert_eq!(got.unit().requires_mounts_for(), &["/"]);
+        assert_eq!(
+            got.unit().wants_mounts_for(),
+            &[expectation.root_directory()]
+        );
+        assert!(
+            got.unit()
+                .check_actual_mount_dependencies(&["-.mount".into(), "var.mount".into()])
+                .is_ok()
+        );
         assert_eq!(got.main_pid(), 0);
         assert_eq!(got.control_pid(), 0);
         assert_eq!(got.outcome(), ServiceOutcome::Success);
@@ -1445,6 +1567,48 @@ mod tests {
     }
 
     #[test]
+    fn watchdog_effective_duration_accepts_only_disabled_sentinels() {
+        let plan = test_activation_plan();
+        let expectation = plan.manager_expectation();
+        let key = UnitKey::from_id(expectation.id()).unwrap();
+        let check =
+            |m: &PropertyMap| check_service_reply(&expectation, observation(&key), &reply(m));
+        let mut m = service_map(&expectation);
+        assert!(check(&m).is_ok()); // Fresh infinity.
+        put(&mut m, "WatchdogUSec", 0u64);
+        assert!(check(&m).is_ok()); // Disabled after a start.
+        for finite in [1u64, 1_000_000, u64::MAX - 1] {
+            put(&mut m, "WatchdogUSec", finite);
+            assert_eq!(check(&m).unwrap_err(), CheckError::Mismatch("WatchdogUSec"));
+        }
+        put(&mut m, "WatchdogUSec", 0u32);
+        assert_eq!(
+            check(&m).unwrap_err(),
+            CheckError::WrongType("WatchdogUSec")
+        );
+    }
+
+    #[test]
+    fn unit_invocation_id_uses_canonical_nullable_id128_wire() {
+        let plan = test_activation_plan();
+        let key = UnitKey::from_id(plan.manager_expectation().id()).unwrap();
+        let mut u = unit_map(&key, FileState::Disabled);
+        let check = |map: &PropertyMap| check_unit_reply(&key, FileState::Disabled, &reply(map));
+        assert_eq!(*check(&u).unwrap().invocation_id(), [0; 16]);
+        for invalid in [vec![0x55u8; 1], vec![0x55; 15], vec![0; 16], vec![0x55; 17]] {
+            put(&mut u, "InvocationID", invalid);
+            assert_eq!(check(&u).unwrap_err(), CheckError::Mismatch("InvocationID"));
+        }
+        text(&mut u, "InvocationID", "");
+        assert_eq!(
+            check(&u).unwrap_err(),
+            CheckError::WrongType("InvocationID")
+        );
+        put(&mut u, "InvocationID", vec![0x55u8; 16]);
+        assert_eq!(*check(&u).unwrap().invocation_id(), [0x55; 16]);
+    }
+
+    #[test]
     fn actual_running_fields_are_not_guard_or_payload_identity() {
         let plan = test_activation_plan();
         let expectation = plan.manager_expectation();
@@ -1459,6 +1623,7 @@ mod tests {
         put(&mut u, "InvocationID", vec![0x55u8; 16]);
         let get_unit = || check_unit_reply(&key, FileState::Disabled, &reply(&u)).unwrap();
         let mut s = service_map(&expectation);
+        put(&mut s, "WatchdogUSec", 0u64); // Disabled configured duration after startup.
         put(&mut s, "MainPID", 555u32);
         put(&mut s, "UID", expectation.uid());
         put(&mut s, "GID", expectation.gid());
@@ -1541,5 +1706,63 @@ mod tests {
             Properties::decode(&reply(&m)),
             Err(CheckError::InvalidReply)
         ));
+    }
+
+    #[test]
+    fn mount_requirements_and_dependencies_are_exact_candidates_not_authority() {
+        let plan = test_activation_plan();
+        let expectation = plan.manager_expectation();
+        let key = UnitKey::from_id(expectation.id()).unwrap();
+        let root = expectation.root_directory();
+        let lexical = mount_prefix_units(&root).unwrap();
+        assert_eq!(lexical[0], "-.mount");
+        assert!(lexical.contains(&"var-lib-bundle\\x2dservices.mount".to_owned()));
+        assert!(!lexical.contains(&"var-lib-bundle-services.mount".to_owned()));
+        let got = observation(&key);
+        assert!(got.match_expectation(&expectation).is_ok());
+        assert!(
+            got.check_actual_mount_dependencies(&["-.mount".into(), "var.mount".into()])
+                .is_ok()
+        );
+        for actual in [
+            vec!["-.mount".into()],
+            vec!["var.mount".into()],
+            vec!["-.mount".into(), "var.mount".into(), "foreign.mount".into()],
+            vec!["-.mount".into(), "var.mount".into(), "var.mount".into()],
+        ] {
+            assert!(got.check_actual_mount_dependencies(&actual).is_err());
+        }
+        for (name, values) in [
+            ("RequiresMountsFor", vec!["/var"]),
+            ("WantsMountsFor", vec!["/host/root"]),
+            ("Requires", vec!["sysinit.target"]),
+            (
+                "Requires",
+                vec!["sysinit.target", "system.slice", "var.mount"],
+            ),
+            ("Wants", vec!["sysinit.target"]),
+            ("Wants", vec!["foreign.mount"]),
+            ("Wants", vec!["var-lib-bundle-services.mount"]),
+        ] {
+            let mut m = unit_map(&key, FileState::Disabled);
+            texts(&mut m, name, &values);
+            assert_eq!(
+                check_unit_reply(&key, FileState::Disabled, &reply(&m)).unwrap_err(),
+                CheckError::Mismatch(name)
+            );
+        }
+        let mut m = unit_map(&key, FileState::Disabled);
+        let other_root = format!("/var/lib/bundle-services/objects/{}/root", "aa".repeat(32));
+        texts(&mut m, "WantsMountsFor", &[&other_root]);
+        let other_unit = check_unit_reply(&key, FileState::Disabled, &reply(&m)).unwrap();
+        assert_eq!(
+            other_unit.match_expectation(&expectation),
+            Err(CheckError::Mismatch("WantsMountsFor"))
+        );
+        assert_eq!(
+            check_service_reply(&expectation, other_unit, &reply(&service_map(&expectation)))
+                .unwrap_err(),
+            CheckError::Mismatch("WantsMountsFor")
+        );
     }
 }

@@ -11,8 +11,7 @@ use bundle_fs::tree;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-// Historical codec only; no public command or activation authority.
-#[allow(dead_code)]
+// Strict historical codec: no persisted positive activation authority.
 mod record;
 #[allow(unused_imports)]
 pub(super) use record::{ActivationRecord, MAX_ACTIVATION_RECORD_BYTES, MAX_DEFINITION_UNIT_BYTES};

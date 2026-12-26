@@ -4,15 +4,18 @@
 //! actual UnitPath, manager, aliases, drop-ins, masks or dependency links.
 //! No manager call or definition publication. The exclusively held pending
 //! fence primitive provides narrow exact stage/marker successors only.
-#![allow(dead_code)] // Dormant until exact positive/negative proof integration.
 use super::{
     Leaf, Root, Witness,
+    definition_files::{DefinitionStage, PublishedFile},
     native::{self, Admin, CHANGED, Identity, Stamp, UnitDirectory},
-    pending_fence::{self, PendingFence, PendingStage},
+    pending_fence::{self, DefinitionRecordSlot, PendingFence, PendingStage},
     policy::valid_sha,
 };
 use bundle_core::Result;
-use std::ffi::CString;
+use std::{
+    ffi::{CStr, CString},
+    fs::File,
+};
 
 const DOMAIN: &[u8] = b"Bundle.ServiceLocalDefinitionTargets.v1\0";
 
@@ -20,16 +23,16 @@ const DOMAIN: &[u8] = b"Bundle.ServiceLocalDefinitionTargets.v1\0";
 /// stages must start root:root0600 with an inert exclusively created name;
 /// the final unit is readable 0644, the root record remains 0600. This
 /// enum has no file access, staging or rename operation.
-#[derive(Clone, Copy)]
-enum FileRole {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FileRole {
     ActivationRecord,
     UnitDefinition,
 }
 impl FileRole {
-    fn initial_mode(self) -> u32 {
+    pub(super) fn initial_mode(self) -> u32 {
         0o600
     }
-    fn final_mode(self) -> u32 {
+    pub(super) fn final_mode(self) -> u32 {
         match self {
             Self::ActivationRecord => 0o600,
             Self::UnitDefinition => 0o644,
@@ -48,7 +51,7 @@ impl FileRole {
 }
 /// Strict grammar shared with native::random_stage's inert hidden names.
 /// No valid systemd unit suffix or actual destination leaf can result.
-fn inert_stage_name(name: &str) -> bool {
+pub(super) fn inert_stage_name(name: &str) -> bool {
     name.strip_prefix(".stage-").is_some_and(|suffix| {
         suffix.len() == 32
             && suffix
@@ -71,6 +74,18 @@ impl Names {
             pending: native::name(&format!("{token}.pending"))?,
         })
     }
+}
+
+/// Exact allowed local typed transition after the first durable marker.
+/// A stage or published successor must be its original held proof; the
+/// caller can never pass an arbitrary allowed name or skip a target.
+#[derive(Clone, Copy)]
+pub(super) enum DefinitionPhase<'a> {
+    Fenced,
+    RecordStaging(&'a DefinitionStage),
+    RecordPublished(&'a PublishedFile),
+    UnitStaging(&'a PublishedFile, &'a DefinitionStage),
+    PairPublished(&'a PublishedFile, &'a PublishedFile),
 }
 
 /// Retains original fixed native directory proofs under the same borrowed
@@ -105,6 +120,41 @@ impl<'a> LocalDefinitionTargets<'a> {
         };
         targets.current_absent()?;
         Ok(targets)
+    }
+    pub(super) fn root(&self) -> &Root {
+        self.root
+    }
+    pub(super) fn admin(&self) -> &Admin {
+        self.admin
+    }
+    pub(super) fn destination(&self, role: FileRole) -> (&File, &CStr) {
+        match role {
+            FileRole::ActivationRecord => (&self.activations.file, &self.names.record),
+            FileRole::UnitDefinition => (self.units.end(), &self.names.unit),
+        }
+    }
+    pub(super) fn current_parents(&self) -> Result<()> {
+        self.root.current(self.admin)?;
+        self.activations.current(self.root.var.end())?;
+        self.units.current(self.admin)
+    }
+    pub(super) fn current_unit_parent_identity(&self) -> Result<Identity> {
+        self.current_parents()?;
+        Ok(Stamp::fd(self.units.end())?.id)
+    }
+    pub(super) fn sync_destination(&self, role: FileRole) -> Result<()> {
+        self.root.require_exclusive(self.admin)?;
+        self.current_parents()?;
+        match role {
+            FileRole::ActivationRecord => {
+                self.activations.file.sync_all()?;
+                self.root.var.sync_ancestors()?;
+            }
+            FileRole::UnitDefinition => {
+                self.units.sync_ancestors(self.admin)?;
+            }
+        }
+        self.current_parents()
     }
     pub(in crate::service) fn token(&self) -> &str {
         &self.names.token
@@ -173,6 +223,88 @@ impl<'a> LocalDefinitionTargets<'a> {
     ) -> Result<Identity> {
         self.current_absent_with_fence(fence)?;
         Ok(Stamp::fd(self.units.end())?.id)
+    }
+    pub(super) fn current_successors(
+        &self,
+        fence: &PendingFence<'_>,
+        phase: DefinitionPhase<'_>,
+    ) -> Result<()> {
+        let (record_slot, unit_stage, unit) = match phase {
+            DefinitionPhase::Fenced => (DefinitionRecordSlot::Absent, None, None),
+            DefinitionPhase::RecordStaging(stage) => {
+                (DefinitionRecordSlot::Staged(stage), None, None)
+            }
+            DefinitionPhase::RecordPublished(record) => {
+                (DefinitionRecordSlot::Published(record), None, None)
+            }
+            DefinitionPhase::UnitStaging(record, stage) => {
+                (DefinitionRecordSlot::Published(record), Some(stage), None)
+            }
+            DefinitionPhase::PairPublished(record, unit) => {
+                (DefinitionRecordSlot::Published(record), None, Some(unit))
+            }
+        };
+        let slots = || -> Result<()> {
+            fence.check_definition_index(
+                self.admin,
+                self.root,
+                &self.activations.file,
+                &self.names.token,
+                record_slot,
+            )?;
+            if let Some(stage) = unit_stage {
+                if stage.role() != FileRole::UnitDefinition {
+                    return Err(CHANGED.into());
+                }
+                stage.current(self)?;
+            } else if let Some(unit) = unit {
+                if unit.role() != FileRole::UnitDefinition {
+                    return Err(CHANGED.into());
+                }
+                unit.current(self)?;
+            } else {
+                native::ensure_absent(self.units.end(), &self.names.unit)?;
+            }
+            Ok(())
+        };
+        self.current_parents()?;
+        slots()?;
+        self.current_parents()?;
+        slots()?;
+        if witness(self.root, &self.activations, &self.units, &self.names) != self.local_sha256 {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+    /// Exact original pair after a definitively cleared original fence. This
+    /// is never a way to adopt a pair from a prior/unknown transaction.
+    pub(super) fn current_cleared_pair(
+        &self,
+        fence: &PendingFence<'_>,
+        record: &PublishedFile,
+        unit: &PublishedFile,
+    ) -> Result<()> {
+        let slots = || -> Result<()> {
+            fence.check_cleared_index(
+                self.admin,
+                self.root,
+                &self.activations.file,
+                &self.names.token,
+                record,
+            )?;
+            if unit.role() != FileRole::UnitDefinition {
+                return Err(CHANGED.into());
+            }
+            unit.current(self)
+        };
+        self.current_parents()?;
+        slots()?;
+        self.current_parents()?;
+        slots()?;
+        if witness(self.root, &self.activations, &self.units, &self.names) != self.local_sha256 {
+            return Err(CHANGED.into());
+        }
+        Ok(())
     }
     // This private helper is called only by the above exact index routes.
     // Unrelated canonical fences are bounded metadata; a target fence or

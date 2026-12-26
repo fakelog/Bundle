@@ -1,17 +1,18 @@
-//! Dormant durable *definition-activation* fence. A pending marker is an
+//! Durable *definition-activation* fence. A pending marker is an
 //! exclusion/uncertainty record, never permission to load/start/retry a unit.
-//! The future prepared activation must first hold complete exclusive positive
-//! and negative authority and its exact approved H, then persist this marker
-//! before publishing either definition or invoking RefUnit. No public route,
-//! automatic recovery/replay, or arbitrary clear operation is provided here.
-#![allow(dead_code)]
+//! The prepared activation must hold complete exclusive positive and negative
+//! authority and its exact approved H, then persist this marker before
+//! publishing either definition or invoking RefUnit. No automatic
+//! recovery/replay or arbitrary clear operation is provided here.
 use super::{
     Leaf, LockState, MAX_RECORD, MAX_RECORDS, Root,
+    activation::PublishedDefinition,
+    definition_files::{DefinitionStage, PublishedFile},
     definition_targets::LocalDefinitionTargets,
     native::{self, Admin, CHANGED, Stamp},
     policy::{self, hex, valid_sha},
 };
-use crate::service::activation_plan::ActivationRecord;
+use crate::service::{activation_plan::ActivationRecord, manager_transport::DefinitionObserved};
 use bundle_core::Result;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
@@ -201,12 +202,18 @@ impl Pin {
         pin.current(parent)?;
         Ok(pin)
     }
-    fn create_stage(parent: &File, body: Body, progress: &mut FenceProgress) -> Result<Self> {
+    fn create_stage(
+        parent: &File,
+        body: Body,
+        progress: &mut FenceProgress,
+        check_live: impl FnOnce() -> Result<()>,
+    ) -> Result<Self> {
         let bytes = body.encode()?;
         let stage = native::random_stage()?;
         if *progress != FenceProgress::Untouched {
             return Err(UNCERTAIN.into());
         }
+        check_live()?;
         *progress = FenceProgress::StageAttempted;
         let (file, initial) = native::create_file(parent, &stage).map_err(|_| UNCERTAIN)?; // one O_EXCL, no retry
         // Even a restrictive caller umask may not change the final mode.
@@ -259,7 +266,12 @@ impl Pin {
         }
         self.stamp.check_named(parent, &self.leaf, &self.file)
     }
-    fn publish(self, parent: &File, progress: &mut FenceProgress) -> Result<Self> {
+    fn publish(
+        self,
+        parent: &File,
+        progress: &mut FenceProgress,
+        check_live: impl FnOnce() -> Result<()>,
+    ) -> Result<Self> {
         self.current(parent)?;
         let dest = leaf(&self.body.token)?;
         native::ensure_absent(parent, &dest)?;
@@ -268,6 +280,7 @@ impl Pin {
         if *progress != FenceProgress::StageAttempted {
             return Err(UNCERTAIN.into());
         }
+        check_live()?;
         *progress = FenceProgress::PublicationAttempted;
         native::rename_noreplace(parent, &self.leaf, &dest).map_err(|_| UNCERTAIN)?;
         let after = Stamp::fd(&self.file)?;
@@ -325,10 +338,17 @@ fn capacity(tokens: &BTreeSet<String>, target: &str) -> Result<()> {
 /// The exceptional name is never caller supplied: it must be the exact
 /// original held stage or marker Pin and current at each index check.
 #[derive(Clone, Copy)]
+pub(super) enum DefinitionRecordSlot<'a> {
+    Absent,
+    Staged(&'a DefinitionStage),
+    Published(&'a PublishedFile),
+}
+#[derive(Clone, Copy)]
 enum Exception<'a> {
     None,
     Stage(&'a Pin),
-    Marker(&'a Pin),
+    Marker(&'a Pin, DefinitionRecordSlot<'a>),
+    ClearedRecord(&'a PublishedFile),
 }
 fn registered(admin: &Admin, root: &Root, token: &str) -> Result<()> {
     // The installed authority separately checks the canonical S2 inventory.
@@ -357,52 +377,83 @@ fn check_index(
     if !valid_sha(target) {
         return Err(INVALID.into());
     }
+    let record_name = native::name(&format!("{target}.json"))?;
+    let (expected_marker, expected_pending_stage, expected_record_stage, expected_record) =
+        match exception {
+            Exception::None => (None, None, None, None),
+            Exception::Stage(pin) => (None, Some(pin), None, None),
+            Exception::Marker(pin, DefinitionRecordSlot::Absent) => (Some(pin), None, None, None),
+            Exception::Marker(pin, DefinitionRecordSlot::Staged(stage)) => {
+                (Some(pin), None, Some(stage), None)
+            }
+            Exception::Marker(pin, DefinitionRecordSlot::Published(record)) => {
+                (Some(pin), None, None, Some(record))
+            }
+            Exception::ClearedRecord(record) => (None, None, None, Some(record)),
+        };
     let names = native::names(parent, MAX_INDEX)?;
     let mut tokens = BTreeSet::new();
     let mut marker_epochs = BTreeMap::new();
-    let mut own_seen = false;
+    let (mut marker_seen, mut stage_seen, mut record_seen) = (false, false, false);
+    let (mut records_count, mut pending_count) = (0usize, 0usize);
     for name in &names {
         match entry(name)? {
             Entry::Record(t) => {
+                records_count += 1;
                 tokens.insert(t.to_owned());
                 if t == target {
-                    return Err(PENDING.into());
+                    let record = expected_record.ok_or(PENDING)?;
+                    if record_seen || record.leaf() != record_name.as_c_str() {
+                        return Err(CHANGED.into());
+                    }
+                    record.current_record_at(parent, &record_name)?;
+                    record_seen = true;
                 }
             }
             Entry::Pending(t) => {
+                pending_count += 1;
                 tokens.insert(t.to_owned());
                 if t == target {
-                    let Exception::Marker(pin) = exception else {
-                        return Err(PENDING.into());
-                    };
-                    if own_seen || pin.body.token != target || pin.leaf.to_str()? != name {
+                    let pin = expected_marker.ok_or(PENDING)?;
+                    if marker_seen || pin.body.token != target || pin.leaf.to_str()? != name {
                         return Err(CHANGED.into());
                     }
                     pin.current(parent)?;
-                    own_seen = true;
+                    marker_seen = true;
                 } else {
                     registered(admin, root, t)?;
                     let pin = Pin::read(admin, parent, native::name(name)?, t)?;
                     marker_epochs.insert(pin.leaf.clone(), pin.stamp);
-                    // Drop unrelated pin immediately; do not borrow another
-                    // transaction's FD or authority. Final metadata epoch
-                    // and inventory recheck detect changed entries.
                 }
             }
             Entry::Stage => {
-                let Exception::Stage(pin) = exception else {
-                    return Err(PENDING.into());
-                };
-                if own_seen || pin.body.token != target || pin.leaf.to_str()? != name {
+                if stage_seen {
                     return Err(PENDING.into());
                 }
-                pin.current(parent)?;
-                own_seen = true;
+                if let Some(pin) = expected_pending_stage {
+                    if pin.body.token != target || pin.leaf.to_str()? != name {
+                        return Err(PENDING.into());
+                    }
+                    pin.current(parent)?;
+                } else if let Some(stage) = expected_record_stage {
+                    if stage.leaf().to_str()? != name {
+                        return Err(PENDING.into());
+                    }
+                    stage.current_record_stage_at(parent, &record_name)?;
+                } else {
+                    return Err(PENDING.into());
+                }
+                stage_seen = true;
             }
         }
     }
     capacity(&tokens, target)?;
-    if own_seen != !matches!(exception, Exception::None) {
+    if records_count > MAX_RECORDS
+        || pending_count > MAX_RECORDS
+        || marker_seen != expected_marker.is_some()
+        || stage_seen != (expected_pending_stage.is_some() || expected_record_stage.is_some())
+        || record_seen != expected_record.is_some()
+    {
         return Err(CHANGED.into());
     }
     for (name, stamp) in marker_epochs {
@@ -413,15 +464,25 @@ fn check_index(
     if native::names(parent, MAX_INDEX)? != names {
         return Err(CHANGED.into());
     }
-    match exception {
-        Exception::None => native::ensure_absent(parent, &leaf(target)?),
-        Exception::Stage(pin) => {
-            pin.current(parent)?;
-            native::ensure_absent(parent, &leaf(target)?)
-        }
-        Exception::Marker(pin) => pin.current(parent),
+    if let Some(pin) = expected_marker {
+        pin.current(parent)?;
+    } else {
+        native::ensure_absent(parent, &leaf(target)?)?;
     }
+    if let Some(pin) = expected_pending_stage {
+        pin.current(parent)?;
+    }
+    if let Some(stage) = expected_record_stage {
+        stage.current_record_stage_at(parent, &record_name)?;
+    }
+    if let Some(record) = expected_record {
+        record.current_record_at(parent, &record_name)?;
+    } else {
+        native::ensure_absent(parent, &record_name)?;
+    }
+    Ok(())
 }
+
 pub(super) fn check_new_target(
     admin: &Admin,
     root: &Root,
@@ -453,6 +514,10 @@ impl PendingStage {
 pub(super) enum FencePreflight<'a> {
     Absent,
     Staged(&'a PendingStage),
+    // Actual absolute original budget gate only, after native custody
+    // and immediately before this one namespace attempt.
+    CreateNow,
+    PublishNow,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -476,13 +541,15 @@ pub(in crate::service) struct PendingFence<'a> {
     phase: Cell<WaitPhase>,
 }
 impl<'a> PendingFence<'a> {
-    /// Store-internal only, dormant until the actual prepared activation
-    /// composes the complete positive/negative proof and exact approval.
+    /// Store-internal only; the actual prepared activation composes the
+    /// complete positive/negative proof and exact approval.
     /// The epoch arguments record facts; they are not authority substitutes.
-    /// `before_publish` must recheck the concrete prepared positive/manager/guard
-    /// proof (including exact manager/boot epoch and H), before creating
-    /// and after syncing the inert stage. This method itself rechecks the
-    /// original local absence with the exact typed stage exception.
+    /// The prepared transaction already held the complete initial proof.
+    /// The callback checks exact short custody before inert creation and
+    /// full actual positive/manager/guard/epoch/H before visible publication
+    /// after stage sync. It also checks the original live deadline immediately
+    /// before each actual attempt, after this method's exact typed native
+    /// stage/absence checks.
     pub(super) fn begin(
         targets: &LocalDefinitionTargets<'a>,
         record: &ActivationRecord,
@@ -497,9 +564,9 @@ impl<'a> PendingFence<'a> {
         let (admin, root, original) = targets.pending_parts();
         root.require_exclusive(admin)?;
         targets.current_absent()?;
-        // Caller rechecks the actual prepared positive/manager/guard proof
-        // and exact approved H, once before any inert namespace creation
-        // and once again immediately before the sole marker publication.
+        // Initial prepare already completed the full proof. Short exact
+        // custody before inert creation, then full actual grouped proof
+        // after sync and before sole marker publication.
         before_publish(FencePreflight::Absent)?;
         root.require_exclusive(admin)?;
         targets.current_absent()?;
@@ -514,7 +581,9 @@ impl<'a> PendingFence<'a> {
             data_metadata_only: false,
         };
         parent.current(root.var.end())?;
-        let stage = PendingStage(Pin::create_stage(&parent.file, body, progress)?);
+        let stage = PendingStage(Pin::create_stage(&parent.file, body, progress, || {
+            before_publish(FencePreflight::CreateNow)
+        })?);
         // Stage-aware original local negative rechecks, not a generic bypass
         // of any unknown stage or an own marker left by an earlier command.
         targets.current_absent_with_stage(&stage)?;
@@ -522,7 +591,9 @@ impl<'a> PendingFence<'a> {
         root.require_exclusive(admin)?;
         targets.current_absent_with_stage(&stage)?;
         parent.current(root.var.end())?;
-        let pin = stage.0.publish(&parent.file, progress)?;
+        let pin = stage.0.publish(&parent.file, progress, || {
+            before_publish(FencePreflight::PublishNow)
+        })?;
         let fence = Self {
             admin,
             root,
@@ -585,6 +656,13 @@ impl<'a> PendingFence<'a> {
         }
         self.current_observed()
     }
+    /// Current exact canonical held bytes (including the original nonce).
+    /// The manager's transient correlation tag binds this value; it is not
+    /// a substitute for the held marker or the definition proof.
+    pub(super) fn canonical_sha256(&self) -> Result<[u8; 32]> {
+        self.current_observed()?;
+        Ok(Sha256::digest(&self.pin.bytes).into())
+    }
     pub(super) fn check_index(
         &self,
         admin: &Admin,
@@ -600,7 +678,81 @@ impl<'a> PendingFence<'a> {
             return Err(CHANGED.into());
         }
         self.current()?;
-        check_index(admin, root, parent, target, Exception::Marker(&self.pin))
+        check_index(
+            admin,
+            root,
+            parent,
+            target,
+            Exception::Marker(&self.pin, DefinitionRecordSlot::Absent),
+        )
+    }
+    /// Exact own marker and own record stage/published successor only. In
+    /// Released phase this remains observational; it grants no mutation.
+    pub(super) fn check_definition_index(
+        &self,
+        admin: &Admin,
+        root: &Root,
+        parent: &File,
+        target: &str,
+        record: DefinitionRecordSlot<'_>,
+    ) -> Result<()> {
+        if !std::ptr::eq(admin, self.admin)
+            || !std::ptr::eq(root, self.root)
+            || self.pin.body.token != target
+            || !self.parent.stamp.dir_authority(Stamp::fd(parent)?)
+        {
+            return Err(CHANGED.into());
+        }
+        self.current_observed()?;
+        check_index(
+            admin,
+            root,
+            parent,
+            target,
+            Exception::Marker(&self.pin, record),
+        )?;
+        self.current_observed()
+    }
+    pub(super) fn check_cleared_index(
+        &self,
+        admin: &Admin,
+        root: &Root,
+        parent: &File,
+        target: &str,
+        record: &PublishedFile,
+    ) -> Result<()> {
+        if !std::ptr::eq(admin, self.admin)
+            || !std::ptr::eq(root, self.root)
+            || self.pin.body.token != target
+            || !self.parent.stamp.dir_authority(Stamp::fd(parent)?)
+            || self.phase.get() != WaitPhase::Cleared
+        {
+            return Err(CHANGED.into());
+        }
+        self.root.require_exclusive(self.admin)?;
+        self.parent.current(self.root.var.end())?;
+        let after = Stamp::fd(&self.pin.file)?;
+        if !unlinked(self.pin.stamp, after)
+            || native::read_exact_bytes(&self.pin.file, after)? != self.pin.bytes
+        {
+            return Err(UNCERTAIN.into());
+        }
+        native::ensure_absent(parent, &self.pin.leaf)?;
+        check_index(
+            admin,
+            root,
+            parent,
+            target,
+            Exception::ClearedRecord(record),
+        )?;
+        self.parent.current(self.root.var.end())?;
+        native::ensure_absent(parent, &self.pin.leaf)?;
+        if Stamp::fd(&self.pin.file)? != after
+            || native::read_exact_bytes(&self.pin.file, after)? != self.pin.bytes
+        {
+            return Err(UNCERTAIN.into());
+        }
+        Ok(())
     }
     pub(in crate::service) fn token(&self) -> &str {
         &self.pin.body.token
@@ -623,11 +775,15 @@ impl<'a> PendingFence<'a> {
     /// One release of the SAME original lock FD, after the durable fence
     /// exists. The future caller separately proves the exact pair and owns
     /// the sole authenticated operation before any external wait/call.
-    pub(in crate::service) fn release_for_wait(&self) -> Result<()> {
+    pub(in crate::service) fn release_for_wait(
+        &self,
+        check_live: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         if self.phase.get() != WaitPhase::Held {
             return Err(LOCK.into());
         }
         self.current()?;
+        check_live()?;
         self.phase.set(WaitPhase::Unknown);
         self.root.lock.set(LockState::Poisoned);
         self.root.var.end().unlock().map_err(|_| UNCERTAIN)?;
@@ -638,10 +794,14 @@ impl<'a> PendingFence<'a> {
     /// One nonblocking reacquisition on the original open file description,
     /// no lock upgrade, new open, duplicate OFD or retry. If busy or any
     /// custody check fails, marker remains and no automatic clear occurs.
-    pub(in crate::service) fn reacquire_once(&self) -> Result<()> {
+    pub(in crate::service) fn reacquire_once(
+        &self,
+        check_live: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         if self.phase.get() != WaitPhase::Released || self.root.lock.get() != LockState::Released {
             return Err(LOCK.into());
         }
+        check_live()?;
         self.phase.set(WaitPhase::Unknown);
         self.root.lock.set(LockState::Poisoned);
         self.root.var.end().try_lock().map_err(|_| UNCERTAIN)?;
@@ -665,7 +825,21 @@ impl<'a> PendingFence<'a> {
     /// exact actual local record/unit, same manager+boot epoch and loaded
     /// disabled/inactive/idle/no-PID proof. No arbitrary public clear API.
     /// Never call just because an old marker exists or a service is inactive.
-    fn clear_original(&self, progress: &mut FenceProgress) -> Result<()> {
+    pub(super) fn clear_completed(
+        &self,
+        definition: &PublishedDefinition<'_, '_>,
+        observed: &DefinitionObserved,
+        progress: &mut FenceProgress,
+        check_live: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        definition.confirm_clear(self, observed)?;
+        self.clear_original(progress, check_live)
+    }
+    fn clear_original(
+        &self,
+        progress: &mut FenceProgress,
+        check_live: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         if self.phase.get() != WaitPhase::Reacquired || *progress != FenceProgress::Durable {
             return Err(LOCK.into());
         }
@@ -675,6 +849,7 @@ impl<'a> PendingFence<'a> {
         // before the one namespace change under the original flock. No
         // fallback pathname, retry, cleanup or replacement adoption.
         self.pin.current(&self.parent.file)?;
+        check_live()?;
         self.phase.set(WaitPhase::Unknown);
         *progress = FenceProgress::ClearAttempted;
         if unsafe { libc::unlinkat(self.parent.file.as_raw_fd(), self.pin.leaf.as_ptr(), 0) } != 0 {

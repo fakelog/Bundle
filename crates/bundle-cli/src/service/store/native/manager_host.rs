@@ -3,12 +3,18 @@
 //! Only the fixed root-controlled AF_UNIX socket is eligible. The connected
 //! peer may be the root socket activator or the dedicated bus daemon; neither
 //! is itself authority for systemd. PID1 is separately held and qualified.
-use super::super::account::{Account, MAX_ACCOUNT_FILE, local_accounts};
+mod cgroup_pin;
+use super::super::{
+    Administrator, Witness,
+    account::{Account, MAX_ACCOUNT_FILE, local_accounts},
+};
 use super::{
     Admin, CHANGED, Identity, Route, Stamp, credentials, fs_magic, held_regular, name, native,
     no_acl, openat_follow, openat2, pin, proc_kind, read_exact_bytes,
 };
 use bundle_core::Result;
+pub(in crate::service::store) use cgroup_pin::CgroupPin;
+use sha2::{Digest, Sha256};
 use std::{
     ffi::{CStr, CString},
     fs::File,
@@ -93,6 +99,106 @@ fn proc_bytes(parent: &File, leaf: &CStr, mount: u64, limit: usize) -> Result<Ve
     .read(parent, leaf, limit)
 }
 
+// The boot ID is kernel text on the same genuine retained procfs. Do not
+// read an environment value, ordinary /etc file, or an alternate namespace.
+fn parse_boot_id(bytes: &[u8]) -> Result<[u8; 16]> {
+    if bytes.len() != 37 || bytes[36] != b'\n' {
+        return fail();
+    }
+    let mut raw = [0u8; 16];
+    let mut nibble = 0usize;
+    for (i, &b) in bytes[..36].iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return fail();
+            }
+            continue;
+        }
+        let v = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            _ => return fail(),
+        };
+        raw[nibble / 2] |= v << if nibble % 2 == 0 { 4 } else { 0 };
+        nibble += 1;
+    }
+    if nibble != 32 || raw == [0; 16] {
+        return fail();
+    }
+    Ok(raw)
+}
+fn boot_sha256(raw: &[u8; 16]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"Bundle.ServiceBootEpoch.v1\0");
+    h.update(16u64.to_be_bytes());
+    h.update(raw);
+    h.finalize().into()
+}
+struct BootProof {
+    sys: ProcPin,
+    kernel: ProcPin,
+    random: ProcPin,
+    leaf: ProcPin,
+    raw: [u8; 16],
+}
+impl BootProof {
+    fn capture(admin: &Admin) -> Result<Self> {
+        let mount = admin.proc_id.mount;
+        let dir = |parent: &File, leaf: &CStr| {
+            ProcPin::open(
+                parent,
+                leaf,
+                mount,
+                libc::O_PATH | libc::O_DIRECTORY,
+                libc::S_IFDIR,
+            )
+        };
+        let sys = dir(&admin.proc, c"sys")?;
+        let kernel = dir(&sys.file, c"kernel")?;
+        let random = dir(&kernel.file, c"random")?;
+        let leaf = ProcPin::open(&random.file, c"boot_id", mount, libc::O_PATH, libc::S_IFREG)?;
+        let raw = Self::read(&random.file, &leaf, mount)?;
+        let proof = Self {
+            sys,
+            kernel,
+            random,
+            leaf,
+            raw,
+        };
+        proof.current(admin)?;
+        Ok(proof)
+    }
+    fn read(parent: &File, leaf: &ProcPin, mount: u64) -> Result<[u8; 16]> {
+        leaf.current(parent, c"boot_id")?;
+        let file = ProcPin::open(
+            parent,
+            c"boot_id",
+            mount,
+            libc::O_RDONLY | libc::O_NONBLOCK,
+            libc::S_IFREG,
+        )?;
+        if file.id != leaf.id {
+            return fail();
+        }
+        let raw = parse_boot_id(&file.read(parent, c"boot_id", 64)?)?;
+        leaf.current(parent, c"boot_id")?;
+        Ok(raw)
+    }
+    fn route_current(&self, admin: &Admin) -> Result<()> {
+        self.sys.current(&admin.proc, c"sys")?;
+        self.kernel.current(&self.sys.file, c"kernel")?;
+        self.random.current(&self.kernel.file, c"random")?;
+        self.leaf.current(&self.random.file, c"boot_id")
+    }
+    fn current(&self, admin: &Admin) -> Result<()> {
+        self.route_current(admin)?;
+        if Self::read(&self.random.file, &self.leaf, admin.proc_id.mount)? != self.raw {
+            return Err(CHANGED.into());
+        }
+        self.route_current(admin)
+    }
+}
+
 // Exact selected facts only. A procfs field missing, duplicated, malformed,
 // in another PID namespace, or truncated is not a partial positive proof.
 fn field<'a>(text: &'a str, key: &str) -> Result<&'a str> {
@@ -168,6 +274,51 @@ fn process_status(
         return fail();
     }
     Ok(())
+}
+
+// The comm in /proc/PID/stat may contain spaces, parentheses, even
+// non-UTF8 bytes. Parse from the final closing delimiter, then the exact
+// field ordinal; never split the entire record at its first spaces.
+fn stat_start_time(bytes: &[u8], pid: u32) -> Result<u64> {
+    let prefix = format!("{pid} (");
+    if !bytes.starts_with(prefix.as_bytes()) || !bytes.ends_with(b"\n") {
+        return fail();
+    }
+    let close = bytes.windows(2).rposition(|w| w == b") ").ok_or(UNSAFE)?;
+    if close < prefix.len() {
+        return fail();
+    }
+    let tail = std::str::from_utf8(&bytes[close + 2..])?;
+    let mut fields = tail.split_ascii_whitespace();
+    let state = fields.next().ok_or(UNSAFE)?;
+    if state.len() != 1 || !state.as_bytes()[0].is_ascii_alphabetic() {
+        return fail();
+    }
+    // State is field 3. Fields 4 through 21 precede starttime (field 22).
+    for _ in 4..=21 {
+        let number = fields.next().ok_or(UNSAFE)?;
+        let digits = number.strip_prefix('-').unwrap_or(number);
+        if digits.is_empty() || digits.len() > 20 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return fail();
+        }
+    }
+    let start = fields.next().ok_or(UNSAFE)?;
+    if start.is_empty()
+        || start.len() > 20
+        || (start.len() > 1 && start.starts_with('0'))
+        || !start.bytes().all(|b| b.is_ascii_digit())
+        || fields.next().is_none()
+    {
+        return fail();
+    }
+    // A genuine very-early process (including PID1) may legitimately
+    // have a zero tick starttime after kernel clock-tick conversion.
+    // This remains a measured fact alongside boot id and held PIDFD,
+    // not a sentinel or a substitute for actual process identity.
+    Ok(start.parse::<u64>()?)
+}
+fn process_start_time(process: &File, mount: u64, pid: u32) -> Result<u64> {
+    stat_start_time(&proc_bytes(process, c"stat", mount, 4096)?, pid)
 }
 
 fn pidfd_open(pid: u32) -> Result<File> {
@@ -351,6 +502,7 @@ struct Process {
     pidfd: File,
     proc: ProcPin,
     namespaces: Namespaces,
+    start_time: u64,
     systemd: bool,
 }
 impl Process {
@@ -375,6 +527,7 @@ impl Process {
             libc::S_IFDIR,
         )?;
         process_status(&proc.file, admin.proc_id.mount, pid, uid, gid, systemd)?;
+        let start_time = process_start_time(&proc.file, admin.proc_id.mount, pid)?;
         let namespaces = Namespaces::capture(&proc.file, admin.proc_id.mount, systemd)?;
         let p = Self {
             pid,
@@ -384,6 +537,7 @@ impl Process {
             pidfd,
             proc,
             namespaces,
+            start_time,
             systemd,
         };
         p.current(admin)?;
@@ -400,6 +554,9 @@ impl Process {
             self.gid,
             self.systemd,
         )?;
+        if process_start_time(&self.proc.file, admin.proc_id.mount, self.pid)? != self.start_time {
+            return Err(CHANGED.into());
+        }
         self.namespaces.current(&self.proc.file)?;
         self.proc.current(&admin.proc, &self.leaf)?;
         pidfd_live(admin, &self.pidfd, self.pid)
@@ -595,6 +752,7 @@ struct SocketProof {
     admin: Admin,
     caller_pid: u32,
     root_stamp: Stamp,
+    boot: BootProof,
     own: Namespaces,
     manager: ManagerPid1,
     route: Route,
@@ -613,6 +771,7 @@ impl SocketProof {
             return fail();
         }
         let root_stamp = Stamp::fd(&admin.root)?.dir(0, None, None, None)?;
+        let boot = BootProof::capture(&admin)?;
         process_status(&admin.process, admin.proc_id.mount, caller_pid, 0, 0, false)?;
         let own = Namespaces::capture(&admin.process, admin.proc_id.mount, true)?;
         let manager = ManagerPid1::capture(&admin, &own)?;
@@ -639,6 +798,7 @@ impl SocketProof {
             admin,
             caller_pid,
             root_stamp,
+            boot,
             own,
             manager,
             route,
@@ -672,6 +832,7 @@ impl SocketProof {
             0,
             false,
         )?;
+        self.boot.current(&self.admin)?;
         self.own.current(&self.admin.process)?;
         self.manager.current(&self.admin, &self.own)?;
         self.route.current()?;
@@ -908,6 +1069,55 @@ impl Drop for PendingStream {
     }
 }
 
+// Stable cross-process facts only. Dynamic proc dentries and caller
+// self/fd identifiers stay mandatory in-session checks, but are not a
+// stable review hash: VFS may reclaim a proc dentry between plan/apply.
+fn witness_identity(h: &mut Witness, id: Identity) {
+    h.u64(id.mount);
+    h.u64(u64::from(id.dev.0));
+    h.u64(u64::from(id.dev.1));
+    h.u64(id.ino);
+    h.u64(u64::from(id.kind));
+}
+fn witness_route(h: &mut Witness, route: &Route) {
+    h.u64(route.dirs.len() as u64);
+    for (_, stamp) in &route.dirs {
+        h.dir(*stamp);
+    }
+}
+fn witness_process(h: &mut Witness, process: &Process) {
+    h.u64(u64::from(process.pid));
+    h.u64(u64::from(process.uid));
+    h.u64(u64::from(process.gid));
+    h.u64(process.start_time);
+    witness_identity(h, process.namespaces.pid.magic.target_id);
+    witness_identity(h, process.namespaces.user.magic.target_id);
+    match &process.namespaces.mount {
+        Some(mount) => {
+            h.u64(1);
+            witness_identity(h, mount.magic.target_id);
+        }
+        None => h.u64(0),
+    }
+}
+fn witness_executable(h: &mut Witness, executable: &ProtectedExecutable) {
+    h.field(&executable.path);
+    witness_route(h, &executable.route);
+    h.file(executable.stamp);
+}
+
+// No caller identity enters the stable epoch; these same original held
+// descriptors are compared only within one transaction.
+fn same_admin_identity(a: &Admin, b: &Admin) -> bool {
+    a.root_id == b.root_id
+        && a.proc_id == b.proc_id
+        && a.self_id == b.self_id
+        && a.process_id == b.process_id
+        && a.fds_id == b.fds_id
+        && a.pid == b.pid
+}
+pub(in crate::service) struct AdministratorAnchor(Admin);
+
 /// Retained connected endpoint proof: an extra fd for the same stream only
 /// for repeated kernel peer credentials, not a second connection or any
 /// reader. The authenticated manager's unique owner must still be checked
@@ -984,6 +1194,87 @@ impl HostProof {
             return fail();
         }
         Ok(())
+    }
+    /// Retain only exact duplicates of the original administrator's
+    /// already held root/proc/self/process/fds files, never a new path
+    /// walk, store lock, or service profile descriptor. This allows the
+    /// unchanged full native check to run off-thread under the manager's
+    /// fixed deadline while the caller still holds its original Admin.
+    pub(in crate::service) fn administrator_anchor(
+        &self,
+        admin: &Administrator,
+    ) -> Result<Arc<AdministratorAnchor>> {
+        self.caller_current()?;
+        let original = &admin.0;
+        if !same_admin_identity(original, &self.path.admin) {
+            return fail();
+        }
+        let pinned = Admin {
+            root: original.root.try_clone()?,
+            root_id: original.root_id,
+            proc: original.proc.try_clone()?,
+            proc_id: original.proc_id,
+            self_link: original.self_link.try_clone()?,
+            self_id: original.self_id,
+            pid: original.pid.clone(),
+            process: original.process.try_clone()?,
+            process_id: original.process_id,
+            fds: original.fds.try_clone()?,
+            fds_id: original.fds_id,
+        };
+        self.caller_current()?;
+        Ok(Arc::new(AdministratorAnchor(pinned)))
+    }
+    pub(in crate::service) fn check_administrator(
+        &self,
+        original: &AdministratorAnchor,
+    ) -> Result<()> {
+        let original = &original.0;
+        let captured = &self.path.admin;
+        original.check()?;
+        captured.check()?;
+        if !same_admin_identity(original, captured) {
+            return Err(CHANGED.into());
+        }
+        original.check()
+    }
+    /// Only the retained checked HostProof can supply these stable facts;
+    /// the caller must have just revalidated the actual live endpoint.
+    /// No per-client connection inode/name, PIDFD number, or self proc
+    /// dentry enters this hash.
+    pub(in crate::service) fn stable_epoch_parts(&self) -> ([u8; 32], [u8; 32]) {
+        let mut h = Witness::with_domain(b"Bundle.ServiceManagerHostEpoch.v1\0");
+        h.field(&self.path.boot.raw);
+        h.dir(self.path.root_stamp);
+        witness_identity(&mut h, self.path.admin.proc_id);
+        h.field(b"pid1");
+        witness_process(&mut h, &self.path.manager.process);
+        witness_identity(&mut h, self.path.manager.root.target_id);
+        witness_executable(&mut h, &self.path.manager.executable);
+        h.field(b"/run/dbus/system_bus_socket");
+        witness_route(&mut h, &self.path.route);
+        h.file(self.path.stamp);
+        h.field(b"peer");
+        witness_process(&mut h, &self.peer);
+        match &self.class {
+            PeerClass::Root => h.field(b"root"),
+            PeerClass::Dedicated {
+                account,
+                executable,
+            } => {
+                h.field(b"dedicated-local");
+                h.field(account.account.name.as_bytes());
+                h.u64(u64::from(account.account.uid));
+                h.u64(u64::from(account.account.gid));
+                witness_route(&mut h, &account.route);
+                h.file(account.passwd_stamp);
+                h.field(&Sha256::digest(&account.passwd_bytes));
+                h.file(account.group_stamp);
+                h.field(&Sha256::digest(&account.group_bytes));
+                witness_executable(&mut h, executable);
+            }
+        }
+        (h.finish_bytes(), boot_sha256(&self.path.boot.raw))
     }
     pub(in crate::service) fn current(&self) -> Result<()> {
         credentials()?;
@@ -1167,5 +1458,60 @@ mod tests {
         // The duplicate still exists, so EOF proves shutdown rather than
         // just closing the original descriptor. No system bus involved.
         drop(duplicate);
+    }
+
+    #[test]
+    fn boot_id_exact_canonical_uuid_and_fixed_frame() {
+        let raw = parse_boot_id(b"01234567-89ab-cdef-0123-456789abcdef\n").unwrap();
+        assert_eq!(
+            raw,
+            [
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+                0xcd, 0xef
+            ]
+        );
+        let digest = boot_sha256(&raw);
+        let mut exact = b"Bundle.ServiceBootEpoch.v1\0".to_vec();
+        exact.extend_from_slice(&16u64.to_be_bytes());
+        exact.extend_from_slice(&raw);
+        assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(exact)));
+        for bad in [
+            b"01234567-89ab-cdef-0123-456789abcdef".as_slice(),
+            b"01234567-89AB-cdef-0123-456789abcdef\n",
+            b"00000000-0000-0000-0000-000000000000\n",
+            b"0123456789ab-cdef-0123-456789abcdef\n",
+            b"01234567-89ab-cdef-0123-456789abcdeg\n",
+        ] {
+            assert!(parse_boot_id(bad).is_err());
+        }
+        let mut changed = raw;
+        changed[15] ^= 1;
+        assert_ne!(boot_sha256(&changed), digest);
+    }
+
+    #[test]
+    fn process_starttime_uses_last_comm_delimiter_and_exact_field22() {
+        let stat = |pid: u32, comm: &[u8], start: &str| {
+            let mut bytes = format!("{pid} (").into_bytes();
+            bytes.extend_from_slice(comm);
+            bytes.extend_from_slice(b") S");
+            // Exact fields 4 through 21; comm includes spaces and ')'.
+            for n in 4..=21 {
+                bytes.extend_from_slice(format!(" {n}").as_bytes());
+            }
+            bytes.extend_from_slice(format!(" {start} 23 24\n").as_bytes());
+            bytes
+        };
+        assert_eq!(
+            stat_start_time(&stat(17, b"odd ) comm (\xff", "4567"), 17).unwrap(),
+            4567
+        );
+        assert!(stat_start_time(&stat(18, b"daemon", "4567"), 17).is_err());
+        assert_eq!(stat_start_time(&stat(1, b"systemd", "0"), 1).unwrap(), 0);
+        for start in ["00", "04567", "-1", "abc", "18446744073709551616"] {
+            assert!(stat_start_time(&stat(17, b"daemon", start), 17).is_err());
+        }
+        assert!(stat_start_time(b"17 (daemon) S 1 2 3\n", 17).is_err());
+        assert!(stat_start_time(b"17 daemon S 1 2 3\n", 17).is_err());
     }
 }
