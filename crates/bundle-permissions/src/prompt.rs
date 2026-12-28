@@ -11,6 +11,8 @@ mod folder;
 pub(super) mod launch_authority;
 mod launch_decisions;
 mod launch_portals;
+#[doc(hidden)]
+pub mod live_file_chooser;
 mod native_request;
 mod optional;
 mod selected;

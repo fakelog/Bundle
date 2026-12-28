@@ -137,11 +137,21 @@ pub fn explain_permissions_with_scratch(
     let system_app = diagnosis::observe(&input, file, &package);
     let tree = package.filesystem == bundle_fs::tree::NAME;
     let manifest = &package.manifest;
+    let live_file_chooser = manifest.live_file_chooser_directory_write_v1();
     let legacy = manifest.permission.is_none();
     let unsigned_required_x11 = package.publisher.is_none() && manifest.required(Permission::X11);
     let unsigned_required_cups = package.publisher.is_none() && manifest.required(Permission::Cups);
     let unsigned_required_pcsc = package.publisher.is_none() && manifest.required(Permission::Pcsc);
     let mut blockers = BTreeSet::new();
+    if live_file_chooser {
+        // These two explanation entry paths are direct/embedded and
+        // pinned-file, not the installed managed launcher. They are rejected
+        // before acquiring a launch profile or prompting for consent.
+        blockers.insert("live_file_chooser_managed_launch_required");
+        if package.publisher.is_none() {
+            blockers.insert("live_file_chooser_signed_publisher_required");
+        }
+    }
     if tree && package.publisher.is_none() {
         blockers.insert("tree_v1_signed_publisher_required");
     }
@@ -333,6 +343,9 @@ pub fn explain_permissions_with_scratch(
         "embedded_runtime_version",
         "managed_registration_and_pin",
     ]);
+    if live_file_chooser {
+        runtime_unchecked.insert("managed_live_file_chooser_transport_and_response");
+    }
     let resources = if outside
         && tree
         && (package.publisher.is_none()
@@ -372,6 +385,17 @@ pub fn explain_permissions_with_scratch(
     let proxy_required = granted.contains(Permission::Notifications.name())
         && !explain::resource_optional(manifest, Permission::Notifications);
     for row in &mut rows {
+        if live_file_chooser
+            && row.scope == Permission::DocumentFoldersWrite.name()
+            && outside
+            && row.decision != "state_error"
+        {
+            row.fact = "dynamic_unchecked";
+            row.effect = "unverified";
+            row.reason_code = "live_file_chooser_confirmation_required";
+            row.detail = "A fresh request in an installed managed instance needs explicit user confirmation; neither the declaration nor a saved marker authorizes mounting a project.";
+            continue;
+        }
         if unsigned_required_x11 && row.scope == Permission::X11.name() {
             row.fact = "unavailable";
             row.effect = "known_blocker";
@@ -473,7 +497,8 @@ pub fn explain_permissions_with_scratch(
     let mut consent = None;
     if pending {
         pinned.insert("required_pending_no_prompt");
-        if !denied
+        if !live_file_chooser
+            && !denied
             && !unsigned_required_x11
             && !unsigned_required_cups
             && !unsigned_required_pcsc

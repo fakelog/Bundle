@@ -1,4 +1,5 @@
-//! The CLI and ELF runtime are single-threaded owners of one bwrap process.
+//! The CLI and ELF runtime have one owning supervisor for one bwrap process.
+//! Optional in-process services report health; only this owner waits/reaps.
 use bundle_core::Result;
 use std::{
     fs, io,
@@ -33,6 +34,7 @@ impl Signals {
         &self,
         child: &mut Child,
         mut control: Option<bundle_permissions::instances::SupervisorLease>,
+        check_in_process_service: impl Fn() -> Result<()>,
     ) -> Result<ExitStatus> {
         let mut deadline = None;
         let mut cooperative_deadline = None;
@@ -49,6 +51,13 @@ impl Signals {
             None
         };
         loop {
+            // An opt-in live portal may fail independently of the app.
+            // Its in-process health witness is only an atomic observation,
+            // never a potentially blocking bus or filesystem request here.
+            if let Err(error) = check_in_process_service() {
+                stop_owned_child(child)?;
+                return Err(error);
+            }
             if let Some(status) = child.try_wait()? {
                 return Ok(status);
             }
@@ -109,6 +118,23 @@ impl Signals {
             std::thread::sleep(Duration::from_millis(40));
         }
     }
+}
+
+/// This direct waitable child has exactly one owner/waiter. A terminal
+/// service failure must not leave its mounted per-instance authority live.
+pub(super) fn stop_owned_child(child: &mut Child) -> Result<()> {
+    if child.try_wait()?.is_some() {
+        return Ok(());
+    }
+    if let Err(error) = child.kill() {
+        // A regular exit racing the signal is fine if actually reaped.
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        return Err(format!("live FileChooser instance termination not confirmed: {error}").into());
+    }
+    child.wait()?;
+    Ok(())
 }
 
 /// This is our direct, unreaped spawn child, not a PID taken from a record,
@@ -220,4 +246,24 @@ fn forward(root: u32, signal: i32) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_live_service_failure_stops_the_owned_child() {
+        let mut child = std::process::Command::new("/usr/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        // No global signal handler changes in a parallel unit test.
+        let signals = Signals(Vec::new());
+        let error = signals
+            .wait(&mut child, None, || Err("service health lost".into()))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "service health lost");
+        assert!(!child.try_wait().unwrap().unwrap().success());
+    }
 }

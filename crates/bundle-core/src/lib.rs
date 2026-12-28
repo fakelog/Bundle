@@ -170,6 +170,32 @@ where
     }
 }
 
+/// Opt-in to the narrowly scoped, per-launch FileChooser broker. This is
+/// not permission to a project, not an instruction to interpret the
+/// application's argv, and not access to the host session bus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LiveFileChooser {
+    #[serde(rename = "directory-write-v1")]
+    DirectoryWriteV1,
+}
+
+fn deserialize_live_file_chooser<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<LiveFileChooser>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Only absence retains the old launcher and session-bus contract.
+    let value = String::deserialize(deserializer)?;
+    match value.as_str() {
+        "directory-write-v1" => Ok(Some(LiveFileChooser::DirectoryWriteV1)),
+        _ => Err(serde::de::Error::unknown_variant(
+            &value,
+            &["directory-write-v1"],
+        )),
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -210,6 +236,12 @@ pub struct Manifest {
         deserialize_with = "deserialize_managed_launch_actions"
     )]
     pub managed_launch_actions: Option<ManagedLaunchActions>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_live_file_chooser"
+    )]
+    pub live_file_chooser: Option<LiveFileChooser>,
 }
 
 pub fn validate_id(id: &str) -> Result<()> {
@@ -238,6 +270,7 @@ impl Manifest {
             local_profile: None,
             document_recipient: None,
             managed_launch_actions: None,
+            live_file_chooser: None,
         }
     }
 
@@ -325,6 +358,15 @@ impl Manifest {
         matches!(
             self.managed_launch_actions,
             Some(ManagedLaunchActions::PermissionWorkspaceV1)
+        )
+    }
+
+    /// The exact live broker mode does not imply any existing saved grants
+    /// or widen the meaning of an optional document permission.
+    pub const fn live_file_chooser_directory_write_v1(&self) -> bool {
+        matches!(
+            self.live_file_chooser,
+            Some(LiveFileChooser::DirectoryWriteV1)
         )
     }
 
@@ -442,6 +484,38 @@ impl Manifest {
             && (!self.document_recipient_profile_v2() || !workspace)
         {
             return Err("managed_launch_actions = permission-workspace-v1 requires document_recipient = profile-v2 and grouped optional document-folders-write".into());
+        }
+        if self.live_file_chooser_directory_write_v1() {
+            if !self.document_recipient_profile_v2() || !workspace {
+                return Err("live_file_chooser = directory-write-v1 requires document_recipient = profile-v2 and grouped optional document-folders-write".into());
+            }
+            if self.managed_launch_actions.is_some() {
+                return Err(
+                    "live_file_chooser = directory-write-v1 conflicts with managed_launch_actions"
+                        .into(),
+                );
+            }
+            // A single private broker is the app's session bus. This first
+            // live mode does not mix it with saved document lanes, another
+            // session-bus policy, or ambient network/X11 access.
+            for permission in self.builtins() {
+                if matches!(
+                    permission,
+                    Permission::Documents
+                        | Permission::DocumentFolders
+                        | Permission::DocumentsWrite
+                        | Permission::Notifications
+                        | Permission::DesktopSettings
+                        | Permission::Network
+                        | Permission::X11
+                ) {
+                    return Err(format!(
+                        "live_file_chooser = directory-write-v1 conflicts with {}",
+                        permission.name()
+                    )
+                    .into());
+                }
+            }
         }
         if self.managed_permission_documents_v1()
             && (!self.document_recipient_profile_v2()

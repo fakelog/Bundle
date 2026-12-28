@@ -527,6 +527,37 @@ fn desktop_session() -> bool {
     present("WAYLAND_DISPLAY") || present("DISPLAY")
 }
 
+/// The live FileChooser transport exists only in an ordinary managed launch
+/// of an opted-in installed build. A direct package, embedded runtime or
+/// administrator admission must not accidentally inherit this new authority.
+fn check_live_chooser_origin(
+    package: &bundle_format::Package,
+    action: &Action<'_>,
+    admitted: bool,
+) -> Result<()> {
+    if !package.manifest.live_file_chooser_directory_write_v1()
+        || !matches!(action, Action::Launch(_))
+    {
+        return Ok(());
+    }
+    let Action::Launch(Launch::Managed(managed)) = action else {
+        return Err("live FileChooser requires the ordinary installed managed launcher".into());
+    };
+    if admitted || !matches!(managed.intent, managed::ManagedIntent::Application(_)) {
+        return Err("live FileChooser cannot use system-slot or another managed selection".into());
+    }
+    if package.publisher.is_none() {
+        return Err("live FileChooser requires a signed, locally trusted publisher".into());
+    }
+    if !managed.input.interactive() {
+        return Err(
+            "live FileChooser requires eligible inherited stdin and a non-root graphical session"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn copy_files_switch(arg: &std::ffi::OsStr) -> bool {
     arg == "--bundle-open-files-copy"
         || arg
@@ -827,6 +858,7 @@ fn launch(
             // immutable image before publishing its lease. No UI in either pass.
             let contract = package.manifest.profile_contract();
             let native_local = contract.requires_native_local();
+            check_live_chooser_origin(package, &action, admission.is_some())?;
             if let Action::Launch(Launch::Managed(selected)) = &action {
                 selected.check(package)?;
             }
@@ -988,6 +1020,13 @@ fn launch(
     )?;
     let package = &shared.package;
     let native_local = package.manifest.profile_contract().requires_native_local();
+    // Recheck the actual source-context boundary before any consent or
+    // resource setup as well as on the source and immutable snapshot.
+    check_live_chooser_origin(
+        package,
+        &action,
+        admission.is_some() || shared.system.is_some(),
+    )?;
     if !package
         .manifest
         .devices()
@@ -1955,7 +1994,10 @@ fn launch(
         }
     };
     check_system()?;
-    let required_signer = if admission.is_some() || tree_preflight.is_some() {
+    let required_signer = if admission.is_some()
+        || tree_preflight.is_some()
+        || package.manifest.live_file_chooser_directory_write_v1()
+    {
         Some(
             package
                 .publisher
@@ -2007,6 +2049,48 @@ fn launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_file_chooser_does_not_enter_direct_or_embedded_launch() {
+        let manifest: bundle_core::Manifest = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "id": "org.example.LiveChooser",
+            "entrypoint": "bin/app",
+            "document_recipient": "profile-v2",
+            "live_file_chooser": "directory-write-v1",
+            "permission": {"optional": {"document-folders-write": true}}
+        }))
+        .unwrap();
+        manifest.validate().unwrap();
+        let mut package = bundle_format::Package {
+            publisher: Some([7; 32]),
+            digest: [11; 32],
+            filesystem: "tree-v1",
+            offset: 0,
+            size: 0,
+            manifest,
+        };
+        for action in [
+            Action::Launch(Launch::Run(&[])),
+            Action::Launch(Launch::Desktop(&[])),
+            Action::Launch(Launch::ChooseFile),
+            Action::Launch(Launch::OpenFolder),
+            Action::Launch(Launch::RequestOptional(None)),
+        ] {
+            for admitted in [false, true] {
+                assert!(
+                    check_live_chooser_origin(&package, &action, admitted)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("installed managed launcher")
+                );
+            }
+        }
+        // A state-only host action is not a launch or a portal request.
+        check_live_chooser_origin(&package, &Action::GrantRequired, false).unwrap();
+        package.manifest.live_file_chooser = None;
+        check_live_chooser_origin(&package, &Action::Launch(Launch::Run(&[])), false).unwrap();
+    }
 
     #[test]
     fn embedded_execution_preserves_application_arguments_and_control_switches() {

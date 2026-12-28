@@ -160,6 +160,9 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
                 "  managed_launch_actions: permission-workspace-v1 (declared; runtime not checked)"
             );
         }
+        if let Some(bundle_core::LiveFileChooser::DirectoryWriteV1) = manifest.live_file_chooser {
+            println!("  live_file_chooser: directory-write-v1 (declared; runtime not checked)");
+        }
         for (path, obj) in &s.objects {
             println!("  {:?}: {} {}", path, obj.class, obj.machine);
             for dep in dependencies(&s, path, obj, &names) {
@@ -221,6 +224,9 @@ fn report(
     }
     if let Some(actions) = m.managed_launch_actions {
         result["managed_launch_actions"] = json!(actions);
+    }
+    if let Some(mode) = m.live_file_chooser {
+        result["live_file_chooser"] = json!(mode);
     }
     result
 }

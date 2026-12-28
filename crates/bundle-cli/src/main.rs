@@ -141,9 +141,9 @@ fn open_regular_bundle(path: &Path) -> Result<File> {
 fn change_permissions(path: &Path, expected: Option<&str>, name: &str, grant: bool) -> Result<()> {
     if name == "document-folders-write" {
         return Err(if grant {
-            "use the installed application's --bundle-edit-folder chooser; no generic workspace grant"
+            "use the installed application's --bundle-edit-folder or opted-in live FileChooser; no generic workspace grant"
         } else {
-            "review and revoke a specific portal entry with bundle documents workspaces"
+            "review and revoke a saved workspace entry with bundle documents workspaces; end the live chooser instance to withdraw its session access"
         }.into());
     }
     let digest = expected.map(expected_digest).transpose()?;
@@ -348,7 +348,7 @@ fn report_permissions(path: &Path) -> Result<()> {
         };
         permissions.push(row);
     }
-    let report = serde_json::json!({
+    let mut report = serde_json::json!({
         "id": &package.manifest.id,
         "sha256": key,
         "desktop_name": package.manifest.desktop.as_ref().map(|d| d.name.as_str()),
@@ -358,6 +358,11 @@ fn report_permissions(path: &Path) -> Result<()> {
         "desktop_status": desktop_status,
         "permissions": permissions,
     });
+    // Passive declaration only. Per-launch FileChooser recipient grants
+    // are not saved grants and must not be presented as such by the manager.
+    if let Some(mode) = package.manifest.live_file_chooser {
+        report["live_file_chooser"] = serde_json::to_value(mode)?;
+    }
     println!("{}", serde_json::to_string(&report)?);
     Ok(())
 }

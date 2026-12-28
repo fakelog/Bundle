@@ -88,6 +88,8 @@ mod portal;
 #[cfg(feature = "portal-service")]
 pub use portal::{confirm_publisher, serve_portal};
 mod prompt;
+#[doc(hidden)]
+pub use prompt::live_file_chooser;
 pub use prompt::{
     BatchFailure, LaunchAccess, OnceConsent, ReadDocumentBatch, ReadDocumentPath, ReadFolderPath,
     SelectedCopies, SelectedCopy, SelectedDocument, SelectedFolder, SelectedWritable,

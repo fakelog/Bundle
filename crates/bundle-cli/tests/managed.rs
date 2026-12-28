@@ -118,6 +118,139 @@ fn workspace_managed_entry_requires_interactive_selection_not_a_host_path() {
         );
     }
 }
+
+#[test]
+fn live_file_chooser_requires_signed_graphical_managed_launch_before_portal_setup() {
+    let t = Case::new();
+    let manifest: Manifest = serde_json::from_value(serde_json::json!({
+        "version":1, "id":ID, "entrypoint":"AppRun",
+        "live_file_chooser":"directory-write-v1", "document_recipient":"profile-v2",
+        "permission":{"optional":{"document-folders-write":true}},
+    }))
+    .unwrap();
+    t.make_manifest("ide.bundle", &manifest);
+    // A direct desktop open is not the ordinary managed launcher. This
+    // checks the actual runtime path, not a synthetic parser alone.
+    assert!(
+        t.fail(&["--internal-open-v1", "ide.bundle"])
+            .contains("live FileChooser requires the ordinary installed managed launcher")
+    );
+    t.ok(&["app", "install", "ide.bundle"]);
+    t.ok(&["app", "shortcut", ID]);
+    let entry = t.ok(&["app", "launcher-path", ID]);
+    let entry = Path::new(entry.trim_end());
+    let failed_launch = |expected: &str| {
+        let out = Command::new(entry)
+            .current_dir(t.0.path())
+            .env("HOME", t.0.path())
+            .env("XDG_DATA_HOME", t.path("xdg-data"))
+            .env("XDG_STATE_HOME", t.path("xdg-state"))
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("XDG_SESSION_TYPE")
+            .stdin(Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(expected),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let profile = t.report()["active"]["profile"].as_str().unwrap().to_owned();
+        assert!(
+            !Path::new(&profile).exists(),
+            "refused launcher created digest profile"
+        );
+    };
+    failed_launch("live FileChooser requires a signed, locally trusted publisher");
+    // Trust grants no live project; even a signed revision must pass the
+    // managed launch eligibility checks before any portal setup.
+    // Remove the temporary unsigned fixture before pinning a publisher; the
+    // registry correctly refuses to transition through an unsigned revision
+    // after that ID requires a signature.
+    t.ok(&["app", "remove", ID]);
+    for args in [
+        vec!["genpkey", "-algorithm", "ED25519", "-out", "key.pem"],
+        vec!["pkey", "-in", "key.pem", "-pubout", "-out", "pub.pem"],
+    ] {
+        assert!(
+            Command::new("/usr/bin/openssl")
+                .current_dir(t.0.path())
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    t.ok(&["sign", "ide.bundle", "key.pem", "-o", "signed.bundle"]);
+    t.ok(&["trust", ID, "pub.pem"]);
+    t.ok(&["app", "install", "signed.bundle"]);
+    t.ok(&["app", "shortcut", ID]);
+    assert_eq!(
+        t.ok(&["app", "launcher-path", ID]).trim_end(),
+        entry.to_str().unwrap()
+    );
+    failed_launch(
+        "live FileChooser requires eligible inherited stdin and a non-root graphical session",
+    );
+}
+
+#[test]
+fn live_file_chooser_explain_does_not_claim_direct_or_pinned_support() {
+    let t = Case::new();
+    let mut manifest: Manifest = serde_json::from_value(serde_json::json!({
+        "version":1, "id":ID, "entrypoint":"AppRun",
+        "live_file_chooser":"directory-write-v1", "document_recipient":"profile-v2",
+        "permission":{"optional":{"document-folders-write":true}},
+    }))
+    .unwrap();
+    let explain = |name| {
+        serde_json::from_str::<Value>(&t.ok(&["permissions", "explain", name, "--json"])).unwrap()
+    };
+    t.make_manifest("live.bundle", &manifest);
+    let report = explain("live.bundle");
+    for route in ["direct", "pinned"] {
+        let path = &report["entry_paths"][route];
+        assert_eq!(path["status"], "blocked", "{report}");
+        let blockers = path["blockers"].as_array().unwrap();
+        assert!(blockers.contains(&Value::from("live_file_chooser_managed_launch_required")));
+        assert!(blockers.contains(&Value::from("live_file_chooser_signed_publisher_required")));
+        assert!(path["consent"].is_null());
+    }
+    assert!(
+        report["runtime_unchecked"]
+            .as_array()
+            .unwrap()
+            .contains(&Value::from(
+                "managed_live_file_chooser_transport_and_response"
+            ))
+    );
+    // Omission of the opt-in must keep the previous diagnostic contract.
+    manifest.live_file_chooser = None;
+    t.make_manifest("ordinary.bundle", &manifest);
+    let ordinary = explain("ordinary.bundle");
+    for route in ["direct", "pinned"] {
+        assert!(
+            !ordinary["entry_paths"][route]["blockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|value| value
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("live_file_chooser_")))
+        );
+    }
+    assert!(
+        !ordinary["runtime_unchecked"]
+            .as_array()
+            .unwrap()
+            .contains(&Value::from(
+                "managed_live_file_chooser_transport_and_response"
+            ))
+    );
+}
+
 #[test]
 fn lifecycle_survives_missing_source_preserves_profiles_and_rollback() {
     let t = Case::new();

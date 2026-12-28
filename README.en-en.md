@@ -18,6 +18,8 @@ Bundle packages an application, its resources, a manifest and an executable runt
 Bundle is AppImage-like in the way it distributes a single application file. Its explicit permission model addresses some of the same goals as Flatpak. It is a separate format and runtime, not a compatible AppImage or Flatpak loader, and does not replace their repositories or SDKs.
 
 A signed, locally trusted installed IDE can opt into [a selected writable project folder](docs/workspaces.md) through the XDG Documents Portal. An ordinary launch does not mount previous projects.
+An independent opt-in [live directory chooser](docs/live-file-chooser.md) exposes a limited private FileChooser D-Bus interface to a running IDE, with fresh user confirmation and instance-only grants. It is not full Desktop Portal compatibility.
+See the [XDG Desktop Portal compatibility matrix and roadmap](docs/xdg-portal-compatibility.md) (Russian) for implemented subsets and outstanding interfaces.
 
 ## Get started (development version)
 

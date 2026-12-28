@@ -1,0 +1,34 @@
+#!/bin/sh
+set -eu
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+export HOME="$tmp/home" XDG_CACHE_HOME="$tmp/cache" XDG_RUNTIME_DIR="$tmp/runtime"
+mkdir -m 700 "$HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR"
+cp -- "$1" "$tmp/manager-test"
+cat > "$tmp/bundle" <<'PY'
+#!/usr/bin/env python3
+import json, os, sys
+assert sys.argv[1:] == ["permissions", "--json", "/fixture/live.bundle"]
+mode = os.environ["FIXTURE_MODE"]
+row = dict(name="document-folders-write", granted=False, required=False)
+report = dict(id="org.test.LiveChooser", sha256="a" * 64, desktop_name=None,
+    publisher_sha256="b" * 64, allowed=True, installed=True,
+    live_file_chooser="directory-write-v1", permissions=[row])
+if mode == "unknown":
+    report["live_file_chooser"] = "new-unrecognized-mode"
+elif mode == "null":
+    report["live_file_chooser"] = None
+elif mode == "missing-scope":
+    report["permissions"] = []
+elif mode == "required":
+    row["required"] = True
+elif mode == "mixed":
+    report["permissions"].append(dict(name="notifications", granted=False, required=False))
+else:
+    assert mode == "valid"
+print(json.dumps(report))
+PY
+chmod 700 "$tmp/bundle"
+for mode in valid unknown null missing-scope required mixed; do
+    FIXTURE_MODE="$mode" QT_QPA_PLATFORM=offscreen "$tmp/manager-test"
+done

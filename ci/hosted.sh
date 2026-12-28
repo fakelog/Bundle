@@ -22,7 +22,7 @@ case "${1:-}" in
         # The GUI Makefile expects its CLI sibling under the repository target/.
         [[ $(realpath -m "${CARGO_TARGET_DIR:-target}") == "$PWD/target" ]] ||
             { echo 'headless gate requires the default target directory' >&2; exit 2; }
-        make -C gui all manager-test operations-test check-workspace-manager
+        make -C gui all manager-test operations-test check-workspace-manager check-live-filechooser-manager
         bash ci/headless.sh "$PWD/target/debug"
         bash tests/bundle-portal-headless.sh "$PWD/target/debug"
         bash tests/adaptation-headless.sh "$PWD/target/debug/bundle"

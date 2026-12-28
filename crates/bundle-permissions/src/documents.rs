@@ -154,7 +154,7 @@ fn response_with(
 }
 
 #[derive(Debug)]
-struct PickerCancelled;
+pub(crate) struct PickerCancelled;
 
 impl std::fmt::Display for PickerCancelled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -297,7 +297,7 @@ async fn choose_paths(
     epoch: &mut Option<std::sync::Arc<PortalEpoch>>,
     ctx: bus::Context,
 ) -> Result<Vec<PathBuf>> {
-    choose_paths_hint(app, selection, count, epoch, None, ctx).await
+    choose_paths_hint(app, selection, count, epoch, None, ctx, false).await
 }
 
 async fn choose_paths_hint(
@@ -307,7 +307,11 @@ async fn choose_paths_hint(
     epoch: &mut Option<std::sync::Arc<PortalEpoch>>,
     hint_parent: Option<&Path>,
     ctx: bus::Context,
+    live: bool,
 ) -> Result<Vec<PathBuf>> {
+    if live && selection != Selection::WritableFolderExplicit {
+        return Err("invalid live chooser scope".into());
+    }
     if selection == Selection::WritableExistingExplicit {
         return Err("selected writable file requires its dedicated epoch-aware chooser".into());
     }
@@ -468,6 +472,9 @@ async fn choose_paths_hint(
         options.insert("accept_label", Variant::from("Разрешить создание файла"));
     }
     let title = match selection {
+        Selection::WritableFolderExplicit if live => format!(
+            "Bundle: разрешить работающему приложению {app} читать, изменять и удалять всё в выбранном проекте, включая скрытые, новые и жёстко связанные файлы. Доступ для этого экземпляра приложения; при новом запуске потребуется новый выбор."
+        ),
         Selection::WritableFolderExplicit => format!(
             "Bundle: разрешить {app} изменять и удалять всё в выбранном проекте, включая скрытые, новые и жёстко связанные файлы. Портал сохранит выдачу; для запуска нужен новый выбор."
         ),

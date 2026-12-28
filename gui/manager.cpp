@@ -167,6 +167,9 @@ bool validPackage(const QJsonObject &data)
         || !data["permissions"].isArray())
         return false;
 
+    const bool liveChooser = data.contains("live_file_chooser");
+    if (liveChooser && data["live_file_chooser"].toString() != "directory-write-v1")
+        return false;
     QSet<QString> seen;
     bool hasSerial = false;
     int activeDeviceRows = 0;
@@ -188,6 +191,12 @@ bool validPackage(const QJsonObject &data)
         } else if (name == "device=dri") {
             ++activeDeviceRows;
         }
+        // The declared live mode is not a broad portal or host-bus grant.
+        // Conflicting resource scopes indicate an inconsistent CLI report.
+        if (liveChooser && (name == "documents" || name == "document-folders"
+                || name == "documents-write" || name == "network" || name == "x11"
+                || name == "notifications" || name == "desktop-settings"))
+            return false;
         // A writable project is never an implicit, required or legacy right.
         if (name == "document-folders-write"
             && (!permission["required"].isBool() || permission["required"].toBool()))
@@ -219,7 +228,8 @@ bool validPackage(const QJsonObject &data)
         }
         seen.insert(name);
     }
-    return !hasSerial || activeDeviceRows == 1;
+    return (!liveChooser || seen.contains("document-folders-write"))
+        && (!hasSerial || activeDeviceRows == 1);
 }
 
 QLabel *label(const QString &text, bool bold = false)
@@ -1817,13 +1827,21 @@ private:
                     scope.description += "\nВыбор отдельных путей: bundle devices grant-paths.";
                 }
             }
+            const bool workspace = name == "document-folders-write";
+            const bool liveWorkspace = workspace
+                && shownPackage["live_file_chooser"].toString() == "directory-write-v1";
+            if (liveWorkspace)
+                scope.description = "Установленная доверенная сборка может обратиться к FileChooser во время работы. "
+                    "Каждая папка выбирается в системном диалоге отдельно; "
+                    "приложение сможет создавать, изменять и удалять файлы всего выбранного дерева, включая скрытые. "
+                    "Доступ изолирован для этого экземпляра, не является сохранённой выдачей. "
+                    "Этот экран не проверяет разрешения работающих экземпляров.";
             if (permission.contains("required"))
                 scope.description.prepend(permission["required"].toBool()
                     ? "Обязательно для запуска. " : "Необязательно. ");
             const bool granted = permission["granted"].toBool();
             const bool folders = name == "document-folders";
             const bool editable = name == "documents-write";
-            const bool workspace = name == "document-folders-write";
             const bool documents = documentScope(name);
             grid->addWidget(symbol(scope.icon), row, 0);
             grid->addLayout(description(scope.title, scope.description), row, 1);
@@ -1832,7 +1850,7 @@ private:
                                       : (granted ? "Доступ есть" : "Нет доступа");
             // A saved project record is not access on this or a later launch.
             if (workspace)
-                state = "Только при явном выборе";
+                state = liveWorkspace ? "Отдельный выбор в каждом экземпляре" : "Только при явном выборе";
             else if (name == "x11")
                 state = granted ? "Разрешено" : "Не выдано";
             else if (name == "cups" || name == "pcsc")
@@ -1875,7 +1893,8 @@ private:
                 actions->addWidget(action("grant", "Разрешить все совпадения…", name));
             else if (!named && !documents && !granted)
                 actions->addWidget(action("grant", "Разрешить", name));
-            if (documents)
+            // Persistent entry inventory is not an inventory of live grants.
+            if (documents && !liveWorkspace)
                 actions->addWidget(portalItemsAction(name));
             if (name == "documents")
                 actions->addWidget(action("choose-many", "Выбрать несколько файлов…"));

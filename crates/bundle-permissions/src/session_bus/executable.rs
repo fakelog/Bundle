@@ -14,17 +14,40 @@ use std::{
 };
 
 pub const PROXY_PATH: &str = "/usr/bin/xdg-dbus-proxy";
+// Fixed second executable, used only for an isolated per-instance bus with
+// a sealed configuration. It is never allowed to relay traffic to the host.
+pub(crate) const PRIVATE_BUS_PATH: &str = "/usr/bin/dbus-daemon";
+#[derive(Clone, Copy)]
+enum Kind {
+    Proxy,
+    PrivateBus,
+}
+impl Kind {
+    fn leaf(self) -> &'static std::ffi::CStr {
+        match self {
+            Self::Proxy => c"xdg-dbus-proxy",
+            Self::PrivateBus => c"dbus-daemon",
+        }
+    }
+    fn path(self) -> &'static str {
+        match self {
+            Self::Proxy => PROXY_PATH,
+            Self::PrivateBus => PRIVATE_BUS_PATH,
+        }
+    }
+}
 const BAD: &str = "cannot authenticate the fixed system D-Bus proxy executable";
 const CHANGED: &str = "the checked system D-Bus proxy executable changed";
 
 struct Chain {
+    kind: Kind,
     dirs: Vec<(File, DirStamp)>,
     file: Arc<File>,
     stamp: FileStamp,
 }
 
 impl Chain {
-    fn open(x: Option<LeaseExclusion>) -> Result<Self> {
+    fn open(x: Option<LeaseExclusion>, kind: Kind) -> Result<Self> {
         let root = open_root(x)?;
         let root_stamp = dir_stamp(&root, x)?.require(0, false, None)?;
         let mut dirs = vec![(root, root_stamp)];
@@ -39,7 +62,7 @@ impl Chain {
         let (parent, bin) = dirs.last().ok_or(BAD)?;
         // Keep the selected inode distinct from stdio setup.
         let file = setup_fd(
-            open_down(parent, c"xdg-dbus-proxy", 0, false, libc::S_IFREG, x)?,
+            open_down(parent, kind.leaf(), 0, false, libc::S_IFREG, x)?,
             x,
         )?;
         let stamp = FileStamp::read(&file)?;
@@ -60,6 +83,7 @@ impl Chain {
             return Err(CHANGED.into());
         }
         Ok(Self {
+            kind,
             dirs,
             file: Arc::new(file),
             stamp,
@@ -82,7 +106,7 @@ impl Chain {
             }
         }
         let (bin, _) = self.dirs.last().ok_or(CHANGED)?;
-        if FileStamp::at(bin, c"xdg-dbus-proxy")? != Some(self.stamp)
+        if FileStamp::at(bin, self.kind.leaf())? != Some(self.stamp)
             || FileStamp::read(&self.file)? != self.stamp
         {
             return Err(CHANGED.into());
@@ -91,7 +115,7 @@ impl Chain {
     }
 
     fn recheck(&self) -> Result<()> {
-        let now = Self::open(None)?;
+        let now = Self::open(None, self.kind)?;
         if self.dirs.len() != now.dirs.len()
             || self.stamp != now.stamp
             || FileStamp::read(&self.file)? != self.stamp
@@ -124,11 +148,19 @@ impl ProxyExecutableProof {
 
     #[doc(hidden)]
     pub fn open_with_exclusion(exclusion: Option<LeaseExclusion>) -> Result<Self> {
+        Self::open_kind(exclusion, Kind::Proxy)
+    }
+
+    pub(crate) fn open_private_bus(exclusion: LeaseExclusion) -> Result<Self> {
+        Self::open_kind(Some(exclusion), Kind::PrivateBus)
+    }
+
+    fn open_kind(exclusion: Option<LeaseExclusion>, kind: Kind) -> Result<Self> {
         let proof = Self {
             exclusion,
             user: User::read()?,
             proc: open_proc(exclusion)?,
-            chain: Chain::open(exclusion)?,
+            chain: Chain::open(exclusion, kind)?,
         };
         proof.recheck()?;
         Ok(proof)
@@ -218,7 +250,7 @@ impl ProxyExecutableProof {
         let link = self.proc.link(&dir, &name)?;
         let link_id = require_proc(&link, mount, libc::S_IFLNK)?;
         let actual = followed_target(&dir, &name, PIN, self.chain.stamp.id, self.exclusion)?;
-        if read_link(&link)? != PROXY_PATH.as_bytes()
+        if read_link(&link)? != self.chain.kind.path().as_bytes()
             || FileStamp::read(&actual)? != self.chain.stamp
             || FileStamp::read(&self.chain.file)? != self.chain.stamp
         {
@@ -247,8 +279,8 @@ impl ProxyExecutableProof {
         let again = self.proc.link(&dir, &name)?;
         if FileStamp::read(&read)? != self.chain.stamp
             || require_proc(&again, mount, libc::S_IFLNK)? != link_id
-            || read_link(&again)? != PROXY_PATH.as_bytes()
-            || read_link(&link)? != PROXY_PATH.as_bytes()
+            || read_link(&again)? != self.chain.kind.path().as_bytes()
+            || read_link(&link)? != self.chain.kind.path().as_bytes()
             || require_proc(&self.proc.fd_dir()?, mount, libc::S_IFDIR)? != dir_id
         {
             return Err(CHANGED.into());

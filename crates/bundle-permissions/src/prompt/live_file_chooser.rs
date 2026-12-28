@@ -1,0 +1,679 @@
+//! Opt-in, instance-local FileChooser directory-write subset. The app talks
+//! to a private message bus, never a forwarding proxy to the host. The sole
+//! live grant authority is the verified runtime policy, explicit trusted
+//! host picker, and a fresh, separately mounted Documents Portal recipient.
+mod private_bus;
+use super::PublisherStamp;
+use crate::{
+    Permission, Policy,
+    documents::{
+        PickerCancelled,
+        read::folder::{LiveGrant, LiveMutationGate, LiveView, UncertainLiveGrant},
+    },
+};
+use bundle_core::{Manifest, Result};
+use futures_util::StreamExt;
+use private_bus::PrivateBus;
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    num::NonZeroUsize,
+    os::unix::net::UnixStream,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
+use zbus::{
+    Message, MessageStream, OwnedObjectPath, OwnedVariant, Variant,
+    message::{Flags, Type},
+};
+
+const SERVICE: &str = "org.freedesktop.portal.Desktop";
+const DESKTOP: &str = "/org/freedesktop/portal/desktop";
+const CHOOSER: &str = "org.freedesktop.portal.FileChooser";
+const REQUEST: &str = "org.freedesktop.portal.Request";
+const PROPS: &str = "org.freedesktop.DBus.Properties";
+const INVALID: &str = "org.freedesktop.DBus.Error.InvalidArgs";
+const UNKNOWN: &str = "org.freedesktop.DBus.Error.UnknownMethod";
+const NOT_ALLOWED: &str = "org.freedesktop.portal.Error.NotAllowed";
+const MAX_REQUESTS: usize = 8;
+const MAX_BODY: usize = 8192;
+
+struct Authority<'p> {
+    policy: &'p Policy,
+    manifest: &'p Manifest,
+    publisher: [u8; 32],
+    stamp: PublisherStamp,
+}
+impl Authority<'_> {
+    fn current(&self) -> Result<()> {
+        self.policy.validate_document_root()?;
+        if !self.manifest.live_file_chooser_directory_write_v1()
+            || self.policy.system.is_some()
+            || self.policy.host_administration
+            || !self.policy.document_runtime
+            || !self.policy.document_binding.is_profile_v2()
+            || self.manifest.id != self.policy.app_id
+            || !self
+                .policy
+                .requested
+                .contains(&Permission::DocumentFoldersWrite)
+        {
+            return Err("live FileChooser launch authority changed".into());
+        }
+        Ok(())
+    }
+    fn trusted(&self) -> Result<()> {
+        self.current()?;
+        drop(
+            self.policy
+                .selection_publisher_guard(&self.stamp, Some(&self.publisher))?,
+        );
+        self.current()
+    }
+    fn choose(
+        &self,
+        view: &LiveView,
+        gate: &LiveMutationGate,
+        fatal: &AtomicBool,
+    ) -> Result<LiveGrant> {
+        let cancel = gate.cancelled();
+        self.trusted()?;
+        if cancel.load(Ordering::Acquire) {
+            return Err("request cancelled".into());
+        }
+        // Same checked per-build scope lock and publisher witness as the
+        // ordinary workspace picker, but no persistent marker publication.
+        let guard = self.policy.prepare_read_selection(
+            Permission::DocumentFoldersWrite,
+            self.manifest,
+            &self.policy.digest,
+            Some(&self.publisher),
+        )?;
+        let selected = view.select(&guard.label, self.policy.document_logical_root(), cancel)?;
+        let current = || {
+            self.current()?;
+            guard.current(self.policy)
+        };
+        let authorize = || {
+            if cancel.load(Ordering::Acquire) {
+                return Err("request cancelled before grant".into());
+            }
+            guard.authorize(self.policy, Some(&self.publisher))
+        };
+        drop(authorize()?);
+        view.commit(selected, gate, fatal, authorize, current, || {
+            guard.authorize_reduction(self.policy, Some(&self.publisher))
+        })
+    }
+}
+
+pub struct Broker<'p> {
+    authority: Authority<'p>,
+    view: LiveView,
+    bus: PrivateBus,
+    fatal: AtomicBool,
+}
+impl<'p> Broker<'p> {
+    pub(super) fn prepare(
+        policy: &'p Policy,
+        manifest: &'p Manifest,
+        publisher: [u8; 32],
+    ) -> Result<Self> {
+        manifest.validate()?;
+        let stamp = policy.with_captured_publisher(Some(&publisher), Ok)?;
+        let authority = Authority {
+            policy,
+            manifest,
+            publisher,
+            stamp,
+        };
+        authority.trusted()?;
+        let ctx = policy.bus_context()?;
+        let exclusion = ctx
+            .exclusion()
+            .ok_or("missing acquired live workspace profile")?;
+        let base = policy
+            .document_binding
+            .for_permission(Permission::DocumentFoldersWrite)?;
+        let view = LiveView::prepare(base.id(), ctx)?;
+        let bus = PrivateBus::start(exclusion)?;
+        let this = Self {
+            authority,
+            view,
+            bus,
+            fatal: AtomicBool::new(false),
+        };
+        this.recheck()?;
+        Ok(this)
+    }
+    pub fn socket(&self) -> &File {
+        self.bus.socket()
+    }
+    pub fn view(&self) -> &File {
+        self.view.file()
+    }
+    /// Full host checks outside the launch's short publisher section.
+    pub fn recheck(&self) -> Result<()> {
+        self.authority.trusted()?;
+        self.view.recheck()?;
+        self.bus.recheck()
+    }
+    /// Held metadata only; caller may already hold publisher custody.
+    pub fn recheck_metadata(&self) -> Result<()> {
+        self.authority.current()?;
+        self.view.recheck_metadata()?;
+        self.bus.recheck_metadata()
+    }
+    /// Atomic-only liveness check for the runtime's owned-child supervisor.
+    /// No new state observation or blocking portal IPC in its polling loop.
+    pub fn check_serving(&self) -> Result<()> {
+        if self.fatal.load(Ordering::Acquire) {
+            return Err("live FileChooser broker no longer has confirmed grant authority".into());
+        }
+        Ok(())
+    }
+    /// Service readiness precedes outer sandbox spawn. The borrowed policy
+    /// remains the original runtime authority; no reopen or duplicate of its
+    /// leased directory. Scoped threads cannot outlive its supervision.
+    pub fn serve<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        let stream = self.bus.connect()?;
+        let stop = AtomicBool::new(false);
+        let (tx, rx) = mpsc::sync_channel::<std::result::Result<(), String>>(1);
+        let authority = &self.authority;
+        let view = &self.view;
+        let fatal = &self.fatal;
+        let result = thread::scope(|scope| {
+            let stop = &stop;
+            let service = scope.spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    service_thread(stream, authority, view, stop, fatal, tx)
+                }));
+                match result {
+                    Ok(Ok(())) => Ok(()),
+                    _ => {
+                        fatal.store(true, Ordering::Release);
+                        Err("live FileChooser service failed".to_owned())
+                    }
+                }
+            });
+            struct Stop<'a>(&'a AtomicBool);
+            impl Drop for Stop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let _stop = Stop(stop);
+            let result = match rx.recv_timeout(Duration::from_secs(6)) {
+                Ok(Ok(())) => run(),
+                Ok(Err(e)) => Err(format!("live FileChooser service unavailable: {e}").into()),
+                Err(_) => Err("live FileChooser service did not become ready".into()),
+            };
+            stop.store(true, Ordering::Release);
+            if !matches!(service.join(), Ok(Ok(()))) && result.is_ok() {
+                return Err("live FileChooser service failed; instance supervision ended".into());
+            }
+            result
+        });
+        // Reduce only this random recipient and never rely on automatic
+        // portal expiration as proof. No successor instance reuses the ID.
+        if self.view.revoke_all().is_err() {
+            eprintln!(
+                "live workspace cleanup not confirmed; instance recipient will not be reused"
+            );
+            if result.is_ok() {
+                return Err("live workspace cleanup not confirmed".into());
+            }
+        }
+        result
+    }
+}
+
+fn path_for(sender: &str, token: &str) -> Result<String> {
+    if sender.len() < 2
+        || sender.len() > 64
+        || !sender.starts_with(':')
+        || !sender[1..].bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || token.is_empty()
+        || token.len() > 64
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err("invalid request identity or handle token".into());
+    }
+    Ok(format!(
+        "{DESKTOP}/request/{}/{}",
+        sender[1..].replace('.', "_"),
+        token
+    ))
+}
+
+fn open_options(message: &Message) -> Result<String> {
+    let body = message.body();
+    if body.len() > MAX_BODY || body.signature() != &zbus::signature!("(ssa{sv})") {
+        return Err("invalid FileChooser request signature or size".into());
+    }
+    body.validate()?;
+    let (parent, title, opts): (String, String, HashMap<String, OwnedVariant>) =
+        body.deserialize()?;
+    // Caller parent and title are bounded but never forwarded: the dialog
+    // is labelled exclusively with trusted build and read/write authority.
+    if parent.len() > 512 || title.len() > 512 || opts.len() > 4 {
+        return Err("unsupported FileChooser options".into());
+    }
+    let option = |name: &str| -> Result<Option<bool>> {
+        opts.get(name)
+            .map(|v| bool::try_from(v).map_err(Into::into))
+            .transpose()
+    };
+    if option("directory")? != Some(true)
+        || option("multiple")? == Some(true)
+        || !opts.keys().all(|name| {
+            matches!(
+                name.as_str(),
+                "directory" | "multiple" | "modal" | "handle_token"
+            )
+        })
+    {
+        return Err("only one explicitly selected directory is supported".into());
+    }
+    let _ = option("modal")?; // typed hint ignored, trusted picker owns modality
+    let token = String::try_from(
+        opts.get("handle_token")
+            .ok_or("missing handle token")?
+            .try_clone()?,
+    )?;
+    if token.is_empty()
+        || token.len() > 64
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err("invalid handle token".into());
+    }
+    Ok(token)
+}
+
+fn uri(uid: u32, path: &Path) -> Result<String> {
+    use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+    let relative = path.to_str().ok_or("invalid live document URI")?;
+    let (id, name) = relative
+        .split_once('/')
+        .ok_or("invalid live document URI")?;
+    crate::validate_existing_document_id(id)?;
+    if name.contains('/') || crate::documents::writable::safe_basename(Path::new(name))? != name {
+        return Err("invalid live document URI".into());
+    }
+    Ok(format!(
+        "file:///run/user/{uid}/bundle-live-doc/{id}/{}",
+        utf8_percent_encode(name, NON_ALPHANUMERIC)
+    ))
+}
+
+const INTRO_DESKTOP: &str = r#"<node><interface name="org.freedesktop.portal.FileChooser"><method name="OpenFile"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method><property name="version" type="u" access="read"/></interface></node>"#;
+const INTRO_REQUEST: &str = r#"<node><interface name="org.freedesktop.portal.Request"><method name="Close"/><signal name="Response"><arg type="u"/><arg type="a{sv}"/></signal></interface></node>"#;
+
+struct Pending {
+    sender: String,
+    path: String,
+    gate: Arc<LiveMutationGate>,
+    closed: bool,
+    closing: Option<Message>,
+}
+impl Pending {
+    fn cancel(&mut self, fatal: &AtomicBool) {
+        self.closed = true;
+        if self.gate.cancel() {
+            fatal.store(true, Ordering::Release);
+        }
+    }
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.gate.cancel();
+    }
+}
+
+enum Outcome {
+    Success(LiveGrant, String),
+    Cancelled,
+    Failed,
+    Fatal,
+}
+
+fn fatal_reduction(
+    fatal: &AtomicBool,
+    reduce_exact_newest: impl FnOnce() -> Result<()>,
+) -> Outcome {
+    // Names alone cannot revoke already-open file descriptions. Stop the
+    // affected instance even if reducing the newest grant is successful.
+    fatal.store(true, Ordering::Release);
+    let _ = reduce_exact_newest();
+    Outcome::Fatal
+}
+fn rollback_fatal(view: &LiveView, grant: LiveGrant, fatal: &AtomicBool) -> Outcome {
+    fatal_reduction(fatal, || view.revoke_grant(grant))
+}
+fn choose(
+    authority: &Authority<'_>,
+    view: &LiveView,
+    gate: &LiveMutationGate,
+    fatal: &AtomicBool,
+) -> Outcome {
+    match authority.choose(view, gate, fatal) {
+        Ok(grant) if gate.cancelled().load(Ordering::Acquire) => rollback_fatal(view, grant, fatal),
+        Ok(grant) => match uri(unsafe { libc::geteuid() }, grant.relative_path()) {
+            Ok(uri) => Outcome::Success(grant, uri),
+            Err(_) => rollback_fatal(view, grant, fatal),
+        },
+        Err(e) if e.is::<UncertainLiveGrant>() => {
+            fatal.store(true, Ordering::Release);
+            Outcome::Fatal
+        }
+        Err(e) if e.is::<PickerCancelled>() || gate.cancelled().load(Ordering::Acquire) => {
+            Outcome::Cancelled
+        }
+        Err(_) => {
+            eprintln!("live workspace selection or grant rejected");
+            Outcome::Failed
+        }
+    }
+}
+
+/// All private-bus traffic is bounded, including malicious or stuck local
+/// clients that cannot force the native supervisor to wait indefinitely.
+async fn bounded<T>(f: impl std::future::Future<Output = zbus::Result<T>>) -> Result<T> {
+    Ok(tokio::time::timeout(Duration::from_secs(3), f).await??)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Complete {
+    Deliver,
+    Rollback,
+    AcknowledgeClose,
+    Reject,
+    Cancel,
+    Fatal,
+}
+fn completion(closed: bool, newly_granted: bool, was_cancelled: bool, fatal: bool) -> Complete {
+    if fatal {
+        Complete::Fatal
+    } else if closed && newly_granted {
+        Complete::Rollback
+    } else if closed {
+        Complete::AcknowledgeClose
+    } else if newly_granted {
+        Complete::Deliver
+    } else if was_cancelled {
+        Complete::Cancel
+    } else {
+        Complete::Reject
+    }
+}
+
+fn service_thread(
+    stream: UnixStream,
+    authority: &Authority<'_>,
+    view: &LiveView,
+    stop: &AtomicBool,
+    fatal: &AtomicBool,
+    ready: mpsc::SyncSender<std::result::Result<(), String>>,
+) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    // Retain the worker-result channel outside the private bus event loop.
+    // If Close or service failure stops the loop while a committed result
+    // was queued, the exact receipt must not be lost before reduction.
+    let (tx, rx) = mpsc::channel::<Outcome>();
+    let result = thread::scope(|scope| {
+        let outcome = rt.block_on(async {
+            let (conn, mut messages) = match tokio::time::timeout(Duration::from_secs(4), async {
+                let conn = zbus::connection::Builder::unix_stream(stream)
+                    .auth_mechanism(zbus::connection::AuthMechanism::External)
+                    .max_queued(NonZeroUsize::new(16).unwrap()).method_timeout(Duration::from_secs(3)).build().await?;
+                let messages = MessageStream::from(&conn);
+                // zbus's default ALLOW_REPLACEMENT is not acceptable here.
+                let own = conn.request_name_with_flags(SERVICE, zbus::fdo::RequestNameFlags::DO_NOT_QUEUE).await?;
+                if own != zbus::fdo::RequestNameReply::PrimaryOwner { return Err(zbus::Error::NameTaken); }
+                conn.call_method(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", Some("org.freedesktop.DBus"), "AddMatch", &"type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'").await?;
+                Ok::<_, zbus::Error>((conn, messages))
+            }).await {
+                Ok(Ok(pair)) => { let _ = ready.send(Ok(())); pair },
+                _ => { let _ = ready.send(Err("private bus service registration failed".to_owned())); return Err("private bus service registration failed".into()); }
+            };
+            let mut seen = HashSet::new();
+            let mut pending: Option<Pending> = None;
+            while !stop.load(Ordering::Acquire) {
+                if fatal.load(Ordering::Acquire) { return Err("uncertain live grant; terminating instance".into()); }
+                if let Ok(outcome) = rx.try_recv() {
+                    let Some(p) = pending.take() else { return Err("unexpected live selection worker result".into()); };
+                    let action = completion(p.closed, matches!(outcome, Outcome::Success(..)), matches!(outcome, Outcome::Cancelled), matches!(outcome, Outcome::Fatal));
+                    match (action, outcome) {
+                        (Complete::Rollback, Outcome::Success(grant, _)) => {
+                            // Close raced a confirmed AddFull. Never acknowledge
+                            // a safe cancellation; reduce exactly the newest
+                            // ID and terminate the instance to close open FDs.
+                            fatal.store(true, Ordering::Release);
+                            scope.spawn(move || { let _ = rollback_fatal(view, grant, fatal); });
+                            return Err("Close raced live grant; terminating instance".into());
+                        }
+                        (Complete::AcknowledgeClose, _) => {
+                            if let Some(close) = p.closing.as_ref() {
+                                bounded(conn.reply(&close.header(), &())).await?;
+                            }
+                        }
+                        (Complete::Deliver, Outcome::Success(grant, uri)) => {
+                            if p.gate.deliver().is_err() {
+                                fatal.store(true, Ordering::Release);
+                                scope.spawn(move || { let _ = rollback_fatal(view, grant, fatal); });
+                                return Err("live request cancelled at response boundary".into());
+                            }
+                            let fields = HashMap::from([("uris", Variant::from(vec![uri]))]);
+                            let response = bounded(conn.emit_signal(Some(p.sender.as_str()), p.path.as_str(), REQUEST, "Response", &(0u32, fields))).await;
+                            if response.is_err() {
+                                // Ambiguous delivery: reduce the precise new
+                                // grant and terminate if the bus is unusable.
+                                fatal.store(true, Ordering::Release);
+                                scope.spawn(move || { let _ = rollback_fatal(view, grant, fatal); });
+                                return Err("live FileChooser response delivery not confirmed".into());
+                            }
+                        }
+                        (Complete::Cancel | Complete::Reject, _) => {
+                            let code = if action == Complete::Cancel { 1u32 } else { 2u32 };
+                            bounded(conn.emit_signal(Some(p.sender.as_str()), p.path.as_str(), REQUEST, "Response", &(code, HashMap::<&str,Variant<'_>>::new()))).await?;
+                        }
+                        (Complete::Fatal, _) => { fatal.store(true, Ordering::Release); return Err("uncertain live grant; terminating instance".into()); }
+                        _ => { fatal.store(true, Ordering::Release); return Err("invalid live completion state".into()); }
+                    }
+                }
+                let msg = match tokio::time::timeout(Duration::from_millis(40), messages.next()).await {
+                    Ok(Some(msg)) => msg?, Ok(None) => return Err("private FileChooser connection closed".into()), Err(_) => continue,
+                };
+                let h = msg.header();
+                if msg.message_type() == Type::Signal {
+                    if h.sender().is_some_and(|s| s.as_str() == "org.freedesktop.DBus")
+                        && h.path().is_some_and(|p| p.as_str() == "/org/freedesktop/DBus")
+                        && h.interface().is_some_and(|i| i.as_str() == "org.freedesktop.DBus")
+                        && h.member().is_some_and(|m| m.as_str() == "NameOwnerChanged")
+                        && msg.body().len() <= 512
+                        && let Ok((name, old, new)) = msg.body().deserialize::<(String,String,String)>()
+                        && let Some(p) = pending.as_mut()
+                        && old == p.sender && name == p.sender && new.is_empty() {
+                        p.cancel(fatal);
+                        p.closing = None;
+                    }
+                    continue;
+                }
+                if msg.message_type() != Type::MethodCall || h.primary().flags().contains(Flags::NO_REPLY_EXPECTED) { continue; }
+                let Some(sender) = h.sender().map(|s| s.as_str()) else { continue; };
+                let path = h.path().map(|p| p.as_str()).unwrap_or("");
+                let interface = h.interface().map(|i| i.as_str()).unwrap_or("");
+                let member = h.member().map(|m| m.as_str()).unwrap_or("");
+                if path == DESKTOP && interface == CHOOSER && member == "OpenFile" {
+                    if pending.is_some() || seen.len() >= MAX_REQUESTS {
+                        bounded(conn.reply_error(&h, NOT_ALLOWED, &"one pending request and at most eight requests per instance")).await?;
+                        continue;
+                    }
+                    let req = open_options(&msg).and_then(|token| path_for(sender, &token));
+                    let Ok(req) = req else { bounded(conn.reply_error(&h, INVALID, &"expected single directory=true, handle_token and supported options only")).await?; continue; };
+                    if !seen.insert(req.clone()) { bounded(conn.reply_error(&h, INVALID, &"request handle already used")).await?; continue; }
+                    let handle = OwnedObjectPath::try_from(req.as_str())?;
+                    bounded(conn.reply(&h, &handle)).await?;
+                    let gate = Arc::new(LiveMutationGate::new());
+                    pending = Some(Pending { sender: sender.to_owned(), path: req, gate: Arc::clone(&gate), closed: false, closing: None });
+                    let tx = tx.clone();
+                    scope.spawn(move || {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| choose(authority, view, &gate, fatal)));
+                        let outcome = match result { Ok(outcome) => outcome, Err(_) => { fatal.store(true, Ordering::Release); Outcome::Fatal } };
+                        let _ = tx.send(outcome);
+                    });
+                    continue;
+                }
+                if interface == REQUEST && member == "Close" {
+                    if let Some(p) = pending.as_mut()
+                        && path == p.path && sender == p.sender && msg.body().is_empty() && !p.closed {
+                        p.cancel(fatal);
+                        p.closing = Some(msg.clone());
+                        continue;
+                    }
+                    bounded(conn.reply_error(&h, NOT_ALLOWED, &"no matching pending request owned by this caller")).await?;
+                    continue;
+                }
+                if path == DESKTOP && interface == PROPS && msg.body().len() <= MAX_BODY {
+                    if member == "Get" && msg.body().deserialize::<(String,String)>().is_ok_and(|(i,p)| i == CHOOSER && p == "version") {
+                        bounded(conn.reply(&h, &Variant::from(3u32))).await?; continue;
+                    }
+                    if member == "GetAll" && msg.body().deserialize::<String>().is_ok_and(|i| i == CHOOSER) {
+                        bounded(conn.reply(&h, &HashMap::from([("version", Variant::from(3u32))]))).await?; continue;
+                    }
+                }
+                if interface == "org.freedesktop.DBus.Introspectable" && member == "Introspect" && msg.body().is_empty() {
+                    if path == DESKTOP { bounded(conn.reply(&h, &INTRO_DESKTOP)).await?; continue; }
+                    if pending.as_ref().is_some_and(|p| p.path == path && p.sender == sender) {
+                        bounded(conn.reply(&h, &INTRO_REQUEST)).await?; continue;
+                    }
+                }
+                if path == DESKTOP && interface == "org.freedesktop.DBus.Peer" && member == "Ping" && msg.body().is_empty() {
+                    bounded(conn.reply(&h, &())).await?; continue;
+                }
+                bounded(conn.reply_error(&h, UNKNOWN, &"only the directory FileChooser subset is supported")).await?;
+            }
+            // Pending's Drop cancels the host picker even when connection fails.
+            Ok(())
+        });
+        if outcome.is_err() && !stop.load(Ordering::Acquire) {
+            fatal.store(true, Ordering::Release);
+        }
+        outcome
+    });
+    rt.shutdown_background();
+    // Scoped workers have joined. The private event loop may have stopped
+    // before seeing its final success result, e.g. at a raced Close.
+    while let Ok(outcome) = rx.try_recv() {
+        if let Outcome::Success(grant, _) = outcome {
+            let _ = rollback_fatal(view, grant, fatal);
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn request(opts: HashMap<&str, Variant<'_>>) -> Message {
+        Message::method_call(DESKTOP, "OpenFile")
+            .interface(CHOOSER)
+            .build(&("untrusted-parent", "untrusted-title", opts))
+            .unwrap()
+    }
+    #[test]
+    fn narrow_open_options_and_request_paths() {
+        let good = HashMap::from([
+            ("directory", Variant::from(true)),
+            ("handle_token", Variant::from("request_1")),
+        ]);
+        assert_eq!(open_options(&request(good)).unwrap(), "request_1");
+        for (key, value) in [
+            ("directory", Variant::from(false)),
+            ("multiple", Variant::from(true)),
+            ("current_folder", Variant::from("/not-forwarded")),
+            ("handle_token", Variant::from("bad/handle")),
+            ("modal", Variant::from("invalid")),
+        ] {
+            let mut opts = HashMap::from([
+                ("directory", Variant::from(true)),
+                ("handle_token", Variant::from("request_1")),
+            ]);
+            opts.insert(key, value);
+            assert!(open_options(&request(opts)).is_err(), "{key}");
+        }
+        assert!(open_options(&request(HashMap::new())).is_err());
+        assert_eq!(
+            path_for(":1.42", "ok").unwrap(),
+            "/org/freedesktop/portal/desktop/request/1_42/ok"
+        );
+        assert!(path_for("org.untrusted", "ok").is_err());
+        assert!(path_for(":1.42", "/not-an-id").is_err());
+    }
+    #[test]
+    fn only_virtual_uri_and_cancellation_state() {
+        assert_eq!(
+            uri(1000, Path::new("id/Project fixture")).unwrap(),
+            "file:///run/user/1000/bundle-live-doc/id/Project%20fixture"
+        );
+        for bad in [
+            "/home/user/project",
+            "id/../project",
+            "../project",
+            "id/.hidden",
+        ] {
+            assert!(uri(1000, Path::new(bad)).is_err());
+        }
+        let gate = Arc::new(LiveMutationGate::new());
+        let p = Pending {
+            sender: ":1.42".to_owned(),
+            path: "/valid".to_owned(),
+            gate: Arc::clone(&gate),
+            closed: false,
+            closing: None,
+        };
+        drop(p);
+        assert!(gate.cancelled().load(Ordering::Acquire));
+    }
+    #[test]
+    fn live_file_chooser_failed_new_grant_stops_even_with_exact_mock_rollback() {
+        let fatal = AtomicBool::new(false);
+        let mut entries = std::collections::BTreeSet::from(["prior", "new"]);
+        assert_eq!(completion(true, true, false, false), Complete::Rollback);
+        assert!(matches!(
+            fatal_reduction(&fatal, || {
+                // Supervisor must already be told to stop, not only after a
+                // potentially stalled reduction. Remove only the new receipt.
+                assert!(fatal.load(Ordering::Acquire));
+                assert!(entries.remove("new"));
+                Ok(())
+            }),
+            Outcome::Fatal
+        ));
+        assert_eq!(entries, std::collections::BTreeSet::from(["prior"]));
+        fatal.store(false, Ordering::Release);
+        assert!(matches!(
+            fatal_reduction(&fatal, || Err("unconfirmed mock rollback".into())),
+            Outcome::Fatal
+        ));
+        assert!(fatal.load(Ordering::Acquire));
+        assert_eq!(
+            completion(true, false, true, false),
+            Complete::AcknowledgeClose
+        );
+        assert_eq!(completion(false, true, false, false), Complete::Deliver);
+        assert_eq!(completion(false, false, false, true), Complete::Fatal);
+    }
+}

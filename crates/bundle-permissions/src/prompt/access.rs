@@ -592,6 +592,24 @@ impl Policy {
 }
 
 impl<'p> LaunchAccess<'p> {
+    /// Staging only for a separately verified ordinary managed launch.
+    /// The runtime owns the admission proof; this constructor additionally
+    /// checks the exact signed profile and rejects any selected launch lane.
+    #[doc(hidden)]
+    pub fn prepare_live_file_chooser(&self) -> Result<super::live_file_chooser::Broker<'p>> {
+        if self.selected.is_some() || !self.manifest.live_file_chooser_directory_write_v1() {
+            return Err("expected an ordinary opt-in live FileChooser launch".into());
+        }
+        self.validate_portal_local()?;
+        self.with_trust(None, || Ok(()))?;
+        super::live_file_chooser::Broker::prepare(
+            self.policy,
+            self.manifest,
+            self.publisher
+                .ok_or("live FileChooser requires a signed build")?,
+        )
+    }
+
     #[doc(hidden)]
     pub fn bus_exclusion(&self) -> Result<Option<crate::session_bus::LeaseExclusion>> {
         self.policy.bus_exclusion()

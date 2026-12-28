@@ -262,3 +262,114 @@ fn scanner_limits_large_elf_and_preserves_non_utf8_path_bytes() {
             .any(|item| item["code"] == "elf_size_limit")
     );
 }
+
+fn live_directory_manifest() -> Value {
+    serde_json::json!({
+        "version": 1,
+        "id": "org.example.Ide",
+        "entrypoint": "AppRun",
+        "document_recipient": "profile-v2",
+        "live_file_chooser": "directory-write-v1",
+        "permission": {"optional": {"document-folders-write": true}}
+    })
+}
+
+#[test]
+fn live_file_chooser_mode_requires_exact_grouped_authority_and_private_bus_contract() {
+    use bundle_core::{Manifest, Permission};
+    use serde_json::json;
+    fn valid(value: Value) -> bool {
+        serde_json::from_value::<Manifest>(value).is_ok_and(|m| m.validate().is_ok())
+    }
+    let m: Manifest = serde_json::from_value(live_directory_manifest()).unwrap();
+    m.validate().unwrap();
+    assert!(m.live_file_chooser_directory_write_v1());
+    assert_eq!(
+        m.builtins().collect::<Vec<_>>(),
+        [Permission::DocumentFoldersWrite]
+    );
+    assert!(!m.required(Permission::DocumentFoldersWrite));
+    for invalid in [
+        json!(null),
+        json!(true),
+        json!(1),
+        json!("directory-read-v1"),
+        json!({"DirectoryWriteV1":null}),
+    ] {
+        let mut m = live_directory_manifest();
+        m["live_file_chooser"] = invalid;
+        assert!(!valid(m));
+    }
+    let mut m = live_directory_manifest();
+    m.as_object_mut().unwrap().remove("document_recipient");
+    assert!(!valid(m));
+    let mut m = live_directory_manifest();
+    m["local_profile"] = json!("native-v1");
+    assert!(!valid(m));
+    let mut m = live_directory_manifest();
+    m["permission"] = json!({"required":{"document-folders-write":true}});
+    assert!(!valid(m));
+    let mut m = live_directory_manifest();
+    m["permission"] = json!({"optional":{"document-folders":true}});
+    assert!(!valid(m));
+    let mut m = live_directory_manifest();
+    m["permission"] = json!({"optional":{"documents-write":true}});
+    assert!(!valid(m));
+    for scope in [
+        "documents",
+        "document-folders",
+        "documents-write",
+        "notifications",
+        "desktop-settings",
+        "network",
+        "x11",
+    ] {
+        for group in ["required", "optional"] {
+            let mut m = live_directory_manifest();
+            if group == "required" {
+                m["permission"]["required"] = json!({(scope):true});
+            } else {
+                m["permission"]["optional"][scope] = json!(true);
+            }
+            assert!(!valid(m), "{group}.{scope}");
+        }
+    }
+    let mut m = live_directory_manifest();
+    m["managed_launch_actions"] = json!("permission-workspace-v1");
+    assert!(!valid(m));
+    // Other, nonconflicting display/resource permissions remain declarable.
+    let mut m = live_directory_manifest();
+    m["permission"]["required"] = json!({"wayland":true});
+    m["permission"]["optional"]["audio"] = json!(true);
+    assert!(valid(m));
+}
+
+#[test]
+fn live_file_chooser_sdk_reports_only_the_opted_in_declaration() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path();
+    // Use a real ELF without packaging or executing it.
+    fs::copy(env!("CARGO_BIN_EXE_bundle"), p.join("AppRun")).unwrap();
+    fs::set_permissions(p.join("AppRun"), fs::Permissions::from_mode(0o755)).unwrap();
+    let manifest = p.join("manifest.json");
+    let m = live_directory_manifest();
+    fs::write(&manifest, serde_json::to_vec(&m).unwrap()).unwrap();
+    let args = ["--manifest", manifest.to_str().unwrap()];
+    let r = report(&invoke(p, &args));
+    assert_eq!(r["live_file_chooser"], "directory-write-v1");
+    let mut old = m;
+    old.as_object_mut().unwrap().remove("live_file_chooser");
+    old["managed_launch_actions"] = serde_json::json!("permission-workspace-v1");
+    fs::write(&manifest, serde_json::to_vec(&old).unwrap()).unwrap();
+    let r = report(&invoke(p, &args));
+    assert!(r.get("live_file_chooser").is_none());
+    let parsed: bundle_core::Manifest = serde_json::from_value(old).unwrap();
+    parsed.validate().unwrap();
+    assert!(!parsed.live_file_chooser_directory_write_v1());
+    assert!(
+        serde_json::to_value(parsed)
+            .unwrap()
+            .get("live_file_chooser")
+            .is_none()
+    );
+}

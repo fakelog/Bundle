@@ -8,17 +8,21 @@ use super::{
 };
 use crate::{
     documents::writable::selected::HostSourceWitness,
-    documents::{PortalEpoch, choose_paths},
+    documents::{PortalEpoch, choose_paths_hint},
     folder_source::FolderSource,
     protected_paths::mount_guarded,
 };
 use bundle_core::Result;
 use std::{
+    cell::Cell,
     collections::HashMap,
     fs::File,
     os::unix::{fs::MetadataExt, io::AsRawFd},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
     time::{Duration, Instant},
 };
 use zbus::Fd;
@@ -117,14 +121,55 @@ pub(crate) fn select(
     ctx: bus::Context,
     host: Option<HostSourceWitness>,
 ) -> Result<Selected> {
+    select_with_cancel(mode, label, leased, state_root, ctx, host, None)
+}
+
+fn select_with_cancel(
+    mode: FolderMode,
+    label: &str,
+    leased: Option<crate::protected_paths::Inode>,
+    state_root: Option<PathBuf>,
+    ctx: bus::Context,
+    host: Option<HostSourceWitness>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Selected> {
     super::validate_source_context(leased, ctx, state_root.as_deref(), host.as_ref())?;
     let mut epoch = None;
     let mut count = None;
-    let paths = bus::run(
-        Duration::from_secs(300),
-        choose_paths(label, mode.selection(), &mut count, &mut epoch, ctx),
-    )
-    .map_err(|_| "folder selection cancelled, invalid or unavailable; no folder exported")?;
+    let paths = bus::run(Duration::from_secs(300), async {
+        use futures_util::future::{Either, select};
+        let picker = choose_paths_hint(
+            label,
+            mode.selection(),
+            &mut count,
+            &mut epoch,
+            None,
+            ctx,
+            cancel.is_some(),
+        );
+        let stop = async {
+            let Some(cancel) = cancel else {
+                return std::future::pending::<()>().await;
+            };
+            while !cancel.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        match select(Box::pin(stop), Box::pin(picker)).await {
+            Either::Left(_) => Err("folder selection cancelled by running application".into()),
+            Either::Right((result, _)) => result,
+        }
+    })
+    .map_err(|e| {
+        if cancel.is_some() && e.is::<crate::documents::PickerCancelled>() {
+            e
+        } else {
+            "folder selection cancelled, invalid or unavailable; no folder exported".into()
+        }
+    })?;
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("folder selection cancelled; no folder exported".into());
+    }
     let [path]: [PathBuf; 1] = paths.try_into().map_err(|_| "expected one folder")?;
     let epoch = epoch.ok_or("missing folder picker session")?;
     let source = bus::run(SHORT, filesystem(move || {
@@ -620,8 +665,37 @@ pub(crate) fn commit(
     current: impl Fn() -> Result<()>,
     authorize_reduction: impl Fn() -> Result<Option<File>>,
 ) -> Result<Export> {
+    commit_with_flags(
+        app,
+        first,
+        selected,
+        None,
+        authorize,
+        current,
+        authorize_reduction,
+    )
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Mutation {
+    NotSent,
+    Uncertain,
+}
+
+fn commit_with_flags(
+    app: &str,
+    first: bool,
+    selected: Selected,
+    live_mutation: Option<(&Cell<Mutation>, &LiveMutationGate, &AtomicBool)>,
+    authorize: impl Fn() -> Result<File>,
+    current: impl Fn() -> Result<()>,
+    authorize_reduction: impl Fn() -> Result<Option<File>>,
+) -> Result<Export> {
     check_recipient(app, selected.epoch.ctx, selected.mode)?;
     let mode = selected.mode;
+    // Only the two fixed lanes: persistent historical choice, or a fresh
+    // nonpersistent, non-reusing directory export for the running instance.
+    let flags = if live_mutation.is_some() { 8u32 } else { 11u32 };
     let host = selected.source.host_witness();
     let ctx = selected.epoch.ctx;
     let current_policy = current;
@@ -679,7 +753,7 @@ pub(crate) fn commit(
         s.current().await?;
         let args = (
             vec![Fd::from(selected.source.file())],
-            11u32,
+            flags,
             app,
             mode.rights(),
         );
@@ -693,6 +767,10 @@ pub(crate) fn commit(
                 if Instant::now() >= deadline {
                     return Err("document operation deadline expired before mutation".into());
                 }
+            }
+            if let Some((phase, gate, _)) = live_mutation {
+                gate.begin()?;
+                phase.set(Mutation::Uncertain);
             }
             sent = true;
             bus::call(&s.conn, &s.owner, DOC_PATH, DOCUMENTS, "AddFull", &args).await?
@@ -754,10 +832,18 @@ pub(crate) fn commit(
             relative: Path::new(&id).join(name), app: app.to_owned(), id, selected, new, view, dir,
         }),
         (_, Some((id, new))) => {
-            if new { rollback(app, &id, &selected, &current, &authorize_reduction)?; }
+            if let Some((_, _, fatal)) = live_mutation {
+                fatal.store(true, Ordering::Release);
+            }
+            if new {
+                rollback(app, &id, &selected, &current, &authorize_reduction)?;
+            }
             Err(format!("folder inventory or selected source not confirmed; inspect {} inventory and selectively revoke", mode.review_command()).into())
         }
-        (_, None) if sent => Err(format!("directory export reply not confirmed; inspect {} inventory; no automatic retry", mode.review_command()).into()),
+        (_, None) if sent => {
+            if let Some((_, _, fatal)) = live_mutation { fatal.store(true, Ordering::Release); }
+            Err(format!("directory export reply not confirmed; inspect {} inventory; no automatic retry", mode.review_command()).into())
+        },
         (_, None) if cleanup_pending => Err(format!("stale folder cleanup not confirmed; no new export attempted; inspect {} inventory before retrying", mode.review_command()).into()),
         _ => Err(format!("folder inventory or selected source not confirmed; inspect {} inventory and selectively revoke", mode.review_command()).into()),
     }
@@ -931,5 +1017,328 @@ mod workspace_tests {
                 .for_scope(scope)
                 .is_err()
         );
+    }
+}
+
+/// Instance-only portal view. The caller is a verified runtime authority;
+/// no path or recipient may originate from the sandbox request. The nonce
+/// is tied to the profile's existing typed workspace recipient, but is
+/// never used for persisted profile grants or mounted on another launch.
+/// Linearization gate for one live picker. Close before AddFull can be
+/// acknowledged without a grant. Close at/after the mutation boundary
+/// may leave an already-open file descriptor and forces instance stop.
+/// Deliver marks successful response ownership only on the private bus.
+pub(crate) struct LiveMutationGate {
+    state: AtomicU8,
+    cancel: AtomicBool,
+}
+impl LiveMutationGate {
+    const PENDING: u8 = 0;
+    const MUTATING: u8 = 1;
+    const CANCELLED: u8 = 2;
+    const DELIVERED: u8 = 3;
+    pub(crate) fn new() -> Self {
+        Self {
+            state: AtomicU8::new(Self::PENDING),
+            cancel: AtomicBool::new(false),
+        }
+    }
+    pub(crate) fn cancelled(&self) -> &AtomicBool {
+        &self.cancel
+    }
+    pub(crate) fn cancel(&self) -> bool {
+        let old = self.state.swap(Self::CANCELLED, Ordering::AcqRel);
+        self.cancel.store(true, Ordering::Release);
+        old == Self::MUTATING
+    }
+    fn begin(&self) -> Result<()> {
+        self.state
+            .compare_exchange(
+                Self::PENDING,
+                Self::MUTATING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map_err(|_| "live request cancelled before export")?;
+        Ok(())
+    }
+    pub(crate) fn deliver(&self) -> Result<()> {
+        self.state
+            .compare_exchange(
+                Self::MUTATING,
+                Self::DELIVERED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map_err(|_| "live request cancelled during export")?;
+        Ok(())
+    }
+}
+
+/// An instance-owned, newly granted document ID. Never deserialize an ID
+/// from a sandbox request or reconstruct it from a later List response.
+pub(crate) struct LiveGrant {
+    recipient: String,
+    id: String,
+    relative: PathBuf,
+    source: PathBuf,
+}
+impl LiveGrant {
+    pub(crate) fn relative_path(&self) -> &Path {
+        &self.relative
+    }
+}
+#[derive(Debug)]
+pub(crate) struct UncertainLiveGrant;
+impl std::fmt::Display for UncertainLiveGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("live workspace grant or exact rollback not confirmed")
+    }
+}
+impl std::error::Error for UncertainLiveGrant {}
+
+pub(crate) struct LiveView {
+    app: String,
+    ctx: bus::Context,
+    epoch: Arc<bus::EndpointEpoch>,
+    pin: File,
+}
+impl LiveView {
+    pub(crate) fn prepare(base: &str, ctx: bus::Context) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+        check_recipient(base, ctx, FolderMode::Workspace)?;
+        if ctx.exclusion().is_none() {
+            return Err("live workspace requires acquired runtime profile".into());
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"fakelog.Bundle.Workspace.LiveRecipient.v1\0");
+        hash.update(base.as_bytes());
+        hash.update(bus::token()?.as_bytes());
+        let app = format!("io.github.fakelog.Bundle.p2{:x}", hash.finalize());
+        bus::run(SHORT, async {
+            let s = Session::open(ctx).await?;
+            needs_version(&s.conn, &s.owner, DOC_PATH, DOCUMENTS, 4).await?;
+            let epoch = Arc::clone(s.endpoint().ok_or("missing live documents endpoint")?);
+            let unchanged = || epoch.recheck_short();
+            if !s.list(&app, &unchanged).await?.is_empty() {
+                return Err("fresh live recipient unexpectedly has entries".into());
+            }
+            let mount = s.mount().await?;
+            let a = app.clone();
+            let pin = filesystem(move || pin_recipient_view_for_context(&mount, &a, ctx)).await?;
+            if !s.list(&app, &unchanged).await?.is_empty() {
+                return Err("live recipient changed while staging empty view".into());
+            }
+            s.current().await?;
+            Ok(Self {
+                app,
+                ctx,
+                epoch,
+                pin,
+            })
+        })
+    }
+
+    pub(crate) fn file(&self) -> &File {
+        &self.pin
+    }
+    pub(crate) fn recheck_metadata(&self) -> Result<()> {
+        self.epoch.recheck_short()
+    }
+    pub(crate) fn recheck(&self) -> Result<()> {
+        bus::run(SHORT, async {
+            let s = Session::open_pinned(&self.epoch, self.ctx).await?;
+            let mount = s.mount().await?;
+            let app = self.app.clone();
+            let ctx = self.ctx;
+            let old = crate::protected_paths::duplicate_guarded(&self.pin, ctx.lease_inode())?;
+            filesystem(move || {
+                let new = pin_recipient_view_for_context(&mount, &app, ctx)?;
+                same_dir(&old, &new, ctx.lease_inode(), ctx)
+            })
+            .await?;
+            s.current().await
+        })
+    }
+
+    pub(crate) fn select(
+        &self,
+        label: &str,
+        state_root: Option<PathBuf>,
+        cancel: &AtomicBool,
+    ) -> Result<Selected> {
+        let selected = select_with_cancel(
+            FolderMode::Workspace,
+            label,
+            self.ctx.lease_inode(),
+            state_root,
+            self.ctx,
+            None,
+            Some(cancel),
+        )?;
+        let endpoint = selected
+            .epoch
+            .endpoint
+            .as_ref()
+            .ok_or("missing live selection epoch")?;
+        // Reconnect the retained original endpoint, then check the picker
+        // epoch against that exact connection before any grant is attempted.
+        bus::run(SHORT, async {
+            let conn = self.epoch.connect().await?;
+            endpoint.current(&conn).await?;
+            self.epoch.current(&conn).await
+        })?;
+        Ok(selected)
+    }
+
+    /// Nonpersistent, distinct directory export; no reuse or cleanup of
+    /// existing profile grants. The request authorization is rechecked at
+    /// the actual mutation boundary by the existing checked transaction.
+    pub(crate) fn commit(
+        &self,
+        selected: Selected,
+        gate: &LiveMutationGate,
+        fatal: &AtomicBool,
+        authorize: impl Fn() -> Result<File>,
+        current: impl Fn() -> Result<()>,
+        reduce: impl Fn() -> Result<Option<File>>,
+    ) -> Result<LiveGrant> {
+        self.recheck()?;
+        let phase = Cell::new(Mutation::NotSent);
+        let export = match commit_with_flags(
+            &self.app,
+            false,
+            selected,
+            Some((&phase, gate, fatal)),
+            authorize,
+            &current,
+            reduce,
+        ) {
+            Ok(export) => export,
+            Err(e) if phase.get() == Mutation::NotSent => return Err(e),
+            Err(_) => {
+                fatal.store(true, Ordering::Release);
+                return Err(UncertainLiveGrant.into());
+            }
+        };
+        // No reuse flag: an existing ID is not ours to revoke as a new grant.
+        if !export.new {
+            fatal.store(true, Ordering::Release);
+            return Err(UncertainLiveGrant.into());
+        }
+        let grant = LiveGrant {
+            recipient: export.app.clone(),
+            id: export.id.clone(),
+            relative: export.relative.clone(),
+            source: export.selected.source.path().to_owned(),
+        };
+        let checked = (|| -> Result<()> {
+            let (view, _) = export.launch_view(&current)?;
+            let old = crate::protected_paths::duplicate_guarded(&self.pin, self.ctx.lease_inode())?;
+            let ctx = self.ctx;
+            bus::run(
+                SHORT,
+                filesystem(move || same_dir(&old, &view, ctx.lease_inode(), ctx)),
+            )?;
+            self.recheck()
+        })();
+        match checked {
+            Ok(()) => Ok(grant),
+            Err(_) => {
+                // A mounted view could already have yielded an open FD even
+                // if the exact newest name is successfully rolled back.
+                fatal.store(true, Ordering::Release);
+                let _ = self.revoke_grant(grant);
+                Err(UncertainLiveGrant.into())
+            }
+        }
+    }
+
+    /// Roll back only a new, precisely observed grant. An existing prior
+    /// selection is never inferred from a List result or removed for a
+    /// different request. Failure means the live mount cannot safely remain.
+    pub(crate) fn revoke_grant(&self, grant: LiveGrant) -> Result<()> {
+        if grant.recipient != self.app || !printable_id(&grant.id) {
+            return Err("live grant belongs to another recipient".into());
+        }
+        bus::run(SHORT, async {
+            let s = Session::open_pinned(&self.epoch, self.ctx).await?;
+            let current = || self.epoch.recheck_short();
+            let mut remaining = s.list(&self.app, &current).await?;
+            let Some(path) = remaining.remove(&grant.id) else {
+                s.current().await?;
+                return Ok(());
+            };
+            let (source, rights) = s.info(&self.app, &grant.id, &path, &current).await?;
+            if source.as_os_str() != grant.source.as_os_str()
+                || rights.is_empty()
+                || !rights
+                    .iter()
+                    .all(|r| matches!(r.as_str(), "read" | "write"))
+            {
+                return Err("live grant identity or rights changed before rollback".into());
+            }
+            s.current().await?;
+            current()?;
+            s.revoke(&self.app, &grant.id, &rights).await?;
+            if s.list(&self.app, &current).await? != remaining {
+                return Err("exact live grant rollback or prior inventory not confirmed".into());
+            }
+            s.current().await
+        })
+    }
+
+    /// Reduction only for this random instance recipient, never Delete or
+    /// a profile grant. A vanished/restarted portal isn't proof of removal.
+    pub(crate) fn revoke_all(&self) -> Result<()> {
+        bus::run(SHORT, async {
+            let s = Session::open_pinned(&self.epoch, self.ctx).await?;
+            let current = || self.epoch.recheck_short();
+            let listed = s.list(&self.app, &current).await?;
+            if listed.len() > 16 {
+                return Err("unexpected live workspace inventory".into());
+            }
+            for (id, path) in listed {
+                let (_, rights) = s.info(&self.app, &id, &path, &current).await?;
+                if rights.is_empty()
+                    || !rights
+                        .iter()
+                        .all(|r| matches!(r.as_str(), "read" | "write"))
+                {
+                    return Err("unexpected live workspace rights".into());
+                }
+                s.current().await?;
+                current()?;
+                s.revoke(&self.app, &id, &rights).await?;
+            }
+            if !s.list(&self.app, &current).await?.is_empty() {
+                return Err("live recipient withdrawal not confirmed".into());
+            }
+            s.current().await
+        })
+    }
+}
+
+#[cfg(test)]
+mod live_gate_tests {
+    use super::*;
+    #[test]
+    fn live_file_chooser_gate_linearizes_cancel_and_mutation() {
+        let gate = LiveMutationGate::new();
+        assert!(!gate.cancel());
+        assert!(gate.cancelled().load(Ordering::Acquire));
+        assert!(gate.begin().is_err());
+        assert!(gate.deliver().is_err());
+
+        let gate = LiveMutationGate::new();
+        gate.begin().unwrap();
+        assert!(gate.cancel()); // mutation may already be visible: fatal
+        assert!(gate.deliver().is_err());
+
+        let gate = LiveMutationGate::new();
+        gate.begin().unwrap();
+        gate.deliver().unwrap();
+        assert!(!gate.cancel()); // response already linearized
+        assert!(gate.begin().is_err());
     }
 }

@@ -439,6 +439,7 @@ pub(crate) fn select_exact(
             &mut epoch,
             Some(parent),
             ctx,
+            false,
         ),
     )
     .map_err(|e| {
