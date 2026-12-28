@@ -112,6 +112,7 @@ impl Policy {
                 }
                 Permission::Documents
                 | Permission::DocumentFolders
+                | Permission::DocumentFoldersWrite
                 | Permission::DocumentsWrite => {
                     return Err("documents require the file portal".into());
                 }

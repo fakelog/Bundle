@@ -1628,6 +1628,7 @@ impl SystemProfile {
                 | "permission-prompt.lock"
                 | "documents.lock"
                 | "document-folders.lock"
+                | "document-folders-write.lock"
                 | "documents-write.lock"
                 | "documents-write-picker.lock"
         ) {

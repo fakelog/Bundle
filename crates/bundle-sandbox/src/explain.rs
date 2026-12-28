@@ -178,6 +178,11 @@ pub fn observe(
                 "host_network_namespace",
                 "Launch would share the host network namespace; no destination contacted.",
             ),
+            DocumentFoldersWrite => Observation::new(
+                Dynamic,
+                "workspace_selection_required",
+                "Ordinary launches do not mount a workspace. An explicit managed folder selection and its exact portal view are required.",
+            ),
             Documents | DocumentFolders | DocumentsWrite => Observation::new(
                 Dynamic,
                 "portal_runtime_unchecked",

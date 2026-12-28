@@ -740,6 +740,28 @@ fn launch_payload(
     access.validate_portal_local()?;
     let selected = access.selected_document_view();
     let selected_folder = access.selected_folder();
+    let selected_workspace = access.selected_workspace();
+    if access.allows(Permission::DocumentFoldersWrite)? != selected_workspace.is_some() {
+        return Err("workspace requires the exact selected portal directory".into());
+    }
+    if let Some((pin, path)) = selected_workspace {
+        if !access.document_recipient_profile_v2()
+            || !manifest.managed_permission_workspace_v1()
+            || !args.is_empty()
+            || explicit.is_some()
+            || !pin.metadata()?.is_dir()
+            || path != Path::new(&format!("{runtime}/bundle-workspace"))
+        {
+            return Err("invalid workspace launch".into());
+        }
+        let fd = super::bwrap::dup_setup(pin)?;
+        command.args([
+            "--bind-fd",
+            &fd.as_raw_fd().to_string(),
+            "/bundle-selected-workspace",
+        ]);
+        super::mount::inherit(&mut command, fd);
+    }
     let selected_writable = access.selected_writable();
     let selected_copy = access.selected_copy();
     if selected_copy.is_some()
@@ -1182,6 +1204,11 @@ fn launch_payload(
         // No BUNDLE_DOCUMENTS, env list or aggregate mount. Only these
         // numbered child dirs and exact read-only copies enter inner root.
     }
+    if let Some((_, path)) = selected_workspace {
+        command
+            .args(["--bind", "/bundle-selected-workspace"])
+            .arg(path);
+    }
     if folders {
         let target = format!("{runtime}/bundle-folders");
         command.args([
@@ -1424,6 +1451,8 @@ fn launch_payload(
         } else {
             command.args(paths);
         }
+    } else if let Some((_, virtual_path)) = selected_workspace {
+        command.arg(virtual_path);
     } else if let Some((_, virtual_path)) = selected_folder {
         command.arg(virtual_path);
     } else if let Some((_, _, virtual_path)) = selected_writable {

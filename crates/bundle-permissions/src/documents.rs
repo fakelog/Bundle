@@ -200,6 +200,7 @@ pub(super) enum Selection {
     File,
     ReadOnlyFileExplicit,
     ReadOnlyFolderExplicit,
+    WritableFolderExplicit,
     MultipleRead,
     Folder,
     WritableFile,
@@ -218,7 +219,10 @@ impl Selection {
     fn rights(self) -> Vec<&'static str> {
         if matches!(
             self,
-            Self::WritableFile | Self::WritableName | Self::WritableExistingExplicit
+            Self::WritableFile
+                | Self::WritableName
+                | Self::WritableExistingExplicit
+                | Self::WritableFolderExplicit
         ) {
             vec!["read", "write"]
         } else {
@@ -274,7 +278,9 @@ async fn choose_in(app: &str, selection: Selection, ctx: bus::Context) -> Result
     if ctx.is_profile_v2()
         || matches!(
             selection,
-            Selection::MultipleRead | Selection::ReadOnlyFolderExplicit
+            Selection::MultipleRead
+                | Selection::ReadOnlyFolderExplicit
+                | Selection::WritableFolderExplicit
         )
     {
         return Err("selection requires an epoch-aware consumer".into());
@@ -304,6 +310,11 @@ async fn choose_paths_hint(
 ) -> Result<Vec<PathBuf>> {
     if selection == Selection::WritableExistingExplicit {
         return Err("selected writable file requires its dedicated epoch-aware chooser".into());
+    }
+    if selection == Selection::WritableFolderExplicit
+        && (!ctx.is_profile_v2() || ctx.lease_inode().is_none())
+    {
+        return Err("workspace chooser requires exact leased profile-v2 runtime".into());
     }
     if hint_parent.is_some() && selection != Selection::ReadOnlyFileExplicit {
         return Err("file chooser hint requires explicit single-file selection".into());
@@ -354,7 +365,9 @@ async fn choose_paths_hint(
             DOC_PATH,
             DOCUMENTS,
             match selection {
-                Selection::Folder | Selection::ReadOnlyFolderExplicit => 4,
+                Selection::Folder
+                | Selection::ReadOnlyFolderExplicit
+                | Selection::WritableFolderExplicit => 4,
                 Selection::WritableName => 3,
                 _ => 2,
             },
@@ -364,7 +377,9 @@ async fn choose_paths_hint(
             || hint_parent.is_some()
             || matches!(
                 selection,
-                Selection::MultipleRead | Selection::ReadOnlyFolderExplicit
+                Selection::MultipleRead
+                    | Selection::ReadOnlyFolderExplicit
+                    | Selection::WritableFolderExplicit
             )
         {
             let endpoint = match proof {
@@ -412,11 +427,20 @@ async fn choose_paths_hint(
     let mut options = HashMap::from([("handle_token", Variant::from(token.as_str()))]);
     if matches!(
         selection,
-        Selection::Folder | Selection::ReadOnlyFolderExplicit
+        Selection::Folder | Selection::ReadOnlyFolderExplicit | Selection::WritableFolderExplicit
     ) {
         options.insert("directory", Variant::from(true));
         options.insert("multiple", Variant::from(false));
-        options.insert("writable", Variant::from(false));
+        if selection == Selection::WritableFolderExplicit {
+            // FileChooser selects the directory. Only our verified
+            // Documents.AddFull, never a chooser hint, grants write.
+            options.insert(
+                "accept_label",
+                Variant::from("Разрешить изменение всей папки"),
+            );
+        } else {
+            options.insert("writable", Variant::from(false));
+        }
     }
     if selection.explicit_read() {
         // FileChooser v1 defaults to a file rather than a directory;
@@ -444,6 +468,9 @@ async fn choose_paths_hint(
         options.insert("accept_label", Variant::from("Разрешить создание файла"));
     }
     let title = match selection {
+        Selection::WritableFolderExplicit => format!(
+            "Bundle: разрешить {app} изменять и удалять всё в выбранном проекте, включая скрытые, новые и жёстко связанные файлы. Портал сохранит выдачу; для запуска нужен новый выбор."
+        ),
         Selection::ReadOnlyFolderExplicit => format!(
             "Bundle: разрешить этой сборке постоянно читать всю папку, включая вложенные, скрытые и жёстко связанные файлы ({app})"
         ),
@@ -514,7 +541,10 @@ async fn choose_paths_hint(
                 })
                 .transpose()
             })
-        } else if selection == Selection::ReadOnlyFolderExplicit {
+        } else if matches!(
+            selection,
+            Selection::ReadOnlyFolderExplicit | Selection::WritableFolderExplicit
+        ) {
             response_uris(&message, &owner, &path, Some(64 * 1024)).and_then(|uris| {
                 uris.map(|uris| read::folder::decode(&uris).map(|path| vec![path]))
                     .transpose()
@@ -737,8 +767,8 @@ async fn documents(
     selection: Selection,
     selected: Option<PathBuf>,
 ) -> Result<()> {
-    if selection.explicit_read() {
-        return Err("explicit read documents require a verified host selection".into());
+    if selection.explicit_read() || selection == Selection::WritableFolderExplicit {
+        return Err("explicit document operation requires a verified host selection".into());
     }
     if matches!(
         selection,
@@ -754,6 +784,7 @@ async fn documents(
                 Selection::Folder => export_folder_fd(&path),
                 Selection::ReadOnlyFileExplicit
                 | Selection::ReadOnlyFolderExplicit
+                | Selection::WritableFolderExplicit
                 | Selection::MultipleRead
                 | Selection::WritableFile
                 | Selection::WritableName
@@ -851,6 +882,9 @@ pub(super) fn profile_view(
     if !recipient.is_profile_v2() || !scope.valid_profile_v2_recipient(&app) {
         return Err("invalid profile-v2 document recipient".into());
     }
+    if scope == crate::DocumentScope::Workspace {
+        return Err("workspace access requires one exact selected portal directory".into());
+    }
     let min_version = if scope == crate::DocumentScope::Folder {
         4
     } else {
@@ -883,8 +917,8 @@ pub(super) fn portal(operation: &str, app: &str, selection: Selection) -> Result
     if selection == Selection::WritableExistingExplicit {
         return Err("selected writable file requires its dedicated epoch-aware chooser".into());
     }
-    if selection.explicit_read() {
-        return Err("explicit read documents require a verified host selection".into());
+    if selection.explicit_read() || selection == Selection::WritableFolderExplicit {
+        return Err("explicit document operation requires a verified host selection".into());
     }
     let file = if matches!(operation, "add" | "first") {
         if matches!(selection, Selection::WritableFile | Selection::WritableName) {

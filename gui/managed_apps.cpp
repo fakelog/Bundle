@@ -95,6 +95,7 @@ QString scopeText(const QString &key) {
     if (key == "notifications") return "Уведомления (notifications)";
     if (key == "documents") return "Документы (documents)";
     if (key == "document-folders") return "Папки (document-folders)";
+    if (key == "document-folders-write") return "Редактирование выбранной папки проекта (document-folders-write)";
     if (key == "documents-write") return "Запись документов (documents-write)";
     if (key == "desktop-settings") return "Настройки рабочего стола (desktop-settings)";
     if (key == "regional-settings") return "Язык и регион (regional-settings)";

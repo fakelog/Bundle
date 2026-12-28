@@ -77,6 +77,7 @@ impl RowGuard {
                     | "documents-write-picker.lock"
                     | "documents-write.lock"
                     | "document-folders.lock"
+                    | "document-folders-write.lock"
             ) {
                 return Err("invalid document management lock".into());
             }

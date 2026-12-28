@@ -17,6 +17,8 @@ Bundle packages an application, its resources, a manifest and an executable runt
 
 Bundle is AppImage-like in the way it distributes a single application file. Its explicit permission model addresses some of the same goals as Flatpak. It is a separate format and runtime, not a compatible AppImage or Flatpak loader, and does not replace their repositories or SDKs.
 
+A signed, locally trusted installed IDE can opt into [a selected writable project folder](docs/workspaces.md) through the XDG Documents Portal. An ordinary launch does not mount previous projects.
+
 ## Get started (development version)
 
 Build the trusted CLI and runtime together from the same checkout using

@@ -77,6 +77,7 @@ pub(super) enum ManagedIntent<'a> {
     ReadFile,
     ReadFiles,
     ReadFolder,
+    EditFolder,
     EditExisting,
     CopyOne,
     CopyMany,
@@ -130,6 +131,7 @@ fn declared_optional_document(manifest: &Manifest, scope: Permission) -> bool {
             && match scope {
                 Permission::Documents => r.optional.documents,
                 Permission::DocumentFolders => r.optional.document_folders,
+                Permission::DocumentFoldersWrite => r.optional.document_folders_write,
                 Permission::DocumentsWrite => r.optional.documents_write,
                 _ => false,
             }
@@ -142,7 +144,14 @@ impl<'a> ManagedIntent<'a> {
         let folders = manifest.managed_permission_documents_folders_v1();
         let write = manifest.managed_permission_documents_folders_write_v1();
         let copy = manifest.managed_permission_documents_folders_write_copy_v1();
-        if !manifest.managed_permission_v1() && !documents && !folders && !write && !copy {
+        let workspace = manifest.managed_permission_workspace_v1();
+        if !manifest.managed_permission_v1()
+            && !documents
+            && !folders
+            && !write
+            && !copy
+            && !workspace
+        {
             // Legacy managed launches preserve every user argv byte, even
             // a leading -- or an embedded-looking control.
             return Ok(Self::Application(args));
@@ -158,6 +167,20 @@ impl<'a> ManagedIntent<'a> {
             .any(|arg| arg.as_bytes().starts_with(b"--bundle-"))
         {
             return Ok(Self::Application(args));
+        }
+        // This separately opted-in managed namespace only offers a fresh,
+        // explicit writable-folder chooser. No path, URI, or prior grant
+        // can substitute for the choice; other document modes stay separate.
+        if workspace {
+            if !matches!(args, [arg] if arg == "--bundle-edit-folder") {
+                return Err("use exactly --bundle-edit-folder, or a leading -- for literal application arguments".into());
+            }
+            if !manifest.document_recipient_profile_v2()
+                || !declared_optional_document(manifest, Permission::DocumentFoldersWrite)
+            {
+                return Err("managed workspace selection requires profile-v2 and grouped optional document-folders-write".into());
+            }
+            return Ok(Self::EditFolder);
         }
         // Any reserved-looking raw byte prefix anywhere makes this a control
         // candidate. Each supported control must stand alone, exactly. Keep
@@ -252,8 +275,12 @@ impl<'a> ManagedIntent<'a> {
         }
     }
 
-    pub(super) fn folder_selection(self) -> bool {
-        matches!(self, Self::ReadFolder)
+    pub(super) fn folder_selection(self) -> Option<Permission> {
+        match self {
+            Self::ReadFolder => Some(Permission::DocumentFolders),
+            Self::EditFolder => Some(Permission::DocumentFoldersWrite),
+            _ => None,
+        }
     }
 
     pub(super) fn edit_existing(self) -> bool {
@@ -281,7 +308,7 @@ impl<'a> ManagedIntent<'a> {
                 }
                 Ok(())
             }
-            Self::ReadFolder => {
+            Self::ReadFolder | Self::EditFolder => {
                 if !input.interactive() {
                     return Err("managed folder selection requires eligible inherited stdin and a non-root graphical session".into());
                 }
@@ -390,7 +417,20 @@ impl Managed<'_> {
                         .into(),
                 );
             }
-        } else if self.intent.folder_selection() {
+        } else if matches!(self.intent, ManagedIntent::EditFolder) {
+            if !package.manifest.managed_permission_workspace_v1()
+                || !package.manifest.document_recipient_profile_v2()
+                || !declared_optional_document(&package.manifest, Permission::DocumentFoldersWrite)
+            {
+                return Err("managed workspace selection requires permission-workspace-v1, profile-v2 and grouped optional document-folders-write".into());
+            }
+            if package.publisher.is_none() {
+                return Err(
+                    "managed workspace selection requires a signed, locally trusted publisher"
+                        .into(),
+                );
+            }
+        } else if matches!(self.intent, ManagedIntent::ReadFolder) {
             // The signed managed folder lane must retain exactly the new
             // opt-in and native declared folder scope on the original source
             // and the actual snapshot. Never imply the file scope or fall
@@ -511,4 +551,137 @@ pub fn run_managed_pinned(
         profile_contract: selected.manifest.profile_contract(),
     };
     launch(file, Action::Launch(Launch::Managed(managed)), None, None)
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn base() -> Value {
+        json!({
+            "version":1, "id":"org.example.Ide", "entrypoint":"bin/ide",
+            "document_recipient":"profile-v2", "managed_launch_actions":"permission-workspace-v1",
+            "permission":{"optional":{"document-folders-write":true}}
+        })
+    }
+
+    fn validated(value: Value) -> Result<Manifest> {
+        let manifest: Manifest = serde_json::from_value(value)?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    #[test]
+    fn workspace_right_is_optional_grouped_native_and_independent() {
+        let manifest = validated(base()).unwrap();
+        assert_eq!(
+            manifest.builtins().collect::<Vec<_>>(),
+            [Permission::DocumentFoldersWrite]
+        );
+        assert!(!manifest.required(Permission::DocumentFoldersWrite));
+        assert!(!Permission::DocumentFoldersWrite.supports_optional_launch_request());
+        for key in ["document-folders", "documents-write", "documents"] {
+            let mut wrong = base();
+            wrong["permission"] = json!({"optional":{(key):true}});
+            assert!(validated(wrong).is_err(), "{key}");
+        }
+        let mut wrong = base();
+        wrong["permission"] = json!({"required":{"document-folders-write":true}});
+        assert!(validated(wrong).is_err());
+        let mut wrong = base();
+        wrong.as_object_mut().unwrap().remove("document_recipient");
+        assert!(validated(wrong).is_err());
+        let mut wrong = base();
+        wrong.as_object_mut().unwrap().remove("permission");
+        wrong["permissions"] = json!(["document-folders-write"]);
+        assert!(validated(wrong).is_err());
+        let mut wrong = base();
+        wrong["local_profile"] = json!("native-v1");
+        assert!(validated(wrong).is_err());
+    }
+
+    #[test]
+    fn managed_workspace_rejects_unsigned_and_changed_identity_before_consent() {
+        let manifest = validated(base()).unwrap();
+        let id = manifest.id.clone();
+        let mut pkg = Package {
+            publisher: None,
+            digest: [23; 32],
+            filesystem: "tree-v1",
+            offset: 0,
+            size: 0,
+            manifest,
+        };
+        let intent = Managed {
+            intent: ManagedIntent::EditFolder,
+            input: ManagedInput(false),
+            id: &id,
+            digest: pkg.digest,
+            publisher: None,
+            launch_actions: pkg.manifest.managed_launch_actions,
+            document_recipient: pkg.manifest.document_recipient,
+            profile_contract: pkg.manifest.profile_contract(),
+        };
+        assert!(
+            intent
+                .check(&pkg)
+                .unwrap_err()
+                .to_string()
+                .contains("requires a signed")
+        );
+        pkg.digest[0] ^= 1;
+        assert!(
+            intent
+                .check(&pkg)
+                .unwrap_err()
+                .to_string()
+                .contains("identity changed")
+        );
+    }
+
+    #[test]
+    fn managed_workspace_takes_one_exact_switch_and_no_path() {
+        let m = validated(base()).unwrap();
+        let switch = OsString::from("--bundle-edit-folder");
+        assert!(matches!(
+            ManagedIntent::parse(&m, std::slice::from_ref(&switch)),
+            Ok(ManagedIntent::EditFolder)
+        ));
+        for bad in [
+            vec!["--bundle-edit-folder=/tmp"],
+            vec!["--bundle-edit-folder", "/tmp"],
+            vec!["--bundle-open-folder"],
+            vec!["--bundle-edit-file"],
+            vec!["--bundle-request-permission=document-folders-write"],
+        ] {
+            let args: Vec<_> = bad.iter().map(OsString::from).collect();
+            assert!(ManagedIntent::parse(&m, &args).is_err(), "{bad:?}");
+        }
+        let escaped = [OsString::from("--"), switch.clone()];
+        assert!(
+            matches!(ManagedIntent::parse(&m, &escaped), Ok(ManagedIntent::Application(args)) if args == &escaped[1..])
+        );
+        assert!(
+            matches!(ManagedIntent::parse(&m, &[]), Ok(ManagedIntent::Application(args)) if args.is_empty())
+        );
+        // No mode keeps switches literal, even if this build declared the right.
+        let mut legacy = base();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("managed_launch_actions");
+        let legacy = validated(legacy).unwrap();
+        assert!(matches!(
+            ManagedIntent::parse(&legacy, std::slice::from_ref(&switch)),
+            Ok(ManagedIntent::Application(_))
+        ));
+        // The pre-existing read-folder managed action does not gain this switch.
+        let mut ro = base();
+        ro["managed_launch_actions"] = json!("permission-documents-folders-v1");
+        ro["permission"]["optional"]["document-folders"] = json!(true);
+        assert!(
+            ManagedIntent::parse(&validated(ro).unwrap(), std::slice::from_ref(&switch)).is_err()
+        );
+    }
 }

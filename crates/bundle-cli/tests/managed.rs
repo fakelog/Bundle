@@ -49,6 +49,11 @@ impl Case {
         serde_json::from_str(&self.ok(&["app", "info", ID, "--json"])).unwrap()
     }
     fn make(&self, name: &str, id: &str, rev: &str) {
+        let mut manifest = Manifest::new(id.into(), "AppRun".into(), vec![]);
+        manifest.argv.push(rev.into());
+        self.make_manifest(name, &manifest);
+    }
+    fn make_manifest(&self, name: &str, manifest: &Manifest) {
         let mut image = [0; 4096];
         image[1024..1028].copy_from_slice(&0xe0f5e1e2u32.to_le_bytes());
         image[1036] = 12;
@@ -56,8 +61,6 @@ impl Case {
         let mut elf = [0; 64];
         elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
         elf[18] = 62;
-        let mut manifest = Manifest::new(id.into(), "AppRun".into(), vec![]);
-        manifest.argv.push(rev.into());
         let mut output = fs::OpenOptions::new()
             .create_new(true)
             .read(true)
@@ -68,10 +71,51 @@ impl Case {
             &mut output,
             &mut &elf[..],
             &mut &image[..],
-            &manifest,
+            manifest,
             &Erofs,
         )
         .unwrap();
+    }
+}
+#[test]
+fn workspace_managed_entry_requires_interactive_selection_not_a_host_path() {
+    let t = Case::new();
+    let manifest: Manifest = serde_json::from_value(serde_json::json!({
+        "version":1, "id":ID, "entrypoint":"AppRun",
+        "managed_launch_actions":"permission-workspace-v1", "document_recipient":"profile-v2",
+        "permission":{"optional":{"document-folders-write":true}},
+    }))
+    .unwrap();
+    t.make_manifest("ide.bundle", &manifest);
+    t.ok(&["app", "install", "ide.bundle"]);
+    t.ok(&["app", "shortcut", ID]);
+    let entry = t.ok(&["app", "launcher-path", ID]);
+    let entry = Path::new(entry.trim_end());
+    for (switch, diagnostic) in [
+        (
+            "--bundle-edit-folder=/tmp",
+            "use exactly --bundle-edit-folder",
+        ),
+        ("--bundle-edit-folder", "non-root graphical session"),
+    ] {
+        let out = Command::new(entry)
+            .arg(switch)
+            .current_dir(t.0.path())
+            .env("HOME", t.0.path())
+            .env("XDG_DATA_HOME", t.path("xdg-data"))
+            .env("XDG_STATE_HOME", t.path("xdg-state"))
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("XDG_SESSION_TYPE")
+            .stdin(Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{switch}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(diagnostic),
+            "{:?}",
+            out.stderr
+        );
     }
 }
 #[test]

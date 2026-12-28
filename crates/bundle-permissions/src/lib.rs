@@ -991,6 +991,7 @@ impl Policy {
                 p,
                 Permission::Documents
                     | Permission::DocumentFolders
+                    | Permission::DocumentFoldersWrite
                     | Permission::DocumentsWrite
                     | Permission::Cups
                     | Permission::Pcsc
@@ -1505,12 +1506,18 @@ impl Policy {
         if p == Permission::Cups && grant {
             return Err("use the publisher-checked CUPS grant".into());
         }
+        if p == Permission::DocumentFoldersWrite && grant {
+            return Err("workspace requires a verified managed folder selection".into());
+        }
         if p == Permission::DocumentsWrite && grant {
             return Err("use the publisher-checked writable file chooser".into());
         }
         if !matches!(
             p,
-            Permission::Documents | Permission::DocumentFolders | Permission::DocumentsWrite
+            Permission::Documents
+                | Permission::DocumentFolders
+                | Permission::DocumentFoldersWrite
+                | Permission::DocumentsWrite
         ) {
             return self.set_marker(p, grant);
         }

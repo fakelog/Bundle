@@ -23,10 +23,6 @@ use std::{
 };
 use zbus::Fd;
 
-const UNSAFE_INVENTORY: &str = "folder inventory or selected source not confirmed; inspect 'documents folders list' and selectively revoke unsafe entries using 'documents folders revoke'";
-const AMBIGUOUS: &str =
-    "directory export reply not confirmed; inspect this build's folder grants; no automatic retry";
-
 pub(in crate::documents) fn decode(uris: &[String]) -> Result<PathBuf> {
     let [uri] = uris else {
         return Err("expected exactly one local directory URI".into());
@@ -39,19 +35,82 @@ pub(in crate::documents) fn decode(uris: &[String]) -> Result<PathBuf> {
     super::batch::batch_local_uri(uri.strip_suffix('/').unwrap_or(uri))
 }
 
-fn check_recipient(app: &str, ctx: bus::Context) -> Result<()> {
-    if !crate::DocumentScope::Folder.matches_mode(app, ctx.is_profile_v2()) {
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum FolderMode {
+    Read,
+    Workspace,
+}
+
+impl FolderMode {
+    pub(crate) const fn scope(self) -> crate::DocumentScope {
+        match self {
+            Self::Read => crate::DocumentScope::Folder,
+            Self::Workspace => crate::DocumentScope::Workspace,
+        }
+    }
+    fn selection(self) -> Selection {
+        match self {
+            Self::Read => Selection::ReadOnlyFolderExplicit,
+            Self::Workspace => Selection::WritableFolderExplicit,
+        }
+    }
+    fn review_command(self) -> &'static str {
+        match self {
+            Self::Read => "bundle documents folders",
+            Self::Workspace => "bundle documents workspaces",
+        }
+    }
+
+    fn rights(self) -> Vec<&'static str> {
+        self.selection().rights()
+    }
+    fn owned_rights(self) -> Vec<String> {
+        self.rights().into_iter().map(str::to_owned).collect()
+    }
+    fn access_bits(self) -> i32 {
+        libc::R_OK
+            | libc::X_OK
+            | if self == Self::Workspace {
+                libc::W_OK
+            } else {
+                0
+            }
+    }
+    fn check_source(self, source: &FolderSource) -> Result<()> {
+        source.recheck()?;
+        if self == Self::Workspace {
+            // This is the verified O_PATH descriptor, never a pathname check.
+            if unsafe {
+                libc::syscall(
+                    libc::SYS_faccessat2,
+                    source.file().as_raw_fd(),
+                    c"".as_ptr(),
+                    self.access_bits(),
+                    libc::AT_EACCESS | libc::AT_EMPTY_PATH,
+                )
+            } != 0
+            {
+                return Err("workspace is not readable, writable and searchable".into());
+            }
+        }
+        Ok(())
+    }
+}
+fn check_recipient(app: &str, ctx: bus::Context, mode: FolderMode) -> Result<()> {
+    if !mode.scope().matches_mode(app, ctx.is_profile_v2()) {
         return Err("expected this build's exact folder recipient".into());
     }
     Ok(())
 }
 
 pub(crate) struct Selected {
+    mode: FolderMode,
     source: Arc<FolderSource>,
     epoch: Arc<PortalEpoch>,
 }
 
 pub(crate) fn select(
+    mode: FolderMode,
     label: &str,
     leased: Option<crate::protected_paths::Inode>,
     state_root: Option<PathBuf>,
@@ -63,22 +122,19 @@ pub(crate) fn select(
     let mut count = None;
     let paths = bus::run(
         Duration::from_secs(300),
-        choose_paths(
-            label,
-            Selection::ReadOnlyFolderExplicit,
-            &mut count,
-            &mut epoch,
-            ctx,
-        ),
+        choose_paths(label, mode.selection(), &mut count, &mut epoch, ctx),
     )
     .map_err(|_| "folder selection cancelled, invalid or unavailable; no folder exported")?;
     let [path]: [PathBuf; 1] = paths.try_into().map_err(|_| "expected one folder")?;
     let epoch = epoch.ok_or("missing folder picker session")?;
     let source = bus::run(SHORT, filesystem(move || {
         safe_basename(&path)?;
-        FolderSource::open(&path, leased, state_root,ctx,host)
+        let source = FolderSource::open(&path, leased, state_root,ctx,host)?;
+        if mode == FolderMode::Workspace { mode.check_source(&source)?; }
+        Ok(source)
     })).map_err(|_| "select a visible, unchanged and readable subdirectory of your account home outside Bundle state and store")?;
     Ok(Selected {
+        mode,
         source: Arc::new(source),
         epoch,
     })
@@ -136,13 +192,14 @@ fn same_dir(
 }
 
 pub(crate) fn pin_entry_profile(view: &File, relative: &Path, ctx: bus::Context) -> Result<File> {
-    pin_entry(view, relative, ctx.lease_inode(), ctx)
+    pin_entry(view, relative, ctx.lease_inode(), ctx, FolderMode::Read)
 }
 fn pin_entry(
     view: &File,
     relative: &Path,
     leased: Option<crate::protected_paths::Inode>,
     ctx: bus::Context,
+    mode: FolderMode,
 ) -> Result<File> {
     let open = || -> Result<File> {
         if ctx.is_profile_v2() {
@@ -183,7 +240,7 @@ fn pin_entry(
             libc::SYS_faccessat2,
             pin.as_raw_fd(),
             c"".as_ptr(),
-            libc::R_OK | libc::X_OK,
+            mode.access_bits(),
             libc::AT_EACCESS | libc::AT_EMPTY_PATH,
         )
     } != 0
@@ -245,18 +302,26 @@ impl Inventory {
     }
 }
 
-// With no filter the entire view is about to be enabled/exposed: validate
-// every grant (also legacy entries) BEFORE any mutation, and again afterwards.
+#[derive(Clone, Copy)]
+struct FolderTarget<'a> {
+    mode: FolderMode,
+    app: &'a str,
+}
+
+// Validate every recorded grant before changing a recipient, and again
+// afterwards. Read-only legacy launches may expose the aggregate view;
+// workspace launches expose only the pinned selected FUSE directory.
 // Observation of a single path need not disturb or expose another grant.
 async fn inventory(
+    FolderTarget { mode, app }: FolderTarget<'_>,
     s: &Session,
-    app: &str,
     only: Option<&str>,
     leased: Option<crate::protected_paths::Inode>,
     state_root: Option<PathBuf>,
     host: Option<HostSourceWitness>,
     current: &dyn Fn() -> Result<()>,
 ) -> Result<Inventory> {
+    check_recipient(app, s.ctx, mode)?;
     super::validate_source_context(leased, s.ctx, state_root.as_deref(), host.as_ref())?;
     let current_policy = current;
     let host_current = host.clone();
@@ -266,7 +331,7 @@ async fn inventory(
             host_current
                 .as_ref()
                 .ok_or("missing native host folder witness")?
-                .bind(crate::DocumentScope::Folder, app)?;
+                .bind(mode.scope(), app)?;
         } else if host_current.is_some() {
             return Err("unexpected host folder witness".into());
         }
@@ -285,7 +350,7 @@ async fn inventory(
         .filter(|k| only.is_none_or(|wanted| wanted == k.as_str()))
     {
         current()?;
-        let (path, relative) = s.read_location(app, id, &listed, &current).await?;
+        let (path, relative) = location(s, mode, app, id, &listed, &current).await?;
         current()?;
         paths.push((id.clone(), path, relative));
     }
@@ -310,8 +375,8 @@ async fn inventory(
                 ctx,
                 host.clone(),
             )?);
-            let dir = pin_entry(&view, &relative, leased, ctx)?;
-            source.recheck()?;
+            let dir = pin_entry(&view, &relative, leased, ctx, mode)?;
+            mode.check_source(&source)?;
             checked.insert(
                 id,
                 Entry {
@@ -336,13 +401,45 @@ async fn inventory(
     })
 }
 
-async fn check_source(source: Arc<FolderSource>) -> Result<()> {
-    filesystem(move || source.recheck()).await
+async fn check_source(mode: FolderMode, source: Arc<FolderSource>) -> Result<()> {
+    filesystem(move || mode.check_source(&source)).await
+}
+
+async fn location(
+    s: &Session,
+    mode: FolderMode,
+    app: &str,
+    id: &str,
+    listed: &HashMap<String, Vec<u8>>,
+    current: &dyn Fn() -> Result<()>,
+) -> Result<(PathBuf, PathBuf)> {
+    if mode == FolderMode::Read {
+        return s.read_location(app, id, listed, current).await;
+    }
+    check_recipient(app, s.ctx, mode)?;
+    let (host, rights) = s
+        .info(
+            app,
+            id,
+            listed.get(id).ok_or("workspace absent from inventory")?,
+            current,
+        )
+        .await?;
+    if !workspace_rights(&rights) {
+        return Err("workspace requires exactly read and write rights".into());
+    }
+    super::normalized(&host)?;
+    let relative = Path::new(id).join(safe_basename(&host)?);
+    Ok((host, relative))
+}
+
+fn workspace_rights(rights: &[String]) -> bool {
+    rights.len() == 2 && rights.iter().any(|r| r == "read") && rights.iter().any(|r| r == "write")
 }
 
 async fn clear_stale(
+    FolderTarget { mode, app }: FolderTarget<'_>,
     s: &Session,
-    app: &str,
     before: &Inventory,
     cleanup_pending: &mut bool,
     current: &impl Fn() -> Result<()>,
@@ -355,18 +452,18 @@ async fn clear_stale(
         // were all removed. Never Delete a document or alter another recipient.
         for (id, old) in &before.entries {
             let listed = s.list(app, current).await?;
-            let (path, _) = s.read_location(app, id, &listed, current).await?;
+            let (path, _) = location(s, mode, app, id, &listed, current).await?;
             if path.as_os_str() != old.source.path().as_os_str() {
                 return Err("stale folder identity changed".into());
             }
-            check_source(old.source.clone()).await?;
+            check_source(mode, old.source.clone()).await?;
             s.current().await?;
             *cleanup_pending = true;
             current()?;
             s.revoke_guarded(
                 app,
                 id,
-                &["read".to_owned()],
+                &mode.owned_rights(),
                 current,
                 authorize_reduction,
                 deadline,
@@ -396,6 +493,9 @@ pub(crate) struct Export {
 }
 
 impl Export {
+    pub(crate) fn mode(&self) -> FolderMode {
+        self.selected.mode
+    }
     pub(crate) fn recipient_id(&self) -> &str {
         &self.app
     }
@@ -410,7 +510,8 @@ impl Export {
     pub(crate) fn launch_view(&self, current: &dyn Fn() -> Result<()>) -> Result<(File, File)> {
         bus::run(SHORT, async {
             let s = session(Some(&self.selected.epoch)).await?;
-            let mut observation = inventory(&s, &self.app, None, self.selected.source.leased(), self.selected.source.state_root(), self.selected.source.host_witness(),current).await?;
+            let mode = self.selected.mode;
+            let mut observation = inventory(FolderTarget { mode, app: &self.app }, &s, None, self.selected.source.leased(), self.selected.source.state_root(), self.selected.source.host_witness(),current).await?;
             let entry = observation.entries.remove(&self.id).ok_or("selected grant no longer exists")?;
             let view = observation.view.ok_or("missing folder view")?;
             let source = self.selected.source.clone();
@@ -421,17 +522,17 @@ impl Export {
             let old_view = crate::protected_paths::duplicate_guarded(&self.view,leased)?;
             let old_dir = crate::protected_paths::duplicate_guarded(&self.dir,leased)?;
             let pins = filesystem(move || {
-                source.recheck()?;
+                mode.check_source(&source)?;
                 same_dir(source.file(), entry.source.file(), source.protected_inode(),source.context())?;
                 same_dir(&old_view, &view, source.protected_inode(),source.context())?;
                 same_dir(&old_dir, &entry.dir, source.protected_inode(),source.context())?;
-                same_dir(&entry.dir, &pin_entry(&view, &entry.relative, source.leased(),source.context())?, source.protected_inode(),source.context())?;
+                same_dir(&entry.dir, &pin_entry(&view, &entry.relative, source.leased(),source.context(),mode)?, source.protected_inode(),source.context())?;
                 Ok((view, entry.dir))
             }).await?;
             s.current().await?;
             current()?;
             Ok(pins)
-        }).map_err(|_| "selected folder or recipient inventory no longer safe; inspect 'documents folders list' before relaunch".into())
+        }).map_err(|_| format!("selected folder or recipient inventory no longer confirmed; inspect {} list before relaunch", self.selected.mode.review_command()).into())
     }
 
     pub(crate) fn rollback(
@@ -459,13 +560,14 @@ fn rollback(
     current: &impl Fn() -> Result<()>,
     authorize_reduction: &impl Fn() -> Result<Option<File>>,
 ) -> Result<()> {
+    let mode = selected.mode;
     let host = selected.source.host_witness();
     let current_policy = current;
     let current = || -> Result<()> {
         if selected.epoch.ctx == bus::Context::profile_v2_host() {
             host.as_ref()
                 .ok_or("missing native host folder source witness")?
-                .bind(crate::DocumentScope::Folder, app)?;
+                .bind(mode.scope(), app)?;
         } else if host.is_some() {
             return Err("unexpected host folder source witness".into());
         }
@@ -477,14 +579,22 @@ fn rollback(
         let s = session(Some(&selected.epoch)).await?;
         let listed = s.list(app, &current).await?;
         if listed.contains_key(id) {
-            let (path, _) = s.read_location(app, id, &listed, &current).await?;
+            let (path, _) = location(&s, mode, app, id, &listed, &current).await?;
             if path.as_os_str() != selected.source.path().as_os_str() {
                 return Err("new grant no longer matches the selection".into());
             }
-            check_source(selected.source.clone()).await?;
+            check_source(mode, selected.source.clone()).await?;
             s.current().await?;
             current()?;
-            s.revoke_guarded(app, id, &["read".to_owned()], &current, authorize_reduction, deadline).await?;
+            s.revoke_guarded(
+                app,
+                id,
+                &mode.owned_rights(),
+                &current,
+                authorize_reduction,
+                deadline,
+            )
+            .await?;
             current()?;
             if s.list(app, &current).await?.contains_key(id) {
                 return Err("new folder grant removal not confirmed".into());
@@ -492,7 +602,14 @@ fn rollback(
         }
         s.current().await?;
         current()
-    }).map_err(|_| "folder rollback not confirmed; inspect 'documents folders list' and selectively revoke; no automatic retry".into())
+    })
+    .map_err(|_| {
+        format!(
+            "folder rollback not confirmed; inspect {} inventory before retrying",
+            mode.review_command()
+        )
+        .into()
+    })
 }
 
 pub(crate) fn commit(
@@ -503,7 +620,8 @@ pub(crate) fn commit(
     current: impl Fn() -> Result<()>,
     authorize_reduction: impl Fn() -> Result<Option<File>>,
 ) -> Result<Export> {
-    check_recipient(app, selected.epoch.ctx)?;
+    check_recipient(app, selected.epoch.ctx, selected.mode)?;
+    let mode = selected.mode;
     let host = selected.source.host_witness();
     let ctx = selected.epoch.ctx;
     let current_policy = current;
@@ -511,7 +629,7 @@ pub(crate) fn commit(
         if ctx == bus::Context::profile_v2_host() {
             host.as_ref()
                 .ok_or("missing native host folder source witness")?
-                .bind(crate::DocumentScope::Folder, app)?;
+                .bind(mode.scope(), app)?;
         } else if host.is_some() {
             return Err("unexpected host folder source witness".into());
         }
@@ -528,8 +646,8 @@ pub(crate) fn commit(
     let result = bus::run(SHORT, async {
         let s = session(Some(&selected.epoch)).await?;
         let mut before = inventory(
+            FolderTarget { mode, app },
             &s,
-            app,
             None,
             selected.source.leased(),
             selected.source.state_root(),
@@ -539,8 +657,8 @@ pub(crate) fn commit(
         .await?;
         if first {
             clear_stale(
+                FolderTarget { mode, app },
                 &s,
-                app,
                 &before,
                 &mut cleanup_pending,
                 &current,
@@ -554,7 +672,7 @@ pub(crate) fn commit(
                 view: None,
             };
         }
-        check_source(selected.source.clone()).await?;
+        check_source(mode, selected.source.clone()).await?;
         if s.list(app, &current).await? != before.listed {
             return Err("folder inventory changed before export".into());
         }
@@ -563,7 +681,7 @@ pub(crate) fn commit(
             vec![Fd::from(selected.source.file())],
             11u32,
             app,
-            vec!["read"],
+            mode.rights(),
         );
         let reply = {
             let _publisher = authorize()?;
@@ -588,8 +706,8 @@ pub(crate) fn commit(
         }
         known = Some((id.clone(), !before.listed.contains_key(&id)));
         let mut after = inventory(
+            FolderTarget { mode, app },
             &s,
-            app,
             None,
             selected.source.leased(),
             selected.source.state_root(),
@@ -604,7 +722,7 @@ pub(crate) fn commit(
             if entry.source.path().as_os_str() != source.path().as_os_str() {
                 return Err("export path differs from selected folder".into());
             }
-            source.recheck()?;
+            mode.check_source(&source)?;
             same_dir(
                 source.file(),
                 entry.source.file(),
@@ -614,7 +732,13 @@ pub(crate) fn commit(
             let view = after.view.ok_or("missing folder view")?;
             same_dir(
                 &entry.dir,
-                &pin_entry(&view, &entry.relative, source.leased(), source.context())?,
+                &pin_entry(
+                    &view,
+                    &entry.relative,
+                    source.leased(),
+                    source.context(),
+                    mode,
+                )?,
                 source.protected_inode(),
                 source.context(),
             )?;
@@ -631,11 +755,11 @@ pub(crate) fn commit(
         }),
         (_, Some((id, new))) => {
             if new { rollback(app, &id, &selected, &current, &authorize_reduction)?; }
-            Err(UNSAFE_INVENTORY.into())
+            Err(format!("folder inventory or selected source not confirmed; inspect {} inventory and selectively revoke", mode.review_command()).into())
         }
-        (_, None) if sent => Err(AMBIGUOUS.into()),
-        (_, None) if cleanup_pending => Err("stale folder cleanup not confirmed; no new export attempted; inspect this build's folder grants before retrying".into()),
-        _ => Err(UNSAFE_INVENTORY.into()),
+        (_, None) if sent => Err(format!("directory export reply not confirmed; inspect {} inventory; no automatic retry", mode.review_command()).into()),
+        (_, None) if cleanup_pending => Err(format!("stale folder cleanup not confirmed; no new export attempted; inspect {} inventory before retrying", mode.review_command()).into()),
+        _ => Err(format!("folder inventory or selected source not confirmed; inspect {} inventory and selectively revoke", mode.review_command()).into()),
     }
 }
 
@@ -652,7 +776,7 @@ async fn recorded_rights(s: &Session, app: &str, id: &str) -> Result<Vec<String>
 }
 
 pub(in crate::documents) fn revoke_one(app: &str, id: &str) -> Result<()> {
-    check_recipient(app, bus::Context::host())?;
+    check_recipient(app, bus::Context::host(), FolderMode::Read)?;
     if !printable_id(id) {
         return Err("invalid folder ID; use an ID from documents folders list".into());
     }
@@ -711,7 +835,7 @@ fn path_with_context(
     current: &dyn Fn() -> Result<()>,
     ctx: bus::Context,
 ) -> Result<PathBuf> {
-    check_recipient(app, ctx)?;
+    check_recipient(app, ctx, FolderMode::Read)?;
     if !printable_id(id) {
         return Err("invalid folder ID".into());
     }
@@ -738,7 +862,19 @@ fn path_with_context(
             return Ok(checked);
         }
         let s = session(None).await?;
-        let mut observation = inventory(&s, app, Some(id), None, None, None, current).await?;
+        let mut observation = inventory(
+            FolderTarget {
+                mode: FolderMode::Read,
+                app,
+            },
+            &s,
+            Some(id),
+            None,
+            None,
+            None,
+            current,
+        )
+        .await?;
         Ok(observation
             .entries
             .remove(id)
@@ -749,4 +885,51 @@ fn path_with_context(
         "folder path not confirmed for this build; inspect its folder grants and Documents Portal"
             .into()
     })
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_is_an_explicit_directory_selection_with_only_read_write() {
+        assert!(FolderMode::Read.selection() == Selection::ReadOnlyFolderExplicit);
+        assert!(FolderMode::Workspace.selection() == Selection::WritableFolderExplicit);
+        assert_eq!(FolderMode::Read.rights(), vec!["read"]);
+        assert_eq!(FolderMode::Workspace.rights(), vec!["read", "write"]);
+        for rights in [
+            vec!["read"],
+            vec!["write"],
+            vec!["read", "read"],
+            vec!["read", "write", "delete"],
+            vec!["read", "grant-permissions"],
+        ] {
+            assert!(!workspace_rights(
+                &rights.into_iter().map(str::to_owned).collect::<Vec<_>>()
+            ));
+        }
+        assert!(workspace_rights(&["write".into(), "read".into()]));
+    }
+
+    #[test]
+    fn workspace_has_only_a_separate_native_profile_recipient() {
+        let hash = "a".repeat(64);
+        let app = format!("io.github.fakelog.Bundle.p2{hash}");
+        let scope = FolderMode::Workspace.scope();
+        assert!(scope.valid_profile_v2_recipient(&app));
+        assert!(!scope.valid_legacy_recipient(&app));
+        assert!(!crate::DocumentScope::Folder.valid_profile_v2_recipient(&app));
+        assert!(!scope.valid_profile_v2_recipient(&format!("io.github.fakelog.Bundle.f2{hash}")));
+        assert!(!scope.valid_profile_v2_recipient(&format!("io.github.fakelog.Bundle.w2{hash}")));
+        assert!(
+            crate::document_recipient::DocumentBinding::legacy(&[0; 32])
+                .for_scope(scope)
+                .is_err()
+        );
+        assert!(
+            crate::document_recipient::DocumentBinding::no_documents()
+                .for_scope(scope)
+                .is_err()
+        );
+    }
 }

@@ -16,12 +16,18 @@ pub(super) const HELP: &str = "  bundle documents choose [--sha256 DIGEST] FILE 
   bundle documents folders revoke [--sha256 DIGEST] FILE FOLDER_ID
   bundle documents writable list FILE [--json]
   bundle documents writable revoke [--sha256 DIGEST] FILE DOC_ID\n  bundle documents writable reserve [--sha256 DIGEST] FILE [--json]\n  bundle documents writable path FILE DOC_ID [--json]
-  bundle documents [folders|writable] inventory --sha256 DIGEST FILE --json
-  bundle documents [folders|writable] inspect --sha256 DIGEST FILE DOC_ID --json
-  bundle documents [folders|writable] revoke --sha256 DIGEST --if-entry-state TOKEN FILE DOC_ID --json";
+  bundle documents workspaces list FILE [--json]
+  bundle documents [folders|writable|workspaces] inventory --sha256 DIGEST FILE --json
+  bundle documents [folders|writable|workspaces] inspect --sha256 DIGEST FILE DOC_ID --json
+  bundle documents [folders|writable|workspaces] revoke --sha256 DIGEST --if-entry-state TOKEN FILE DOC_ID --json";
 
 fn list(path: &Path, json: bool, permission: Permission) -> Result<()> {
-    let (package, view) = bundle_runtime::inspect_document_permissions(&mut File::open(path)?)?;
+    let mut file = if permission == Permission::DocumentFoldersWrite {
+        bundle_runtime::open_explain_input(path)?
+    } else {
+        File::open(path)?
+    };
+    let (package, view) = bundle_runtime::inspect_document_permissions(&mut file)?;
     if !package.manifest.builtins().any(|p| p == permission) {
         return Err(format!("{} permission not requested", permission.name()).into());
     }
@@ -35,6 +41,7 @@ fn list(path: &Path, json: bool, permission: Permission) -> Result<()> {
         });
         let key = match permission {
             Permission::DocumentFolders => "folders",
+            Permission::DocumentFoldersWrite => "workspaces",
             Permission::DocumentsWrite => "writable_documents",
             _ => "documents",
         };
@@ -350,6 +357,7 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
     let (permission, args) = match args {
         [scope, rest @ ..] if scope == "writable" => (Permission::DocumentsWrite, rest),
         [scope, rest @ ..] if scope == "folders" => (Permission::DocumentFolders, rest),
+        [scope, rest @ ..] if scope == "workspaces" => (Permission::DocumentFoldersWrite, rest),
         _ => (Permission::Documents, args),
     };
     // A malformed conditional invocation must never fall through to the
@@ -455,11 +463,42 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
         [op, flag, file] if op == "list" && flag == "--json" => {
             list(file.as_ref(), true, permission)?
         }
-        [op, file, id] if op == "revoke" => revoke(file.as_ref(), None, text(id)?, permission)?,
-        [op, flag, digest, file, id] if op == "revoke" && flag == "--sha256" => {
+        [op, file, id] if op == "revoke" && permission != Permission::DocumentFoldersWrite => {
+            revoke(file.as_ref(), None, text(id)?, permission)?
+        }
+        [op, flag, digest, file, id]
+            if op == "revoke"
+                && flag == "--sha256"
+                && permission != Permission::DocumentFoldersWrite =>
+        {
             revoke(file.as_ref(), Some(text(digest)?), text(id)?, permission)?
         }
         _ => return Err(HELP.into()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+
+    #[test]
+    fn management_cannot_grant_or_blindly_revoke_a_workspace() {
+        // These all reject grammar before opening a package or contacting a portal.
+        for tail in [
+            vec!["choose", "missing.bundle"],
+            vec!["choose-many", "missing.bundle"],
+            vec!["path", "missing.bundle", "1234"],
+            vec!["reserve", "missing.bundle"],
+            vec!["revoke", "missing.bundle", "1234"],
+            vec!["revoke", "--sha256", "a", "missing.bundle", "1234"],
+            vec!["revoke", "--if-entry-state=x", "missing.bundle", "1234"],
+        ] {
+            let args: Vec<OsString> = std::iter::once("workspaces")
+                .chain(tail)
+                .map(OsString::from)
+                .collect();
+            assert_eq!(command(&args).unwrap_err().to_string(), HELP);
+        }
+    }
 }

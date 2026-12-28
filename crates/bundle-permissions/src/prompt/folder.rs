@@ -62,6 +62,10 @@ impl SelectedFolder<'_> {
         &self.info
     }
 
+    pub(super) fn is_workspace(&self) -> bool {
+        self.export.mode() == folder::FolderMode::Workspace
+    }
+
     pub(super) fn check_receipt(&self) -> Result<()> {
         if self.policy.document_binding.is_profile_v2() {
             self.marker
@@ -77,7 +81,7 @@ impl SelectedFolder<'_> {
                 != self
                     .policy
                     .document_binding
-                    .for_permission(Permission::DocumentFolders)?
+                    .for_scope(self.export.mode().scope())?
                     .id()
             || info.folder_id != self.export.id()
             || Path::new(&info.relative_path) != self.export.relative_path()
@@ -95,11 +99,45 @@ impl Policy {
         digest: &[u8; 32],
         publisher: Option<&[u8; 32]>,
     ) -> Result<SelectedFolder<'p>> {
-        let p = Permission::DocumentFolders;
+        self.choose_folder(manifest, digest, publisher, folder::FolderMode::Read)
+    }
+
+    /// Only the installed, signed profile-v2 action may grant/remount a project.
+    pub fn choose_writable_folder<'p>(
+        &'p self,
+        manifest: &'p Manifest,
+        digest: &[u8; 32],
+        publisher: &[u8; 32],
+    ) -> Result<SelectedFolder<'p>> {
+        if !manifest.managed_permission_workspace_v1()
+            || !self.document_runtime
+            || self.system.is_some()
+            || self.host_administration
+            || !self.document_binding.is_profile_v2()
+        {
+            return Err("workspace requires the ordinary installed profile-v2 runtime and explicit manifest opt-in".into());
+        }
+        self.choose_folder(
+            manifest,
+            digest,
+            Some(publisher),
+            folder::FolderMode::Workspace,
+        )
+    }
+
+    fn choose_folder<'p>(
+        &'p self,
+        manifest: &'p Manifest,
+        digest: &[u8; 32],
+        publisher: Option<&[u8; 32]>,
+        mode: folder::FolderMode,
+    ) -> Result<SelectedFolder<'p>> {
+        let p = mode.scope().permission();
         let recipient = self.document_binding.for_permission(p)?;
         let mut guard = self.prepare_read_selection(p, manifest, digest, publisher)?;
         let ctx = self.bus_context()?;
         let selected = folder::select(
+            mode,
             &guard.label,
             ctx.lease_inode(),
             self.document_logical_root(),
@@ -116,13 +154,18 @@ impl Policy {
             || guard.authorize_reduction(self, publisher),
         )?;
         let info = (|| -> Result<_> {
-            let info = ReadFolderPath::new(
+            let mut info = ReadFolderPath::new(
                 &self.app_id,
                 digest,
                 export.id(),
                 export.relative_path(),
                 true,
             )?;
+            if mode == folder::FolderMode::Workspace {
+                // Only the exact portal directory itself, never the whole by-app view.
+                info.sandbox_path =
+                    format!("/run/user/{}/bundle-workspace", unsafe { libc::geteuid() });
+            }
             // Last fallible step. Only publish the marker after confirmation.
             let marker = self.confirm_read_marker(&mut guard, publisher)?;
             Ok((info, marker))

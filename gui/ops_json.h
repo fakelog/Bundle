@@ -36,7 +36,7 @@ struct Inventory {
 // Read-only, exact active-revision report. No paths, portal IDs, runtime
 // authority or action tokens can enter this wire profile.
 constexpr qsizetype managedPermissionsLimit = 256 * 1024;
-constexpr int maxManagedScopes = 78; // 14 builtins plus at most 64 named selectors
+constexpr int maxManagedScopes = 79; // 15 builtins plus at most 64 named selectors
 struct ManagedPermissionRow {
     QString scope, kind, savedState, savedStateSource;
     std::optional<QString> selectorType, deviceMode, portalRemote;

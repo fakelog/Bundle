@@ -131,6 +131,8 @@ pub enum ManagedLaunchActions {
     PermissionDocumentsFoldersWriteV1,
     #[serde(rename = "permission-documents-folders-write-copy-v1")]
     PermissionDocumentsFoldersWriteCopyV1,
+    #[serde(rename = "permission-workspace-v1")]
+    PermissionWorkspaceV1,
 }
 
 fn deserialize_managed_launch_actions<'de, D>(
@@ -153,6 +155,7 @@ where
         "permission-documents-folders-write-copy-v1" => Ok(Some(
             ManagedLaunchActions::PermissionDocumentsFoldersWriteCopyV1,
         )),
+        "permission-workspace-v1" => Ok(Some(ManagedLaunchActions::PermissionWorkspaceV1)),
         _ => Err(serde::de::Error::unknown_variant(
             &value,
             &[
@@ -161,6 +164,7 @@ where
                 "permission-documents-folders-v1",
                 "permission-documents-folders-write-v1",
                 "permission-documents-folders-write-copy-v1",
+                "permission-workspace-v1",
             ],
         )),
     }
@@ -313,6 +317,17 @@ impl Manifest {
         )
     }
 
+    /// Authorizes interpretation of the workspace chooser switch by the
+    /// managed entry. It neither exports a directory nor implies read-folder
+    /// or single-file write permission.
+    #[doc(hidden)]
+    pub const fn managed_permission_workspace_v1(&self) -> bool {
+        matches!(
+            self.managed_launch_actions,
+            Some(ManagedLaunchActions::PermissionWorkspaceV1)
+        )
+    }
+
     pub fn builtins(&self) -> impl Iterator<Item = Permission> {
         self.permissions.iter().copied().chain(
             self.permission
@@ -366,6 +381,9 @@ impl Manifest {
         if self.permissions.contains(&Permission::DocumentFolders) {
             return Err("document-folders must be declared in permission.optional".into());
         }
+        if self.permissions.contains(&Permission::DocumentFoldersWrite) {
+            return Err("document-folders-write must be declared in permission.optional".into());
+        }
         if let Some(r) = &self.permission {
             r.validate()?;
             if !self.permissions.is_empty() || r.optional.builtins().any(|p| self.required(p)) {
@@ -384,19 +402,30 @@ impl Manifest {
                     p,
                     Permission::Documents
                         | Permission::DocumentFolders
+                        | Permission::DocumentFoldersWrite
                         | Permission::DocumentsWrite
                 )
             }) {
                 return Err("local_profile = native-v1 does not allow document permissions".into());
             }
         }
+        let workspace = self
+            .permission
+            .as_ref()
+            .is_some_and(|r| r.optional.document_folders_write);
+        if workspace && !self.document_recipient_profile_v2() {
+            return Err("document-folders-write requires document_recipient = profile-v2".into());
+        }
         if self.document_recipient_profile_v2()
             && !self.permission.as_ref().is_some_and(|r| {
-                r.optional.documents || r.optional.document_folders || r.optional.documents_write
+                r.optional.documents
+                    || r.optional.document_folders
+                    || r.optional.documents_write
+                    || r.optional.document_folders_write
             })
         {
             return Err(
-                "document_recipient = profile-v2 requires a grouped optional documents, document-folders or documents-write declaration"
+                "document_recipient = profile-v2 requires a grouped optional documents, document-folders, documents-write or document-folders-write declaration"
                     .into(),
             );
         }
@@ -408,6 +437,11 @@ impl Manifest {
             })
         {
             return Err("managed_launch_actions = permission-v1 requires a declared non-portal optional builtin permission".into());
+        }
+        if self.managed_permission_workspace_v1()
+            && (!self.document_recipient_profile_v2() || !workspace)
+        {
+            return Err("managed_launch_actions = permission-workspace-v1 requires document_recipient = profile-v2 and grouped optional document-folders-write".into());
         }
         if self.managed_permission_documents_v1()
             && (!self.document_recipient_profile_v2()
@@ -505,6 +539,8 @@ pub enum Permission {
     RegionalSettings,
     #[serde(rename = "user-fonts")]
     UserFonts,
+    #[serde(rename = "document-folders-write")]
+    DocumentFoldersWrite,
 }
 
 impl Permission {
@@ -540,6 +576,7 @@ impl Permission {
             Self::Documents => "documents",
             Self::DocumentsWrite => "documents-write",
             Self::DocumentFolders => "document-folders",
+            Self::DocumentFoldersWrite => "document-folders-write",
             Self::Notifications => "notifications",
             Self::DesktopSettings => "desktop-settings",
             Self::RegionalSettings => "regional-settings",
@@ -558,6 +595,7 @@ impl Permission {
             "documents" => Ok(Self::Documents),
             "documents-write" => Ok(Self::DocumentsWrite),
             "document-folders" => Ok(Self::DocumentFolders),
+            "document-folders-write" => Ok(Self::DocumentFoldersWrite),
             "notifications" => Ok(Self::Notifications),
             "desktop-settings" => Ok(Self::DesktopSettings),
             "regional-settings" => Ok(Self::RegionalSettings),

@@ -449,7 +449,10 @@ pub fn retry_permission(
             || policy.retry_required(scope),
         );
     }
-    let document_operation = matches!(scope, "documents" | "document-folders" | "documents-write");
+    let document_operation = matches!(
+        scope,
+        "documents" | "document-folders" | "documents-write" | "document-folders-write"
+    );
     let (package, policy) = policy_pinned_inner(file, expected, document_operation)?;
     if package.manifest.profile_contract().requires_native_local() {
         return policy.retry_required_verified(scope, package.publisher.as_ref());
@@ -1185,7 +1188,7 @@ fn launch(
                         "managed sealed copy selection cannot use system-slot approval"
                     } else if intent.edit_existing() {
                         "managed existing-file edit cannot use system-slot approval"
-                    } else if intent.folder_selection() {
+                    } else if intent.folder_selection().is_some() {
                         "managed folder selection cannot use system-slot approval"
                     } else if intent.read_selection().is_some() {
                         "managed document selection cannot use system-slot approval"
@@ -1238,8 +1241,11 @@ fn launch(
         Launch::Managed(m) => m.intent.read_selection(),
         _ => None,
     };
-    let managed_folder_expected =
-        matches!(&action, Launch::Managed(m) if m.intent.folder_selection());
+    let managed_folder_scope = match &action {
+        Launch::Managed(m) => m.intent.folder_selection(),
+        _ => None,
+    };
+    let managed_folder_expected = managed_folder_scope.is_some();
     let managed_edit_expected = matches!(&action, Launch::Managed(m) if m.intent.edit_existing());
     // Copy authority is a different selection from persistent read exports.
     // Retain its exact one-versus-batch intent even if no receipt was returned.
@@ -1327,7 +1333,7 @@ fn launch(
                 managed_selected = Some(batch);
                 (&[][..], once)
             }
-            managed::ManagedIntent::ReadFolder => {
+            managed::ManagedIntent::ReadFolder | managed::ManagedIntent::EditFolder => {
                 // Separate signed ordinary profile-v2 folder action, never
                 // an embedded OpenFolder or an ordinary saved-folder launch.
                 let once = launch_consent(true, Some((&m.input, m.intent)))?;
@@ -1341,12 +1347,16 @@ fn launch(
                     .as_ref()
                     .ok_or("managed folder selection requires the verified publisher")?;
                 m.intent.require_interactive(&m.input)?;
-                let receipt = policy.choose_read_folder(
-                    &package.manifest,
-                    &package.digest,
-                    Some(publisher),
-                )?;
-                // Read rights already confirmed by the chooser can survive a
+                let receipt = if matches!(m.intent, managed::ManagedIntent::EditFolder) {
+                    policy.choose_writable_folder(&package.manifest, &package.digest, publisher)?
+                } else {
+                    policy.choose_read_folder(
+                        &package.manifest,
+                        &package.digest,
+                        Some(publisher),
+                    )?
+                };
+                // Rights already confirmed by the chooser can survive a
                 // later failed launch. Keep its actual opaque receipt and
                 // record only its confirmed virtual path, never a host path.
                 m.intent.require_interactive(&m.input)?;
@@ -1745,6 +1755,7 @@ fn launch(
             || access.explicit_optional_scope().is_some()
             || access.selected_document_view().is_some()
             || access.selected_folder().is_some()
+            || access.selected_workspace().is_some()
             || access.selected_writable().is_some()
         {
             return Err(
@@ -1797,6 +1808,7 @@ fn launch(
         if !access.document_recipient_profile_v2()
             || access.selected_document_view().is_some()
             || access.selected_folder().is_some()
+            || access.selected_workspace().is_some()
             || id != expected_id.as_str()
             || path != expected_path.as_path()
         {
@@ -1805,7 +1817,7 @@ fn launch(
         access
     } else if managed_edit.is_some() {
         return Err("unexpected managed existing-file edit selection".into());
-    } else if managed_folder_expected {
+    } else if let Some(scope) = managed_folder_scope {
         let (receipt, expected_path) =
             managed_folder.ok_or("missing confirmed managed folder selection")?;
         // A managed folder action has precisely its one concrete receipt.
@@ -1837,11 +1849,17 @@ fn launch(
         // Existing LaunchAccess verifies receipt/marker/root/publisher and
         // the authenticated FUSE view and phase guards. Explicitly require
         // that exact selected virtual folder, not an aggregate fallback.
-        let (_, path) = access
-            .selected_folder()
-            .ok_or("missing confirmed managed folder view")?;
+        let (_, path) = match (scope, access.selected_folder(), access.selected_workspace()) {
+            (Permission::DocumentFolders, Some(folder), None) => folder,
+            (Permission::DocumentFoldersWrite, None, Some(workspace)) => workspace,
+            _ => return Err("missing exclusive confirmed managed folder view".into()),
+        };
         if !access.document_recipient_profile_v2()
             || access.selected_document_view().is_some()
+            || access.selected_writable().is_some()
+            || access.explicit_optional_scope().is_some()
+            || access.selected_copy().is_some()
+            || access.selected_copies().is_some()
             || path != std::path::Path::new(&expected_path)
         {
             return Err("managed folder view differs from the confirmed selection".into());

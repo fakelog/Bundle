@@ -20,6 +20,7 @@ const BUILTINS: &[&str] = &[
     "desktop-settings",
     "device=dri",
     "document-folders",
+    "document-folders-write",
     "documents",
     "documents-write",
     "network",

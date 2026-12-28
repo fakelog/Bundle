@@ -27,7 +27,10 @@ pub(super) fn check_scope(scope: &str) -> Result<()> {
         && p.name() == scope
         && !matches!(
             p,
-            Permission::Documents | Permission::DocumentFolders | Permission::DocumentsWrite
+            Permission::Documents
+                | Permission::DocumentFolders
+                | Permission::DocumentFoldersWrite
+                | Permission::DocumentsWrite
         )
     {
         return Ok(());

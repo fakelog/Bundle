@@ -25,6 +25,8 @@ pub struct Group {
     pub documents: bool,
     #[serde(rename = "document-folders", skip_serializing_if = "is_false")]
     pub document_folders: bool,
+    #[serde(rename = "document-folders-write", skip_serializing_if = "is_false")]
+    pub document_folders_write: bool,
     #[serde(rename = "documents-write", skip_serializing_if = "is_false")]
     pub documents_write: bool,
     pub notifications: bool,
@@ -102,6 +104,7 @@ impl Group {
             (Documents, self.documents),
             (DocumentsWrite, self.documents_write),
             (DocumentFolders, self.document_folders),
+            (DocumentFoldersWrite, self.document_folders_write),
             (Notifications, self.notifications),
             (DesktopSettings, self.desktop_settings),
             (RegionalSettings, self.regional_settings),
@@ -177,6 +180,9 @@ impl Requests {
         }
         if self.required.document_folders {
             return Err("document-folders must be optional".into());
+        }
+        if self.required.document_folders_write {
+            return Err("document-folders-write must be optional".into());
         }
         if self.required.documents {
             return Err("documents must be optional".into());

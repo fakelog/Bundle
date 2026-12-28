@@ -73,6 +73,10 @@ const QMap<QString, Scope> scopes{
                          "Приложение сможет изменить, заменить или удалить каждый выбранный файл. Не выбирайте программы или настройки."}},
     {"document-folders", {"folder-open", "Выбранные папки",
                          "Чтение всего содержимого выбранных папок. Отдельно от разрешения на файлы."}},
+    {"document-folders-write", {"folder-open", "Редактирование выбранной папки проекта",
+                               "При запуске установленной доверенной сборки с --bundle-edit-folder пользователь выбирает одну папку через портал. "
+                               "Приложение сможет создавать, изменять и удалять файлы во всём выбранном дереве, в том числе скрытые. "
+                               "Обычный запуск не подключает ранее выбранные проекты."}},
     {"user-fonts", {"preferences-desktop-font", "Пользовательские шрифты (чтение)",
                     "Приложение сможет прочитать и скопировать сами файлы шрифтов. Выдача и отзыв действуют со следующего запуска; уже сохранённые копии останутся."}},
     {"regional-settings", {"preferences-desktop-locale", "Язык, форматы и часовой пояс",
@@ -184,6 +188,10 @@ bool validPackage(const QJsonObject &data)
         } else if (name == "device=dri") {
             ++activeDeviceRows;
         }
+        // A writable project is never an implicit, required or legacy right.
+        if (name == "document-folders-write"
+            && (!permission["required"].isBool() || permission["required"].toBool()))
+            return false;
         hasSerial |= serial;
         if ((name == "x11" || name == "cups" || name == "pcsc") && !permission["required"].isBool())
             return false;
@@ -265,7 +273,8 @@ struct PortalTarget {
 
 bool documentScope(const QString &scope)
 {
-    return scope == "documents" || scope == "document-folders" || scope == "documents-write";
+    return scope == "documents" || scope == "document-folders" || scope == "documents-write"
+        || scope == "document-folders-write";
 }
 
 class PortalItemsDialog final : public QDialog
@@ -452,6 +461,8 @@ private:
             argv.append("folders");
         else if (target.scope == "documents-write")
             argv.append("writable");
+        else if (target.scope == "document-folders-write")
+            argv.append("workspaces");
         argv += QStringList{operation, "--sha256", target.digest};
         if (!token.isEmpty())
             argv += QStringList{"--if-entry-state", token};
@@ -1812,13 +1823,17 @@ private:
             const bool granted = permission["granted"].toBool();
             const bool folders = name == "document-folders";
             const bool editable = name == "documents-write";
-            const bool documents = name == "documents" || folders || editable;
+            const bool workspace = name == "document-folders-write";
+            const bool documents = documentScope(name);
             grid->addWidget(symbol(scope.icon), row, 0);
             grid->addLayout(description(scope.title, scope.description), row, 1);
             const QString decision = permission["decision"].toString();
             QString state = documents ? (granted ? "Включено" : "Отключено")
                                       : (granted ? "Доступ есть" : "Нет доступа");
-            if (name == "x11")
+            // A saved project record is not access on this or a later launch.
+            if (workspace)
+                state = "Только при явном выборе";
+            else if (name == "x11")
                 state = granted ? "Разрешено" : "Не выдано";
             else if (name == "cups" || name == "pcsc")
                 state = granted ? "Разрешение сохранено" : "Не выдано";
@@ -1848,7 +1863,9 @@ private:
             }
             grid->addWidget(stateLabel, row, 2);
             auto *actions = new QVBoxLayout;
-            if (documents)
+            // Only the signed, trusted managed entry can choose an editable
+            // project. Never fall back to a generic grant or bulk action.
+            if (documents && !workspace)
                 actions->addWidget(action("grant", folders ? (granted ? "Добавить папку…" : "Выбрать папку…")
                                                        : editable ? "Выбрать файл для изменения…"
                                                        : (granted ? "Добавить файл…" : "Выбрать файл…"), name));
@@ -1856,7 +1873,7 @@ private:
                 actions->addWidget(serialPickerAction(name, deviceMode));
             else if (named && !serial && deviceMode != "all_matching")
                 actions->addWidget(action("grant", "Разрешить все совпадения…", name));
-            else if (!named && !granted)
+            else if (!named && !documents && !granted)
                 actions->addWidget(action("grant", "Разрешить", name));
             if (documents)
                 actions->addWidget(portalItemsAction(name));
@@ -1870,7 +1887,7 @@ private:
                 actions->addWidget(action("revoke", "Отозвать", name));
             else if (decision == "pending")
                 actions->addWidget(action("revoke", "Запретить", name));
-            else if (granted || documents || (named && deviceMode.isEmpty()))
+            else if (!workspace && (granted || documents || (named && deviceMode.isEmpty())))
                 actions->addWidget(action("revoke", documents ? "Отозвать всё" : "Отозвать", name));
             grid->addLayout(actions, row++, 3);
         }

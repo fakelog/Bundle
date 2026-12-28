@@ -212,8 +212,17 @@ impl Policy {
         if self.documents_disabled_for(manifest) {
             return Err("document recipient unavailable".into());
         }
-        if !matches!(p, Permission::Documents | Permission::DocumentFolders)
-            || !self.requested.contains(&p)
+        if p == Permission::DocumentFoldersWrite
+            && (!self.document_binding.is_profile_v2()
+                || !self.document_runtime
+                || publisher.is_none())
+        {
+            return Err("workspace requires a verified signed native runtime selection".into());
+        }
+        if !matches!(
+            p,
+            Permission::Documents | Permission::DocumentFolders | Permission::DocumentFoldersWrite
+        ) || !self.requested.contains(&p)
             || !manifest.builtins().any(|s| s == p)
         {
             return Err(format!("{} was not requested", p.name()).into());

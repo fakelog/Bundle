@@ -29,6 +29,7 @@ fn policy_allowed(policy: &Policy, name: &str) -> Result<()> {
                     p,
                     bundle_core::Permission::Documents
                         | bundle_core::Permission::DocumentFolders
+                        | bundle_core::Permission::DocumentFoldersWrite
                         | bundle_core::Permission::DocumentsWrite
                 )
         }) || policy.devices.iter().any(|d| d == key)

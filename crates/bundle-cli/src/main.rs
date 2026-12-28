@@ -139,6 +139,13 @@ fn open_regular_bundle(path: &Path) -> Result<File> {
 }
 
 fn change_permissions(path: &Path, expected: Option<&str>, name: &str, grant: bool) -> Result<()> {
+    if name == "document-folders-write" {
+        return Err(if grant {
+            "use the installed application's --bundle-edit-folder chooser; no generic workspace grant"
+        } else {
+            "review and revoke a specific portal entry with bundle documents workspaces"
+        }.into());
+    }
     let digest = expected.map(expected_digest).transpose()?;
     if let Some(name) = name
         .strip_prefix("--")

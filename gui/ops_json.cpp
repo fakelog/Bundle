@@ -184,13 +184,13 @@ void documentAuthority(const QVariantMap &m, const char *operation, const QStrin
     need(number(m["schema"]) == 1 && str(m["operation"]) == QLatin1String(operation)
         && idAfter(m["id"], {}) == id && sha(m["sha256"]) == digest
         && str(m["scope"]) == scope
-        && oneOf(scope, {"documents", "document-folders", "documents-write"}));
+        && oneOf(scope, {"documents", "document-folders", "documents-write", "document-folders-write"}));
 }
 // System-app inspection carries only bounded canonical fields and fixed
 // statuses. Never display unparsed JSON, arbitrary stderr, paths or rich text.
 bool builtinScope(const QString &scope) {
     return oneOf(scope, {"audio", "cups", "desktop-settings", "device=dri",
-                         "document-folders", "documents", "documents-write", "network",
+                         "document-folders", "document-folders-write", "documents", "documents-write", "network",
                          "notifications", "pcsc", "regional-settings", "user-fonts", "wayland", "x11"});
 }
 bool preapprovalScope(const QString &scope) {
@@ -602,9 +602,9 @@ Record record(const QVariant &v, bool verify) {
         if (oneOf(r.trust, {"unsigned_allowed","signature_required"})) need(!pub.isValid());
         r.scopes.emplace();
         QString last;
-        for (const auto &v : array(scopes, 15)) {
+        for (const auto &v : array(scopes, 16)) {
             auto s = str(v);
-            need(s > last && oneOf(s, {"audio","cups","desktop-settings","device=custom","device=dri","document-folders","documents","documents-write","network","notifications","pcsc","regional-settings","user-fonts","wayland","x11"}));
+            need(s > last && (s == "device=custom" || builtinScope(s)));
             need(s != "x11" || !r.scopes->contains("wayland"));
             r.scopes->append(s); last = s;
         }
@@ -1415,7 +1415,7 @@ std::optional<ManagedPermissions> managedPermissions(
             if (r["selected_path_count"].isValid())
                 row.selectedPathCount = number(r["selected_path_count"]);
             const bool named = namedDevice(row.scope), dri = row.scope == "device=dri";
-            const bool document = oneOf(row.scope, {"documents", "document-folders", "documents-write"});
+            const bool document = oneOf(row.scope, {"documents", "document-folders", "documents-write", "document-folders-write"});
             const bool required = row.kind == "required", old = row.kind == "legacy";
             need(row.scope > last && (builtinScope(row.scope) || named)
                 && oneOf(row.kind, {"required", "optional", "legacy"}));
@@ -1426,6 +1426,8 @@ std::optional<ManagedPermissions> managedPermissions(
                 need(oneOf(row.scope, {"network", "wayland", "device=dri", "audio", "documents", "notifications"}));
             if (required)
                 need(requiredScope(row.scope) || named);
+            if (row.scope == "document-folders-write")
+                need(row.kind == "optional" && *out.recipientScheme == "profile-v2");
             if (document) {
                 need(*out.recipientScheme != "none");
                 need(row.savedStateSource == "local_marker" && row.portalRemote == QString("not_checked"));
