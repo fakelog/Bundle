@@ -150,7 +150,7 @@ An unsigned bundle has no verified publisher identity. A valid signature is not 
 | Version | Status |
 | --- | --- |
 | [0.3.0](https://github.com/fakelog/Bundle/releases/tag/v0.3.0) | Published release |
-| `0.4.0` (`main`) | Version 0.4.0; native desktop and independent qualification remain incomplete |
+| `0.4.1` (`main`) | The DRM profile supports sync_file and DMA-BUF synchronization; native desktop and independent qualification remain incomplete |
 
 The primary target is CachyOS x86_64 with KDE Plasma 6 and Wayland. Other Linux configurations require testing. The project is not a universal Linux application runtime or a production-audited security boundary.
 
