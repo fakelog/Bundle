@@ -167,6 +167,11 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
             };
             println!("  live_file_chooser: {mode} (declared; runtime not checked)");
         }
+        if manifest.portal_notifications() {
+            println!(
+                "  portal-notifications: optional private Notification interface (declared; runtime not checked)"
+            );
+        }
         if manifest.open_uri_https() {
             println!(
                 "  open-uri-https: optional HTTPS handoff via managed portal (declared; runtime not checked)"
@@ -233,6 +238,9 @@ fn report(
     }
     if let Some(actions) = m.managed_launch_actions {
         result["managed_launch_actions"] = json!(actions);
+    }
+    if m.portal_notifications() {
+        result["portal_notifications_declared"] = json!(true);
     }
     if m.open_uri_https() {
         result["open_uri_https_declared"] = json!(true);

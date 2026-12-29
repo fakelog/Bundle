@@ -52,6 +52,14 @@ elif mode.startswith("files-"):
             report["local_profile"] = "native-v1"
         else:
             assert mode == "files-both"
+elif mode.startswith("notify-"):
+    del report["live_file_chooser"]
+    report["local_profile"] = "native-v1"
+    report["permissions"] = [dict(name="portal-notifications", granted=mode == "notify-on", required=mode == "notify-required")]
+    if mode == "notify-legacy":
+        report["permissions"].append(dict(name="notifications", granted=True, required=False))
+    elif mode == "notify-profile":
+        del report["local_profile"]
 elif mode.startswith("uri-"):
     uri = dict(name="open-uri-https", granted=mode == "uri-on", required=mode == "uri-required")
     if mode != "uri-live":
@@ -77,6 +85,6 @@ else:
 print(json.dumps(report))
 PY
 chmod 700 "$tmp/bundle"
-for mode in valid settings-off settings-on unknown null missing-scope required mixed settings-required settings-legacy uri-off uri-on uri-live uri-required uri-legacy uri-scope-legacy uri-network files-read files-write files-both files-missing files-mixed files-required files-saved files-legacy files-uri-settings files-wrong-profile; do
+for mode in notify-off notify-on notify-required notify-profile notify-legacy valid settings-off settings-on unknown null missing-scope required mixed settings-required settings-legacy uri-off uri-on uri-live uri-required uri-legacy uri-scope-legacy uri-network files-read files-write files-both files-missing files-mixed files-required files-saved files-legacy files-uri-settings files-wrong-profile; do
     FIXTURE_MODE="$mode" QT_QPA_PLATFORM=offscreen "$tmp/manager-test"
 done

@@ -38,10 +38,11 @@ make -C packaging/bundle-portal install DESTDIR=/absolute/staging/path
 
 Поставляются `/usr/bin/bundle-portal` и D-Bus activation-файл
 `/usr/share/dbus-1/services/io.github.fakelog.Bundle.Portal.service`.
-Обычный `install` также размещает два стандартных файла:
+Обычный `install` также размещает три файла интеграции:
 
 - `/usr/share/applications/io.github.fakelog.Bundle.Portal.desktop` — предлагает
   Bundle как приложение для открытия только `application/vnd.bundle.package`.
+- `/usr/share/applications/io.github.fakelog.Bundle.Notifications.desktop` — отдельное имя для системного портала уведомлений. Запись скрыта, не активируется по D-Bus и не запускает приложение; она не выдаёт право отправлять уведомления.
 - `/usr/share/mime/packages/io.github.fakelog.Bundle.xml` — определение того же
   независимого MIME, которое использует пользовательская регистрация в CLI.
 

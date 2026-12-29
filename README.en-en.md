@@ -194,3 +194,5 @@ These are development features. Check the linked documentation for prerequisites
 Report a reproducible issue with the Bundle revision, distribution, desktop session, architecture and exact error message. Include a relevant, redacted diagnostic output if available. Do not post private keys, personal paths or unredacted logs. Contributions and portability testing are welcome.
 
 The project is released under the [MIT License](LICENSE).
+
+The independently granted [text-only XDG Notification subset](docs/portal-notifications.md) supports add, replace and withdraw through the private portal on signed managed launches. It requires the packaged inert system desktop identity. It is not the legacy `notifications` filtered bus permission. Actual desktop presentation has not been verified here.

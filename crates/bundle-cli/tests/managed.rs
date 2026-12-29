@@ -768,3 +768,41 @@ fn live_file_review_requires_exact_signed_files_build_before_profile() {
         "refused live review modified profile"
     );
 }
+
+#[test]
+fn portal_notifications_explain_and_direct_launch_do_not_acquire_authority() {
+    let t = Case::new();
+    let manifest = serde_json::from_value(serde_json::json!({
+        "version":1, "id":ID, "entrypoint":"AppRun","local_profile":"native-v1",
+        "permission":{"optional":{"portal-notifications":true}}
+    }))
+    .unwrap();
+    t.make_manifest("notify.bundle", &manifest);
+    let report: Value =
+        serde_json::from_str(&t.ok(&["permissions", "explain", "notify.bundle", "--json"]))
+            .unwrap();
+    for key in ["pinned", "direct"] {
+        assert_eq!(report["entry_paths"][key]["status"], "blocked");
+        let reasons = report["entry_paths"][key]["blockers"].as_array().unwrap();
+        for code in [
+            "portal_notifications_managed_launch_required",
+            "portal_notifications_signed_publisher_required",
+        ] {
+            assert!(reasons.contains(&Value::from(code)), "{report}");
+        }
+    }
+    assert_eq!(report["permissions"].as_array().unwrap().len(), 1);
+    assert_eq!(report["permissions"][0]["scope"], "portal-notifications");
+    assert_ne!(report["permissions"][0]["granted"], true);
+    assert!(
+        t.fail(&["--internal-open-v1", "notify.bundle"])
+            .contains("ordinary installed managed launcher")
+    );
+    let denied = t.fail(&["grant", "notify.bundle", "portal-notifications"]);
+    assert!(
+        denied.contains("signed, locally trusted publisher")
+            || denied.contains("target non-root user"),
+        "{denied}"
+    );
+    assert!(!t.path("xdg-state").exists());
+}

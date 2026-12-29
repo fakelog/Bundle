@@ -34,6 +34,8 @@ pub struct Group {
     pub desktop_settings: bool,
     #[serde(rename = "open-uri-https", skip_serializing_if = "is_false")]
     pub open_uri_https: bool,
+    #[serde(rename = "portal-notifications", skip_serializing_if = "is_false")]
+    pub portal_notifications: bool,
     #[serde(rename = "regional-settings", skip_serializing_if = "is_false")]
     pub regional_settings: bool,
     #[serde(rename = "user-fonts", skip_serializing_if = "is_false")]
@@ -110,6 +112,7 @@ impl Group {
             (Notifications, self.notifications),
             (DesktopSettings, self.desktop_settings),
             (OpenUriHttps, self.open_uri_https),
+            (PortalNotifications, self.portal_notifications),
             (RegionalSettings, self.regional_settings),
             (UserFonts, self.user_fonts),
         ]
@@ -174,6 +177,9 @@ impl Requests {
         }
         if self.required.regional_settings {
             return Err("regional-settings must be optional".into());
+        }
+        if self.required.portal_notifications {
+            return Err("portal-notifications must be optional".into());
         }
         if self.required.open_uri_https {
             return Err("open-uri-https must be optional".into());

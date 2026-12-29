@@ -262,7 +262,12 @@ impl Decisions {
         let native_local = policy.profile_contract.requires_native_local();
         let mut builtins = BTreeMap::new();
         for p in manifest.builtins() {
-            if !optional_request_key(p.name()) && p != Permission::OpenUriHttps {
+            if !optional_request_key(p.name())
+                && !matches!(
+                    p,
+                    Permission::OpenUriHttps | Permission::PortalNotifications
+                )
+            {
                 if manifest.required(p) {
                     return Err("portal permission cannot be required".into());
                 }
@@ -356,7 +361,9 @@ impl Decisions {
     ) -> Result<Option<SavedPortalGrant>> {
         if !matches!(
             scope,
-            Permission::OpenUriHttps | Permission::DesktopSettings
+            Permission::OpenUriHttps
+                | Permission::DesktopSettings
+                | Permission::PortalNotifications
         ) {
             return Err("not a saved private portal scope".into());
         }

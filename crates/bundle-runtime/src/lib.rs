@@ -394,25 +394,47 @@ fn policy_pinned_inner(
 
 /// Save permission to ask for an HTTPS handoff, not permission to open a URL.
 pub fn grant_open_uri_pinned(file: &mut std::fs::File, expected: Option<&str>) -> Result<()> {
+    grant_private_portal_pinned(file, expected, Permission::OpenUriHttps)
+}
+
+pub fn grant_portal_notifications_pinned(
+    file: &mut std::fs::File,
+    expected: Option<&str>,
+) -> Result<()> {
+    grant_private_portal_pinned(file, expected, Permission::PortalNotifications)
+}
+
+fn grant_private_portal_pinned(
+    file: &mut std::fs::File,
+    expected: Option<&str>,
+    scope: Permission,
+) -> Result<()> {
     // SAFETY: getuid and geteuid have no preconditions.
     let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
     if uid == 0 || uid != euid {
-        return Err("OpenURI grant requires the target non-root user".into());
+        return Err(format!("{} grant requires the target non-root user", scope.name()).into());
     }
     let package = verified_permission_package(file, expected, false)?;
-    if !package.manifest.open_uri_https()
-        || !package.manifest.profile_contract().requires_native_local()
-    {
-        return Err(
-            "open-uri-https must be declared as a grouped optional native permission".into(),
-        );
+    let declared = match scope {
+        Permission::OpenUriHttps => package.manifest.open_uri_https(),
+        Permission::PortalNotifications => package.manifest.portal_notifications(),
+        _ => false,
+    };
+    if !declared || !package.manifest.profile_contract().requires_native_local() {
+        return Err(format!(
+            "{} must be declared as a grouped optional native permission",
+            scope.name()
+        )
+        .into());
     }
-    let publisher = package
-        .publisher
-        .as_ref()
-        .ok_or("open-uri-https requires a signed, locally trusted publisher")?;
+    let publisher = package.publisher.as_ref().ok_or_else(|| {
+        format!(
+            "{} requires a signed, locally trusted publisher",
+            scope.name()
+        )
+    })?;
     let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
-    policy.change_verified(Permission::OpenUriHttps.name(), Some(publisher))
+    policy.change_verified(scope.name(), Some(publisher))
 }
 
 /// Explicitly grant PC/SC only to the immutable verified build and its
@@ -561,13 +583,13 @@ fn check_live_chooser_origin(
     action: &Action<'_>,
     admitted: bool,
 ) -> Result<()> {
-    if !(package.manifest.live_file_chooser_enabled() || package.manifest.open_uri_https())
-        || !matches!(action, Action::Launch(_))
-    {
+    if !package.manifest.private_portal_enabled() || !matches!(action, Action::Launch(_)) {
         return Ok(());
     }
     let interface = if package.manifest.live_file_chooser_enabled() {
         "live FileChooser"
+    } else if package.manifest.portal_notifications() {
+        "Notification"
     } else {
         "OpenURI"
     };
@@ -2029,8 +2051,7 @@ fn launch(
     check_system()?;
     let required_signer = if admission.is_some()
         || tree_preflight.is_some()
-        || package.manifest.live_file_chooser_enabled()
-        || package.manifest.open_uri_https()
+        || package.manifest.private_portal_enabled()
     {
         Some(
             package

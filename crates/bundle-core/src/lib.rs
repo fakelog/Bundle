@@ -391,6 +391,17 @@ impl Manifest {
             .is_some_and(|r| r.optional.open_uri_https)
     }
 
+    /// Independent private Notification interface; declaration is not a grant.
+    pub fn portal_notifications(&self) -> bool {
+        self.permission
+            .as_ref()
+            .is_some_and(|r| r.optional.portal_notifications)
+    }
+
+    pub fn private_portal_enabled(&self) -> bool {
+        self.live_file_chooser_enabled() || self.open_uri_https() || self.portal_notifications()
+    }
+
     pub fn builtins(&self) -> impl Iterator<Item = Permission> {
         self.permissions.iter().copied().chain(
             self.permission
@@ -434,6 +445,9 @@ impl Manifest {
         }
         if self.permissions.contains(&Permission::RegionalSettings) {
             return Err("regional-settings must be declared in permission.optional".into());
+        }
+        if self.permissions.contains(&Permission::PortalNotifications) {
+            return Err("portal-notifications must be declared in permission.optional".into());
         }
         if self.permissions.contains(&Permission::OpenUriHttps) {
             return Err("open-uri-https must be declared in permission.optional".into());
@@ -511,6 +525,14 @@ impl Manifest {
         }
         let live_chooser = self.live_file_chooser_enabled();
         let live_files = self.live_file_chooser_files_v1();
+        if self.portal_notifications()
+            && !live_chooser
+            && !self.profile_contract().documents_disabled()
+        {
+            return Err(
+                "standalone portal-notifications requires local_profile = native-v1".into(),
+            );
+        }
         if self.open_uri_https() && !live_chooser && !self.profile_contract().documents_disabled() {
             return Err("standalone open-uri-https requires local_profile = native-v1".into());
         }
@@ -528,11 +550,13 @@ impl Manifest {
         {
             return Err("live_file_chooser = files-v1 requires document_recipient = profile-v2 and grouped optional documents or documents-write".into());
         }
-        if live_chooser || self.open_uri_https() {
+        if self.private_portal_enabled() {
             let mode = if live_files {
                 "live_file_chooser = files-v1"
             } else if live_chooser {
                 "live_file_chooser = directory-write-v1"
+            } else if self.portal_notifications() {
+                "portal-notifications"
             } else {
                 "open-uri-https"
             };
@@ -540,7 +564,7 @@ impl Manifest {
                 return Err(format!("{mode} conflicts with managed_launch_actions").into());
             }
             // A single private broker is the app's session bus. Settings
-            // and HTTPS handoff each require an independent optional grant.
+            // and each side-effecting portal require independent optional grants.
             // No saved document lane, Notifications policy, or ambient
             // network/X11 access may join it.
             for permission in self.builtins() {
@@ -661,6 +685,8 @@ pub enum Permission {
     DocumentFoldersWrite,
     #[serde(rename = "open-uri-https")]
     OpenUriHttps,
+    #[serde(rename = "portal-notifications")]
+    PortalNotifications,
 }
 
 impl Permission {
@@ -700,6 +726,7 @@ impl Permission {
             Self::Notifications => "notifications",
             Self::DesktopSettings => "desktop-settings",
             Self::OpenUriHttps => "open-uri-https",
+            Self::PortalNotifications => "portal-notifications",
             Self::RegionalSettings => "regional-settings",
             Self::UserFonts => "user-fonts",
         }
@@ -720,6 +747,7 @@ impl Permission {
             "notifications" => Ok(Self::Notifications),
             "desktop-settings" => Ok(Self::DesktopSettings),
             "open-uri-https" => Ok(Self::OpenUriHttps),
+            "portal-notifications" => Ok(Self::PortalNotifications),
             "regional-settings" => Ok(Self::RegionalSettings),
             "user-fonts" => Ok(Self::UserFonts),
             _ => Err("unknown permission".into()),

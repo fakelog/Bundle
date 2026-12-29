@@ -158,6 +158,12 @@ pub fn explain_permissions_with_scratch(
             blockers.insert("open_uri_signed_publisher_required");
         }
     }
+    if manifest.portal_notifications() {
+        blockers.insert("portal_notifications_managed_launch_required");
+        if package.publisher.is_none() {
+            blockers.insert("portal_notifications_signed_publisher_required");
+        }
+    }
     if tree && package.publisher.is_none() {
         blockers.insert("tree_v1_signed_publisher_required");
     }
@@ -360,6 +366,9 @@ pub fn explain_permissions_with_scratch(
     if manifest.open_uri_https() {
         runtime_unchecked.insert("open_uri_trusted_confirmation_and_host_handoff");
     }
+    if manifest.portal_notifications() {
+        runtime_unchecked.insert("portal_notification_host_and_display_unchecked");
+    }
     if live_file_chooser {
         runtime_unchecked.insert("managed_live_file_chooser_transport_and_response");
     }
@@ -490,8 +499,7 @@ pub fn explain_permissions_with_scratch(
         consent_address_resolved: None,
         proxy_version_and_startup: if !outside
             || granted.contains(Permission::Notifications.name())
-            || (!live_file_chooser
-                && !manifest.open_uri_https()
+            || (!manifest.private_portal_enabled()
                 && granted.contains(Permission::DesktopSettings.name()))
         {
             "unchecked"
@@ -518,8 +526,7 @@ pub fn explain_permissions_with_scratch(
     let mut consent = None;
     if pending {
         pinned.insert("required_pending_no_prompt");
-        if !live_file_chooser
-            && !manifest.open_uri_https()
+        if !manifest.private_portal_enabled()
             && !denied
             && !unsigned_required_x11
             && !unsigned_required_cups

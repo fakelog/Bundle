@@ -597,9 +597,7 @@ impl<'p> LaunchAccess<'p> {
     /// checks the exact signed profile and rejects any selected launch lane.
     #[doc(hidden)]
     pub fn prepare_live_file_chooser(&self) -> Result<super::live_file_chooser::Broker<'p>> {
-        if self.selected.is_some()
-            || !(self.manifest.live_file_chooser_enabled() || self.manifest.open_uri_https())
-        {
+        if self.selected.is_some() || !self.manifest.private_portal_enabled() {
             return Err("expected an ordinary opt-in live FileChooser launch".into());
         }
         self.validate_portal_local()?;
@@ -615,6 +613,8 @@ impl<'p> LaunchAccess<'p> {
             settings,
             self.decisions
                 .saved_portal_grant(self.policy, Permission::OpenUriHttps)?,
+            self.decisions
+                .saved_portal_grant(self.policy, Permission::PortalNotifications)?,
         )
     }
 

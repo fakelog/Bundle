@@ -61,6 +61,9 @@ build_profile(){
     install -m644 README.md LICENSE "$dst"
     install -m644 docs/*.md "$dst/docs"
     if [[ $variant == desktop ]]; then
+        # The desktop artifact carries the exact inert identity; extraction
+        # alone never installs it into the trusted system lookup directory.
+        make -C packaging/bundle-portal DESTDIR="$dst" install-notification-identity
         # Keep optional Qt linkage outside the static portable-CLI claim.
         PYTHONDONTWRITEBYTECODE=1 python3 ci/build_path_privacy.py desktop-archive \
             --checkout "$repo" --stage "$work" --name "$name" --epoch "$SOURCE_DATE_EPOCH"

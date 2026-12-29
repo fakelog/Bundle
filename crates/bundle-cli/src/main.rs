@@ -164,9 +164,14 @@ fn change_permissions(path: &Path, expected: Option<&str>, name: &str, grant: bo
     // particular, --documents / --documents-write are not aliases; only
     // typed device names support the optional -- prefix above.
     Permission::parse(name)?;
-    if name == "open-uri-https" {
+    if name == "open-uri-https" || name == "portal-notifications" {
         let mut file = bundle_runtime::open_explain_input(path)?;
-        if grant {
+        if grant && name == "portal-notifications" {
+            bundle_runtime::grant_portal_notifications_pinned(&mut file, digest.as_deref())?;
+            eprintln!(
+                "Notification requests enabled for future managed launches. Display is up to the desktop."
+            );
+        } else if grant {
             bundle_runtime::grant_open_uri_pinned(&mut file, digest.as_deref())?;
             eprintln!(
                 "HTTPS handoff enabled for future managed launches. Opening each URL requires separate confirmation."
@@ -385,7 +390,7 @@ fn report_permissions(path: &Path) -> Result<()> {
     });
     // Passive declaration only. Per-launch FileChooser recipient grants
     // are not saved grants and must not be presented as such by the manager.
-    if package.manifest.open_uri_https()
+    if (package.manifest.open_uri_https() || package.manifest.portal_notifications())
         && let Some(profile) = package.manifest.local_profile
     {
         report["local_profile"] = serde_json::to_value(profile)?;
@@ -574,6 +579,7 @@ reviewed --sha256 DIGEST; no wide grant.
 Raw serial data and hardware control can be exposed; see bundle devices --help.
 open-uri-https allows an installed, signed, locally trusted app to request a host HTTPS
 handoff via the private portal. Each URL still requires confirmation. No network grant.
+portal-notifications allows plain notifications via the private portal, not legacy host bus access.
 Outside the private portal, notifications and desktop-settings use a filtered local session bus.
 The addressed service calls are restricted; outgoing destinationless broadcast
 signals may pass. This is not a read-only or all-message D-Bus filter.

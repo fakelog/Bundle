@@ -203,15 +203,16 @@ pub fn observe(
                 "open_uri_host_consent_unchecked",
                 "Exact saved grant and trusted per-request HTTPS confirmation in a private broker. No host handler contacted.",
             ),
-            DesktopSettings
-                if manifest.live_file_chooser_enabled() || manifest.open_uri_https() =>
-            {
-                Observation::new(
-                    Dynamic,
-                    "private_appearance_settings_unchecked",
-                    "Independently granted standardized appearance subset in the private portal instance; authenticated host snapshot, supported keys and changes are not checked.",
-                )
-            }
+            PortalNotifications => Observation::new(
+                Dynamic,
+                "portal_notification_host_unchecked",
+                "Independent saved grant for the private notification interface. Neither host acceptance nor presentation was checked.",
+            ),
+            DesktopSettings if manifest.private_portal_enabled() => Observation::new(
+                Dynamic,
+                "private_appearance_settings_unchecked",
+                "Independently granted standardized appearance subset in the private portal instance; authenticated host snapshot, supported keys and changes are not checked.",
+            ),
             Notifications | DesktopSettings => *proxy.get_or_insert_with(filtered_bus),
         };
         out.scopes.insert(p.name().into(), o);

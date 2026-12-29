@@ -39,4 +39,11 @@ fi
 make -C packaging/bundle-portal BINARY="$bin/bundle-portal" DESTDIR="$d/stage" install
 [[ -x "$d/stage/usr/bin/bundle-portal" ]]
 grep -Fx 'Exec=/usr/bin/bundle-portal serve'     "$d/stage/usr/share/dbus-1/services/io.github.fakelog.Bundle.Portal.service"
+# Host-only Registry identity. It must not be a second activation service,
+# MIME handler or launcher for an untrusted application.
+notif=io.github.fakelog.Bundle.Notifications
+cmp "packaging/bundle-portal/$notif.desktop" "$d/stage/usr/share/applications/$notif.desktop"
+grep -Fx 'DBusActivatable=false' "$d/stage/usr/share/applications/$notif.desktop"
+grep -Fx 'Exec=/usr/bin/false' "$d/stage/usr/share/applications/$notif.desktop"
+[[ ! -e "$d/stage/usr/share/dbus-1/services/$notif.service" ]]
 echo 'PASS: non-executable signed input, fail-closed publisher consent, no FIFO hang, independent portal staging.'

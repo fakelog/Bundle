@@ -4,6 +4,8 @@
 //! host picker, and a fresh, separately mounted Documents Portal recipient.
 //! An OpenURI-only launch creates no such recipient or mount.
 mod files;
+mod notification;
+mod notification_host;
 mod open_uri;
 mod open_uri_host;
 mod private_bus;
@@ -58,13 +60,14 @@ struct Authority<'p> {
     publisher: [u8; 32],
     stamp: PublisherStamp,
     open_uri: Option<SavedPortalGrant>,
+    notifications: Option<SavedPortalGrant>,
     file_markers: files::MarkerSet,
     journal: crate::documents::read::recovery::RecoverySet<'p>,
 }
 impl Authority<'_> {
     fn current(&self) -> Result<()> {
         self.policy.validate_document_root()?;
-        if !(self.manifest.live_file_chooser_enabled() || self.manifest.open_uri_https())
+        if !self.manifest.private_portal_enabled()
             || self.policy.system.is_some()
             || self.policy.host_administration
             || !self.policy.document_runtime
@@ -144,6 +147,7 @@ impl<'p> Broker<'p> {
         publisher: [u8; 32],
         settings_grant: Option<SavedPortalGrant>,
         uri_grant: Option<SavedPortalGrant>,
+        notifications: Option<SavedPortalGrant>,
     ) -> Result<Self> {
         manifest.validate()?;
         let stamp = policy.with_captured_publisher(Some(&publisher), Ok)?;
@@ -153,6 +157,7 @@ impl<'p> Broker<'p> {
             publisher,
             stamp,
             open_uri: uri_grant,
+            notifications,
             file_markers: files::MarkerSet::capture(policy, manifest)?,
             journal: crate::documents::read::recovery::RecoverySet::prepare(policy, manifest)?,
         };
@@ -718,7 +723,16 @@ fn service_thread(
     // If Close or service failure stops the loop while a committed result
     // was queued, the exact receipt must not be lost before reduction.
     let (tx, rx) = mpsc::channel::<Outcome>();
+    let notification_done = AtomicBool::new(false);
     let result = thread::scope(|scope| {
+        let (notification_tx, notification_rx) = mpsc::sync_channel(notification::PIPELINE);
+        let (reply_tx, reply_rx) = mpsc::sync_channel(notification::PIPELINE);
+        let ending = &notification_done;
+        let worker = authority.notifications.is_some().then(|| {
+            scope.spawn(move || {
+                notification::worker(authority, notification_rx, reply_tx, stop, ending)
+            })
+        });
         let outcome = rt.block_on(async {
             let (conn, mut messages) = match tokio::time::timeout(Duration::from_secs(4), async {
                 let conn = zbus::connection::Builder::unix_stream(stream)
@@ -734,6 +748,7 @@ fn service_thread(
                 Ok(Ok(pair)) => { let _ = ready.send(Ok(())); pair },
                 _ => { let _ = ready.send(Err("private bus service registration failed".to_owned())); return Err("private bus service registration failed".into()); }
             };
+            let mut notification_pending = std::collections::VecDeque::new();
             let mut seen = HashSet::new();
             let request_limit = if authority.manifest.live_file_chooser_files_v1() { MAX_FILE_REQUESTS } else { MAX_REQUESTS };
             let mut pending: Option<Pending> = None;
@@ -745,6 +760,14 @@ fn service_thread(
             let mut last_check = std::time::Instant::now();
             let mut last_settings = settings.map_or_else(settings::Values::new, settings::Settings::initial_values);
             while !stop.load(Ordering::Acquire) {
+                let answer = match reply_rx.try_recv() {
+                    Ok(reply) => Some(reply),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => Some(Err((NOT_ALLOWED,"notification worker unavailable"))),
+                };
+                if let Some(answer) = answer && let Some(msg) = notification_pending.pop_front() {
+                    notification::reply(&conn, &msg, answer).await?;
+                }
                 if let Ok(returned)=control_rx.try_recv()
                     && ledger.replace(returned).is_some(){return Err("duplicate live control ledger".into());}
                 if fatal.load(Ordering::Acquire) { return Err("uncertain live grant; terminating instance".into()); }
@@ -874,7 +897,9 @@ fn service_thread(
                     }
                     continue;
                 }
-                if msg.message_type() != Type::MethodCall || h.primary().flags().contains(Flags::NO_REPLY_EXPECTED) { continue; }
+                if msg.message_type() != Type::MethodCall { continue; }
+                if notification::handle(authority, &conn, &msg, &notification_tx, &mut notification_pending).await? { continue; }
+                if h.primary().flags().contains(Flags::NO_REPLY_EXPECTED) { continue; }
                 let Some(sender) = h.sender().map(|s| s.as_str()) else { continue; };
                 let path = h.path().map(|p| p.as_str()).unwrap_or("");
                 let interface = h.interface().map(|i| i.as_str()).unwrap_or("");
@@ -1004,6 +1029,7 @@ fn service_thread(
                         intro.push_str(&chooser_intro(view.is_some() || files.read().is_some(), files.write().is_some()));
                         if settings.is_some_and(settings::Settings::authorized) { intro.push_str(settings::INTRO); }
                         if authority.uri_authorized() { intro.push_str(open_uri::INTRO); }
+                        if authority.notification_authorized() { intro.push_str(notification::INTRO); }
                         intro.push_str("</node>");
                         bounded(conn.reply(&h, &intro)).await?;
                         continue;
@@ -1022,6 +1048,11 @@ fn service_thread(
         });
         if outcome.is_err() && !stop.load(Ordering::Acquire) {
             fatal.store(true, Ordering::Release);
+        }
+        notification_done.store(true, Ordering::Release);
+        drop(notification_tx);
+        if let Some(worker) = worker {
+            worker.join().map_err(|_| "notification worker failed")??;
         }
         outcome
     });

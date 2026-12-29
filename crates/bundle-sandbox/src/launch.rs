@@ -468,7 +468,7 @@ fn launch_payload(
     access.validate_portal_local()?;
     let live_file_chooser = manifest.live_file_chooser_directory_write_v1();
     let live_files = manifest.live_file_chooser_files_v1();
-    let private_portal = manifest.live_file_chooser_enabled() || manifest.open_uri_https();
+    let private_portal = manifest.private_portal_enabled();
     if private_portal {
         // A dedicated isolated bus/recipient pair is not an aggregate grant,
         // a previously selected workspace, or a proxy for the host session.
@@ -1495,7 +1495,7 @@ fn launch_payload(
         // bus advertises the supported FileChooser subset; it cannot route
         // any other desktop service to the host.
         command.args(["--setenv", "GTK_USE_PORTAL", "1"]);
-        if manifest.open_uri_https() {
+        if manifest.open_uri_https() || manifest.portal_notifications() {
             command.args(["--setenv", "GIO_USE_PORTALS", "1"]);
         }
     }

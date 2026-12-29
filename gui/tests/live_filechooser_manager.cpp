@@ -33,7 +33,8 @@ int main(int argc, char **argv) {
     const bool withSettings = mode == "settings-off" || mode == "settings-on";
     const bool withFiles = mode == "files-read" || mode == "files-write" || mode == "files-both" || mode == "files-uri-settings";
     const bool withUri = mode == "uri-off" || mode == "uri-on" || mode == "uri-live" || mode == "files-uri-settings";
-    if (mode != "valid" && !withSettings && !withUri && !withFiles) {
+    const bool withNotification = mode == "notify-on" || mode == "notify-off";
+    if (mode != "valid" && !withNotification && !withSettings && !withUri && !withFiles) {
         require(error->isVisible() && !manager->findChild<QLabel *>("packageId"),
                 "malformed live chooser declaration was accepted");
         return 0;
@@ -52,6 +53,9 @@ int main(int argc, char **argv) {
                 "live chooser offered host persistent selection");
     }
     bool describesLive = false, scopeFound = false, describesSettings = false, describesFiles = false;
+    require((button("grant-portal-notifications") != nullptr) == (mode == "notify-off")
+        && (button("revoke-portal-notifications") != nullptr) == (mode == "notify-on"),
+        "Notification must have its own optional grant/revoke controls");
     if (withUri) {
         require((button("grant-open-uri-https") != nullptr) == (mode != "uri-on")
             && (button("revoke-open-uri-https") != nullptr) == (mode == "uri-on"),
@@ -76,7 +80,7 @@ int main(int argc, char **argv) {
         require(!label->text().contains("--bundle-edit-folder"),
                 "live chooser suggested unrelated stage-1 launch argument");
     }
-    const bool expectChooser = (!withUri && !withFiles) || mode == "uri-live";
+    const bool expectChooser = (!withUri && !withFiles && !withNotification) || mode == "uri-live";
     require(describesLive == expectChooser && scopeFound == expectChooser,
             "live chooser mode and transient lifetime mismatch");
     require(describesFiles == withFiles, "live file declaration description mismatch");

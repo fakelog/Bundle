@@ -573,3 +573,76 @@ fn live_files_v1_independent_optional_scopes_and_no_workspace() {
         "files-v1"
     );
 }
+
+#[test]
+fn portal_notifications_requires_private_profile_and_independent_saved_scope() {
+    use bundle_core::{Manifest, Permission};
+    use serde_json::json;
+
+    let standalone = json!({
+        "version": 1, "id":"org.example.Notices","entrypoint":"AppRun",
+        "local_profile":"native-v1",
+        "permission":{"optional":{"portal-notifications":true}}
+    });
+    let parse = |v: &Value| {
+        serde_json::from_value::<Manifest>(v.clone())
+            .ok()
+            .filter(|m| m.validate().is_ok())
+    };
+    let m = parse(&standalone).unwrap();
+    assert!(m.private_portal_enabled() && m.portal_notifications());
+    assert!(!m.open_uri_https() && !m.live_file_chooser_enabled());
+    assert_eq!(
+        m.builtins().collect::<Vec<_>>(),
+        [Permission::PortalNotifications]
+    );
+    assert_eq!(
+        Permission::parse("portal-notifications").unwrap(),
+        Permission::PortalNotifications
+    );
+    assert!(!Permission::PortalNotifications.supports_optional_launch_request());
+
+    let mut live = live_directory_manifest();
+    live["permission"]["optional"]["portal-notifications"] = json!(true);
+    for base in [&standalone, &live] {
+        let mut mixed = base.clone();
+        for scope in ["open-uri-https", "desktop-settings"] {
+            mixed["permission"]["optional"][scope] = json!(true);
+        }
+        assert!(parse(&mixed).is_some());
+        for incompatible in ["notifications", "x11", "network"] {
+            let mut bad = base.clone();
+            bad["permission"]["optional"][incompatible] = json!(true);
+            assert!(parse(&bad).is_none(), "{incompatible}");
+        }
+    }
+    let mut required = standalone.clone();
+    required["permission"] = json!({"required":{"portal-notifications":true}});
+    assert!(parse(&required).is_none());
+    let mut invalid = standalone.clone();
+    invalid.as_object_mut().unwrap().remove("local_profile");
+    assert!(parse(&invalid).is_none());
+    invalid.as_object_mut().unwrap().remove("permission");
+    invalid["permissions"] = json!(["portal-notifications"]);
+    assert!(parse(&invalid).is_none());
+    invalid["permissions"] = json!(["notifications"]);
+    let legacy = parse(&invalid).unwrap();
+    assert!(!legacy.private_portal_enabled());
+    assert_eq!(
+        legacy.builtins().collect::<Vec<_>>(),
+        [Permission::Notifications]
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    executable(&root.join("AppRun"), b"#!/bin/sh\nexit 0\n");
+    let path = root.join("manifest.json");
+    let args = ["--manifest", path.to_str().unwrap()];
+    for (value, declared) in [(&standalone, true), (&invalid, false)] {
+        fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+        assert_eq!(
+            report(&invoke(root, &args)).get("portal_notifications_declared"),
+            declared.then_some(&Value::Bool(true))
+        );
+    }
+}

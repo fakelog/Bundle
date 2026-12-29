@@ -27,6 +27,7 @@ const BUILTINS: &[&str] = &[
     "notifications",
     "open-uri-https",
     "pcsc",
+    "portal-notifications",
     "regional-settings",
     "user-fonts",
     "wayland",

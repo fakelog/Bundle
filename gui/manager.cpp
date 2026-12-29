@@ -81,6 +81,8 @@ const QMap<QString, Scope> scopes{
                     "Приложение сможет прочитать и скопировать сами файлы шрифтов. Выдача и отзыв действуют со следующего запуска; уже сохранённые копии останутся."}},
     {"regional-settings", {"preferences-desktop-locale", "Язык, форматы и часовой пояс",
                            "Приложение узнает язык сеанса, форматы и часовой пояс, по которым можно приблизительно определить регион. Изменение действует со следующего запуска."}},
+    {"portal-notifications", {"preferences-desktop-notification", "Уведомления через XDG-портал",
+                               "Отдельное разрешение для установленной доверенной сборки: текстовые уведомления через приватный брокер, без подключения к шине хоста. Показ зависит от рабочего стола."}},
     {"open-uri-https", {"internet-web-browser", "HTTPS-ссылки через системный портал",
                         "Установленная доверенная сборка может попросить открыть HTTPS-ссылку в приложении хоста. "
                         "Каждый адрес требует отдельного подтверждения; это не сетевой доступ приложения."}},
@@ -216,7 +218,7 @@ bool validPackage(const QJsonObject &data)
             && (!permission["required"].isBool() || permission["required"].toBool()))
             return false;
         // A writable project is never an implicit, required or legacy right.
-        if ((name == "document-folders-write" || name == "open-uri-https")
+        if ((name == "document-folders-write" || name == "open-uri-https" || name == "portal-notifications")
             && (!permission["required"].isBool() || permission["required"].toBool()))
             return false;
         hasSerial |= serial;
@@ -246,7 +248,7 @@ bool validPackage(const QJsonObject &data)
         }
         seen.insert(name);
     }
-    if (seen.contains("open-uri-https")) {
+    if (seen.contains("open-uri-https") || seen.contains("portal-notifications")) {
         if ((liveChooser && data.contains("local_profile"))
             || (!liveChooser && data["local_profile"].toString() != "native-v1"))
             return false;
@@ -1978,8 +1980,9 @@ private:
             return list;
         }
         grid->setColumnStretch(1, 1);
-        const bool uriBroker = std::any_of(items.constBegin(), items.constEnd(), [](const QJsonValue &v) {
-            return v.toObject()["name"].toString() == "open-uri-https";
+        const bool standalonePortal = std::any_of(items.constBegin(), items.constEnd(), [](const QJsonValue &v) {
+            const auto scope = v.toObject()["name"].toString();
+            return scope == "open-uri-https" || scope == "portal-notifications";
         });
         int row = 0;
         bool addedLiveInventory = false;
@@ -2048,7 +2051,7 @@ private:
                     "может завершить экземпляр для защиты изоляции.";
             }
             if (name == "desktop-settings"
-                && (uriBroker || shownPackage.contains("live_file_chooser")))
+                && (standalonePortal || shownPackage.contains("live_file_chooser")))
                 scope.description = "Отдельное разрешение на ограниченные стандартные настройки внешнего вида "
                     "через приватный XDG-брокер, без прямого доступа к шине хоста. "
                     "Выдача учитывается при запуске; включение не расширяет права текущего экземпляра. "
@@ -2072,7 +2075,7 @@ private:
                 state = liveWorkspace ? "Отдельный выбор в каждом экземпляре" : "Только при явном выборе";
             else if (name == "x11")
                 state = granted ? "Разрешено" : "Не выдано";
-            else if (name == "cups" || name == "pcsc" || name == "open-uri-https")
+            else if (name == "cups" || name == "pcsc" || name == "open-uri-https" || name == "portal-notifications")
                 state = granted ? "Разрешение сохранено" : "Не выдано";
             if (serial) {
                 if (deviceMode == "selected_paths")

@@ -1003,7 +1003,10 @@ impl Policy {
                     | Permission::Cups
                     | Permission::Pcsc
             )
-            || (matches!(p, Permission::X11 | Permission::OpenUriHttps) && publisher.is_none())
+            || (matches!(
+                p,
+                Permission::X11 | Permission::OpenUriHttps | Permission::PortalNotifications
+            ) && publisher.is_none())
         {
             return Err("expected verified non-document scope for explicit grant".into());
         }
@@ -1507,6 +1510,9 @@ impl Policy {
     }
 
     pub fn set(&self, p: Permission, grant: bool) -> Result<()> {
+        if p == Permission::PortalNotifications && grant {
+            return Err("use the signed private notification portal grant".into());
+        }
         if p == Permission::Pcsc && grant {
             return Err("use the publisher-checked PC/SC grant".into());
         }
