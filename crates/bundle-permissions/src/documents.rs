@@ -1100,7 +1100,7 @@ mod tests {
         assert_eq!(current.value_signature(), &zbus::signature!("(sa(us))"));
         let filters = LiveFilters::try_from(filters)?;
         let current = LiveFilter::try_from(&*current)?;
-        assert_eq!(filters, [filter.clone()]);
+        assert_eq!(filters.as_slice(), std::slice::from_ref(&filter));
         assert_eq!(current, filter);
         assert!(decoded.is_empty());
         Ok(())

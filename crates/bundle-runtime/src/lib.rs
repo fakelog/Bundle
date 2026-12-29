@@ -2048,15 +2048,17 @@ fn launch(
             (shared.profile.as_ref(), &shared.image),
             access,
             args,
-            required_signer,
             serial_stdio,
-            check_system,
-            || {
-                require_tree_launch_credentials()?;
-                if let Some(admission) = admission {
-                    admission.revalidate_metadata(file)?;
-                }
-                Ok(())
+            bundle_sandbox::LaunchChecks {
+                required_signer,
+                before_publisher: check_system,
+                before_spawn: || {
+                    require_tree_launch_credentials()?;
+                    if let Some(admission) = admission {
+                        admission.revalidate_metadata(file)?;
+                    }
+                    Ok(())
+                },
             },
         );
     }

@@ -757,6 +757,9 @@ fn commit_with_flags(
             app,
             mode.rights(),
         );
+        if let Some((_, gate, _)) = live_mutation {
+            gate.prepare_export()?;
+        }
         let reply = {
             let _publisher = authorize()?;
             if selected.epoch.ctx.is_profile_v2() {
@@ -1029,6 +1032,9 @@ mod workspace_tests {
 /// may leave an already-open file descriptor and forces instance stop.
 /// Deliver marks successful response ownership only on the private bus.
 pub(crate) struct LiveMutationGate {
+    dispatch: Option<super::recovery::Dispatch>,
+    marked: AtomicBool,
+    dispatched: AtomicBool,
     state: AtomicU8,
     cancel: AtomicBool,
 }
@@ -1039,9 +1045,45 @@ impl LiveMutationGate {
     const DELIVERED: u8 = 3;
     pub(crate) fn new() -> Self {
         Self {
+            dispatch: None,
+            marked: AtomicBool::new(false),
+            dispatched: AtomicBool::new(false),
             state: AtomicU8::new(Self::PENDING),
             cancel: AtomicBool::new(false),
         }
+    }
+    pub(crate) fn journaled(dispatch: super::recovery::Dispatch) -> Self {
+        Self {
+            dispatch: Some(dispatch),
+            ..Self::new()
+        }
+    }
+    /// A single worker owns each request. Flush before taking the short
+    /// publisher guard; the actual dispatch still repeats authorization and
+    /// linearizes against Close inside that guard. One mark spans a batch.
+    pub(crate) fn prepare_export(&self) -> Result<()> {
+        if let Some(d) = &self.dispatch
+            && !self.marked.load(Ordering::Acquire)
+        {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err("request already cancelled".into());
+            }
+            d.begin()?;
+            self.marked.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+    pub(crate) fn finish_export(&self, verified: bool) -> Result<()> {
+        if self.marked.load(Ordering::Acquire)
+            && (verified || !self.dispatched.load(Ordering::Acquire))
+        {
+            self.dispatch
+                .as_ref()
+                .ok_or("untracked file export")?
+                .settled()?;
+            self.marked.store(false, Ordering::Release);
+        }
+        Ok(())
     }
     pub(crate) fn cancelled(&self) -> &AtomicBool {
         &self.cancel
@@ -1067,6 +1109,9 @@ impl LiveMutationGate {
         pending
     }
     pub(crate) fn begin(&self) -> Result<()> {
+        if self.dispatch.is_some() && !self.marked.load(Ordering::Acquire) {
+            return Err("export has no durable journal mark".into());
+        }
         self.state
             .compare_exchange(
                 Self::PENDING,
@@ -1075,6 +1120,7 @@ impl LiveMutationGate {
                 Ordering::Acquire,
             )
             .map_err(|_| "live request cancelled before export")?;
+        self.dispatched.store(true, Ordering::Release);
         Ok(())
     }
     pub(crate) fn deliver(&self) -> Result<()> {
@@ -1119,19 +1165,18 @@ pub(crate) struct LiveView {
     pin: File,
 }
 impl LiveView {
-    pub(crate) fn prepare(base: &str, ctx: bus::Context) -> Result<Self> {
-        use sha2::{Digest, Sha256};
+    pub(crate) fn prepare(
+        base: &str,
+        ctx: bus::Context,
+        receipt: &super::recovery::LiveRecipient,
+    ) -> Result<Self> {
         check_recipient(base, ctx, FolderMode::Workspace)?;
         if ctx.exclusion().is_none() {
             return Err("live workspace requires acquired runtime profile".into());
         }
-        let mut hash = Sha256::new();
-        hash.update(b"fakelog.Bundle.Workspace.LiveRecipient.v1\0");
-        hash.update(base.as_bytes());
-        hash.update(bus::token()?.as_bytes());
-        let app = format!("io.github.fakelog.Bundle.p2{:x}", hash.finalize());
+        let app = receipt.name().to_owned();
         bus::run(SHORT, async {
-            let s = Session::open(ctx).await?;
+            let s = Session::open_pinned(receipt.epoch(), ctx).await?;
             needs_version(&s.conn, &s.owner, DOC_PATH, DOCUMENTS, 4).await?;
             let epoch = Arc::clone(s.endpoint().ok_or("missing live documents endpoint")?);
             let unchanged = || epoch.recheck_short();

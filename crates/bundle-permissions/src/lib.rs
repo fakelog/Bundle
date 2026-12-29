@@ -78,6 +78,10 @@ mod native_choice;
 mod profile_route;
 use document_recipient::{DocumentBinding, DocumentScope};
 mod documents;
+pub use documents::read::recovery::{
+    RecoveryInventory, RecoveryReview, live_recovery_cleanup, live_recovery_inspect,
+    live_recovery_inventory,
+};
 pub use documents::read::{validate_exact_read_path, validate_existing_document_id};
 mod folder_source;
 #[doc(hidden)]
@@ -1307,7 +1311,7 @@ impl Policy {
                 &host,
                 recipient,
                 selected,
-                &current,
+                current,
                 || {
                     let guard = stamp.guard(self, publisher, true)?;
                     current()?;
@@ -1628,8 +1632,8 @@ impl Policy {
                 id,
                 &before.entry_state_sha256,
                 &current,
-                &current,
-                &current,
+                current,
+                current,
             );
             if outcome.status != "confirmed" {
                 return Err(

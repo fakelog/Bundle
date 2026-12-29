@@ -36,16 +36,22 @@ struct NodeStamp {
 impl NodeStamp {
     fn from_stat(s: &libc::stat) -> Self {
         Self {
-            dev: s.st_dev as u64,
-            ino: s.st_ino as u64,
-            rdev: s.st_rdev as u64,
-            mode: s.st_mode as u32,
+            dev: super::stat_number(s.st_dev),
+            ino: super::stat_number(s.st_ino),
+            rdev: super::stat_number(s.st_rdev),
+            mode: super::stat_number(s.st_mode),
             uid: s.st_uid,
             gid: s.st_gid,
-            links: s.st_nlink as u64,
-            size: s.st_size as i64,
-            mtime: (s.st_mtime as i64, s.st_mtime_nsec as i64),
-            ctime: (s.st_ctime as i64, s.st_ctime_nsec as i64),
+            links: super::stat_number(s.st_nlink),
+            size: super::stat_number(s.st_size),
+            mtime: (
+                super::stat_number(s.st_mtime),
+                super::stat_number(s.st_mtime_nsec),
+            ),
+            ctime: (
+                super::stat_number(s.st_ctime),
+                super::stat_number(s.st_ctime_nsec),
+            ),
         }
     }
     fn read(file: &File) -> io::Result<Self> {

@@ -29,7 +29,12 @@ timeout 15s "$bin/bundle-portal" open "$d/signed.bundle" > "$d/err" 2>&1
 status=$?
 set -e
 [[ $status == 1 ]]
-grep -F 'cannot connect to the verified local session bus for bundle-portal' "$d/err"
+# This sandbox has deliberately set a noncanonical environment. The shared
+# session-bus proof must reject it before contacting any consent service.
+if ! grep -F 'Expected the canonical local per-user session-bus environment.' "$d/err"; then
+    cat "$d/err" >&2
+    exit 1
+fi
 [[ ! -e "$XDG_STATE_HOME/bundle/publishers/org.example.PortalTest" ]]
 make -C packaging/bundle-portal BINARY="$bin/bundle-portal" DESTDIR="$d/stage" install
 [[ -x "$d/stage/usr/bin/bundle-portal" ]]

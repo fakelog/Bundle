@@ -360,11 +360,20 @@ pub fn launch_checked_with_serial_stdio(
         original,
         access,
         args,
-        required_signer,
         serial_stdio,
-        before_publisher,
-        before_spawn,
+        LaunchChecks {
+            required_signer,
+            before_publisher,
+            before_spawn,
+        },
     )
+}
+
+/// Signer requirement and independently timed checks for a single guarded launch.
+pub struct LaunchChecks<'a, P, S> {
+    pub required_signer: Option<&'a [u8; 32]>,
+    pub before_publisher: P,
+    pub before_spawn: S,
 }
 
 /// Explicit small tree-v1 backend. This shares the complete existing
@@ -375,25 +384,23 @@ pub fn launch_tree_checked_with_serial_stdio(
     original: (&File, &File),
     access: LaunchAccess<'_>,
     args: &[std::ffi::OsString],
-    required_signer: Option<&[u8; 32]>,
     serial_stdio: Option<SerialStdio>,
-    before_publisher: impl FnOnce() -> Result<()>,
-    before_spawn: impl FnOnce() -> Result<()>,
+    checks: LaunchChecks<'_, impl FnOnce() -> Result<()>, impl FnOnce() -> Result<()>>,
 ) -> Result<i32> {
     // This new backend never runs without an exact locally trusted signer.
-    // Keep the same callback ABI as the legacy common launch, but fail
+    // Keep the same staged checks as the legacy common launch, but fail
     // before any resource or payload staging if the caller omitted it.
-    let signer = required_signer.ok_or("tree-v1 launch requires an exact trusted signer")?;
+    checks
+        .required_signer
+        .ok_or("tree-v1 launch requires an exact trusted signer")?;
     launch_payload(
         bwrap,
         LaunchPayload::Tree(tree),
         original,
         access,
         args,
-        Some(signer),
         serial_stdio,
-        before_publisher,
-        before_spawn,
+        checks,
     )
 }
 
@@ -412,11 +419,14 @@ fn launch_payload(
     original: (&File, &File),
     access: LaunchAccess<'_>,
     args: &[std::ffi::OsString],
-    required_signer: Option<&[u8; 32]>,
     serial_stdio: Option<SerialStdio>,
-    before_publisher: impl FnOnce() -> Result<()>,
-    before_spawn: impl FnOnce() -> Result<()>,
+    checks: LaunchChecks<'_, impl FnOnce() -> Result<()>, impl FnOnce() -> Result<()>>,
 ) -> Result<i32> {
+    let LaunchChecks {
+        required_signer,
+        before_publisher,
+        before_spawn,
+    } = checks;
     // SAFETY: identity queries have no preconditions. Map these IDs in a
     // fresh user namespace so D-Bus EXTERNAL uses the actual peer identity.
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };

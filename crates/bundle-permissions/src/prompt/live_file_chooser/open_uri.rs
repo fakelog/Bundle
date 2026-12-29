@@ -20,7 +20,7 @@ pub(super) fn valid_url(url: &str) -> bool {
     }
     let split = tail.find(['/', '?', '#']).unwrap_or(tail.len());
     let (host, resource) = tail.split_at(split);
-    let labels = host.split('.');
+    let mut labels = host.split('.');
     host.len() <= 253
         && host.contains('.')
         && labels.clone().all(|s| {
@@ -33,7 +33,7 @@ pub(super) fn valid_url(url: &str) -> bool {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         })
         && labels
-            .last()
+            .next_back()
             .is_some_and(|s| s.len() >= 2 && s.bytes().all(|b| b.is_ascii_lowercase()))
         && resource
             .bytes()

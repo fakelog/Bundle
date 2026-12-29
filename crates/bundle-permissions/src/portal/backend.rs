@@ -79,6 +79,7 @@ fn options(purpose: Purpose) -> HashMap<&'static str, Variant<'static>> {
                 Purpose::Permission => "Подтвердить выбор",
                 Purpose::Publisher => "Доверять ключу издателя",
                 Purpose::OpenUri => "Открыть эту ссылку один раз",
+                Purpose::SaveBatch => "Разрешить указанные имена",
             }),
         ),
         ("icon", Variant::from("dialog-warning-symbolic")),
@@ -93,7 +94,9 @@ fn decision(purpose: Purpose, response: u32, mut results: Results) -> Result<u32
     match response {
         // Some backend implementations map Esc/window close to the same code
         // as the negative button. Never persist a denial from that response.
-        2 if purpose == Purpose::OpenUri => return Err("AccessDialog request failed".into()),
+        2 if matches!(purpose, Purpose::OpenUri | Purpose::SaveBatch) => {
+            return Err("AccessDialog request failed".into());
+        }
         1 | 2 => return Ok(CANCEL),
         0 => {}
         _ => return Err("invalid AccessDialog response".into()),
@@ -178,7 +181,7 @@ impl Session {
         Ok(Self { conn, proof, ctx })
     }
 
-    pub(super) fn open_uri_connection(
+    pub(super) fn one_shot_connection(
         ctx: bus::Context,
         conn: Connection,
         proof: Arc<SessionBusProof>,
@@ -187,7 +190,7 @@ impl Session {
             || !proof.is_strict_profile()
             || proof.exclusion() != ctx.exclusion()
         {
-            return Err("unexpected OpenURI host session".into());
+            return Err("unexpected one-time host session".into());
         }
         Ok(Self { conn, proof, ctx })
     }
@@ -369,7 +372,7 @@ pub(super) async fn present(
         Purpose::Permission => format!(
             "{body}\nОтметьте «Разрешить доступ», если согласны. «Запомнить решение» сохраняет выбранное разрешение или отказ. Отмена ничего не меняет."
         ),
-        Purpose::Publisher | Purpose::OpenUri => body.to_owned(),
+        Purpose::Publisher | Purpose::OpenUri | Purpose::SaveBatch => body.to_owned(),
     };
     // Never send a caller-supplied printf-format title to older GTK backend.
     let args = (
@@ -539,6 +542,16 @@ mod tests {
         assert_eq!(decision(Purpose::OpenUri, 1, Results::new()), Ok(CANCEL));
         assert!(decision(Purpose::OpenUri, 2, Results::new()).is_err());
         assert!(decision(Purpose::OpenUri, 0, selected("true", "true")).is_err());
+    }
+
+    #[test]
+    fn batch_confirmation_cannot_persist_or_accept_nonaffirmative_answer() {
+        let p = Purpose::SaveBatch;
+        assert!(!options(p).contains_key("choices"));
+        assert_eq!(decision(p, 0, Results::new()), Ok(ONCE));
+        assert_eq!(decision(p, 1, Results::new()), Ok(CANCEL));
+        assert!(decision(p, 2, Results::new()).is_err());
+        assert!(decision(p, 0, selected("true", "true")).is_err());
     }
 
     #[test]

@@ -659,8 +659,8 @@ pub(super) fn grant<T>(policy: &Policy, key: &str, guard: impl Fn() -> Result<T>
     };
     let decided = format!("decided-{key}");
     let retry = format!("retry-{key}");
-    let tombstone = durable_marker(policy, &decided, true, &check_revision)?.ok_or(CHANGED)?;
-    durable_marker(policy, &retry, false, &check_revision)?;
+    let tombstone = durable_marker(policy, &decided, true, check_revision)?.ok_or(CHANGED)?;
+    durable_marker(policy, &retry, false, check_revision)?;
     durable_marker(policy, key, true, || {
         let held = check_revision()?;
         tombstone.current(policy, &decided)?;

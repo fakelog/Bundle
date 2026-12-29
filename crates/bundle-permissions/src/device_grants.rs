@@ -427,9 +427,9 @@ impl Policy {
             // Do not leave a new denial/tombstone from stale hardware approval.
             // Repeat again after staging, immediately before final grant cutover.
             validate()?;
-            let tombstone = super::native_choice::durable_marker(self, &decided, true, &guard)?
+            let tombstone = super::native_choice::durable_marker(self, &decided, true, guard)?
                 .ok_or("missing native device tombstone")?;
-            super::native_choice::durable_marker(self, &retry, false, &guard)?;
+            super::native_choice::durable_marker(self, &retry, false, guard)?;
             let commit_guard = || -> Result<fs::File> {
                 let held = guard()?;
                 tombstone.current(self, &decided)?;

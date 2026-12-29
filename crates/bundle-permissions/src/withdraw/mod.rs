@@ -432,9 +432,9 @@ fn apply_portals(
             Some(h) => host::disable(h, &guard, binding, name, touched),
             None => local::disable_marker(base, name, touched),
         };
-        let marker = binding.marker_name(p.name()).and_then(|name| disable(name));
+        let marker = binding.marker_name(p.name()).and_then(&mut disable);
         let cancel = if p == Permission::DocumentsWrite {
-            binding.choosing_marker().and_then(|name| disable(name))
+            binding.choosing_marker().and_then(disable)
         } else {
             Ok(())
         };

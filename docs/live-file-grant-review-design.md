@@ -108,13 +108,12 @@ For one reviewed entry:
 ## Cleanup and validation
 
 For normal exit inspect and reduce only the held instance recipient.
-Authenticated empty List evidence is needed before saying cleanup is
-confirmed. Crash recovery is not implemented; it is its own follow-up: keep a private,
-source-independent journal of exact derived recipient identity/nonce,
-scope and verified build before the first export; preserve uncertain
-records for reviewed cleanup and remove them only on authenticated empty
-inventory. Never scan arbitrary portal IDs or manufacture a new grant to
-recover an old one.
+Authenticated empty List evidence **and** a settled positive export are needed
+before saying cleanup is confirmed. [Crash recovery](live-file-recovery.md) is a separate reviewed
+host operation: private locked receipts precede all exports; only one
+inactive original-epoch recipient of a verified build may be reduced.
+Unconfirmed receipts remain; no scan of arbitrary recipients and no grant
+reconstruction for pre-journal instances.
 
 The dedicated native runner
 [`tests/live-file-revoke-vm.sh`](../tests/live-file-revoke-vm.sh)
@@ -162,5 +161,5 @@ prints safe fixed-status receipts; a data-less error is not a
 successful empty inventory. Manager displays no raw backend diagnostics.
 Neither the CLI nor the GUI retries a mutating operation automatically.
 
-`SaveFiles` and crash-recovery cleanup remain separate work; this is
+Batch-save and crash-recovery native acceptance remain separate; this is
 not full FileChooser v3 conformance.

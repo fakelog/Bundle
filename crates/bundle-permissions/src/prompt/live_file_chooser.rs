@@ -59,6 +59,7 @@ struct Authority<'p> {
     stamp: PublisherStamp,
     open_uri: Option<SavedPortalGrant>,
     file_markers: files::MarkerSet,
+    journal: crate::documents::read::recovery::RecoverySet<'p>,
 }
 impl Authority<'_> {
     fn current(&self) -> Result<()> {
@@ -79,6 +80,7 @@ impl Authority<'_> {
             return Err("private portal launch authority changed".into());
         }
         self.file_markers.validate(self.policy)?;
+        self.journal.check()?;
         Ok(())
     }
     fn trusted(&self) -> Result<()> {
@@ -152,6 +154,7 @@ impl<'p> Broker<'p> {
             stamp,
             open_uri: uri_grant,
             file_markers: files::MarkerSet::capture(policy, manifest)?,
+            journal: crate::documents::read::recovery::RecoverySet::prepare(policy, manifest)?,
         };
         authority.trusted()?;
         let settings = settings_grant
@@ -165,11 +168,17 @@ impl<'p> Broker<'p> {
             let base = policy
                 .document_binding
                 .for_permission(Permission::DocumentFoldersWrite)?;
-            Some(LiveView::prepare(base.id(), ctx)?)
+            Some(LiveView::prepare(
+                base.id(),
+                ctx,
+                authority
+                    .journal
+                    .recipient(Permission::DocumentFoldersWrite)?,
+            )?)
         } else {
             None
         };
-        let files = files::FileViews::prepare(policy, manifest)?;
+        let files = files::FileViews::prepare(policy, manifest, &authority.journal)?;
         let control = manifest.live_file_chooser_files_v1().then(|| {
             let (endpoint, rx) = live_control::channel();
             (endpoint, Mutex::new(Some(rx)))
@@ -263,13 +272,24 @@ impl<'p> Broker<'p> {
         let files = &self.files;
         let settings = self.settings.as_ref();
         let fatal = &self.fatal;
+        self.authority.journal.start_serving();
         let result = thread::scope(|scope| {
             let stop = &stop;
             let settings_worker = settings.map(|s| scope.spawn(move || s.run_host(stop)));
             let service = scope.spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     service_thread(
-                        stream, authority, view, files, settings, control, stop, fatal, tx,
+                        stream,
+                        authority,
+                        ServiceViews {
+                            view,
+                            files,
+                            settings,
+                        },
+                        control,
+                        stop,
+                        fatal,
+                        tx,
                     )
                 }));
                 match result {
@@ -324,6 +344,9 @@ impl<'p> Broker<'p> {
             if result.is_ok() {
                 return Err("live file cleanup not confirmed".into());
             }
+        }
+        if files_clean {
+            self.authority.journal.finish()?;
         }
         result
     }
@@ -400,7 +423,11 @@ impl<'de, const URI: bool, const FILES: bool> serde::Deserialize<'de> for OpenOp
                             && !(FILES
                                 && matches!(
                                     key,
-                                    "writable" | "current_name" | "current_file" | "current_filter"
+                                    "writable"
+                                        | "current_name"
+                                        | "current_file"
+                                        | "current_filter"
+                                        | "files"
                                 )))
                     {
                         return Err(A::Error::custom(
@@ -611,7 +638,11 @@ fn choose(
     fatal: &AtomicBool,
 ) -> Outcome {
     match authority.choose(view, gate, fatal) {
-        Ok(grant) if gate.cancelled().load(Ordering::Acquire) => rollback_fatal(view, grant, fatal),
+        Ok(grant)
+            if gate.finish_export(true).is_err() || gate.cancelled().load(Ordering::Acquire) =>
+        {
+            rollback_fatal(view, grant, fatal)
+        }
         Ok(grant) => match uri(unsafe { libc::geteuid() }, grant.relative_path()) {
             Ok(uri) => Outcome::Success(Grant::Directory(grant), vec![uri]),
             Err(_) => rollback_fatal(view, grant, fatal),
@@ -661,12 +692,20 @@ fn completion(closed: bool, newly_granted: bool, was_cancelled: bool, fatal: boo
     }
 }
 
+struct ServiceViews<'a> {
+    view: Option<&'a LiveView>,
+    files: &'a files::FileViews,
+    settings: Option<&'a settings::Settings<'a>>,
+}
+
 fn service_thread(
     stream: UnixStream,
     authority: &Authority<'_>,
-    view: Option<&LiveView>,
-    files: &files::FileViews,
-    settings: Option<&settings::Settings<'_>>,
+    ServiceViews {
+        view,
+        files,
+        settings,
+    }: ServiceViews<'_>,
     control: Option<(ControlEndpoint, mpsc::Receiver<Envelope>)>,
     stop: &AtomicBool,
     fatal: &AtomicBool,
@@ -706,9 +745,8 @@ fn service_thread(
             let mut last_check = std::time::Instant::now();
             let mut last_settings = settings.map_or_else(settings::Values::new, settings::Settings::initial_values);
             while !stop.load(Ordering::Acquire) {
-                if let Ok(returned)=control_rx.try_recv(){
-                    if ledger.replace(returned).is_some(){return Err("duplicate live control ledger".into());}
-                }
+                if let Ok(returned)=control_rx.try_recv()
+                    && ledger.replace(returned).is_some(){return Err("duplicate live control ledger".into());}
                 if fatal.load(Ordering::Acquire) { return Err("uncertain live grant; terminating instance".into()); }
                 if let Some((endpoint,requests))=control.as_ref() && let Ok(envelope)=requests.try_recv() {
                     if !endpoint.active() || pending.is_some() || ledger.is_none() {
@@ -862,7 +900,7 @@ fn service_thread(
                     });
                     continue;
                 }
-                if path == DESKTOP && interface == CHOOSER && authority.manifest.live_file_chooser_files_v1() && matches!(member, "OpenFile" | "SaveFile") {
+                if path == DESKTOP && interface == CHOOSER && authority.manifest.live_file_chooser_files_v1() && matches!(member, "OpenFile" | "SaveFile" | "SaveFiles") {
                     // The application may call immediately at exec. The
                     // existing registry deliberately publishes only after
                     // bwrap spawn; wait a short bounded time for its actual
@@ -883,7 +921,7 @@ fn service_thread(
                     if pending.is_some() || ledger.is_none() || seen.len() >= request_limit {
                         bounded(conn.reply_error(&h, NOT_ALLOWED, &"one pending request or instance request quota exceeded")).await?; continue;
                     }
-                    let Ok(request) = files::parse(&msg, sender, member == "SaveFile") else {
+                    let Ok(request) = files::parse(&msg, sender) else {
                         bounded(conn.reply_error(&h, INVALID, &"unsupported live file chooser operation or hints")).await?; continue;
                     };
                     if !files.supports(&request) {
@@ -894,7 +932,8 @@ fn service_thread(
                     ledger.as_mut().expect("available live ledger").invalidate_review();
                     let handle = OwnedObjectPath::try_from(req.as_str())?;
                     bounded(conn.reply(&h, &handle)).await?;
-                    let gate = Arc::new(LiveMutationGate::new());
+                    let lane=if member=="OpenFile" {Permission::Documents}else{Permission::DocumentsWrite};
+                    let gate = Arc::new(LiveMutationGate::journaled(authority.journal.recipient(lane)?.dispatch()));
                     pending = Some(Pending {sender: sender.to_owned(), path: req, gate: Arc::clone(&gate), closed: false, closing: None, is_uri: false});
                     let tx = tx.clone();
                     scope.spawn(move || {
@@ -902,6 +941,11 @@ fn service_thread(
                             fatal.store(true, Ordering::Release);
                             Outcome::Fatal
                         });
+                        // Verified grants settled in the worker. A cancelled premark
+                        // may also settle if this worker never began dispatch.
+                        let outcome=if gate.finish_export(false).is_err() {
+                            fatal.store(true,Ordering::Release);Outcome::Fatal
+                        }else{outcome};
                         let _ = tx.send(outcome);
                     });
                     continue;
@@ -916,12 +960,17 @@ fn service_thread(
                     if !seen.insert(req.clone()) { bounded(conn.reply_error(&h, INVALID, &"request handle already used")).await?; continue; }
                     let handle = OwnedObjectPath::try_from(req.as_str())?;
                     bounded(conn.reply(&h, &handle)).await?;
-                    let gate = Arc::new(LiveMutationGate::new());
+                    let gate = Arc::new(LiveMutationGate::journaled(authority.journal.recipient(Permission::DocumentFoldersWrite)?.dispatch()));
                     pending = Some(Pending { sender: sender.to_owned(), path: req, gate: Arc::clone(&gate), closed: false, closing: None, is_uri: false });
                     let tx = tx.clone();
                     scope.spawn(move || {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| choose(authority, view, &gate, fatal)));
                         let outcome = match result { Ok(outcome) => outcome, Err(_) => { fatal.store(true, Ordering::Release); Outcome::Fatal } };
+                        // Verified grants settled in the worker. A cancelled premark
+                        // may also settle if this worker never began dispatch.
+                        let outcome=if gate.finish_export(false).is_err() {
+                            fatal.store(true,Ordering::Release);Outcome::Fatal
+                        }else{outcome};
                         let _ = tx.send(outcome);
                     });
                     continue;
@@ -998,6 +1047,10 @@ mod tests {
     }
     #[test]
     fn file_chooser_introspection_never_advertises_other_lane() {
+        for read in [false, true] {
+            assert!(!chooser_intro(read, false).contains(r#"name="SaveFiles""#));
+            assert!(chooser_intro(read, true).contains(r#"name="SaveFiles""#));
+        }
         assert!(chooser_intro(true, false).contains("OpenFile"));
         assert!(!chooser_intro(true, false).contains("SaveFile"));
         assert!(!chooser_intro(false, true).contains("OpenFile"));

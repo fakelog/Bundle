@@ -361,8 +361,8 @@ fn apply(
             id,
             expected,
             &current,
-            &current,
-            &current,
+            current,
+            current,
         ));
     }
     let user = User::read()?;

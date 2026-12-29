@@ -5,7 +5,9 @@ umask 077
 repo=$(cd "$(dirname "$0")/.." && pwd)
 stop() { echo "NOT_RUN: $*" >&2; exit 77; }
 [[ ${BUNDLE_DISPOSABLE_VM:-0} == 1 && $(id -u) != 0 && -t 0 && -t 1 ]] || stop 'disposable graphical VM, ordinary interactive user'
-[[ $# == 1 ]] || { echo 'Usage: tests/live-files-vm.sh /absolute/path/to/bundle' >&2; exit 2; }
+atomic=false
+if [[ $# == 2 && $2 == --atomic ]]; then atomic=true
+elif [[ $# != 1 ]]; then echo 'Usage: tests/live-files-vm.sh /absolute/path/to/bundle [--atomic]' >&2; exit 2; fi
 cli=$(realpath -- "$1")
 [[ -x $cli && -x ${cli%/*}/bundle-runtime ]] || stop 'matched CLI/runtime'
 home=$(getent passwd "$(id -u)" | cut -d: -f6)
@@ -31,6 +33,10 @@ if command -v pacman >/dev/null; then
 elif command -v dpkg-query >/dev/null; then
     dpkg-query -W -f='${Package} ${Version}\n' | grep -E '^(libgtk-3-|libglib2.0-|gir1.2-gtk-3.0 |python3-(gi|dbus) |xdg-desktop-portal([[:space:]]|-))' || true
 fi
+if [[ $atomic == true ]]; then
+    command -v c++ >/dev/null && pkg-config --exists Qt6Core || stop 'C++ compiler and Qt6Core development files required for --atomic'
+    printf 'Qt6Core SDK %s; kernel %s\n' "$(pkg-config --modversion Qt6Core)" "$(uname -r)"
+fi
 work=$(mktemp -d "$HOME/BundleFilesAcceptance.XXXXXXXX")
 passed=false
 pid=
@@ -53,12 +59,17 @@ for f in single.txt multi-a.txt multi-b.txt existing.txt filter-hidden.bin; do
     printf '%s:%s\n' "$guard" "$f" >"$inputs/$f"
 done
 printf '%s:neighbor\n' "$guard" >"$neighbor/neighbor.txt"
-/usr/bin/python3 -I - "$work/AppDir/fixture.json" "$guard" "$inputs" "$neighbor" <<'PY'
+/usr/bin/python3 -I - "$work/AppDir/fixture.json" "$guard" "$inputs" "$neighbor" "$atomic" <<'PY'
 import json,sys
 from pathlib import Path
-Path(sys.argv[1]).write_text(json.dumps(dict(zip(("guard","inputs","neighbor"),sys.argv[2:]))))
+Path(sys.argv[1]).write_text(json.dumps(dict(guard=sys.argv[2], inputs=sys.argv[3], neighbor=sys.argv[4], atomic=sys.argv[5]=="true")))
 PY
 install -m700 "$repo/tests/live-files-gtk-fixture.py" "$work/AppDir/AppRun"
+if [[ $atomic == true ]]; then
+    # Qt belongs only to the synthetic editor, never to Bundle's runtime.
+    c++ -std=c++17 -fPIC -O2 "$repo/tests/live-atomic-save-qt.cpp" -o "$work/AppDir/qt-atomic-save" $(pkg-config --cflags --libs Qt6Core)
+    "$work/AppDir/qt-atomic-save" --version
+fi
 id="org.example.BundleFilesAcceptance.F${guard:0:16}"
 cat >"$work/manifest.toml" <<TOML
 version = 1
@@ -196,7 +207,62 @@ writer=$(check_entry "$existing" existing.txt write)
 portal_info list "$owner" "$writer" "$existing"
 [[ $(cat "$inputs/existing.txt") == "$guard:existing.txt" ]]
 observe_selection "permission to modify the original"
+if [[ $atomic == true ]]; then
+    /usr/bin/python3 -I - <<'PYBUS'
+import dbus
+bus = dbus.SessionBus()
+names = sorted(str(n) for n in bus.list_names() if str(n).startswith("org.freedesktop.impl.portal.desktop."))
+print("Portal backend bus names currently owned (not proof of routing):", ", ".join(names) or "none")
+for name, interface, path in (
+    ("org.freedesktop.portal.Desktop", "org.freedesktop.portal.FileChooser", "/org/freedesktop/portal/desktop"),
+    ("org.freedesktop.portal.Documents", "org.freedesktop.portal.Documents", "/org/freedesktop/portal/documents"),
+):
+    owner = bus.get_name_owner(name)
+    proxy = bus.get_object(owner, path, introspect=False)
+    version = dbus.Interface(proxy, "org.freedesktop.DBus.Properties").Get(interface, "version", timeout=10)
+    assert bus.get_name_owner(name) == owner
+    print(interface, "version", int(version))
+PYBUS
+    # Hold the old inode across the actual Qt commit. Comparing only bytes
+    # at the path would let an in-place overwrite appear to be atomic.
+    exec {old_fd}<"$inputs/existing.txt"
+    old_identity=$(stat -Lc '%d:%i' "/proc/$$/fd/$old_fd")
+    same_inode_original() {
+        [[ $(stat -Lc '%d:%i' "$inputs/existing.txt") == "$old_identity" ]] &&
+            printf '%s:existing.txt\n' "$guard" | cmp - "$inputs/existing.txt"
+    }
+    neighbor_state() {
+        stat -Lc '%d:%i:%f:%s:%y:%z' -- "$inputs/filter-hidden.bin" "$neighbor/neighbor.txt"
+        sha256sum -- "$inputs/filter-hidden.bin" "$neighbor/neighbor.txt"
+    }
+    siblings_before=$(neighbor_state)
+    names_before=$(find "$inputs" -maxdepth 1 -mindepth 1 -printf '%f\n' | LC_ALL=C sort)
+fi
 touch "$control/verify-existing"
+if [[ $atomic == true ]]; then
+    for phase in cancel commit; do
+        wait_line "^atomic staged $phase$"
+        same_inode_original
+        [[ $(neighbor_state) == "$siblings_before" ]]
+        portal_info list "$owner" "$writer" "$existing"
+        touch "$control/finish-atomic-$phase"
+        wait_line "^atomic verified $phase$"
+        [[ $(neighbor_state) == "$siblings_before" ]]
+        [[ $(find "$inputs" -maxdepth 1 -mindepth 1 -printf '%f\n' | LC_ALL=C sort) == "$names_before" ]]
+        [[ $(check_entry "$existing" existing.txt write) == "$writer" ]]
+        portal_info list "$owner" "$writer" "$existing"
+        if [[ $phase == cancel ]]; then
+            same_inode_original
+            touch "$control/start-atomic-commit"
+        else
+            [[ $(stat -Lc '%d:%i' "$inputs/existing.txt") != "$old_identity" ]]
+            printf '%s:existing.txt\n' "$guard" | cmp - "/proc/$$/fd/$old_fd"
+            printf '%s:edited\n' "$guard" | cmp - "$inputs/existing.txt"
+            exec {old_fd}<&-
+        fi
+    done
+    grep -E '^Qt headers [^,]+, runtime ' "$log"
+fi
 wait_line '^checked existing$'
 [[ $(cat "$inputs/existing.txt") == "$guard:edited" ]]
 printf '\nSave ONLY to NEW name in the fixture: %s (do not choose an existing file).\n' "$inputs/reserved.txt"
@@ -246,3 +312,8 @@ fresh
 "$cli" app remove "$id"
 passed=true
 echo 'PASS: GTK3 native OpenFile single/multiple RO, SaveFile existing/new, cancellation, exact temporary host rights, isolation, whole-build stop/cleanup. No claim about individual live revoke or closing FDs by portal revocation.'
+if [[ $atomic == true ]]; then
+    echo 'PASS: Qt QSaveFile without direct-write fallback; cancel, staged original, inode replacement, prior FD and reopened same grant, unchanged siblings. Not a Qt chooser or power-loss test.'
+else
+    echo 'Qt atomic editor save: NOT_RUN (use --atomic).'
+fi

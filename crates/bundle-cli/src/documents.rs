@@ -1,6 +1,7 @@
 //! Document management is a host operation. Never launch or mount the package.
 mod choose_many;
 mod live;
+mod live_recovery;
 
 use super::{expected_digest, text};
 use bundle_core::{Permission, Result};
@@ -21,6 +22,9 @@ pub(super) const HELP: &str = "  bundle documents choose [--sha256 DIGEST] FILE 
   bundle documents [folders|writable|workspaces] inventory --sha256 DIGEST FILE --json
   bundle documents [folders|writable|workspaces] inspect --sha256 DIGEST FILE DOC_ID --json
   bundle documents [folders|writable|workspaces] revoke --sha256 DIGEST --if-entry-state TOKEN FILE DOC_ID --json
+  bundle documents live recovery-list --sha256 DIGEST FILE --json
+  bundle documents live recovery-inspect --sha256 DIGEST FILE RECORD --json
+  bundle documents live recovery-cleanup --sha256 DIGEST --if-record-state TOKEN FILE RECORD --json
   bundle documents live inventory --sha256 DIGEST FILE --json
   bundle documents live inspect --sha256 DIGEST FILE INSTANCE GRANT --json
   bundle documents live revoke --sha256 DIGEST --if-entry-state TOKEN FILE INSTANCE GRANT --json";

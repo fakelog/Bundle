@@ -58,7 +58,7 @@ impl Captured {
         self.identity
             .check(&store.configured, &store.root, root)
             .map_err(|_| STALE)?;
-        if &store.get(id).map_err(|_| STALE)?.active != &self.revision {
+        if store.get(id).map_err(|_| STALE)?.active != self.revision {
             return Err(STALE.into());
         }
         self.objects.check(root).map_err(|_| STALE)?;

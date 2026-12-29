@@ -228,12 +228,13 @@ fn check_root(abi: &StagedAbiLayout, file: &File, saved: Stamp) -> Result<()> {
     }
     let fs = unsafe { fs.assume_init() };
     let vfs = unsafe { vfs.assume_init() };
-    let capacity = u64::try_from(vfs.f_blocks)?
-        .checked_mul(u64::try_from(vfs.f_frsize)?)
+    // Both fields are unsigned, but their widths vary by libc and ABI.
+    let capacity = u128::from(vfs.f_blocks)
+        .checked_mul(u128::from(vfs.f_frsize))
         .ok_or(INVALID)?;
     if fs.f_type as libc::c_long != libc::TMPFS_MAGIC
         || capacity == 0
-        || capacity > TMPFS_BYTES
+        || capacity > u128::from(TMPFS_BYTES)
         || vfs.f_flag & libc::ST_RDONLY == 0
         || vfs.f_flag & libc::ST_NOSUID == 0
     {

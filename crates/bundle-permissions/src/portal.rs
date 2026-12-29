@@ -63,6 +63,8 @@ enum Purpose {
     Publisher,
     // Internal only: the compatibility service cannot request a URI dispatch.
     OpenUri,
+    // Internal only: one instance-bound set of selected writable names.
+    SaveBatch,
 }
 impl Purpose {
     #[cfg(feature = "portal-service")]
@@ -198,12 +200,37 @@ pub(crate) async fn confirm_open_uri(
     body: &str,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<Outcome> {
+    confirm_once(Purpose::OpenUri, ctx, proof, conn, app_id, body, cancel).await
+}
+
+/// Confirm only the exact host-selected parent plus ordered basename list
+/// for this one SaveFiles request. No persistent approval or external API.
+pub(crate) async fn confirm_save_batch(
+    ctx: bus::Context,
+    proof: std::sync::Arc<crate::session_bus::SessionBusProof>,
+    conn: zbus::Connection,
+    app_id: &str,
+    body: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Outcome> {
+    confirm_once(Purpose::SaveBatch, ctx, proof, conn, app_id, body, cancel).await
+}
+
+async fn confirm_once(
+    purpose: Purpose,
+    ctx: bus::Context,
+    proof: std::sync::Arc<crate::session_bus::SessionBusProof>,
+    conn: zbus::Connection,
+    app_id: &str,
+    body: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Outcome> {
     validate_request(app_id, body)?;
-    let session = backend::Session::open_uri_connection(ctx, conn, proof)?;
+    let session = backend::Session::one_shot_connection(ctx, conn, proof)?;
     let stop = until_cancelled(cancel);
-    backend::present(async { Ok(session) }, Purpose::OpenUri, app_id, body, stop)
+    backend::present(async { Ok(session) }, purpose, app_id, body, stop)
         .await
-        .map_err(|_| "could not confirm the host link dialog".into())
+        .map_err(|_| "could not confirm the one-time host dialog".into())
 }
 
 /// Trusted host opener asks the user to independently verify a new publisher

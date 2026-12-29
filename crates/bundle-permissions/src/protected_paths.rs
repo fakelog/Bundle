@@ -494,10 +494,7 @@ impl Protection {
                     }
                     Err(e)
                         if e.downcast_ref::<io::Error>()
-                            .is_some_and(|e| e.kind() == ErrorKind::NotFound) =>
-                    {
-                        ()
-                    }
+                            .is_some_and(|e| e.kind() == ErrorKind::NotFound) => {}
                     Err(e) => return Err(e),
                 }
                 missing.push(

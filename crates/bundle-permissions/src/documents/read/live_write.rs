@@ -22,7 +22,6 @@ use futures_util::{
     FutureExt, StreamExt,
     future::{Either, select},
 };
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     ffi::CString,
@@ -37,6 +36,28 @@ use std::{
     time::{Duration, Instant},
 };
 use zbus::{Connection, Fd, MessageStream, OwnedObjectPath, Variant, message::Type};
+
+mod batch;
+mod progress;
+pub(crate) use batch::{BatchNames, MAX_BATCH};
+
+pub(crate) enum WriteChoice<'a> {
+    Single {
+        suggested_name: Option<&'a str>,
+        filters: &'a crate::documents::LiveFilters,
+        initial_filter: Option<&'a crate::documents::LiveFilter>,
+    },
+    Batch {
+        names: BatchNames,
+        app_id: &'a str,
+    },
+}
+
+pub(crate) struct WriteSelection<'a> {
+    pub(crate) label: &'a str,
+    pub(crate) state_root: Option<PathBuf>,
+    pub(crate) choice: WriteChoice<'a>,
+}
 
 const CHOOSER: &str = "org.freedesktop.portal.FileChooser";
 const MAX_LIVE: usize = 32;
@@ -180,12 +201,12 @@ async fn changed_stream(conn: &Connection, service: &str) -> Result<MessageStrea
 async fn picker(
     epoch: &bus::EndpointEpoch,
     label: &str,
-    suggested_name: Option<&str>,
-    filters: &crate::documents::LiveFilters,
-    initial_filter: Option<&crate::documents::LiveFilter>,
+    choice: &WriteChoice<'_>,
     cancel: &AtomicBool,
 ) -> Result<PathBuf> {
-    if suggested_name.is_some_and(|n| !safe_suggestion(n)) {
+    let batch = matches!(choice, WriteChoice::Batch { .. });
+    if matches!(choice, WriteChoice::Single { suggested_name: Some(n), .. } if !safe_suggestion(n))
+    {
         return Err("invalid SaveFile filename suggestion".into());
     }
     // Retain the same exact Documents epoch as the already mounted view.
@@ -198,7 +219,14 @@ async fn picker(
         let owner = bus::strict_owner(&conn, DESKTOP).await?;
         let desktop =
             bus::EndpointEpoch::capture(epoch.proof().clone(), &conn, DESKTOP, &owner).await?;
-        needs_version(&conn, &owner, DESKTOP_PATH, CHOOSER, 1).await?;
+        needs_version(
+            &conn,
+            &owner,
+            DESKTOP_PATH,
+            CHOOSER,
+            if batch { 3 } else { 1 },
+        )
+        .await?;
         epoch.current(&conn).await?;
         desktop.current(&conn).await?;
         if doc_changes.next().now_or_never().is_some() {
@@ -239,27 +267,47 @@ async fn picker(
     if (&mut stop).now_or_never().is_some() {
         return Err("SaveFile cancelled or portal changed before selection".into());
     }
-    let mut options = HashMap::from([
-        ("handle_token", Variant::from(token.as_str())),
-        (
-            "accept_label",
-            Variant::from("Разрешить запись в выбранный файл"),
-        ),
-    ]);
-    if let Some(name) = suggested_name {
-        options.insert("current_name", Variant::from(name));
-    }
-    // Only typed, already validated selection hints. No sandbox authority
-    // or arbitrary host path is derived from any displayed filter.
-    if !filters.is_empty() {
-        options.insert("filters", Variant::from(filters.clone()));
-    }
-    if let Some(filter) = initial_filter {
-        options.insert("current_filter", Variant::from(filter.clone()));
-    }
-    let title = format!(
-        "Bundle: работающему приложению {label} будет разрешено создать, читать, изменять, заменить или удалить именно выбранный файл. Доступ только этому экземпляру приложения; остальные файлы не предоставляются."
-    );
+    let mut options = HashMap::from([("handle_token", Variant::from(token.as_str()))]);
+    let (method, title) = match choice {
+        WriteChoice::Single {
+            suggested_name,
+            filters,
+            initial_filter,
+        } => {
+            options.insert(
+                "accept_label",
+                Variant::from("Разрешить запись в выбранный файл"),
+            );
+            if let Some(name) = suggested_name {
+                options.insert("current_name", Variant::from(*name));
+            }
+            if !filters.is_empty() {
+                options.insert("filters", Variant::from((*filters).clone()));
+            }
+            if let Some(filter) = initial_filter {
+                options.insert("current_filter", Variant::from((*filter).clone()));
+            }
+            (
+                "SaveFile",
+                format!(
+                    "Bundle: работающему приложению {label} будет разрешено создать, читать, изменять, заменить или удалить именно выбранный файл. Доступ только этому экземпляру приложения; остальные файлы не предоставляются."
+                ),
+            )
+        }
+        WriteChoice::Batch { .. } => {
+            // Select a parent on the host ONLY. No directory FD or URI leaves
+            // the broker. A separate, subsequent prompt discloses actual names.
+            options.insert("directory", Variant::from(true));
+            options.insert("multiple", Variant::from(false));
+            options.insert("accept_label", Variant::from("Перейти к проверке имён"));
+            (
+                "OpenFile",
+                format!(
+                    "Bundle: выберите папку назначения для {label}. Доступ ещё не выдан. Имена файлов будут показаны для отдельного подтверждения."
+                ),
+            )
+        }
+    };
     let wait = tokio::time::timeout(PICKER, async {
         desktop.current(&conn).await?;
         epoch.current(&conn).await?;
@@ -268,7 +316,7 @@ async fn picker(
             owner,
             DESKTOP_PATH,
             CHOOSER,
-            "SaveFile",
+            method,
             &("", title, options),
         )
         .await?;
@@ -409,20 +457,20 @@ pub(crate) struct WritableView {
     observed: Mutex<HashMap<String, Vec<u8>>>,
 }
 impl WritableView {
-    pub(crate) fn prepare(base: &str, ctx: bus::Context) -> Result<Self> {
+    pub(crate) fn prepare(
+        base: &str,
+        ctx: bus::Context,
+        receipt: &super::recovery::LiveRecipient,
+    ) -> Result<Self> {
         if !ctx.is_profile_v2()
             || ctx.exclusion().is_none()
             || !DocumentScope::Write.valid_profile_v2_recipient(base)
         {
             return Err("live SaveFile requires the verified writable profile recipient".into());
         }
-        let mut hash = Sha256::new();
-        hash.update(b"fakelog.Bundle.Write.LiveRecipient.v1\0");
-        hash.update(base.as_bytes());
-        hash.update(bus::token()?.as_bytes());
-        let app = format!("io.github.fakelog.Bundle.w2{:x}", hash.finalize());
+        let app = receipt.name().to_owned();
         bus::run(SHORT, async {
-            let s = Session::open(ctx).await?;
+            let s = Session::open_pinned(receipt.epoch(), ctx).await?;
             needs_version(&s.conn, &s.owner, DOC_PATH, DOCUMENTS, 3).await?;
             let epoch = s
                 .endpoint()
@@ -473,27 +521,43 @@ impl WritableView {
         })
         .await
     }
-    /// One already authenticated host choice, one transient AddFull or
-    /// AddNamedFull. Pre-commit failure does not grant; ambiguous mutation
-    /// always terminates the affected instance. No automatic retry.
-    #[allow(clippy::too_many_arguments)]
+    /// One authenticated choice or an explicitly confirmed batch. The sandbox
+    /// receives complete, ordered URI results only, never a shared parent.
+    /// A nontransactional Documents backend may publish intermediate IDs;
+    /// uncertainty after a dispatch always terminates this instance.
     pub(crate) fn select_commit(
         &self,
-        label: &str,
-        state_root: Option<PathBuf>,
-        suggested_name: Option<&str>,
-        filters: &crate::documents::LiveFilters,
-        initial_filter: Option<&crate::documents::LiveFilter>,
+        selection: WriteSelection<'_>,
         gate: &LiveMutationGate,
         fatal: &AtomicBool,
         authorize: impl Fn() -> Result<File>,
         current: impl Fn() -> Result<()>,
-        _reduce: impl Fn() -> Result<Option<File>>,
     ) -> Result<Vec<WritableGrant>> {
+        let WriteSelection {
+            label,
+            state_root,
+            choice,
+        } = selection;
         current()?;
         let cancel = gate.cancelled();
         if cancel.load(Ordering::Acquire) {
             return Err(PickerCancelled.into());
+        }
+        // Do not prompt twice for a batch that cannot possibly fit. The
+        // actual inventory is independently rechecked before the first grant.
+        let requested = match &choice {
+            WriteChoice::Single { .. } => 1,
+            WriteChoice::Batch { names, .. } => names.len(),
+        };
+        if self
+            .observed
+            .lock()
+            .map_err(|_| "live writable inventory poisoned")?
+            .len()
+            .saturating_add(requested)
+            > MAX_LIVE
+        {
+            return Err("too many live writable grants".into());
         }
         if self.recheck().is_err() {
             fatal.store(true, Ordering::Release);
@@ -501,14 +565,7 @@ impl WritableView {
         }
         let path = bus::run(
             Duration::from_secs(310),
-            picker(
-                &self.epoch,
-                label,
-                suggested_name,
-                filters,
-                initial_filter,
-                cancel,
-            ),
+            picker(&self.epoch, label, &choice, cancel),
         )
         .map_err(|e| {
             if e.is::<PickerCancelled>() {
@@ -522,17 +579,33 @@ impl WritableView {
         }
         let state = state_root.ok_or("missing native state root")?;
         let ctx = self.ctx;
-        let source = Arc::new(bus::run(SHORT, filesystem(move || Source::from_selection(path, state, ctx)))
-            .map_err(|_| "select an unchanged writable regular file or an absent name in a private home subdirectory")?);
+        let sources = match choice {
+            WriteChoice::Single { .. } => {
+                let open = filesystem(move || Source::from_selection(path, state, ctx));
+                let source = bus::run(SHORT, open)
+                    .map_err(|_| "select an unchanged writable file or absent name in a private home subdirectory")?;
+                vec![Arc::new(source)]
+            }
+            WriteChoice::Batch { names, app_id } => {
+                let selected = path.clone();
+                let proposed = names.clone();
+                let open = filesystem(move || proposed.acquire(selected, state, ctx));
+                let sources = bus::run(SHORT, open).map_err(
+                    |_| "all batch targets must be absent in the exact host-selected directory",
+                )?;
+                drop(authorize()?);
+                names.confirm(self, app_id, label, &path, cancel)?;
+                sources
+            }
+        };
         let mut expected = self
             .observed
             .lock()
             .map_err(|_| "live writable inventory poisoned")?;
-        if expected.len() >= MAX_LIVE {
-            return Err("too many live writable grants".into());
-        }
-        let mut sent = false;
-        let mut known = None;
+        let mut progress = progress::ExportProgress::new(
+            sources.iter().map(|s| s.path().to_owned()).collect(),
+            expected.len(),
+        )?;
         let deadline = Instant::now() + COMMIT;
         let transaction = bus::run(COMMIT, async {
             let session = Session::open_pinned(&self.epoch, self.ctx).await?;
@@ -541,7 +614,11 @@ impl WritableView {
                 &session.owner,
                 DOC_PATH,
                 DOCUMENTS,
-                if source.call_new() { 3 } else { 2 },
+                if sources.iter().any(|source| source.call_new()) {
+                    3
+                } else {
+                    2
+                },
             )
             .await?;
             if self.check_view(&session).await.is_err() {
@@ -560,134 +637,129 @@ impl WritableView {
                     return Err("live writable inventory rights changed".into());
                 }
             }
-            let checked = source.clone();
-            filesystem(move || checked.check()).await?;
+            // Recheck *all* approved names after confirmation, before the
+            // first mutation (a collision never degrades to a smaller batch).
+            let checks = sources.clone();
+            filesystem(move || checks.iter().try_for_each(|source| source.check())).await?;
             if session.list(&self.app, &current).await? != before {
                 fatal.store(true, Ordering::Release);
                 return Err("writable inventory changed before export".into());
             }
-            session.current().await?;
-            let reply = {
-                let _publisher = authorize()?;
-                current()?;
-                self.epoch.recheck_short()?;
-                if Instant::now() >= deadline {
-                    return Err("live SaveFile deadline expired".into());
-                }
-                gate.begin()?;
-                sent = true;
-                match source.as_ref() {
-                    Source::Existing { pin, .. } => {
-                        bus::call(
-                            &session.conn,
-                            &session.owner,
-                            DOC_PATH,
-                            DOCUMENTS,
-                            "AddFull",
-                            &(
-                                vec![Fd::from(pin.read_pin())],
-                                FLAGS,
-                                self.app.as_str(),
-                                RIGHTS,
-                            ),
-                        )
-                        .await?
-                    }
-                    Source::New { parent, name, .. } => {
-                        bus::call(
-                            &session.conn,
-                            &session.owner,
-                            DOC_PATH,
-                            DOCUMENTS,
-                            "AddNamedFull",
-                            &(
-                                Fd::from(parent.file()),
-                                CString::new(name.as_bytes())?.into_bytes_with_nul(),
-                                FLAGS,
-                                self.app.as_str(),
-                                RIGHTS,
-                            ),
-                        )
-                        .await?
-                    }
-                }
-            };
-            let body = reply.body();
-            if reply.header().unix_fds().unwrap_or(0) != 0 || body.len() > 64 * 1024 {
-                return Err("invalid live SaveFile export reply".into());
-            }
-            body.validate()?;
-            let id = if source.call_new() {
-                let (id, _): (String, Results) = body.deserialize()?;
-                id
-            } else {
-                let (ids, _): (Vec<String>, Results) = body.deserialize()?;
-                let [id] = ids.try_into().map_err(|_| "expected one writable export")?;
-                id
-            };
-            if !printable_id(&id) || before.contains_key(&id) {
-                return Err("live SaveFile did not return a fresh opaque ID".into());
-            }
-            let relative = Path::new(&id).join(safe_basename(source.path())?);
-            known = Some(WritableGrant {
-                app: self.app.clone(),
-                id: id.clone(),
-                source: source.path().to_owned(),
-                relative,
-                id_dir: None,
-            });
             let mut wanted = before;
-            let raw = CString::new(source.path().as_os_str().as_bytes())?.into_bytes_with_nul();
-            wanted.insert(id.clone(), raw);
-            let after = session.list(&self.app, &current).await?;
-            if after != wanted {
-                return Err("portal writable inventory delta not exact".into());
-            }
-            for (observed_id, value) in &after {
-                let (path, rights) = session
-                    .info(&self.app, observed_id, value, &current)
-                    .await?;
-                if !exact_rights(&rights)
-                    || (observed_id == &id && path.as_os_str() != source.path().as_os_str())
+            for source in &sources {
+                let checked = source.clone();
+                filesystem(move || checked.check()).await?;
+                session.current().await?;
+                gate.prepare_export()?;
+                let reply = {
+                    let _publisher = authorize()?;
+                    current()?;
+                    self.epoch.recheck_short()?;
+                    if Instant::now() >= deadline || cancel.load(Ordering::Acquire) {
+                        return Err("live save cancelled or deadline expired".into());
+                    }
+                    progress.dispatch(source.path(), gate)?;
+                    match source.as_ref() {
+                        Source::Existing { pin, .. } => {
+                            bus::call(
+                                &session.conn,
+                                &session.owner,
+                                DOC_PATH,
+                                DOCUMENTS,
+                                "AddFull",
+                                &(
+                                    vec![Fd::from(pin.read_pin())],
+                                    FLAGS,
+                                    self.app.as_str(),
+                                    RIGHTS,
+                                ),
+                            )
+                            .await?
+                        }
+                        Source::New { parent, name, .. } => {
+                            bus::call(
+                                &session.conn,
+                                &session.owner,
+                                DOC_PATH,
+                                DOCUMENTS,
+                                "AddNamedFull",
+                                &(
+                                    Fd::from(parent.file()),
+                                    CString::new(name.as_bytes())?.into_bytes_with_nul(),
+                                    FLAGS,
+                                    self.app.as_str(),
+                                    RIGHTS,
+                                ),
+                            )
+                            .await?
+                        }
+                    }
+                };
+                let body = reply.body();
+                let signature = if source.call_new() {
+                    &zbus::signature!("(sa{sv})")
+                } else {
+                    &zbus::signature!("(asa{sv})")
+                };
+                if body.signature() != signature
+                    || reply.header().unix_fds().unwrap_or(0) != 0
+                    || body.len() > 64 * 1024
                 {
+                    return Err("invalid live SaveFile export reply".into());
+                }
+                body.validate()?;
+                let id = if source.call_new() {
+                    let (id, _): (String, Results) = body.deserialize()?;
+                    id
+                } else {
+                    let (ids, _): (Vec<String>, Results) = body.deserialize()?;
+                    let [id] = ids.try_into().map_err(|_| "expected one writable export")?;
+                    id
+                };
+                progress.returned(&self.app, &id, source.path(), &mut wanted)?;
+                let after = session.list(&self.app, &current).await?;
+                if after != wanted {
+                    return Err("portal writable inventory delta not exact".into());
+                }
+                // Verify the newly returned ID now. Check the entire inventory
+                // again at the end to avoid quadratic host Info calls for batches.
+                let (host_path, rights) = session
+                    .info(
+                        &self.app,
+                        &id,
+                        after.get(&id).ok_or("missing writable ID")?,
+                        &current,
+                    )
+                    .await?;
+                if !exact_rights(&rights) || host_path.as_os_str() != source.path().as_os_str() {
                     return Err("portal writable path or rights mismatch".into());
                 }
+                let view = protected_paths::duplicate_guarded(&self.pin, self.ctx.lease_inode())?;
+                let (checked, ctx, id_copy) = (source.clone(), self.ctx, id.clone());
+                let (confirmed, dir) =
+                    filesystem(move || confirm_virtual(&view, &id_copy, &checked, ctx)).await?;
+                progress.confirmed(&confirmed, dir)?;
             }
-            let view = protected_paths::duplicate_guarded(&self.pin, self.ctx.lease_inode())?;
-            let (checked, ctx, id_copy) = (source.clone(), self.ctx, id.clone());
-            let (confirmed, dir) =
-                filesystem(move || confirm_virtual(&view, &id_copy, &checked, ctx)).await?;
-            let receipt = known.as_mut().ok_or("missing writable receipt")?;
-            if confirmed != receipt.relative {
-                return Err("wrong live SaveFile virtual path".into());
-            }
-            receipt.id_dir = Some(dir);
-            self.check_view(&session).await?;
+            // Re-observe every right and each new pinned virtual ID, then all
+            // original sources. Never publish a partial vector or a stale name.
+            self.verify_inventory(&session, &wanted).await?;
+            self.verify_receipts(&wanted, &progress.receipts(), false)
+                .await?;
+            let checks = sources.clone();
+            filesystem(move || checks.iter().try_for_each(|source| source.check())).await?;
             if session.list(&self.app, &current).await? != wanted {
                 return Err("writable inventory changed after export".into());
             }
             session.current().await?;
             current()?;
-            if cancel.load(Ordering::Acquire) {
-                return Err("writable export raced cancellation".into());
+            if cancel.load(Ordering::Acquire) || !progress.complete() {
+                return Err("writable export incomplete or raced cancellation".into());
             }
             *expected = wanted;
             Ok(())
         });
         drop(expected);
-        if transaction.is_err() {
-            if sent {
-                fatal.store(true, Ordering::Release);
-                // Compensate only the exact returned new ID. No inferred ID
-                // and no retry on ambiguous method result or backend change.
-                if let Some(grant) = known {
-                    let _ = self.revoke_grant(grant);
-                }
-                return Err(UncertainLiveGrant.into());
-            }
-            return Err("writable document export not attempted or not confirmed".into());
-        }
-        Ok(vec![known.ok_or("missing live writable grant")?])
+        progress.finish(transaction.is_ok(), fatal, |grant| self.revoke_grant(grant))
     }
     /// Construct a pre/post image only from the broker's committed receipts.
     /// Every retained ID must still have exactly the same path and read/write

@@ -24,6 +24,8 @@ case "${1:-}" in
         [[ $(realpath -m "${CARGO_TARGET_DIR:-target}") == "$PWD/target" ]] ||
             { echo 'headless gate requires the default target directory' >&2; exit 2; }
         make -C gui all manager-test operations-test check-workspace-manager check-live-filechooser-manager check-live-grants-manager
+        # QSaveFile on synthetic local files, not graphical portal/FUSE acceptance.
+        python3 tests/live-atomic-save-component.py
         bash ci/headless.sh "$PWD/target/debug"
         bash tests/bundle-portal-headless.sh "$PWD/target/debug"
         bash tests/adaptation-headless.sh "$PWD/target/debug/bundle"

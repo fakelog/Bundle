@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 from urllib.parse import unquote, urlsplit
@@ -110,6 +111,23 @@ def read_check(path):
         os.close(fd)  # no truncation and no mutation on failure of test
         raise AssertionError("read-only document admitted writing")
 
+def atomic_phase(path, phase):
+    helper = "/app/qt-atomic-save"
+    proc = subprocess.Popen([helper, phase, str(path), fixture["guard"]],
+                            text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        assert proc.stdout.readline() == "STAGED\n", "QSaveFile staging failed"
+        emit("atomic staged " + phase)
+        wait_for("finish-atomic-" + phase)
+        output, _ = proc.communicate("finish\n", timeout=30)
+        assert proc.returncode == 0 and output == "VERIFIED " + phase + "\n", (proc.returncode, output)
+        assert set(path.parent.iterdir()) == {path}, "unremoved temporary entry or extra access"
+        emit("atomic verified " + phase)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
 def main():
     assert sys.argv[1:] in (["fresh"], ["session"])
     if sys.argv[1] == "fresh":
@@ -150,7 +168,15 @@ def main():
         assert p.is_file() and p.read_text() == fixture["guard"] + ":existing.txt\n"
         # Verified exact disposable original; edit without replacing anything
         # in the real parent folder outside the portal.
-        p.write_text(fixture["guard"] + ":edited\n")
+        if fixture["atomic"]:
+            emit(subprocess.check_output(["/app/qt-atomic-save", "--version"], text=True).rstrip())
+            atomic_phase(p, "cancel")
+            wait_for("start-atomic-commit")
+            atomic_phase(p, "commit")
+            # A distinct toolkit independently reopens the very same grant.
+            assert p.read_bytes() == (fixture["guard"] + ":edited\n").encode()
+        else:
+            p.write_text(fixture["guard"] + ":edited\n")
         assert list(write_root.iterdir()) == [p.parent]
         assert all("existing.txt" not in [q.name for q in d.iterdir()] for d in read_root.iterdir())
         emit("checked existing")

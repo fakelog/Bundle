@@ -87,8 +87,14 @@ fn parse(args: &[OsString]) -> Result<(&str, &Path, Action<'_>)> {
 
 pub(super) fn command(args: &[OsString]) -> Result<()> {
     if args.is_empty() || matches!(args, [flag] if flag == "--help" || flag == "-h") {
-        println!("{HELP}");
+        println!("{HELP}\n{}", super::live_recovery::HELP);
         return Ok(());
+    }
+    if args
+        .first()
+        .is_some_and(|a| a.as_bytes().starts_with(b"recovery-"))
+    {
+        return super::live_recovery::command(args);
     }
     let (digest, path, action) = parse(args)?;
     // A fully verified build and the exact live supervisor, not a caller

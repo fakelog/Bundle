@@ -35,6 +35,21 @@ struct Request<'a> {
     access: String,
 }
 
+#[derive(Clone, Copy)]
+struct NativeCommit<'a> {
+    stamp: &'a PublisherStamp,
+    publisher: Option<&'a [u8; 32]>,
+    prompt: &'a File,
+    retained: &'a native_request::NativeConsent,
+    rows: &'a native_request::Rows,
+}
+
+#[derive(Default)]
+struct CommitAuthority<'a> {
+    system: Option<&'a SystemApproval>,
+    native: Option<NativeCommit<'a>>,
+}
+
 impl Policy {
     #[cfg(test)]
     fn next_request(
@@ -192,7 +207,14 @@ impl Policy {
         once: &mut ReviewedStates,
         outcome: Outcome,
     ) -> Result<()> {
-        self.commit_request_with_system(manifest, request, once, None, outcome, None, || Ok(()))
+        self.commit_request_with_system(
+            manifest,
+            request,
+            once,
+            outcome,
+            CommitAuthority::default(),
+            || Ok(()),
+        )
     }
 
     // An ordinary historical lock may still be safe for reduction even if
@@ -233,22 +255,20 @@ impl Policy {
         manifest: &Manifest,
         request: &Request,
         once: &mut ReviewedStates,
-        system: Option<&SystemApproval>,
         outcome: Outcome,
-        native: Option<(
-            &PublisherStamp,
-            Option<&[u8; 32]>,
-            &File,
-            &native_request::NativeConsent,
-            &native_request::Rows,
-        )>,
+        CommitAuthority { system, native }: CommitAuthority<'_>,
         check_denial_authority: impl Fn() -> Result<()>,
     ) -> Result<()> {
         let mut run = |choices: &File| -> Result<()> {
             self.validate_lock("permission-choices.lock", choices)?;
             let native_guard = || -> Result<File> {
-                let (stamp, publisher, prompt, retained, _) =
-                    native.ok_or("missing native consent authority")?;
+                let NativeCommit {
+                    stamp,
+                    publisher,
+                    prompt,
+                    retained,
+                    ..
+                } = native.ok_or("missing native consent authority")?;
                 let held = self.native_choice_guard(stamp, publisher, choices)?;
                 if matches!(outcome, Outcome::Deny) {
                     retained.choices.current(self)?;
@@ -276,7 +296,7 @@ impl Policy {
                 return Err("permission choices changed during consent".into());
             }
             if !matches!(outcome, Outcome::Deny)
-                && let Some((_, _, _, _, rows)) = native
+                && let Some(NativeCommit { rows, .. }) = native
             {
                 let _guard = native_guard()?;
                 if rows.len() != request.pending.len() {
@@ -289,7 +309,7 @@ impl Policy {
             match outcome {
                 Outcome::AllowOnce => {
                     let _held = native.map(|_| native_guard()).transpose()?;
-                    if let Some((_, _, _, _, rows)) = native {
+                    if let Some(NativeCommit { rows, .. }) = native {
                         for row in rows.values() {
                             row.current(self)?;
                         }
@@ -299,14 +319,14 @@ impl Policy {
                 Outcome::Allow => {
                     // Positive decisions still stop at the first failure.
                     for key in &request.keys {
-                        if let Some((_, _, _, _, rows)) = native {
+                        if let Some(NativeCommit { rows, .. }) = native {
                             rows.get(*key).ok_or("missing consent row")?.run(
                                 self,
-                                &native_guard,
+                                native_guard,
                                 |cutover| super::native_choice::grant(self, key, cutover),
                             )?;
                         } else {
-                            self.store_required(key, true, &choices)?;
+                            self.store_required(key, true, choices)?;
                         }
                     }
                 }
@@ -314,7 +334,7 @@ impl Policy {
                     let shared = || -> Result<()> {
                         let _held = native.map(|_| native_guard()).transpose()?;
                         check_denial_authority()?;
-                        self.validate_denial_lock("permission-choices.lock", &choices)?;
+                        self.validate_denial_lock("permission-choices.lock", choices)?;
                         if let Some(system) = system {
                             system.check(self)?;
                         } else if self.system.is_some() {
@@ -344,7 +364,7 @@ impl Policy {
                                 .pending
                                 .get(*key)
                                 .ok_or("missing reviewed required scope")?;
-                            if let Some((_, _, _, _, rows)) = native {
+                            if let Some(NativeCommit { rows, .. }) = native {
                                 rows.get(*key).ok_or("missing consent row")?.current(self)?;
                             }
                             if self.reviewed_launch_state(key)? != *expected
@@ -352,14 +372,14 @@ impl Policy {
                             {
                                 return Err("selected pending decision changed".into());
                             }
-                            if let Some((_, _, _, _, rows)) = native {
+                            if let Some(NativeCommit { rows, .. }) = native {
                                 rows.get(*key).ok_or("missing consent row")?.run(
                                     self,
-                                    &native_guard,
+                                    native_guard,
                                     |cutover| super::native_choice::deny(self, key, cutover),
                                 )?;
                             } else {
-                                self.store_required(key, false, &choices)?;
+                                self.store_required(key, false, choices)?;
                             }
                             if self.reviewed_launch_state(key)? != ReviewedState::Denied {
                                 return Err("selected denial not confirmed".into());
@@ -390,7 +410,7 @@ impl Policy {
             Ok(())
         };
         match native {
-            Some((_, _, _, retained, _)) => retained.choices.locked(self, run),
+            Some(NativeCommit { retained, .. }) => retained.choices.locked(self, run),
             None => {
                 let choices = self.private_lock_file("permission-choices.lock")?;
                 choices
@@ -545,9 +565,17 @@ impl Policy {
                     manifest,
                     &request,
                     &mut once,
-                    system.as_ref(),
                     outcome,
-                    Some((&stamp, publisher, &prompt, n, &original)),
+                    CommitAuthority {
+                        system: system.as_ref(),
+                        native: Some(NativeCommit {
+                            stamp: &stamp,
+                            publisher,
+                            prompt: &prompt,
+                            retained: n,
+                            rows: &original,
+                        }),
+                    },
                     || Ok(()),
                 )?;
                 if matches!(outcome, Outcome::AllowOnce) {
@@ -561,9 +589,11 @@ impl Policy {
                         manifest,
                         &request,
                         &mut once,
-                        system.as_ref(),
                         outcome,
-                        None,
+                        CommitAuthority {
+                            system: system.as_ref(),
+                            native: None,
+                        },
                         || {
                             stamp.validate(self, publisher)?;
                             self.validate_denial_lock("permission-prompt.lock", &prompt)

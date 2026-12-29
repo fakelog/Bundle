@@ -16,7 +16,6 @@ use crate::{
     system_profile::Identity,
 };
 use bundle_core::Result;
-use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
@@ -29,6 +28,14 @@ use std::{
     time::{Duration, Instant},
 };
 use zbus::Fd;
+
+pub(crate) struct ReadSelection<'a> {
+    pub(crate) label: &'a str,
+    pub(crate) state_root: Option<PathBuf>,
+    pub(crate) multiple: bool,
+    pub(crate) filters: &'a LiveFilters,
+    pub(crate) initial_filter: Option<&'a LiveFilter>,
+}
 
 const MAX_FILES: usize = 16;
 // The broker bounds requests per instance. Keep the physical recipient
@@ -201,18 +208,18 @@ fn same_view(a: &File, b: &File, ctx: bus::Context) -> Result<()> {
 }
 
 impl ReadView {
-    pub(crate) fn prepare(base: &str, ctx: bus::Context) -> Result<Self> {
+    pub(crate) fn prepare(
+        base: &str,
+        ctx: bus::Context,
+        receipt: &super::recovery::LiveRecipient,
+    ) -> Result<Self> {
         check_recipient(base, ctx)?;
         if !ctx.is_profile_v2() || ctx.exclusion().is_none() {
             return Err("live files require acquired runtime profile".into());
         }
-        let mut hash = Sha256::new();
-        hash.update(b"fakelog.Bundle.Read.LiveRecipient.v1\0");
-        hash.update(base.as_bytes());
-        hash.update(bus::token()?.as_bytes());
-        let app = format!("io.github.fakelog.Bundle.h2{:x}", hash.finalize());
+        let app = receipt.name().to_owned();
         bus::run(SHORT, async {
-            let s = Session::open(ctx).await?;
+            let s = Session::open_pinned(receipt.epoch(), ctx).await?;
             needs_version(&s.conn, &s.owner, DOC_PATH, DOCUMENTS, 2).await?;
             let epoch = Arc::clone(s.endpoint().ok_or("missing live documents endpoint")?);
             let unchanged = || epoch.recheck_short();
@@ -341,22 +348,18 @@ impl ReadView {
 
     pub(crate) fn select_commit(
         &self,
-        label: &str,
-        state_root: Option<PathBuf>,
-        multiple: bool,
-        filters: &LiveFilters,
-        initial_filter: Option<&LiveFilter>,
+        selection: ReadSelection<'_>,
         gate: &LiveMutationGate,
         fatal: &AtomicBool,
         authorize: impl Fn() -> Result<File>,
         current: impl Fn() -> Result<()>,
     ) -> Result<Vec<ReadGrant>> {
         let sources = self.select(
-            label,
-            state_root,
-            multiple,
-            filters,
-            initial_filter,
+            selection.label,
+            selection.state_root,
+            selection.multiple,
+            selection.filters,
+            selection.initial_filter,
             gate.cancelled(),
         )?;
         self.recheck()?;
@@ -406,6 +409,7 @@ impl ReadView {
             }
             s.current().await?;
             let args = live_args(sources.iter().map(|s| &s.file), &self.app);
+            gate.prepare_export()?;
             let reply = {
                 let _publisher = authorize()?;
                 current()?;

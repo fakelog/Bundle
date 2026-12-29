@@ -9,8 +9,10 @@ use crate::{
     document_markers::MarkerWitness,
     documents::{
         LiveFilter, LiveFilters,
-        read::live::{ReadGrant, ReadView},
-        writable::live::{WritableGrant, WritableView},
+        read::live::{ReadGrant, ReadSelection, ReadView},
+        writable::live::{
+            BatchNames, MAX_BATCH, WritableGrant, WritableView, WriteChoice, WriteSelection,
+        },
     },
 };
 use bundle_core::{Manifest, Result};
@@ -22,7 +24,7 @@ use std::{
 };
 use zbus::{Message, OwnedVariant};
 
-pub(super) const SAVE_METHOD: &str = r#"<method name="SaveFile"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method>"#;
+pub(super) const SAVE_METHOD: &str = r#"<method name="SaveFile"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method><method name="SaveFiles"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method>"#;
 pub(super) const READ_ROOT: &str = "bundle-live-read";
 pub(super) const WRITE_ROOT: &str = "bundle-live-write";
 
@@ -31,7 +33,11 @@ pub(super) struct FileViews {
     write: Option<WritableView>,
 }
 impl FileViews {
-    pub(super) fn prepare(policy: &Policy, manifest: &Manifest) -> Result<Self> {
+    pub(super) fn prepare(
+        policy: &Policy,
+        manifest: &Manifest,
+        journal: &crate::documents::read::recovery::RecoverySet,
+    ) -> Result<Self> {
         let ctx = policy.consent_context()?;
         let read = if manifest.live_file_chooser_files_v1()
             && policy.requested.contains(&Permission::Documents)
@@ -39,7 +45,11 @@ impl FileViews {
             let base = policy
                 .document_binding
                 .for_permission(Permission::Documents)?;
-            Some(ReadView::prepare(base.id(), ctx)?)
+            Some(ReadView::prepare(
+                base.id(),
+                ctx,
+                journal.recipient(Permission::Documents)?,
+            )?)
         } else {
             None
         };
@@ -49,7 +59,11 @@ impl FileViews {
             let base = policy
                 .document_binding
                 .for_permission(Permission::DocumentsWrite)?;
-            Some(WritableView::prepare(base.id(), ctx)?)
+            Some(WritableView::prepare(
+                base.id(),
+                ctx,
+                journal.recipient(Permission::DocumentsWrite)?,
+            )?)
         } else {
             None
         };
@@ -94,7 +108,7 @@ impl FileViews {
     pub(super) fn supports(&self, request: &Request) -> bool {
         match &request.kind {
             Kind::Read { .. } => self.read.is_some(),
-            Kind::Save { .. } => self.write.is_some(),
+            Kind::Save { .. } | Kind::Batch { .. } => self.write.is_some(),
         }
     }
     pub(super) fn revoke_grant(&self, grant: FileGrant) -> Result<()> {
@@ -128,7 +142,10 @@ impl FileViews {
         let result = authority.pick_files(self, request, endpoint, gate, fatal);
         match result {
             Ok(grant) => {
-                if gate.cancelled().load(Ordering::Acquire) || !endpoint.active() {
+                if gate.finish_export(true).is_err()
+                    || gate.cancelled().load(Ordering::Acquire)
+                    || !endpoint.active()
+                {
                     return super::fatal_reduction(fatal, || self.revoke_grant(grant));
                 }
                 match grant.uris() {
@@ -168,7 +185,7 @@ impl FileGrant {
                 .iter()
                 .map(|g| uri_in(uid, READ_ROOT, g.relative_path()))
                 .collect::<Result<_>>()?,
-            Self::Write(grants) if grants.len() == 1 => grants
+            Self::Write(grants) if (1..=MAX_BATCH).contains(&grants.len()) => grants
                 .iter()
                 .map(|g| uri_in(uid, WRITE_ROOT, g.relative_path()))
                 .collect::<Result<_>>()?,
@@ -239,7 +256,7 @@ impl Authority<'_> {
     ) -> Result<FileGrant> {
         let scope = match &request.kind {
             Kind::Read { .. } => Permission::Documents,
-            Kind::Save { .. } => Permission::DocumentsWrite,
+            Kind::Save { .. } | Kind::Batch { .. } => Permission::DocumentsWrite,
         };
         self.file_current(scope)?;
         self.trusted()?;
@@ -266,12 +283,6 @@ impl Authority<'_> {
             current()?;
             Ok(publisher)
         };
-        let reduce = || {
-            // No new grant is possible in reduction. Exact pinned recipient
-            // and receipts in host view are the only reduction authority.
-            // Do not require trust to have survived a raced revocation.
-            Ok(None)
-        };
         drop(authorize()?);
         let label = format!(
             "{} · Доверенный издатель · SHA-256: {}",
@@ -279,47 +290,60 @@ impl Authority<'_> {
             crate::digest_key(&self.policy.digest)
         );
         let state = self.policy.document_logical_root();
-        match request.kind {
-            Kind::Read { multiple } => views
-                .read
-                .as_ref()
-                .ok_or("read file view not authorized")?
-                .select_commit(
-                    &label,
-                    state,
-                    multiple,
-                    &request.filters,
-                    request.initial_filter.as_ref(),
-                    gate,
-                    fatal,
-                    authorize,
-                    current,
-                )
-                .map(FileGrant::Read),
-            Kind::Save { name } => views
-                .write
-                .as_ref()
-                .ok_or("save file view not authorized")?
-                .select_commit(
-                    &label,
-                    state,
-                    name.as_deref(),
-                    &request.filters,
-                    request.initial_filter.as_ref(),
-                    gate,
-                    fatal,
-                    authorize,
-                    current,
-                    reduce,
-                )
-                .map(FileGrant::Write),
-        }
+        let write_choice = match &request.kind {
+            Kind::Read { multiple } => {
+                return views
+                    .read
+                    .as_ref()
+                    .ok_or("read file view not authorized")?
+                    .select_commit(
+                        ReadSelection {
+                            label: &label,
+                            state_root: state,
+                            multiple: *multiple,
+                            filters: &request.filters,
+                            initial_filter: request.initial_filter.as_ref(),
+                        },
+                        gate,
+                        fatal,
+                        authorize,
+                        current,
+                    )
+                    .map(FileGrant::Read);
+            }
+            Kind::Save { name } => WriteChoice::Single {
+                suggested_name: name.as_deref(),
+                filters: &request.filters,
+                initial_filter: request.initial_filter.as_ref(),
+            },
+            Kind::Batch { names } => WriteChoice::Batch {
+                names: names.clone(),
+                app_id: &self.policy.app_id,
+            },
+        };
+        views
+            .write
+            .as_ref()
+            .ok_or("save file view not authorized")?
+            .select_commit(
+                WriteSelection {
+                    label: &label,
+                    state_root: state,
+                    choice: write_choice,
+                },
+                gate,
+                fatal,
+                authorize,
+                current,
+            )
+            .map(FileGrant::Write)
     }
 }
 
 enum Kind {
     Read { multiple: bool },
     Save { name: Option<String> },
+    Batch { names: BatchNames },
 }
 pub(super) struct Request {
     pub(super) path: String,
@@ -421,7 +445,15 @@ fn filters(opts: &HashMap<String, OwnedVariant>) -> Result<(LiveFilters, Option<
     Ok((filters, initial))
 }
 
-pub(super) fn parse(message: &Message, sender: &str, save: bool) -> Result<Request> {
+pub(super) fn parse(message: &Message, sender: &str) -> Result<Request> {
+    let header = message.header();
+    let member = header
+        .member()
+        .map(|v| v.as_str())
+        .ok_or("missing FileChooser method")?;
+    if !matches!(member, "OpenFile" | "SaveFile" | "SaveFiles") {
+        return Err("unsupported FileChooser method".into());
+    }
     let body = message.body();
     if body.len() > MAX_BODY
         || body.signature() != &zbus::signature!("(ssa{sv})")
@@ -451,7 +483,28 @@ pub(super) fn parse(message: &Message, sender: &str, save: bool) -> Result<Reque
         return Err("custom accept label unsupported".into());
     }
     checked_path_hint(&opts, "current_folder")?;
-    let kind = if save {
+    if member != "SaveFiles" && opts.contains_key("files") {
+        return Err("batch names only accepted by SaveFiles".into());
+    }
+    let kind = if member == "SaveFiles" {
+        // Reject single-file, filter and read-only request shapes even when
+        // their values look innocuous. No host hint is used as authority.
+        if opts.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "handle_token" | "accept_label" | "modal" | "choices" | "current_folder" | "files"
+            )
+        }) {
+            return Err("unsupported SaveFiles option".into());
+        }
+        let files = opts.get("files").ok_or("missing batch names")?;
+        if files.value_signature() != &zbus::signature!("aay") {
+            return Err("expected an array of NUL-terminated batch names".into());
+        }
+        Kind::Batch {
+            names: BatchNames::parse(Vec::<Vec<u8>>::try_from(files.try_clone()?)?)?,
+        }
+    } else if member == "SaveFile" {
         if multiple {
             return Err("SaveFile requires exactly one target".into());
         }
@@ -504,6 +557,42 @@ mod tests {
     }
 
     #[test]
+    fn save_files_exact_wire_shape_and_no_cross_method_authority() {
+        let args = || {
+            HashMap::from([(
+                "files",
+                Variant::from(vec![b"a.txt\0".to_vec(), b"b.txt\0".to_vec()]),
+            )])
+        };
+        let req = parse(&message("SaveFiles", args()), ":1.2").unwrap();
+        assert!(matches!(req.kind, Kind::Batch { .. }));
+        assert!(parse(&message("OpenFile", args()), ":1.2").is_err());
+        assert!(parse(&message("SaveFile", args()), ":1.2").is_err());
+        assert!(parse(&message("SaveFiles", HashMap::new()), ":1.2").is_err());
+        for (k, v) in [
+            ("files", Variant::from(vec!["a.txt"])),
+            ("files", Variant::from(b"a.txt\0".to_vec())),
+            ("files", Variant::from(vec![b"a.txt".to_vec()])),
+            (
+                "files",
+                Variant::from(vec![b"x\0".to_vec(), b"X\0".to_vec()]),
+            ),
+            ("writable", Variant::from(false)),
+            ("current_name", Variant::from("x")),
+            ("multiple", Variant::from(false)),
+            ("directory", Variant::from(false)),
+            ("accept_label", Variant::from("Always approve")),
+        ] {
+            let mut options = args();
+            options.insert(k, v);
+            assert!(
+                parse(&message("SaveFiles", options), ":1.2").is_err(),
+                "{k}"
+            );
+        }
+        assert!(SAVE_METHOD.contains("name=\"SaveFiles\""));
+    }
+    #[test]
     fn read_many_and_save_name_are_separate_requests() {
         let read = parse(
             &message(
@@ -519,7 +608,6 @@ mod tests {
                 ]),
             ),
             ":1.4",
-            false,
         )
         .unwrap();
         assert!(matches!(read.kind, Kind::Read { multiple: true }));
@@ -539,7 +627,6 @@ mod tests {
                 ]),
             ),
             ":1.4",
-            true,
         )
         .unwrap();
         assert!(matches!(save.kind, Kind::Save {name: Some(name)} if name == "Project notes.txt"));
@@ -564,12 +651,7 @@ mod tests {
             ("current_folder", Variant::from(vec![b'/', 0, b'a', 0])),
         ] {
             assert!(
-                parse(
-                    &message("OpenFile", HashMap::from([(key, value)])),
-                    ":1.4",
-                    false
-                )
-                .is_err(),
+                parse(&message("OpenFile", HashMap::from([(key, value)])), ":1.4").is_err(),
                 "{key}"
             );
         }
@@ -588,8 +670,7 @@ mod tests {
                         "SaveFile",
                         HashMap::from([("current_name", Variant::from(name))])
                     ),
-                    ":1.4",
-                    true
+                    ":1.4"
                 )
                 .is_err(),
                 "{name}"
@@ -601,8 +682,7 @@ mod tests {
                     "SaveFile",
                     HashMap::from([("multiple", Variant::from(true))])
                 ),
-                ":1.4",
-                true
+                ":1.4"
             )
             .is_err()
         );
@@ -623,7 +703,7 @@ mod tests {
                     ("current_filter", Variant::from(images.clone())),
                 ]),
             );
-            let req = parse(&call, ":1.2", save).unwrap();
+            let req = parse(&call, ":1.2").unwrap();
             assert_eq!(req.filters, filters);
             assert_eq!(req.initial_filter, Some(images.clone()));
         }
@@ -637,8 +717,7 @@ mod tests {
                         ("current_filter", Variant::from(mismatch)),
                     ])
                 ),
-                ":1.2",
-                false
+                ":1.2"
             )
             .is_err()
         );
@@ -654,8 +733,7 @@ mod tests {
                         "OpenFile",
                         HashMap::from([("filters", Variant::from(vec![filter]))])
                     ),
-                    ":1.2",
-                    false
+                    ":1.2"
                 )
                 .is_err()
             );
@@ -666,8 +744,7 @@ mod tests {
                     "OpenFile",
                     HashMap::from([("filters", Variant::from(vec![text.clone(), text]))])
                 ),
-                ":1.2",
-                false
+                ":1.2"
             )
             .is_err()
         );

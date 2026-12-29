@@ -165,11 +165,11 @@ impl Selection {
                 let registry = registry.ok_or(Refusal::RegistryUnavailable)?;
                 // Compare BOTH expected identity fields before opening any
                 // object or profile. Do not select or expose a replacement.
-                if &store
+                if store
                     .get(request.id)
                     .map_err(|_| Refusal::ActiveChanged)?
                     .active
-                    != &request.revision
+                    != request.revision
                 {
                     return Err(Refusal::ActiveChanged);
                 }
@@ -234,11 +234,11 @@ impl Selection {
         }
     }
     fn metadata(&self, store: &Store, request: &Request<'_>) -> Checked<()> {
-        if &store
+        if store
             .get(request.id)
             .map_err(|_| Refusal::ActiveChanged)?
             .active
-            != &request.revision
+            != request.revision
         {
             return Err(Refusal::ActiveChanged);
         }
