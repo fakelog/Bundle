@@ -693,3 +693,78 @@ fn live_files_v1_refuses_persistent_document_commands() {
         "refused routes provisioned state"
     );
 }
+
+#[test]
+fn live_file_review_requires_exact_signed_files_build_before_profile() {
+    let t = Case::new();
+    let m: Manifest = serde_json::from_value(serde_json::json!({
+        "version":1, "id":ID, "entrypoint":"AppRun",
+        "document_recipient":"profile-v2","live_file_chooser":"files-v1",
+        "permission":{"optional":{"documents":true}}
+    }))
+    .unwrap();
+    t.make_manifest("editor.bundle", &m);
+    let package =
+        bundle_runtime::verify(&mut fs::File::open(t.path("editor.bundle")).unwrap()).unwrap();
+    let digest = package.key();
+    let grant = "b".repeat(32);
+    let review = "c".repeat(32);
+    let instance = "lease-AbCdEf0123456789";
+    for args in [
+        vec![
+            "documents",
+            "live",
+            "inventory",
+            "--sha256",
+            &digest,
+            "editor.bundle",
+            "--json",
+        ],
+        vec![
+            "documents",
+            "live",
+            "inspect",
+            "--sha256",
+            &digest,
+            "editor.bundle",
+            instance,
+            &grant,
+            "--json",
+        ],
+        vec![
+            "documents",
+            "live",
+            "revoke",
+            "--sha256",
+            &digest,
+            "--if-entry-state",
+            &review,
+            "editor.bundle",
+            instance,
+            &grant,
+            "--json",
+        ],
+    ] {
+        let reason = t.fail(&args);
+        assert!(
+            reason.contains("exact signed files-v1 build") || reason.contains("non-root owner"),
+            "{args:?}: {reason}"
+        );
+    }
+    let reason = t.fail(&[
+        "documents",
+        "live",
+        "revoke",
+        "--sha256",
+        &digest,
+        "editor.bundle",
+        instance,
+        &grant,
+        "--json",
+    ]);
+    assert!(reason.contains("--if-entry-state"), "{reason}");
+    assert!(
+        !t.path("xdg-state").exists(),
+        "refused live review modified profile"
+    );
+}

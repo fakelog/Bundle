@@ -2,10 +2,14 @@ use crate::{shared, snapshot, verify, verify_snapshot};
 use bundle_core::Result;
 use bundle_format::Package;
 use bundle_fs::tree;
-use bundle_permissions::{Policy, instances as leases};
+use bundle_permissions::{
+    Policy, instances as leases,
+    live_control::{ControlReply, ControlRequest, ControlStatus, LiveEntry, opaque_token},
+};
 use serde::Serialize;
 use std::{
     collections::HashSet,
+    ffi::{OsStr, OsString},
     fs::{self, File, Metadata, OpenOptions},
     os::{
         fd::AsRawFd,
@@ -198,6 +202,7 @@ fn tree_candidate(pin: &File) -> Option<(File, snapshot::TreeSnapshotStamp)> {
 }
 
 struct Candidate {
+    name: OsString,
     file: File,
     lock: leases::Owner,
     peer: leases::Peer,
@@ -208,7 +213,12 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn verify(file: File, lock: leases::Owner, target: &InstanceTarget) -> Result<Self> {
+    fn verify(
+        name: OsString,
+        file: File,
+        lock: leases::Owner,
+        target: &InstanceTarget,
+    ) -> Result<Self> {
         let lease = Identity::from(leases::check_file(&file)?);
         let peer = leases::Peer::open(lock.pid)?;
         if leases::supervisor(&file)? != Some(lock) {
@@ -294,6 +304,7 @@ impl Candidate {
             metadata
         };
         let candidate = Self {
+            name,
             file,
             lock,
             peer,
@@ -352,22 +363,36 @@ fn scan(target: &InstanceTarget, writable: bool) -> Result<(InstanceReport, Vec<
         return Err("instance management must run as the target non-root user".into());
     }
     let mut report = InstanceReport::new(target);
-    let mut candidates = Vec::new();
     let Some(profile) = (match profile(target) {
-        Ok(profile) => profile,
+        Ok(p) => p,
         Err(_) => {
             report.unknown += 1;
-            return Ok((report, candidates));
+            return Ok((report, Vec::new()));
         }
     }) else {
         report.snapshot_lease = "absent";
-        return Ok((report, candidates));
+        return Ok((report, Vec::new()));
     };
-    let dir = match leases::open_dir(&profile) {
+    scan_pinned(target, writable, &profile, false)
+}
+
+fn scan_pinned(
+    target: &InstanceTarget,
+    writable: bool,
+    profile: &File,
+    strict: bool,
+) -> Result<(InstanceReport, Vec<Candidate>)> {
+    let mut report = InstanceReport::new(target);
+    let mut candidates = Vec::new();
+    let dir = match if strict {
+        leases::open_live_dir(profile)
+    } else {
+        leases::open_dir(profile)
+    } {
         Ok(dir) => dir,
         Err(_) => {
             report.unknown += 1;
-            report.snapshot_lease = snapshot_state(&profile);
+            report.snapshot_lease = snapshot_state(profile);
             return Ok((report, candidates));
         }
     };
@@ -376,7 +401,7 @@ fn scan(target: &InstanceTarget, writable: bool) -> Result<(InstanceReport, Vec<
             Ok(entries) => entries,
             Err(_) => {
                 report.unknown += 1;
-                report.snapshot_lease = snapshot_state(&profile);
+                report.snapshot_lease = snapshot_state(profile);
                 return Ok((report, candidates));
             }
         };
@@ -397,7 +422,11 @@ fn scan(target: &InstanceTarget, writable: bool) -> Result<(InstanceReport, Vec<
                 // Pin before opening for I/O; don't open unexpected devices
                 // or FIFOs from directory entries. Drop this O_PATH pin now,
                 // before any byte-zero request lock can exist.
-                let pin = leases::open_at(&dir, &name, libc::O_PATH | libc::O_NOFOLLOW)?;
+                let pin = if strict {
+                    leases::pin_live_lease(&dir, &name)?
+                } else {
+                    leases::open_at(&dir, &name, libc::O_PATH | libc::O_NOFOLLOW)?
+                };
                 let m = leases::check_file(&pin)?;
                 let mut options = OpenOptions::new();
                 options
@@ -420,7 +449,7 @@ fn scan(target: &InstanceTarget, writable: bool) -> Result<(InstanceReport, Vec<
                     duplicate_pids.insert(lock.pid);
                     return Err("duplicate supervisor record".into());
                 }
-                Candidate::verify(file, lock, target).map(Some)
+                Candidate::verify(name, file, lock, target).map(Some)
             })();
             match result {
                 Ok(Some(candidate)) => candidates.push(candidate),
@@ -438,7 +467,7 @@ fn scan(target: &InstanceTarget, writable: bool) -> Result<(InstanceReport, Vec<
         });
     }
     report.verified = candidates.len();
-    report.snapshot_lease = snapshot_state(&profile);
+    report.snapshot_lease = snapshot_state(profile);
     Ok((report, candidates))
 }
 
@@ -543,4 +572,308 @@ pub fn stop_instances(target: &InstanceTarget) -> Result<StopReport> {
         unknown,
         complete,
     })
+}
+
+// Live file review is a separate endpoint, not an extension of the stop
+// byte-zero lock. It can only inspect/reduce a verified live supervisor.
+const MAX_LIVE_INSTANCES: usize = 8;
+const MAX_LIVE_ROWS: usize = 1024;
+
+#[derive(Serialize)]
+pub struct LiveRow {
+    pub instance: String,
+    #[serde(flatten)]
+    pub entry: LiveEntry,
+}
+
+#[derive(Serialize)]
+pub struct LiveInventoryReport {
+    pub schema: u32,
+    pub operation: &'static str,
+    pub id: String,
+    pub sha256: String,
+    pub status: &'static str,
+    pub unknown: usize,
+    pub entries: Vec<LiveRow>,
+}
+
+#[derive(Serialize)]
+pub struct LiveInspectReport {
+    pub schema: u32,
+    pub operation: &'static str,
+    pub id: String,
+    pub sha256: String,
+    pub instance: String,
+    pub grant: String,
+    pub status: &'static str,
+    pub entry: Option<LiveRow>,
+}
+
+#[derive(Serialize)]
+pub struct LiveRevokeReport {
+    pub schema: u32,
+    pub operation: &'static str,
+    pub id: String,
+    pub sha256: String,
+    pub instance: String,
+    pub grant: String,
+    pub status: &'static str,
+    pub attempted: Option<bool>,
+    pub acknowledged: Option<bool>,
+    pub selected_absent: Option<bool>,
+}
+
+fn live_target(file: &mut File, digest: &str) -> Result<InstanceTarget> {
+    if leases::uid() == 0 {
+        return Err("live file review requires the non-root owner".into());
+    }
+    let package = verify_snapshot(file)?;
+    if digest != package.key()
+        || package.publisher.is_none()
+        || !package.manifest.live_file_chooser_files_v1()
+    {
+        return Err("live file review requires the exact signed files-v1 build".into());
+    }
+    Ok(InstanceTarget {
+        digest: package.digest,
+        identity: Some((package.manifest.id, package.publisher)),
+    })
+}
+
+impl InstanceTarget {
+    fn live_id(&self) -> Result<String> {
+        self.identity
+            .as_ref()
+            .map(|(id, _)| id.clone())
+            .ok_or_else(|| "missing exact live build identity".into())
+    }
+}
+
+impl Candidate {
+    fn live_name(&self) -> Result<String> {
+        if !leases::lease_name(&self.name) {
+            return Err("invalid live supervisor name".into());
+        }
+        Ok(self
+            .name
+            .to_str()
+            .ok_or("invalid live supervisor name")?
+            .to_owned())
+    }
+
+    fn live_recheck(&self, profile: &leases::NativeProfileView) -> Result<()> {
+        self.recheck()?;
+        profile.current()?;
+        let held_profile = profile.profile().ok_or("live native profile disappeared")?;
+        let dir = leases::open_live_dir(held_profile)?.ok_or("live lease directory disappeared")?;
+        let pin = leases::pin_live_lease(&dir, &self.name)?;
+        if Identity::from(leases::check_file(&pin)?) != self.lease {
+            return Err("live supervisor lease name changed".into());
+        }
+        self.recheck()?;
+        profile.current()
+    }
+    fn exchange(
+        &self,
+        profile: &leases::NativeProfileView,
+        request: &ControlRequest,
+    ) -> Result<ControlReply> {
+        leases::exchange_live(
+            profile.profile().ok_or("missing live native profile")?,
+            &self.name,
+            self.lock.pid,
+            request,
+            || self.live_recheck(profile),
+        )
+    }
+}
+
+fn live_scan_unknown(report: &InstanceReport) -> usize {
+    report.unknown
+        + usize::from(report.snapshot_lease == "unknown")
+        + usize::from(report.snapshot_lease == "present" && report.verified == 0)
+}
+
+fn scan_live_native(
+    target: &InstanceTarget,
+) -> Result<(InstanceReport, Vec<Candidate>, leases::NativeProfileView)> {
+    let view = leases::NativeProfileView::passive(&target.digest)?;
+    view.current()?;
+    let (report, candidates) = if let Some(profile) = view.profile() {
+        scan_pinned(target, false, profile, true)?
+    } else {
+        let mut report = InstanceReport::new(target);
+        report.snapshot_lease = "absent";
+        (report, Vec::new())
+    };
+    view.current()?;
+    Ok((report, candidates, view))
+}
+
+pub fn live_files_inventory(file: &mut File, digest: &str) -> Result<LiveInventoryReport> {
+    let target = live_target(file, digest)?;
+    let native = scan_live_native(&target);
+    let (mut candidates, profile, mut unknown) = match native {
+        Ok((scan, cs, view)) => (cs, Some(view), live_scan_unknown(&scan)),
+        Err(_) => (Vec::new(), None, 1),
+    };
+    let mut entries = Vec::new();
+    // Bound the number of simultaneous verified host endpoints and the
+    // returned rows. Partial coverage is never an actionable ok inventory.
+    candidates.sort_by(|a, b| a.name.cmp(&b.name));
+    unknown += candidates.len().saturating_sub(MAX_LIVE_INSTANCES);
+    candidates.truncate(MAX_LIVE_INSTANCES);
+    if let Some(profile) = &profile {
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for candidate in &candidates {
+                workers.push(scope.spawn(move || {
+                    let instance = candidate.live_name().map_err(|_| "invalid instance")?;
+                    let reply = candidate
+                        .exchange(profile, &ControlRequest::Inventory {})
+                        .map_err(|_| "unconfirmed exchange")?;
+                    if reply.status != ControlStatus::Ok {
+                        return Err("live inventory not confirmed");
+                    }
+                    Ok::<_, &'static str>(
+                        reply
+                            .entries
+                            .into_iter()
+                            .map(|entry| LiveRow {
+                                instance: instance.clone(),
+                                entry,
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                }));
+            }
+            for worker in workers {
+                match worker.join() {
+                    Ok(Ok(mut rows)) if entries.len() + rows.len() <= MAX_LIVE_ROWS => {
+                        entries.append(&mut rows)
+                    }
+                    _ => unknown += 1,
+                }
+            }
+        });
+    } else if !candidates.is_empty() {
+        unknown += candidates.len();
+    }
+    Ok(LiveInventoryReport {
+        schema: 1,
+        operation: "live_file_inventory",
+        id: target.live_id()?,
+        sha256: target.key(),
+        status: if unknown == 0 { "ok" } else { "unconfirmed" },
+        unknown,
+        entries,
+    })
+}
+
+fn exact_live_request(
+    target: &InstanceTarget,
+    instance: &str,
+    request: &ControlRequest,
+) -> Result<Option<ControlReply>> {
+    if !leases::lease_name(OsStr::new(instance)) {
+        return Err("invalid live instance token".into());
+    }
+    request.validate()?;
+    let Ok((scan, candidates, profile)) = scan_live_native(target) else {
+        return Ok(None);
+    };
+    if live_scan_unknown(&scan) != 0 {
+        return Ok(None);
+    }
+    let mut matching = candidates.iter().filter(|c| c.name == OsStr::new(instance));
+    let Some(candidate) = matching.next() else {
+        return Ok(Some(ControlReply::stale()));
+    };
+    if matching.next().is_some() {
+        return Ok(None);
+    }
+    // Any transport error after a possible response or dispatch remains
+    // uncertain. Never turn it into a definitive no-attempt or retry.
+    Ok(candidate.exchange(&profile, request).ok())
+}
+
+fn status(status: ControlStatus) -> &'static str {
+    match status {
+        ControlStatus::Ok => "ok",
+        ControlStatus::Blocked => "blocked",
+        ControlStatus::Stale => "stale",
+        ControlStatus::Confirmed => "confirmed",
+        ControlStatus::Unconfirmed => "unconfirmed",
+    }
+}
+
+pub fn live_files_inspect(
+    file: &mut File,
+    digest: &str,
+    instance: &str,
+    grant: &str,
+) -> Result<LiveInspectReport> {
+    let target = live_target(file, digest)?;
+    if !opaque_token(grant) {
+        return Err("invalid live grant token".into());
+    }
+    let request = ControlRequest::Inspect {
+        grant: grant.to_owned(),
+    };
+    let reply = exact_live_request(&target, instance, &request)?;
+    let mut report = LiveInspectReport {
+        schema: 1,
+        operation: "live_file_inspect",
+        id: target.live_id()?,
+        sha256: target.key(),
+        instance: instance.to_owned(),
+        grant: grant.to_owned(),
+        status: "unconfirmed",
+        entry: None,
+    };
+    if let Some(reply) = reply {
+        report.status = status(reply.status);
+        report.entry = reply.entries.into_iter().next().map(|entry| LiveRow {
+            instance: instance.to_owned(),
+            entry,
+        });
+    }
+    Ok(report)
+}
+
+pub fn live_files_revoke(
+    file: &mut File,
+    digest: &str,
+    instance: &str,
+    grant: &str,
+    entry_state: &str,
+) -> Result<LiveRevokeReport> {
+    let target = live_target(file, digest)?;
+    if !opaque_token(grant) || !opaque_token(entry_state) {
+        return Err("invalid live grant or review token".into());
+    }
+    let request = ControlRequest::Revoke {
+        grant: grant.to_owned(),
+        if_entry_state: entry_state.to_owned(),
+    };
+    let reply = exact_live_request(&target, instance, &request)?;
+    let mut report = LiveRevokeReport {
+        schema: 1,
+        operation: "live_file_revoke",
+        id: target.live_id()?,
+        sha256: target.key(),
+        instance: instance.to_owned(),
+        grant: grant.to_owned(),
+        status: "unconfirmed",
+        attempted: None,
+        acknowledged: None,
+        selected_absent: None,
+    };
+    if let Some(reply) = reply {
+        report.status = status(reply.status);
+        report.attempted = Some(reply.attempted);
+        report.acknowledged = Some(reply.acknowledged);
+        report.selected_absent = Some(reply.selected_absent);
+    }
+    Ok(report)
 }

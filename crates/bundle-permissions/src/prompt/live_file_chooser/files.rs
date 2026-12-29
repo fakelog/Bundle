@@ -121,13 +121,14 @@ impl FileViews {
         &self,
         authority: &Authority<'_>,
         request: Request,
+        endpoint: &crate::live_control::ControlEndpoint,
         gate: &LiveMutationGate,
         fatal: &AtomicBool,
     ) -> Outcome {
-        let result = authority.pick_files(self, request, gate, fatal);
+        let result = authority.pick_files(self, request, endpoint, gate, fatal);
         match result {
             Ok(grant) => {
-                if gate.cancelled().load(Ordering::Acquire) {
+                if gate.cancelled().load(Ordering::Acquire) || !endpoint.active() {
                     return super::fatal_reduction(fatal, || self.revoke_grant(grant));
                 }
                 match grant.uris() {
@@ -232,6 +233,7 @@ impl Authority<'_> {
         &self,
         views: &FileViews,
         request: Request,
+        endpoint: &crate::live_control::ControlEndpoint,
         gate: &LiveMutationGate,
         fatal: &AtomicBool,
     ) -> Result<FileGrant> {
@@ -244,6 +246,12 @@ impl Authority<'_> {
         let lock = self.policy.document_lock(scope)?;
         let recipient = self.policy.document_binding.for_permission(scope)?;
         let current = || {
+            // A picker may be open while the verified host socket or lease
+            // disappears. Do not create or confirm new authority once the
+            // owning review endpoint has reported lost custody.
+            if !endpoint.active() {
+                return Err("live review endpoint unavailable".into());
+            }
             self.file_current(scope)?;
             self.policy.validate_lock(recipient.lock(), &lock)
         };
@@ -665,3 +673,284 @@ mod tests {
         );
     }
 }
+
+// Host-only ledger. Every row comes directly from a completed grant
+// transaction, never from a global Documents List or a caller path.
+mod ledger {
+    use super::*;
+    use crate::live_control::{
+        ControlReply, ControlRequest, LiveEntry, MAX_LIVE_ENTRIES, Reduction,
+    };
+    use std::{
+        collections::{BTreeMap, HashSet},
+        thread,
+    };
+
+    enum Entry {
+        Read(ReadGrant),
+        Write(WritableGrant),
+    }
+    impl Entry {
+        fn row(&self, token: &str, review: Option<String>) -> LiveEntry {
+            let (scope, relative, rights) = match self {
+                Entry::Read(g) => ("documents", g.relative_path(), vec!["read".to_owned()]),
+                Entry::Write(g) => (
+                    "documents-write",
+                    g.relative_path(),
+                    vec!["read".to_owned(), "write".to_owned()],
+                ),
+            };
+            // Already validated when forming the private portal URI. Do not
+            // display a raw path or arbitrarily reinterpret invalid bytes.
+            let document_id = relative
+                .parent()
+                .and_then(Path::to_str)
+                .unwrap_or("")
+                .to_owned();
+            let basename_utf8_hex = crate::documents::writable::safe_basename(relative)
+                .ok()
+                .filter(|name| !name.contains(['/', '\\']))
+                .map(|name| {
+                    name.as_bytes()
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                });
+            LiveEntry {
+                grant: token.to_owned(),
+                document_id,
+                scope: scope.to_owned(),
+                basename_utf8_hex,
+                rights,
+                entry_state: review,
+            }
+        }
+        fn review(&self, views: &FileViews) -> Result<()> {
+            match self {
+                Self::Read(grant) => views
+                    .read
+                    .as_ref()
+                    .ok_or("missing live read view")?
+                    .review_grant(grant),
+                Self::Write(grant) => views
+                    .write
+                    .as_ref()
+                    .ok_or("missing live write view")?
+                    .review_grant(grant),
+            }
+        }
+        fn revoke(&self, views: &FileViews, fatal: &AtomicBool) -> Reduction {
+            match self {
+                Self::Read(grant) => views.read.as_ref().map_or(Reduction::Blocked, |view| {
+                    view.revoke_reviewed(grant, fatal)
+                }),
+                Self::Write(grant) => views.write.as_ref().map_or(Reduction::Blocked, |view| {
+                    view.revoke_reviewed(grant, fatal)
+                }),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Review {
+        // The token is a one-use random witness for this exact current row.
+        // The authenticated view retains its original endpoint and receipt,
+        // and observes the full preimage again at revoke's actual boundary.
+        current: Option<(String, String)>,
+    }
+    impl Review {
+        fn invalidate(&mut self) {
+            self.current = None;
+        }
+        fn issue(&mut self, grant: &str, token: String) {
+            self.current = Some((grant.to_owned(), token));
+        }
+        fn take(&mut self, grant: &str, token: &str) -> bool {
+            let matches = self
+                .current
+                .as_ref()
+                .is_some_and(|(g, t)| g == grant && t == token);
+            if matches {
+                self.current = None;
+            }
+            matches
+        }
+    }
+
+    #[derive(Default)]
+    pub(in super::super) struct Ledger {
+        rows: BTreeMap<String, Entry>,
+        issued: HashSet<String>,
+        review_tokens: HashSet<String>,
+        review: Review,
+    }
+    impl Ledger {
+        pub(in super::super) fn invalidate_review(&mut self) {
+            self.review.invalidate();
+        }
+        pub(in super::super) fn prepare(&mut self, grant: &FileGrant) -> Result<Vec<String>> {
+            let len = match grant {
+                FileGrant::Read(grants) => grants.len(),
+                FileGrant::Write(grants) => grants.len(),
+            };
+            if len == 0
+                || self.rows.len().saturating_add(len) > MAX_LIVE_ENTRIES
+                || self.issued.len().saturating_add(len) > 512
+            {
+                return Err("live grant ledger capacity exceeded".into());
+            }
+            let mut tokens = Vec::with_capacity(len);
+            for _ in 0..len {
+                let token = crate::bus::token()?;
+                if !self.issued.insert(token.clone()) {
+                    return Err("live grant token collision".into());
+                }
+                tokens.push(token);
+            }
+            Ok(tokens)
+        }
+        pub(in super::super) fn commit(
+            &mut self,
+            grant: FileGrant,
+            tokens: Vec<String>,
+        ) -> Result<()> {
+            let entries = match grant {
+                FileGrant::Read(grants) => grants.into_iter().map(Entry::Read).collect::<Vec<_>>(),
+                FileGrant::Write(grants) => grants.into_iter().map(Entry::Write).collect(),
+            };
+            if entries.len() != tokens.len()
+                || tokens
+                    .iter()
+                    .any(|token| !self.issued.contains(token) || self.rows.contains_key(token))
+            {
+                return Err("live grant ledger token mismatch".into());
+            }
+            self.review.invalidate();
+            for (token, entry) in tokens.into_iter().zip(entries) {
+                self.rows.insert(token, entry);
+            }
+            Ok(())
+        }
+        fn review_inventory(&self, views: &FileViews) -> Result<()> {
+            let read = self
+                .rows
+                .values()
+                .filter_map(|row| match row {
+                    Entry::Read(g) => Some(g),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let write = self
+                .rows
+                .values()
+                .filter_map(|row| match row {
+                    Entry::Write(g) => Some(g),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            // Separate pinned recipient epochs. The total bound is the
+            // larger of their two host observation deadlines, not N rows.
+            thread::scope(|scope| {
+                let read = scope.spawn(move || match &views.read {
+                    Some(view) => view.review_grants(&read).is_ok(),
+                    None => read.is_empty(),
+                });
+                let write = match &views.write {
+                    Some(view) => view.review_grants(&write).is_ok(),
+                    None => write.is_empty(),
+                };
+                if read.join().unwrap_or(false) && write {
+                    Ok(())
+                } else {
+                    Err("live file inventory not confirmed".into())
+                }
+            })
+        }
+        pub(in super::super) fn handle(
+            &mut self,
+            views: &FileViews,
+            request: ControlRequest,
+            fatal: &AtomicBool,
+        ) -> ControlReply {
+            match request {
+                ControlRequest::Inventory {} => {
+                    if self.review_inventory(views).is_err() {
+                        self.review.invalidate();
+                        // Observation unavailable is not proof of unsafe
+                        // authority and does not authorize stopping an editor.
+                        return ControlReply::blocked();
+                    }
+                    ControlReply::entries(
+                        self.rows
+                            .iter()
+                            .map(|(token, entry)| entry.row(token, None))
+                            .collect(),
+                    )
+                }
+                ControlRequest::Inspect { grant } => {
+                    self.review.invalidate();
+                    let Some(entry) = self.rows.get(&grant) else {
+                        return ControlReply::stale();
+                    };
+                    if entry.review(views).is_err() {
+                        return ControlReply::blocked();
+                    }
+                    // Bounded random tokens, retired forever during this
+                    // process. Re-review never revives an older token.
+                    if self.review_tokens.len() >= 4096 {
+                        return ControlReply::blocked();
+                    }
+                    let Ok(token) = crate::bus::token() else {
+                        return ControlReply::blocked();
+                    };
+                    if !self.review_tokens.insert(token.clone()) {
+                        return ControlReply::blocked();
+                    }
+                    self.review.issue(&grant, token.clone());
+                    ControlReply::entries(vec![entry.row(&grant, Some(token))])
+                }
+                ControlRequest::Revoke {
+                    grant,
+                    if_entry_state,
+                } => {
+                    // Invalid/old token must not reach any host IPC. A token
+                    // consumed by one attempt is never retried automatically.
+                    if !self.review.take(&grant, &if_entry_state) {
+                        return ControlReply::stale();
+                    }
+                    let Some(entry) = self.rows.get(&grant) else {
+                        return ControlReply::stale();
+                    };
+                    let result = entry.revoke(views, fatal);
+                    if result == Reduction::Confirmed {
+                        self.rows.remove(&grant);
+                    }
+                    if matches!(result, Reduction::Unconfirmed { .. }) {
+                        fatal.store(true, Ordering::Release);
+                    }
+                    ControlReply::reduced(result)
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn live_review_tokens_are_exact_single_attempt_and_invalidated() {
+            let mut review = Review::default();
+            review.issue("grant-a", "token-a".into());
+            assert!(!review.take("grant-b", "token-a"));
+            assert!(review.take("grant-a", "token-a"));
+            assert!(!review.take("grant-a", "token-a"));
+            review.issue("grant-a", "token-b".into());
+            review.invalidate();
+            assert!(!review.take("grant-a", "token-b"));
+            review.issue("grant-b", "token-c".into());
+            assert!(review.take("grant-b", "token-c"));
+            assert!(!review.take("grant-b", "token-c"));
+        }
+    }
+}
+pub(super) use ledger::Ledger;

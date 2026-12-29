@@ -3,14 +3,15 @@
 //! the already pinned, separate Documents FUSE view, mounted read-only.
 use super::{
     SHORT, Selection, Session, Source, batch, bus, check_recipient, filesystem, needs_version,
-    pin_recipient_view_for_context, printable_id, read_only, safe_basename, selected_source,
-    validate_source_context,
+    pin_entry_profile, pin_recipient_view_for_context, printable_id, read_only, safe_basename,
+    same_file, selected_source, validate_source_context,
 };
 use crate::{
     documents::read::folder::{LiveMutationGate, UncertainLiveGrant},
     documents::{
         DOC_PATH, DOCUMENTS, LiveFilter, LiveFilters, Results, choose_paths_with_live_filters,
     },
+    live_control::Reduction,
     protected_paths,
     system_profile::Identity,
 };
@@ -34,12 +35,55 @@ const MAX_FILES: usize = 16;
 // inventory independently bounded, regardless of per-request quota.
 const MAX_GRANTS: usize = 128;
 const MAX_EXPORT_BODY: usize = 320 * 1024;
+const REVIEW: Duration = Duration::from_secs(60);
+
+/// An authenticated observation establishes extra authority, not merely
+/// an unavailable portal, replaced file or missing permission. Only the
+/// former merits terminating an otherwise running editor before mutation.
+#[derive(Debug)]
+pub(crate) struct UnsafeLiveReadAuthority;
+impl std::fmt::Display for UnsafeLiveReadAuthority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unexpected live read authority")
+    }
+}
+impl std::error::Error for UnsafeLiveReadAuthority {}
+
+fn compare_inventory(
+    listed: &HashMap<String, Vec<u8>>,
+    expected: &HashMap<String, Vec<u8>>,
+) -> Result<()> {
+    // An absent selected file or externally withdrawn grant alone is not an
+    // extra authority. Refuse review/withdrawal, but do not kill the editor.
+    if listed
+        .iter()
+        .any(|(id, path)| expected.get(id) != Some(path))
+    {
+        return Err(UnsafeLiveReadAuthority.into());
+    }
+    if listed != expected {
+        return Err("live read inventory unavailable or reduced".into());
+    }
+    Ok(())
+}
+
+fn compare_rights(rights: &[String]) -> Result<()> {
+    if rights.iter().any(|right| right != "read") {
+        return Err(UnsafeLiveReadAuthority.into());
+    }
+    read_only(rights)
+}
+
+// Object identity prevents a retained receipt from matching a later grant
+// even if Documents reuses the same ID and source path.
+struct Receipt;
 
 pub(crate) struct ReadGrant {
     recipient: String,
     id: String,
     relative: PathBuf,
     source: PathBuf,
+    receipt: Arc<Receipt>,
 }
 
 impl ReadGrant {
@@ -48,12 +92,54 @@ impl ReadGrant {
     }
 }
 
+struct ReadProof {
+    receipt: Arc<Receipt>,
+    source: Source,
+    relative: PathBuf,
+    virtual_file: File,
+}
+
+#[derive(Clone, Default)]
+struct Ledger {
+    paths: HashMap<String, Vec<u8>>,
+    proofs: HashMap<String, Arc<ReadProof>>,
+}
+
+impl Ledger {
+    fn exact(&self, other: &Self) -> bool {
+        self.paths == other.paths
+            && self.proofs.len() == other.proofs.len()
+            && self
+                .proofs
+                .iter()
+                .all(|(id, proof)| other.proofs.get(id).is_some_and(|p| Arc::ptr_eq(p, proof)))
+    }
+
+    fn remove(&mut self, id: &str) {
+        self.paths.remove(id);
+        self.proofs.remove(id);
+    }
+
+    fn contains(&self, app: &str, grant: &ReadGrant) -> bool {
+        grant.recipient == app
+            && printable_id(&grant.id)
+            && self.proofs.get(&grant.id).is_some_and(|proof| {
+                Arc::ptr_eq(&proof.receipt, &grant.receipt)
+                    && proof.relative == grant.relative
+                    && proof.source.path == grant.source
+                    && self.paths.get(&grant.id).is_some_and(|path| {
+                        path.strip_suffix(&[0]) == Some(grant.source.as_os_str().as_bytes())
+                    })
+            })
+    }
+}
+
 pub(crate) struct ReadView {
     app: String,
     ctx: bus::Context,
     epoch: Arc<bus::EndpointEpoch>,
     pin: File,
-    expected: Mutex<HashMap<String, Vec<u8>>>,
+    expected: Mutex<Ledger>,
 }
 
 fn live_args<'a>(
@@ -81,6 +167,17 @@ fn confirm_ids(ids: &[String], n: usize, before: &HashMap<String, Vec<u8>>) -> R
         || ids.iter().collect::<HashSet<_>>().len() != n
     {
         return Err("fresh distinct live file IDs not confirmed".into());
+    }
+    Ok(())
+}
+
+fn exact_revoke_ack(reply: &zbus::Message) -> Result<()> {
+    let body = reply.body();
+    if !body.is_empty()
+        || reply.header().unix_fds().unwrap_or(0) != 0
+        || body.deserialize::<()>().is_err()
+    {
+        return Err("unconfirmed live read mutation reply".into());
     }
     Ok(())
 }
@@ -134,7 +231,7 @@ impl ReadView {
                 ctx,
                 epoch,
                 pin,
-                expected: Mutex::new(HashMap::new()),
+                expected: Mutex::new(Ledger::default()),
             })
         })
     }
@@ -273,12 +370,12 @@ impl ReadView {
             let before = s.list(&self.app, &current).await?;
             // A mounted instance view is already authoritative. Unexpected
             // inventory is not safe merely because the next grant is unsent.
-            if *self
+            let previous = self
                 .expected
                 .lock()
                 .map_err(|_| "live file inventory lock failed")?
-                != before
-            {
+                .clone();
+            if previous.paths != before {
                 fatal.store(true, Ordering::Release);
                 return Err("unexpected live file recipient inventory".into());
             }
@@ -340,6 +437,7 @@ impl ReadView {
                         id: id.clone(),
                         relative: Path::new(id).join(safe_basename(&source.path)?),
                         source: source.path.clone(),
+                        receipt: Arc::new(Receipt),
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -352,7 +450,7 @@ impl ReadView {
                     previous: None,
                 })
                 .collect::<Vec<_>>();
-            let (view, _) =
+            let (view, pins) =
                 batch::verify_view(&s, &self.app, &entries, Some(&before), &current).await?;
             let old = protected_paths::duplicate_guarded(&self.pin, ctx.lease_inode())?;
             filesystem(move || same_view(&old, &view, ctx)).await?;
@@ -368,10 +466,31 @@ impl ReadView {
             }
             s.current().await?;
             current()?;
-            *self
+            let proofs = known
+                .iter()
+                .zip(&sources)
+                .zip(pins)
+                .map(|((grant, source), virtual_file)| {
+                    Ok((
+                        grant.id.clone(),
+                        Arc::new(ReadProof {
+                            receipt: Arc::clone(&grant.receipt),
+                            source: source.duplicate()?,
+                            relative: grant.relative.clone(),
+                            virtual_file,
+                        }),
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut ledger = self
                 .expected
                 .lock()
-                .map_err(|_| "live file inventory lock failed")? = after;
+                .map_err(|_| "live file inventory lock failed")?;
+            if !ledger.exact(&previous) {
+                return Err("live read ledger changed during grant".into());
+            }
+            ledger.paths = after;
+            ledger.proofs.extend(proofs);
             Ok(())
         });
         match result {
@@ -383,6 +502,184 @@ impl ReadView {
                 // view, even if compensation succeeds. Fail closed always.
                 let _ = self.revoke_grants(known);
                 Err(UncertainLiveGrant.into())
+            }
+        }
+    }
+
+    // Review uses held receipt and pin authority, not a caller-supplied
+    // path, a name observed in List, or a freshly looked-up recipient.
+    fn snapshot(&self) -> Result<Ledger> {
+        Ok(self
+            .expected
+            .lock()
+            .map_err(|_| "live file inventory lock failed")?
+            .clone())
+    }
+
+    async fn verify_inventory(&self, s: &Session, expected: &Ledger) -> Result<()> {
+        let current = || self.epoch.recheck_short();
+        s.current().await?;
+        let listed = s.list(&self.app, &current).await?;
+        compare_inventory(&listed, &expected.paths)?;
+        if listed.len() > MAX_GRANTS || listed.len() != expected.proofs.len() {
+            return Err("live read inventory differs from held ledger".into());
+        }
+        for (id, path) in &listed {
+            let proof = expected
+                .proofs
+                .get(id)
+                .ok_or("missing held live read proof")?;
+            let (source, rights) = s.info(&self.app, id, path, &current).await?;
+            compare_rights(&rights)?;
+            if source.as_os_str() != proof.source.path.as_os_str()
+                || proof.relative != Path::new(id).join(safe_basename(&source)?)
+            {
+                return Err("live read grant source or relative identity changed".into());
+            }
+        }
+        let mount = s.mount().await?;
+        let old_view = protected_paths::duplicate_guarded(&self.pin, self.ctx.lease_inode())?;
+        let app = self.app.clone();
+        let ctx = self.ctx;
+        let proofs = expected.proofs.clone();
+        filesystem(move || {
+            let view = pin_recipient_view_for_context(&mount, &app, ctx)?;
+            same_view(&old_view, &view, ctx)?;
+            for proof in proofs.values() {
+                // Unlike writable named authority, an exact readable file
+                // is pinned to the selected inode. Replacement invalidates
+                // the old receipt even if its path and doc ID are unchanged.
+                proof.source.check()?;
+                let observed = pin_entry_profile(&view, &proof.relative, ctx)?;
+                same_file(&proof.virtual_file, &observed)?;
+                if Identity::read(&proof.virtual_file)? != Identity::read(&observed)? {
+                    return Err("live read virtual file identity changed".into());
+                }
+            }
+            same_view(&old_view, &view, ctx)
+        })
+        .await?;
+        compare_inventory(&s.list(&self.app, &current).await?, &listed)?;
+        s.current().await
+    }
+
+    pub(crate) fn review_grant(&self, grant: &ReadGrant) -> Result<()> {
+        let expected = self.snapshot()?;
+        if !expected.contains(&self.app, grant) {
+            return Err("live read receipt is stale".into());
+        }
+        self.review_snapshot(&expected)
+    }
+
+    pub(crate) fn review_grants(&self, grants: &[&ReadGrant]) -> Result<()> {
+        let expected = self.snapshot()?;
+        if grants.len() != expected.paths.len()
+            || grants.len() > MAX_GRANTS
+            || grants.iter().map(|g| &g.id).collect::<HashSet<_>>().len() != grants.len()
+            || grants.iter().any(|g| !expected.contains(&self.app, g))
+        {
+            return Err("live read receipts do not match held inventory".into());
+        }
+        self.review_snapshot(&expected)
+    }
+
+    fn review_snapshot(&self, expected: &Ledger) -> Result<()> {
+        bus::run(REVIEW, async {
+            let session = Session::open_pinned(&self.epoch, self.ctx).await?;
+            self.verify_inventory(&session, expected).await?;
+            if !self.snapshot()?.exact(expected) {
+                return Err("live read ledger changed during review".into());
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn revoke_reviewed(&self, grant: &ReadGrant, fatal: &AtomicBool) -> Reduction {
+        let expected = match self.snapshot() {
+            Ok(expected) => expected,
+            Err(_) => return Reduction::Blocked,
+        };
+        if !expected.contains(&self.app, grant) {
+            // Old or mismatched receipt, not a mutation target.
+            return Reduction::Blocked;
+        }
+        let mut sent = false;
+        let mut acknowledged = false;
+        let mut remaining = expected.clone();
+        remaining.remove(&grant.id);
+        let result = bus::run(REVIEW, async {
+            let s = Session::open_pinned(&self.epoch, self.ctx).await?;
+            self.verify_inventory(&s, &expected).await?;
+            if !self.snapshot()?.exact(&expected) {
+                return Err("live read ledger changed before withdrawal".into());
+            }
+            let source_path = expected
+                .paths
+                .get(&grant.id)
+                .ok_or("missing held read path")?;
+            let current = || self.epoch.recheck_short();
+            let (source, rights) = s.info(&self.app, &grant.id, source_path, &current).await?;
+            compare_rights(&rights)?;
+            if source.as_os_str() != grant.source.as_os_str() {
+                return Err("reviewed live read source changed before withdrawal".into());
+            }
+            s.current().await?;
+            self.epoch.recheck_short()?;
+            // Set attempted before the method starts. A lost transport or an
+            // error after sending is never evidence of no reduction.
+            sent = true;
+            let reply = bus::call(
+                &s.conn,
+                &s.owner,
+                DOC_PATH,
+                DOCUMENTS,
+                "RevokePermissions",
+                &(&grant.id, &self.app, vec!["read"]),
+            )
+            .await?;
+            exact_revoke_ack(&reply)?;
+            acknowledged = true;
+            s.current().await?;
+            self.verify_inventory(&s, &remaining).await?;
+            crate::documents::review::confirm_profile_absence(
+                &s.conn,
+                &s.owner,
+                &self.app,
+                &grant.id,
+                source_path,
+            )
+            .await?;
+            if s.list(&self.app, &current).await? != remaining.paths {
+                return Err("live read postimage changed".into());
+            }
+            s.current().await
+        })
+        .and_then(|()| {
+            // Commit the in-memory reduction only after the bounded bus
+            // transaction itself succeeds (including its final deadline).
+            let mut ledger = self
+                .expected
+                .lock()
+                .map_err(|_| "live file inventory lock failed")?;
+            if !ledger.exact(&expected) {
+                return Err("live read ledger changed during withdrawal".into());
+            }
+            // Only confirmed absence and unchanged siblings consume this
+            // receipt. On any ambiguity the caller terminates the instance.
+            *ledger = remaining;
+            Ok(())
+        });
+        match result {
+            Ok(()) => Reduction::Confirmed,
+            Err(_) if sent => {
+                fatal.store(true, Ordering::Release);
+                Reduction::Unconfirmed { acknowledged }
+            }
+            Err(e) => {
+                if e.is::<UnsafeLiveReadAuthority>() {
+                    fatal.store(true, Ordering::Release);
+                }
+                Reduction::Blocked
             }
         }
     }
@@ -454,6 +751,128 @@ impl ReadView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn fixture_grant(app: &str, id: &str, basename: &str) -> Result<(ReadGrant, Arc<ReadProof>)> {
+        let source = Path::new("/fixture").join(basename);
+        let receipt = Arc::new(Receipt);
+        let relative = Path::new(id).join(basename);
+        let grant = ReadGrant {
+            recipient: app.to_owned(),
+            id: id.to_owned(),
+            source: source.clone(),
+            relative: relative.clone(),
+            receipt: receipt.clone(),
+        };
+        // No portal or source validation occurs in these pure ledger tests.
+        // Production proofs can only be built after pinning and authenticated
+        // export confirmation; the temporary FDs simply stand in for pins.
+        let proof = ReadProof {
+            receipt,
+            relative,
+            source: Source {
+                file: tempfile::tempfile()?,
+                path: source,
+                picker_epoch: None,
+                expected_mount: None,
+                leased: None,
+                ctx: bus::Context::host(),
+                strict: None,
+            },
+            virtual_file: tempfile::tempfile()?,
+        };
+        Ok((grant, Arc::new(proof)))
+    }
+
+    fn add_to_ledger(ledger: &mut Ledger, grant: &ReadGrant, proof: Arc<ReadProof>) {
+        let mut source = grant.source.as_os_str().as_bytes().to_vec();
+        source.push(0);
+        ledger.paths.insert(grant.id.clone(), source);
+        ledger.proofs.insert(grant.id.clone(), proof);
+    }
+
+    #[test]
+    fn live_read_receipt_rejects_same_id_and_path_from_another_generation() -> Result<()> {
+        let (grant, proof) = fixture_grant("recipient", "one", "file")?;
+        let (stale, _) = fixture_grant("recipient", "one", "file")?;
+        let mut ledger = Ledger::default();
+        add_to_ledger(&mut ledger, &grant, proof);
+        assert!(ledger.contains("recipient", &grant));
+        assert!(!ledger.contains("recipient", &stale));
+        assert!(!ledger.contains("different", &grant));
+        ledger
+            .paths
+            .insert("one".to_owned(), b"/different\0".to_vec());
+        assert!(!ledger.contains("recipient", &grant));
+        Ok(())
+    }
+
+    #[test]
+    fn live_read_exact_reduction_preserves_all_sibling_receipts() -> Result<()> {
+        let (first, a) = fixture_grant("recipient", "one", "a")?;
+        let (sibling, b) = fixture_grant("recipient", "two", "b")?;
+        let mut before = Ledger::default();
+        add_to_ledger(&mut before, &first, a);
+        add_to_ledger(&mut before, &sibling, b);
+        assert!(before.exact(&before.clone()));
+        let mut remaining = before.clone();
+        remaining.remove(&first.id);
+        assert!(!remaining.contains("recipient", &first));
+        assert!(remaining.contains("recipient", &sibling));
+        assert!(before.contains("recipient", &first));
+        let (new, replacement) = fixture_grant("recipient", "two", "b")?;
+        let mut changed = remaining.clone();
+        add_to_ledger(&mut changed, &new, replacement);
+        assert!(!remaining.exact(&changed));
+        assert_eq!(remaining.paths, changed.paths);
+        assert!(!remaining.exact(&before));
+        Ok(())
+    }
+
+    #[test]
+    fn live_read_observation_distinguishes_extra_authority_from_missing_grant() {
+        let expected = HashMap::from([("one".to_owned(), b"/file\0".to_vec())]);
+        let reduced = HashMap::new();
+        assert!(compare_inventory(&expected, &expected).is_ok());
+        assert!(
+            !compare_inventory(&reduced, &expected)
+                .unwrap_err()
+                .is::<UnsafeLiveReadAuthority>()
+        );
+        let changed = HashMap::from([("one".to_owned(), b"/unexpected\0".to_vec())]);
+        assert!(
+            compare_inventory(&changed, &expected)
+                .unwrap_err()
+                .is::<UnsafeLiveReadAuthority>()
+        );
+        assert!(
+            compare_inventory(&expected, &reduced)
+                .unwrap_err()
+                .is::<UnsafeLiveReadAuthority>()
+        );
+        assert!(compare_rights(&["read".to_owned()]).is_ok());
+        assert!(
+            !compare_rights(&[])
+                .unwrap_err()
+                .is::<UnsafeLiveReadAuthority>()
+        );
+        assert!(
+            compare_rights(&["read".to_owned(), "write".to_owned()])
+                .unwrap_err()
+                .is::<UnsafeLiveReadAuthority>()
+        );
+    }
+
+    #[test]
+    fn live_read_reduction_ack_rejects_extra_payload() -> Result<()> {
+        let method = zbus::Message::method_call(DOC_PATH, "RevokePermissions")
+            .interface(DOCUMENTS)
+            .build(&("doc", "app", vec!["read"]))?;
+        let good = zbus::Message::method_return(&method.header()).build(&())?;
+        let bad = zbus::Message::method_return(&method.header()).build(&"unexpected")?;
+        assert!(exact_revoke_ack(&good).is_ok());
+        assert!(exact_revoke_ack(&bad).is_err());
+        Ok(())
+    }
+
     #[test]
     fn live_read_selection_and_batch_bounds() {
         for (n, multi, ok) in [

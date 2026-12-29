@@ -13,6 +13,7 @@ use crate::{
         writable::selected::{WriteSource, live_save_response, validate_path},
     },
     folder_source::FolderSource,
+    live_control::Reduction,
     protected_paths,
     system_profile::{Identity, User},
 };
@@ -42,6 +43,7 @@ const MAX_LIVE: usize = 32;
 const SETUP: Duration = Duration::from_secs(20);
 const PICKER: Duration = Duration::from_secs(270);
 const COMMIT: Duration = Duration::from_secs(45);
+const REVIEW: Duration = Duration::from_secs(60);
 const RIGHTS: [&str; 2] = ["read", "write"];
 const FLAGS: u32 = 0; // exact file, new ID, nonpersistent
 
@@ -310,7 +312,12 @@ async fn picker(
     result
 }
 
-fn confirm_virtual(view: &File, id: &str, source: &Source, ctx: bus::Context) -> Result<PathBuf> {
+fn confirm_virtual(
+    view: &File,
+    id: &str,
+    source: &Source,
+    ctx: bus::Context,
+) -> Result<(PathBuf, File)> {
     let name = safe_basename(source.path())?;
     let lease = ctx.lease_inode();
     let dir = protected_paths::pin_relative_profile(view, Path::new(id), lease, libc::S_IFDIR)?;
@@ -349,7 +356,7 @@ fn confirm_virtual(view: &File, id: &str, source: &Source, ctx: bus::Context) ->
     let current = protected_paths::pin_relative_profile(view, Path::new(id), lease, libc::S_IFDIR)?;
     same_dir(&dir, &current)?;
     source.check()?;
-    Ok(path)
+    Ok((path, dir))
 }
 
 pub(crate) struct WritableGrant {
@@ -357,10 +364,39 @@ pub(crate) struct WritableGrant {
     id: String,
     source: PathBuf,
     relative: PathBuf,
+    // An already published receipt retains this virtual *ID directory* pin,
+    // not the original data file, because a writable grant deliberately
+    // permits replacing/deleting/creating the chosen basename.
+    id_dir: Option<File>,
 }
 impl WritableGrant {
     pub(crate) fn relative_path(&self) -> &Path {
         &self.relative
+    }
+    fn matches_receipt(&self, app: &str, value: Option<&Vec<u8>>) -> Result<()> {
+        if self.app != app
+            || !printable_id(&self.id)
+            || self.relative.as_os_str()
+                != Path::new(&self.id)
+                    .join(safe_basename(&self.source)?)
+                    .as_os_str()
+            || value.and_then(|raw| raw.strip_suffix(&[0]))
+                != Some(self.source.as_os_str().as_bytes())
+            || self.id_dir.is_none()
+        {
+            return Err("stale live writable receipt".into());
+        }
+        Ok(())
+    }
+}
+
+fn reduction_evidence(postimage: bool, attempted: bool, acknowledged: bool) -> Reduction {
+    if postimage && attempted && acknowledged {
+        Reduction::Confirmed
+    } else if attempted {
+        Reduction::Unconfirmed { acknowledged }
+    } else {
+        Reduction::Blocked
     }
 }
 
@@ -598,6 +634,7 @@ impl WritableView {
                 id: id.clone(),
                 source: source.path().to_owned(),
                 relative,
+                id_dir: None,
             });
             let mut wanted = before;
             let raw = CString::new(source.path().as_os_str().as_bytes())?.into_bytes_with_nul();
@@ -618,11 +655,13 @@ impl WritableView {
             }
             let view = protected_paths::duplicate_guarded(&self.pin, self.ctx.lease_inode())?;
             let (checked, ctx, id_copy) = (source.clone(), self.ctx, id.clone());
-            let confirmed =
+            let (confirmed, dir) =
                 filesystem(move || confirm_virtual(&view, &id_copy, &checked, ctx)).await?;
-            if confirmed != known.as_ref().ok_or("missing writable receipt")?.relative {
+            let receipt = known.as_mut().ok_or("missing writable receipt")?;
+            if confirmed != receipt.relative {
                 return Err("wrong live SaveFile virtual path".into());
             }
+            receipt.id_dir = Some(dir);
             self.check_view(&session).await?;
             if session.list(&self.app, &current).await? != wanted {
                 return Err("writable inventory changed after export".into());
@@ -650,6 +689,197 @@ impl WritableView {
         }
         Ok(vec![known.ok_or("missing live writable grant")?])
     }
+    /// Construct a pre/post image only from the broker's committed receipts.
+    /// Every retained ID must still have exactly the same path and read/write
+    /// rights. A fresh List result never becomes a replacement authority.
+    async fn verify_inventory(
+        &self,
+        session: &Session,
+        expected: &HashMap<String, Vec<u8>>,
+    ) -> Result<()> {
+        if expected.len() > MAX_LIVE {
+            return Err("unexpected live writable inventory".into());
+        }
+        let current = || self.epoch.recheck_short();
+        self.check_view(session).await?;
+        if session.list(&self.app, &current).await? != *expected {
+            return Err("live writable inventory changed".into());
+        }
+        for (id, raw) in expected {
+            let (_, rights) = session.info(&self.app, id, raw, &current).await?;
+            if !exact_rights(&rights) {
+                return Err("live writable inventory rights changed".into());
+            }
+        }
+        if session.list(&self.app, &current).await? != *expected {
+            return Err("live writable inventory changed during review".into());
+        }
+        session.current().await
+    }
+
+    async fn verify_receipts(
+        &self,
+        expected: &HashMap<String, Vec<u8>>,
+        grants: &[&WritableGrant],
+        complete: bool,
+    ) -> Result<()> {
+        if complete && grants.len() != expected.len() {
+            return Err("live writable receipt set changed".into());
+        }
+        let mut pins = Vec::with_capacity(grants.len());
+        let mut names = std::collections::HashSet::new();
+        let lease = self.ctx.lease_inode();
+        for grant in grants {
+            grant.matches_receipt(&self.app, expected.get(&grant.id))?;
+            if !names.insert(grant.id.as_str()) {
+                return Err("duplicate live writable receipt".into());
+            }
+            let dir = grant
+                .id_dir
+                .as_ref()
+                .ok_or("missing exact virtual ID pin")?;
+            pins.push((
+                grant.id.clone(),
+                protected_paths::duplicate_guarded(dir, lease)?,
+            ));
+        }
+        let view = protected_paths::duplicate_guarded(&self.pin, lease)?;
+        filesystem(move || {
+            for (id, original) in pins {
+                let fresh = protected_paths::pin_relative_profile(
+                    &view,
+                    Path::new(&id),
+                    lease,
+                    libc::S_IFDIR,
+                )?;
+                same_dir(&original, &fresh)?;
+                if fresh.metadata()?.uid() != User::read()?.uid {
+                    return Err("virtual ID owner changed".into());
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    fn review_receipts(&self, grants: &[&WritableGrant], complete: bool) -> Result<()> {
+        let expected = self
+            .observed
+            .lock()
+            .map_err(|_| "live writable inventory poisoned")?;
+        bus::run(REVIEW, async {
+            let session = Session::open_pinned(&self.epoch, self.ctx).await?;
+            self.verify_inventory(&session, &expected).await?;
+            self.verify_receipts(&expected, grants, complete).await?;
+            let current = || self.epoch.recheck_short();
+            if session.list(&self.app, &current).await? != *expected {
+                return Err("live writable inventory changed during review".into());
+            }
+            session.current().await
+        })
+        .map_err(|_| "live writable inventory or exact receipt not confirmed".into())
+    }
+
+    /// Passive observation of the complete published ledger; even an empty
+    /// ledger must agree with the real recipient under its pinned epoch.
+    pub(crate) fn review_grants(&self, grants: &[&WritableGrant]) -> Result<()> {
+        self.review_receipts(grants, true)
+    }
+
+    pub(crate) fn review_grant(&self, grant: &WritableGrant) -> Result<()> {
+        self.review_receipts(&[grant], false)
+    }
+
+    /// Selective reduction of one previously reviewed, published receipt.
+    /// The caller's separate token/revision checks precede this operation.
+    /// The portal has no CAS method, so recheck the exact whole preimage,
+    /// issue one RevokePermissions, re-observe Info and List, and preserve
+    /// the local ledger until positively confirmed. No Delete, no retries.
+    pub(crate) fn revoke_reviewed(&self, grant: &WritableGrant, fatal: &AtomicBool) -> Reduction {
+        let Ok(mut expected) = self.observed.lock() else {
+            return Reduction::Blocked;
+        };
+        if grant
+            .matches_receipt(&self.app, expected.get(&grant.id))
+            .is_err()
+        {
+            // A stale/cross-recipient receipt is not authority to reduce.
+            return Reduction::Blocked;
+        }
+        let mut wanted = expected.clone();
+        let Some(original) = wanted.remove(&grant.id) else {
+            return Reduction::Blocked;
+        };
+        let mut attempted = false;
+        let mut acknowledged = false;
+        let start = Instant::now();
+        let result = bus::run(REVIEW, async {
+            let session = Session::open_pinned(&self.epoch, self.ctx).await?;
+            let current = || self.epoch.recheck_short();
+            self.verify_inventory(&session, &expected).await?;
+            self.verify_receipts(&expected, &[grant], false).await?;
+            if session.list(&self.app, &current).await? != *expected {
+                return Err("live writable inventory changed before revocation".into());
+            }
+            session.current().await?;
+            current()?;
+            let budget = REVIEW
+                .checked_sub(start.elapsed())
+                .filter(|d| !d.is_zero())
+                .ok_or("live writable review expired")?
+                .min(SHORT);
+            // Only these exact known rights. Capture progress outside the
+            // bounded future; loss of the ACK means mutation is uncertain.
+            attempted = true;
+            let reply = tokio::time::timeout(
+                budget,
+                bus::call(
+                    &session.conn,
+                    &session.owner,
+                    DOC_PATH,
+                    DOCUMENTS,
+                    "RevokePermissions",
+                    &(&grant.id, &self.app, RIGHTS),
+                ),
+            )
+            .await??;
+            let b = reply.body();
+            if !b.is_empty()
+                || reply.header().unix_fds().unwrap_or(0) != 0
+                || b.deserialize::<()>().is_err()
+            {
+                return Err("unconfirmed live writable mutation reply".into());
+            }
+            acknowledged = true;
+            session.current().await?;
+            self.verify_inventory(&session, &wanted).await?;
+            crate::documents::review::confirm_profile_absence(
+                &session.conn,
+                &session.owner,
+                &self.app,
+                &grant.id,
+                &original,
+            )
+            .await?;
+            if session.list(&self.app, &current).await? != wanted {
+                return Err("live writable postimage changed".into());
+            }
+            session.current().await?;
+            Ok(())
+        });
+        let result = reduction_evidence(result.is_ok(), attempted, acknowledged);
+        if result == Reduction::Confirmed {
+            *expected = wanted;
+        } else if attempted {
+            // Mutation may have happened. The supervisor must terminate and
+            // use its separate exact cleanup path; do not acknowledge success.
+            // A read-only preflight failure alone is not a reason to stop an
+            // editor: there was no mutation, and no proof of expanded rights.
+            fatal.store(true, Ordering::Release);
+        }
+        result
+    }
+
     pub(crate) fn revoke_grant(&self, grant: WritableGrant) -> Result<()> {
         if grant.app != self.app || !printable_id(&grant.id) {
             return Err("wrong live writable grant recipient".into());
@@ -713,6 +943,98 @@ impl WritableView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn receipt(path: &Path, pin: Option<File>) -> WritableGrant {
+        let id = "abc123".to_owned();
+        WritableGrant {
+            app: "org.example.Recipient".to_owned(),
+            relative: Path::new(&id).join(path.file_name().unwrap()),
+            id,
+            source: path.to_owned(),
+            id_dir: pin,
+        }
+    }
+
+    #[test]
+    fn live_write_review_requires_own_exact_published_name_receipt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let selected = tmp.path().join("target.txt");
+        let raw = CString::new(selected.as_os_str().as_bytes())
+            .unwrap()
+            .into_bytes_with_nul();
+        let grant = receipt(&selected, Some(File::open(tmp.path()).unwrap()));
+        let app = grant.app.clone();
+        assert_eq!(
+            grant.relative_path().file_name(),
+            Some(std::ffi::OsStr::new("target.txt"))
+        );
+        assert_eq!(grant.relative_path().parent(), Some(Path::new("abc123")));
+        assert!(grant.matches_receipt(&app, Some(&raw)).is_ok());
+        assert!(grant.matches_receipt(&app, None).is_err());
+        assert!(
+            grant
+                .matches_receipt("org.example.Other", Some(&raw))
+                .is_err()
+        );
+        assert!(
+            grant
+                .matches_receipt(&app, Some(&b"/home/other/target.txt\0".to_vec()))
+                .is_err()
+        );
+        assert!(
+            receipt(&selected, None)
+                .matches_receipt(&app, Some(&raw))
+                .is_err()
+        );
+        // A selected absent name may become a real file; publication,
+        // replacement and deletion of that name do not alter the receipt.
+        std::fs::write(&selected, b"one").unwrap();
+        std::fs::remove_file(&selected).unwrap();
+        std::fs::write(&selected, b"replacement").unwrap();
+        assert!(grant.matches_receipt(&app, Some(&raw)).is_ok());
+        let mut edited = grant;
+        edited.relative = PathBuf::from("abc123/not-selected.txt");
+        assert!(edited.matches_receipt(&app, Some(&raw)).is_err());
+    }
+
+    #[test]
+    fn live_write_virtual_id_directory_replacement_is_not_the_review_pin() {
+        // Synthetic inode-identity check only; FUSE behavior requires the
+        // native acceptance fixture.
+        let tmp = tempfile::tempdir().unwrap();
+        let name = tmp.path().join("doc-id");
+        let moved = tmp.path().join("old-id");
+        std::fs::create_dir(&name).unwrap();
+        let original = File::open(&name).unwrap();
+        same_dir(&original, &File::open(&name).unwrap()).unwrap();
+        std::fs::rename(&name, &moved).unwrap();
+        std::fs::create_dir(&name).unwrap();
+        assert!(same_dir(&original, &File::open(&name).unwrap()).is_err());
+        same_dir(&original, &File::open(&moved).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn live_write_reduction_needs_authenticated_ack_and_postimage() {
+        assert_eq!(reduction_evidence(false, false, false), Reduction::Blocked);
+        assert_eq!(reduction_evidence(true, false, false), Reduction::Blocked);
+        assert_eq!(
+            reduction_evidence(false, true, false),
+            Reduction::Unconfirmed {
+                acknowledged: false
+            }
+        );
+        assert_eq!(
+            reduction_evidence(false, true, true),
+            Reduction::Unconfirmed { acknowledged: true }
+        );
+        assert_eq!(
+            reduction_evidence(true, true, false),
+            Reduction::Unconfirmed {
+                acknowledged: false
+            }
+        );
+        assert_eq!(reduction_evidence(true, true, true), Reduction::Confirmed);
+    }
+
     #[test]
     fn filename_suggestion_is_inert_basename_only() {
         for name in [

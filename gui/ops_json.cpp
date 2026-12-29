@@ -186,6 +186,46 @@ void documentAuthority(const QVariantMap &m, const char *operation, const QStrin
         && str(m["scope"]) == scope
         && oneOf(scope, {"documents", "document-folders", "documents-write", "document-folders-write"}));
 }
+QString liveToken(const QVariant &v) {
+    const auto s = str(v);
+    need(s.size() == 32);
+    for (auto c : s)
+        need((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+    return s;
+}
+QString liveInstance(const QVariant &v) {
+    const auto s = str(v);
+    need(s.startsWith("lease-") && s.size() == 22);
+    for (auto c : s.mid(6))
+        need((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'));
+    return s;
+}
+void liveAuthority(const QVariantMap &m, const char *operation, const QString &id,
+                   const QString &digest) {
+    need(number(m["schema"]) == 1 && str(m["operation"]) == QLatin1String(operation)
+        && idAfter(m["id"], {}) == id && sha(m["sha256"]) == digest);
+}
+LiveFileEntry liveEntry(const QVariant &v, bool reviewing) {
+    const auto row = fields(v, {"instance","grant","scope","document_id","basename_utf8_hex","rights","entry_state"});
+    LiveFileEntry out{liveInstance(row["instance"]), liveToken(row["grant"]),
+                      str(row["scope"]), documentId(row["document_id"]),
+                      documentName(row["basename_utf8_hex"]), {}, {}};
+    need(oneOf(out.scope, {"documents", "documents-write"})
+        && (!out.name || !out.name->contains('\\')));
+    const auto rights = array(row["rights"], 2);
+    for (const auto &r : rights)
+        out.rights.append(str(r));
+    need(out.scope == "documents" ? out.rights == QStringList{"read"}
+                                  : out.rights == (QStringList{"read", "write"}));
+    if (reviewing)
+        out.entryState = liveToken(row["entry_state"]);
+    else
+        need(!row["entry_state"].isValid());
+    return out;
+}
+void liveTarget(const QVariantMap &m, const QString &instance, const QString &grant) {
+    need(liveInstance(m["instance"]) == instance && liveToken(m["grant"]) == grant);
+}
 // System-app inspection carries only bounded canonical fields and fixed
 // statuses. Never display unparsed JSON, arbitrary stderr, paths or rich text.
 bool builtinScope(const QString &scope) {
@@ -778,6 +818,73 @@ std::optional<DocumentRevocation> documentRevoke(
             need(out.status == "unconfirmed" && out.attempted
                 && out.acknowledged.has_value() && !out.selectedAbsent);
         }
+        return out;
+    } catch (const Invalid &) { return {}; }
+}
+
+std::optional<LiveFileInventory> liveFileInventory(
+    const QByteArray &wire, const QString &expectedId, const QString &expectedDigest)
+{
+    try {
+        const auto m = fields(Reader(wire, documentInventoryLimit, 12, 510).read(),
+            {"schema","operation","id","sha256","status","unknown","entries"});
+        liveAuthority(m, "live_file_inventory", expectedId, expectedDigest);
+        LiveFileInventory out{str(m["status"]), number(m["unknown"]), {}};
+        need(oneOf(out.status, {"ok", "unconfirmed"}) && out.unknown <= 4096
+            && (out.status == "ok") == (out.unknown == 0));
+        QSet<QString> seen;
+        for (const auto &v : array(m["entries"], 4096)) {
+            auto row = liveEntry(v, false);
+            const auto key = row.instance + "/" + row.grant;
+            need(!seen.contains(key));
+            seen.insert(key);
+            out.entries.append(std::move(row));
+        }
+        return out;
+    } catch (const Invalid &) { return {}; }
+}
+
+std::optional<LiveFileInspection> liveFileInspect(
+    const QByteArray &wire, const QString &expectedId, const QString &expectedDigest,
+    const QString &expectedInstance, const QString &expectedGrant)
+{
+    try {
+        const auto m = fields(Reader(wire, documentInventoryLimit, 12, 510).read(),
+            {"schema","operation","id","sha256","instance","grant","status","entry"});
+        liveAuthority(m, "live_file_inspect", expectedId, expectedDigest);
+        liveTarget(m, expectedInstance, expectedGrant);
+        LiveFileInspection out{str(m["status"]), {}};
+        need(oneOf(out.status, {"ok", "blocked", "stale", "unconfirmed"}));
+        if (out.status == "ok") {
+            auto row = liveEntry(m["entry"], true);
+            need(row.instance == expectedInstance && row.grant == expectedGrant);
+            out.entry = std::move(row);
+        } else {
+            need(!m["entry"].isValid());
+        }
+        return out;
+    } catch (const Invalid &) { return {}; }
+}
+
+std::optional<LiveFileRevocation> liveFileRevoke(
+    const QByteArray &wire, const QString &expectedId, const QString &expectedDigest,
+    const QString &expectedInstance, const QString &expectedGrant)
+{
+    try {
+        const auto m = fields(Reader(wire, documentInventoryLimit, 12).read(),
+            {"schema","operation","id","sha256","instance","grant","status",
+             "attempted","acknowledged","selected_absent"});
+        liveAuthority(m, "live_file_revoke", expectedId, expectedDigest);
+        liveTarget(m, expectedInstance, expectedGrant);
+        LiveFileRevocation out{str(m["status"]), nullableBoolean(m["attempted"]),
+            nullableBoolean(m["acknowledged"]), nullableBoolean(m["selected_absent"])};
+        if (out.status == "confirmed")
+            need(out.attempted == true && out.acknowledged == true && out.selectedAbsent == true);
+        else if (oneOf(out.status, {"stale", "blocked"}))
+            need(out.attempted == false && out.acknowledged == false && out.selectedAbsent == false);
+        else
+            need(out.status == "unconfirmed" && out.selectedAbsent != true
+                && (out.acknowledged != true || out.attempted == true));
         return out;
     } catch (const Invalid &) { return {}; }
 }

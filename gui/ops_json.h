@@ -128,6 +128,27 @@ struct DocumentRevocation {
     std::optional<bool> selectedAbsent;
 };
 
+// Exact live rows are a separate wire profile, never accepted by the old
+// persistent document inventory parser or carried into its actions.
+struct LiveFileEntry {
+    QString instance, grant, scope, documentId;
+    std::optional<QString> name, entryState;
+    QStringList rights;
+};
+struct LiveFileInventory {
+    QString status;
+    quint64 unknown;
+    QVector<LiveFileEntry> entries;
+};
+struct LiveFileInspection {
+    QString status;
+    std::optional<LiveFileEntry> entry;
+};
+struct LiveFileRevocation {
+    QString status;
+    std::optional<bool> attempted, acknowledged, selectedAbsent;
+};
+
 constexpr qsizetype systemAppsListLimit = 512 * 1024;
 constexpr qsizetype systemAppsInspectLimit = 256 * 1024;
 constexpr int maxSystemSlots = 256;
@@ -303,6 +324,14 @@ std::optional<DocumentInspection> documentInspect(
 std::optional<DocumentRevocation> documentRevoke(
     const QByteArray &wire, const QString &expectedId, const QString &expectedDigest,
     const QString &expectedScope, const QString &expectedDocument);
+std::optional<LiveFileInventory> liveFileInventory(
+    const QByteArray &wire, const QString &expectedId, const QString &expectedDigest);
+std::optional<LiveFileInspection> liveFileInspect(
+    const QByteArray &wire, const QString &expectedId, const QString &expectedDigest,
+    const QString &expectedInstance, const QString &expectedGrant);
+std::optional<LiveFileRevocation> liveFileRevoke(
+    const QByteArray &wire, const QString &expectedId, const QString &expectedDigest,
+    const QString &expectedInstance, const QString &expectedGrant);
 std::optional<Inventory> inventory(const QByteArray &wire, bool verificationRequested);
 std::optional<Plan> plan(const QByteArray &wire);
 } // namespace Ops

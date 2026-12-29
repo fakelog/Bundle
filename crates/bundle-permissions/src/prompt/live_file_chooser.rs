@@ -10,6 +10,7 @@ mod private_bus;
 mod settings;
 use super::PublisherStamp;
 use super::launch_decisions::SavedPortalGrant;
+use crate::live_control::{self, ControlEndpoint, ControlReply, Envelope};
 use crate::{
     Permission, Policy,
     documents::{
@@ -27,7 +28,7 @@ use std::{
     os::unix::net::UnixStream,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -129,6 +130,7 @@ pub struct Broker<'p> {
     authority: Authority<'p>,
     view: Option<LiveView>,
     files: files::FileViews,
+    control: Option<(ControlEndpoint, Mutex<Option<mpsc::Receiver<Envelope>>>)>,
     bus: PrivateBus,
     settings: Option<settings::Settings<'p>>,
     fatal: AtomicBool,
@@ -168,11 +170,16 @@ impl<'p> Broker<'p> {
             None
         };
         let files = files::FileViews::prepare(policy, manifest)?;
+        let control = manifest.live_file_chooser_files_v1().then(|| {
+            let (endpoint, rx) = live_control::channel();
+            (endpoint, Mutex::new(Some(rx)))
+        });
         let bus = PrivateBus::start(exclusion)?;
         let this = Self {
             authority,
             view,
             files,
+            control,
             bus,
             settings,
             fatal: AtomicBool::new(false),
@@ -192,6 +199,20 @@ impl<'p> Broker<'p> {
     pub fn write_view(&self) -> Option<&File> {
         self.files.write()
     }
+    /// Only the verified host supervisor gets this mailbox endpoint. It is
+    /// activated once its matching lease and pinned control socket are ready.
+    #[doc(hidden)]
+    pub fn control_endpoint(&self) -> Option<ControlEndpoint> {
+        self.control.as_ref().map(|(endpoint, _)| endpoint.clone())
+    }
+    /// The SAME live acquired profile object. Cloning its Arc never opens,
+    /// duplicates or closes the POSIX snapshot-lease directory descriptor.
+    #[doc(hidden)]
+    pub fn control_profile(&self) -> Option<Arc<File>> {
+        self.control.as_ref()?;
+        self.authority.policy.profile.as_ref().map(Arc::clone)
+    }
+
     /// Full host checks outside the launch's short publisher section.
     pub fn recheck(&self) -> Result<()> {
         self.authority.trusted()?;
@@ -223,6 +244,18 @@ impl<'p> Broker<'p> {
     /// leased directory. Scoped threads cannot outlive its supervision.
     pub fn serve<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T> {
         let stream = self.bus.connect()?;
+        let control = self
+            .control
+            .as_ref()
+            .map(|(endpoint, rx)| -> Result<_> {
+                let receiver = rx
+                    .lock()
+                    .map_err(|_| "live control mailbox poisoned")?
+                    .take()
+                    .ok_or("live control service already consumed")?;
+                Ok((endpoint.clone(), receiver))
+            })
+            .transpose()?;
         let stop = AtomicBool::new(false);
         let (tx, rx) = mpsc::sync_channel::<std::result::Result<(), String>>(1);
         let authority = &self.authority;
@@ -235,7 +268,9 @@ impl<'p> Broker<'p> {
             let settings_worker = settings.map(|s| scope.spawn(move || s.run_host(stop)));
             let service = scope.spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    service_thread(stream, authority, view, files, settings, stop, fatal, tx)
+                    service_thread(
+                        stream, authority, view, files, settings, control, stop, fatal, tx,
+                    )
                 }));
                 match result {
                     Ok(Ok(())) => Ok(()),
@@ -632,6 +667,7 @@ fn service_thread(
     view: Option<&LiveView>,
     files: &files::FileViews,
     settings: Option<&settings::Settings<'_>>,
+    control: Option<(ControlEndpoint, mpsc::Receiver<Envelope>)>,
     stop: &AtomicBool,
     fatal: &AtomicBool,
     ready: mpsc::SyncSender<std::result::Result<(), String>>,
@@ -662,10 +698,45 @@ fn service_thread(
             let mut seen = HashSet::new();
             let request_limit = if authority.manifest.live_file_chooser_files_v1() { MAX_FILE_REQUESTS } else { MAX_REQUESTS };
             let mut pending: Option<Pending> = None;
+            // The ledger has one owner. A host review/withdraw worker takes
+            // it out of the event loop; while unavailable we admit no new
+            // picker mutation. Host calls never block this Tokio runtime.
+            let mut ledger=Some(files::Ledger::default());
+            let (control_tx,control_rx)=mpsc::channel::<files::Ledger>();
             let mut last_check = std::time::Instant::now();
             let mut last_settings = settings.map_or_else(settings::Values::new, settings::Settings::initial_values);
             while !stop.load(Ordering::Acquire) {
+                if let Ok(returned)=control_rx.try_recv(){
+                    if ledger.replace(returned).is_some(){return Err("duplicate live control ledger".into());}
+                }
                 if fatal.load(Ordering::Acquire) { return Err("uncertain live grant; terminating instance".into()); }
+                if let Some((endpoint,requests))=control.as_ref() && let Ok(envelope)=requests.try_recv() {
+                    if !endpoint.active() || pending.is_some() || ledger.is_none() {
+                        let _=envelope.reply.try_send(ControlReply::blocked());
+                    } else {
+                        let mut owned=ledger.take().expect("available live ledger");
+                        let returned=control_tx.clone();
+                        scope.spawn(move || {
+                            let is_revoke=matches!(&envelope.request, live_control::ControlRequest::Revoke{..});
+                            let answer=match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||owned.handle(files,envelope.request,fatal))) {
+                                Ok(reply)=>Some(reply),
+                                Err(_) if !is_revoke=>{
+                                    // A failed passive observation is not an
+                                    // instruction to close the editor.
+                                    owned.invalidate_review();
+                                    Some(ControlReply::blocked())
+                                },
+                                // The caller gets transport uncertainty, not
+                                // fabricated evidence of attempted mutation.
+                                Err(_)=>{fatal.store(true,Ordering::Release);None}
+                            };
+                            // Return custody before answering so the very
+                            // next inspected request can use its review token.
+                            if returned.send(owned).is_err(){fatal.store(true,Ordering::Release);}
+                            if let Some(reply)=answer{let _=envelope.reply.try_send(reply);}
+                        });
+                    }
+                }
                 // The marker witness is never recaptured. It is checked
                 // independently of app requests; a changed exact marker
                 // terminates this instance, not just its next chooser call.
@@ -706,9 +777,14 @@ fn service_thread(
                             // or trust has changed while the worker completed.
                             let current = match &grant {
                                 Grant::Directory(_) => Ok(()),
-                                Grant::Files(g) => authority.file_current(g.scope()).and_then(|_| authority.trusted()),
+                                Grant::Files(g) if control.as_ref().is_some_and(|(endpoint,_)|endpoint.active()) => authority.file_current(g.scope()).and_then(|_| authority.trusted()),
+                                Grant::Files(_) => Err("live review endpoint unavailable".into()),
                             };
-                            if current.is_err() || p.gate.deliver().is_err() {
+                            let tokens=match &grant {
+                                Grant::Directory(_)=>Ok(Vec::new()),
+                                Grant::Files(g)=>ledger.as_mut().ok_or_else(|| -> Box<dyn std::error::Error> {"live grant ledger unavailable".into()}).and_then(|l|l.prepare(g)),
+                            };
+                            if current.is_err() || tokens.is_err() || p.gate.deliver().is_err() {
                                 fatal.store(true, Ordering::Release);
                                 scope.spawn(move || { let _ = rollback_any(view, files, grant, fatal); });
                                 return Err("live request cancelled at response boundary".into());
@@ -721,6 +797,14 @@ fn service_thread(
                                 fatal.store(true, Ordering::Release);
                                 scope.spawn(move || { let _ = rollback_any(view, files, grant, fatal); });
                                 return Err("live FileChooser response delivery not confirmed".into());
+                            }
+                            if let Grant::Files(grant)=grant {
+                                // A confirmed successful response is the only
+                                // route from selection receipt into inventory.
+                                if ledger.as_mut().ok_or("missing live grant ledger")?.commit(grant,tokens?) .is_err() {
+                                    fatal.store(true,Ordering::Release);
+                                    return Err("live file receipt could not be retained".into());
+                                }
                             }
                         }
                         (Complete::Cancel | Complete::Reject, _) => {
@@ -759,7 +843,7 @@ fn service_thread(
                 let member = h.member().map(|m| m.as_str()).unwrap_or("");
                 if settings::handle(settings, &conn, &msg).await? { continue; }
                 if path == DESKTOP && interface == open_uri::INTERFACE && member == "OpenURI" {
-                    if pending.is_some() || seen.len() >= request_limit || !authority.uri_authorized() {
+                    if pending.is_some() || ledger.is_none() || seen.len() >= request_limit || !authority.uri_authorized() {
                         bounded(conn.reply_error(&h, NOT_ALLOWED, &"HTTPS portal unavailable or not independently authorized")).await?; continue;
                     }
                     let Ok(request) = open_uri::parse(&msg, sender) else {
@@ -779,7 +863,24 @@ fn service_thread(
                     continue;
                 }
                 if path == DESKTOP && interface == CHOOSER && authority.manifest.live_file_chooser_files_v1() && matches!(member, "OpenFile" | "SaveFile") {
-                    if pending.is_some() || seen.len() >= request_limit {
+                    // The application may call immediately at exec. The
+                    // existing registry deliberately publishes only after
+                    // bwrap spawn; wait a short bounded time for its actual
+                    // host endpoint, never export while it is absent.
+                    let ready=if let Some((endpoint,_))=control.as_ref() {
+                        tokio::time::timeout(Duration::from_secs(3),async {
+                            while !endpoint.active() && !endpoint.closed() && !fatal.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                            endpoint.active()
+                        }).await.unwrap_or(false)
+                    }else{false};
+                    if !ready {
+                        bounded(conn.reply_error(&h, NOT_ALLOWED, &"live file review endpoint unavailable")).await?;
+                        continue;
+                    }
+                    let endpoint=control.as_ref().ok_or("missing live review endpoint")?.0.clone();
+                    if pending.is_some() || ledger.is_none() || seen.len() >= request_limit {
                         bounded(conn.reply_error(&h, NOT_ALLOWED, &"one pending request or instance request quota exceeded")).await?; continue;
                     }
                     let Ok(request) = files::parse(&msg, sender, member == "SaveFile") else {
@@ -790,13 +891,14 @@ fn service_thread(
                     }
                     let req = request.path.clone();
                     if !seen.insert(req.clone()) { bounded(conn.reply_error(&h, INVALID, &"request handle already used")).await?; continue; }
+                    ledger.as_mut().expect("available live ledger").invalidate_review();
                     let handle = OwnedObjectPath::try_from(req.as_str())?;
                     bounded(conn.reply(&h, &handle)).await?;
                     let gate = Arc::new(LiveMutationGate::new());
                     pending = Some(Pending {sender: sender.to_owned(), path: req, gate: Arc::clone(&gate), closed: false, closing: None, is_uri: false});
                     let tx = tx.clone();
                     scope.spawn(move || {
-                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| files.choose(authority, request, &gate, fatal))).unwrap_or_else(|_| {
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| files.choose(authority, request, &endpoint, &gate, fatal))).unwrap_or_else(|_| {
                             fatal.store(true, Ordering::Release);
                             Outcome::Fatal
                         });
@@ -805,7 +907,7 @@ fn service_thread(
                     continue;
                 }
                 if path == DESKTOP && interface == CHOOSER && member == "OpenFile" && let Some(view) = view {
-                    if pending.is_some() || seen.len() >= request_limit {
+                    if pending.is_some() || ledger.is_none() || seen.len() >= request_limit {
                         bounded(conn.reply_error(&h, NOT_ALLOWED, &"one pending request or instance request quota exceeded")).await?;
                         continue;
                     }

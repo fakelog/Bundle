@@ -1644,6 +1644,7 @@ fn launch_payload(
     // Run the exact original guarded spawn and supervision while the private
     // live service exists. Its lifetime never outlasts this one application,
     // including a failed pre-spawn witness or failed supervisor wait.
+    let live_review_required = manifest.live_file_chooser_files_v1();
     let run = || -> Result<i32> {
         let mut child = access.start_checked(
             required_signer,
@@ -1737,18 +1738,57 @@ fn launch_payload(
             super::supervisor::stop_owned_child(&mut child)?;
             return Err(error);
         }
-        // Keep supervising even if optional registration fails. Only a real
-        // spawned child can have an instance record, never a consent dialog.
-        let lease = match bundle_permissions::instances::SupervisorLease::register(
-            original.0, original.1,
-        ) {
+        // Only a real spawned child can have an instance record, never a
+        // consent dialog. The files-v1 broker requires this live review
+        // transport before allowing any file requests.
+        let registration = if live_review_required {
+            bundle_permissions::instances::SupervisorLease::register_live(original.0, original.1)
+        } else {
+            bundle_permissions::instances::SupervisorLease::register(original.0, original.1)
+        };
+        let lease = match registration {
             Ok(lease) => Some(lease),
             Err(error) => {
+                if live_review_required {
+                    super::supervisor::stop_owned_child(&mut child)?;
+                    return Err("live file instance lease unavailable".into());
+                }
                 eprintln!("instance control unavailable: {error}");
                 None
             }
         };
-        let status = signals.wait(&mut child, lease, || {
+        let live_control = if live_review_required {
+            let registered = (|| {
+                let endpoint = live_broker
+                    .as_ref()
+                    .and_then(|broker| broker.control_endpoint())
+                    .ok_or("missing live file review endpoint")?;
+                let profile = live_broker
+                    .as_ref()
+                    .and_then(|broker| broker.control_profile())
+                    .ok_or("missing exact live review profile")?;
+                if profile.as_raw_fd() != original.0.as_raw_fd() {
+                    return Err("live review profile fd differs".into());
+                }
+                lease
+                    .as_ref()
+                    .ok_or("missing live instance lease")?
+                    .live_control(profile, endpoint)
+            })();
+            match registered {
+                Ok(server) => Some(server),
+                Err(_) => {
+                    super::supervisor::stop_owned_child(&mut child)?;
+                    return Err("live file review transport unavailable".into());
+                }
+            }
+        } else {
+            None
+        };
+        let status = signals.wait(&mut child, lease, live_review_required, || {
+            if let Some(server) = &live_control {
+                server.check()?;
+            }
             if let Some(broker) = &live_broker {
                 broker.check_serving()?;
             }
@@ -1760,6 +1800,7 @@ fn launch_payload(
             // lost broker. Never keep an unsupervised live recipient mounted.
             super::supervisor::stop_owned_child(&mut child)?;
         }
+        drop(live_control);
         let status = status?;
         // Hold proxy control, child, canonical upstream and exact output pins
         // for this application lifetime; Drop terminates the trusted proxy.

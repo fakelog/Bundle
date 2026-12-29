@@ -2172,7 +2172,11 @@ pub use profile_transfer::transfer_profile;
 mod instances;
 mod shared;
 mod snapshot;
-pub use instances::{InstanceReport, InstanceTarget, StopReport, instances, stop_instances};
+pub use instances::{
+    InstanceReport, InstanceTarget, LiveInspectReport, LiveInventoryReport, LiveRevokeReport,
+    StopReport, instances, live_files_inspect, live_files_inventory, live_files_revoke,
+    stop_instances,
+};
 
 pub fn check(file: &mut std::fs::File) -> Result<&'static str> {
     let mut image = snapshot::snapshot(file)?;

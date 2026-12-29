@@ -84,6 +84,7 @@ mod folder_source;
 pub mod protected_paths;
 pub use account::{account_home, account_home_path, managed_data_home};
 pub mod instances;
+pub mod live_control;
 mod portal;
 #[cfg(feature = "portal-service")]
 pub use portal::{confirm_publisher, serve_portal};

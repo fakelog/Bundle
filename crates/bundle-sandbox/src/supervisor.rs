@@ -34,14 +34,21 @@ impl Signals {
         &self,
         child: &mut Child,
         mut control: Option<bundle_permissions::instances::SupervisorLease>,
+        control_required: bool,
         check_in_process_service: impl Fn() -> Result<()>,
     ) -> Result<ExitStatus> {
+        if control_required && control.is_none() {
+            return Err("required instance lease unavailable".into());
+        }
         let mut deadline = None;
         let mut cooperative_deadline = None;
         let child_pidfd = if control.is_some() {
             match own_child_pidfd(child) {
                 Ok(fd) => Some(fd),
                 Err(error) => {
+                    if control_required {
+                        return Err("required instance control unavailable".into());
+                    }
                     eprintln!("instance control unavailable: {error}");
                     control = None;
                     None
@@ -91,12 +98,18 @@ impl Signals {
                                     Some(Instant::now() + Duration::from_secs(5));
                             }
                             Err(error) => {
+                                if control_required {
+                                    return Err("required instance control unavailable".into());
+                                }
                                 eprintln!("instance control unavailable: {error}");
                                 control = None;
                             }
                         },
                         Ok(false) => {}
                         Err(error) => {
+                            if control_required {
+                                return Err("required instance control unavailable".into());
+                            }
                             eprintln!("instance control unavailable: {error}");
                             control = None;
                         }
@@ -108,6 +121,9 @@ impl Signals {
                     match signal_owned_child(fd, libc::SIGKILL) {
                         Ok(()) => return Ok(child.wait()?),
                         Err(error) => {
+                            if control_required {
+                                return Err("required instance control unavailable".into());
+                            }
                             eprintln!("instance control unavailable: {error}");
                             control = None;
                             cooperative_deadline = None;
@@ -261,7 +277,12 @@ mod tests {
         // No global signal handler changes in a parallel unit test.
         let signals = Signals(Vec::new());
         let error = signals
-            .wait(&mut child, None, || Err("service health lost".into()))
+            .wait(
+                &mut child,
+                None,
+                false,
+                || Err("service health lost".into()),
+            )
             .unwrap_err();
         assert_eq!(error.to_string(), "service health lost");
         assert!(!child.try_wait().unwrap().unwrap().success());

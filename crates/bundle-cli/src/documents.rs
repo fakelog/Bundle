@@ -1,5 +1,6 @@
 //! Document management is a host operation. Never launch or mount the package.
 mod choose_many;
+mod live;
 
 use super::{expected_digest, text};
 use bundle_core::{Permission, Result};
@@ -19,7 +20,10 @@ pub(super) const HELP: &str = "  bundle documents choose [--sha256 DIGEST] FILE 
   bundle documents workspaces list FILE [--json]
   bundle documents [folders|writable|workspaces] inventory --sha256 DIGEST FILE --json
   bundle documents [folders|writable|workspaces] inspect --sha256 DIGEST FILE DOC_ID --json
-  bundle documents [folders|writable|workspaces] revoke --sha256 DIGEST --if-entry-state TOKEN FILE DOC_ID --json";
+  bundle documents [folders|writable|workspaces] revoke --sha256 DIGEST --if-entry-state TOKEN FILE DOC_ID --json
+  bundle documents live inventory --sha256 DIGEST FILE --json
+  bundle documents live inspect --sha256 DIGEST FILE INSTANCE GRANT --json
+  bundle documents live revoke --sha256 DIGEST --if-entry-state TOKEN FILE INSTANCE GRANT --json";
 
 fn list(path: &Path, json: bool, permission: Permission) -> Result<()> {
     let mut file = if permission == Permission::DocumentFoldersWrite {
@@ -359,6 +363,11 @@ fn exact_review(
 }
 
 pub(super) fn command(args: &[OsString]) -> Result<()> {
+    if let [scope, rest @ ..] = args
+        && scope == "live"
+    {
+        return live::command(rest);
+    }
     let (permission, args) = match args {
         [scope, rest @ ..] if scope == "writable" => (Permission::DocumentsWrite, rest),
         [scope, rest @ ..] if scope == "folders" => (Permission::DocumentFolders, rest),
