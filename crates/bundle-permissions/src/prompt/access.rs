@@ -598,8 +598,7 @@ impl<'p> LaunchAccess<'p> {
     #[doc(hidden)]
     pub fn prepare_live_file_chooser(&self) -> Result<super::live_file_chooser::Broker<'p>> {
         if self.selected.is_some()
-            || !(self.manifest.live_file_chooser_directory_write_v1()
-                || self.manifest.open_uri_https())
+            || !(self.manifest.live_file_chooser_enabled() || self.manifest.open_uri_https())
         {
             return Err("expected an ordinary opt-in live FileChooser launch".into());
         }

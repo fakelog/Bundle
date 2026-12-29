@@ -31,7 +31,7 @@ Flatpak API**. Цель — стандартные интерфейсы прил
 
 | Интерфейс | Поддержка в текущей разработке |
 | --- | --- |
-| [FileChooser](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html) | **Host, поднабор**: явный `OpenFile` (файлы и папки), `SaveFile` (отдельный редактируемый документ/выбор имени). [Выбор writable-папки при запуске](workspaces.md) монтирует только выбранный каталог портала. **App, начальный поднабор**: [live FileChooser](live-file-chooser.md) — `directory-write-v1`, `OpenFile` только для одного writable-каталога, свойства версии 3 и `Request.Response`/`Close`, изолированное представление для одного экземпляра. `SaveFile`, `SaveFiles` и выбор отдельных файлов из работающего приложения отсутствуют. Принимаются только ограниченные toolkit-shaped подсказки (пустые фильтры и варианты, пустая надпись, корректный `current_folder`); они не становятся полномочием выбора, а остальные опции отклоняются. |
+| [FileChooser](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html) | **Host, поднабор**: явный `OpenFile` (файлы и папки), `SaveFile` (отдельный редактируемый документ/выбор имени). [Выбор writable-папки при запуске](workspaces.md) монтирует только выбранный каталог портала. **App, начальный поднабор**: [live FileChooser](live-file-chooser.md) — `directory-write-v1`, `OpenFile` только для одного writable-каталога, свойства версии 3 и `Request.Response`/`Close`, изолированное представление для одного экземпляра. Отдельный [`files-v1`](live-files.md) поддерживает `OpenFile` для 1–16 обычных файлов только на чтение (`documents`), а также `SaveFile` для существующего файла или нового имени (`documents-write`). Независимые временные получатели, без монтирования рабочей папки. `SaveFiles` отсутствует; точечный отзыв записи при продолжающем работать приложении ещё не реализован. Принимаются только ограниченные toolkit-shaped подсказки: у папок пустые фильтры и варианты; в `files-v1` также ограниченные glob/MIME фильтры и `current_filter`. Подсказки не становятся полномочием выбора; остальные опции отклоняются. |
 | [Documents](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Documents.html) | **Host, поднабор**: проверенные явные экспорты, получение FUSE-представлений и точные отзывы. Четыре отдельные области `documents`, `document-folders`, `documents-write`, `document-folders-write`; [profile-v2](document-recipient-profile-v2.md). Новое временное представление live-режима не переиспользует сохранённые разрешения. Это не предоставление приложениям всего интерфейса Documents D-Bus. |
 | [Settings](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Settings.html) | **App, поднабор**: вне приватного брокера работают существующие `Read`, `ReadOne`, `ReadAll` и входящий `SettingChanged` через [узкий фильтр](filtered-bus.md) по выданному `desktop-settings`. В приватном брокере (live FileChooser или отдельный OpenURI) собственный API версии 2 обслуживает только пять стандартизованных ключей `org.freedesktop.appearance`: `color-scheme`, `contrast`, `reduced-motion`, `accent-color`, `button-placement`. Требуется отдельная сохранённая выдача `desktop-settings` на момент запуска; собственный проверенный снимок, локальные методы/свойства и восстановленные сигналы об изменениях, а не передача D-Bus-сообщений хосту. Совместимость конкретных клиентов ещё не подтверждена. |
 | [OpenURI](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.OpenURI.html) | **App, поднабор**: один метод `OpenURI` приватного брокера для ограниченных HTTPS-адресов. Отдельный optional `open-uri-https`, проверенная сборка и согласие на точный адрес при каждом вызове; не даёт `network` или доступа к документам. Доступен автономно (`local_profile = "native-v1"`, без workspace) или как независимая область рядом с live FileChooser. Нет FD-методов `OpenFile`/`OpenDirectory`, запуска произвольных обработчиков или иных схем. [Ограничения и нативная приёмка GIO/Qt](open-uri.md). |
@@ -46,8 +46,10 @@ Flatpak API**. Цель — стандартные интерфейсы прил
 попыткой выдачи или после отправки запроса на экспорт проверка выдачи не завершена
 достоверно, реализация останавливает экземпляр и пытается отозвать его записи: отзыв
 имени сам по себе не закрывает ранее открытые файловые дескрипторы. Успех Close
-в таком случае не обещается. Он не совмещается с другими
-декларациями документов, `managed_launch_actions`, `notifications`, `network`
+в таком случае не обещается. Режим `directory-write-v1` не совмещается с другими
+декларациями документов. Режим `files-v1` вместо этого требует optional
+`documents` и/или `documents-write`, без folder scopes. Оба несовместимы с
+`managed_launch_actions`, `notifications`, `network`
 и `x11`. Отдельно сохранённое optional `desktop-settings` теперь может
 сочетаться с live-режимом: без выдачи обработчик не создаётся, при изменении
 проверенного локального разрешения/издателя прекращается выдача новых данных.
@@ -62,12 +64,12 @@ Flatpak API**. Цель — стандартные интерфейсы прил
 Ни один из режимов не означает полного
 доступа к файловой системе или стандартной поддержке всех методов FileChooser.
 
-**Статус целевых графических/FUSE-проверок workspace, live FileChooser и OpenURI: NOT
+**Статус целевых графических/FUSE-проверок workspace, live FileChooser (папки и файлы) и OpenURI: NOT
 RUN в среде разработки.** Нужна одноразовая реальная VM (см. сценарии
 [workspace-vm.sh](../tests/workspace-vm.sh) и
 [live-filechooser-vm.sh](../tests/live-filechooser-vm.sh), а также отдельный
 сценарий [GTK3](../tests/live-gtk3-filechooser-vm.sh), в том числе опциональная
-проверка Appearance Settings), и [нативный OpenURI с гостевым HTTPS-обработчиком](open-uri.md). Не считать успешную
+проверка Appearance Settings), [GTK3 для файлов и сохранения](../tests/live-files-vm.sh) и [нативный OpenURI с гостевым HTTPS-обработчиком](open-uri.md). Не считать успешную
 сборку, unit-тесты, offscreen GUI или mock D-Bus доказательством работы с
 реальными порталами или IDE.
 
@@ -80,7 +82,7 @@ RUN в среде разработки.** Нужна одноразовая ре
   идентификации посредством cgroup.
 - [Request](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Request.html):
   используется хостом для системных диалогов, в начальном live-режиме — также
-  как API приложения для выбора папки и отдельно для открытия HTTPS-ссылки. Отдельный статус поддержки
+  как API приложения для выбора папки/файлов и отдельно открытия HTTPS-ссылки. Отдельный статус поддержки
   для каждого нового интерфейса.
 - [Session](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Session.html):
   общий протокол длительных сессий; приложениям пока не предоставляется.
@@ -148,9 +150,7 @@ IDE/обычным desktop, L: полезно специализированны
 1. **Довести FileChooser до проверяемого стандартного клиентского API**.
    Сначала реальный интерактивный тест текущих режимов: повторные запросы,
    отмена, завершение, изоляция параллельных экземпляров, отсутствие старых
-   выдач у нового экземпляра. Затем `OpenFile` (read-only файлы, отдельный
-   выбор папки, multiple и согласованные стандартные опции), `SaveFile` и
-   `SaveFiles`, с явной моделью записи и наблюдаемыми ошибками. Никаких
+   выдач у нового экземпляра. Довести проверку нового поднабора `files-v1` (OpenFile read-only, multiple и SaveFile), затем расширить стандартные опции и `SaveFiles`; отдельно реализовать проверяемый точечный отзыв [временных записей](live-file-grant-review-design.md). Никаких
    автоматических переходов от чтения к записи. Проверить как стандартные
    GTK/Qt диалоги, так и Electron/IDE, реально использующие портал. Сохранить
    [FileChooser](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html)

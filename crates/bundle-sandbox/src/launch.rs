@@ -457,7 +457,8 @@ fn launch_payload(
     // even before staging the first setup-only sealed-copy duplicate.
     access.validate_portal_local()?;
     let live_file_chooser = manifest.live_file_chooser_directory_write_v1();
-    let private_portal = live_file_chooser || manifest.open_uri_https();
+    let live_files = manifest.live_file_chooser_files_v1();
+    let private_portal = manifest.live_file_chooser_enabled() || manifest.open_uri_https();
     if private_portal {
         // A dedicated isolated bus/recipient pair is not an aggregate grant,
         // a previously selected workspace, or a proxy for the host session.
@@ -466,7 +467,7 @@ fn launch_payload(
         manifest.validate()?;
         if required_signer.is_none()
             || !access.requires_native_local_profile()
-            || (live_file_chooser && !access.document_recipient_profile_v2())
+            || (manifest.live_file_chooser_enabled() && !access.document_recipient_profile_v2())
             || explicit.is_some()
             || access.selected_document_view().is_some()
             || access.selected_folder().is_some()
@@ -711,12 +712,38 @@ fn launch_payload(
         {
             return Err("invalid private portal staging descriptors".into());
         }
+        let read_expected = live_files && manifest.builtins().any(|p| p == Permission::Documents);
+        let write_expected =
+            live_files && manifest.builtins().any(|p| p == Permission::DocumentsWrite);
+        if broker.read_view().is_some() != read_expected
+            || broker.write_view().is_some() != write_expected
+            || broker
+                .read_view()
+                .map(|v| v.metadata())
+                .transpose()?
+                .is_some_and(|m| !m.is_dir())
+            || broker
+                .write_view()
+                .map(|v| v.metadata())
+                .transpose()?
+                .is_some_and(|m| !m.is_dir())
+        {
+            return Err("invalid private live file staging descriptors".into());
+        }
+        let read = broker
+            .read_view()
+            .map(|v| exclusion.duplicate_setup(v))
+            .transpose()?;
+        let write = broker
+            .write_view()
+            .map(|v| exclusion.duplicate_setup(v))
+            .transpose()?;
         let socket = exclusion.duplicate_setup(broker.socket())?;
         let view = broker
             .view()
             .map(|file| exclusion.duplicate_setup(file))
             .transpose()?;
-        Some((broker, socket, view))
+        Some((broker, socket, view, read, write))
     } else {
         None
     };
@@ -807,7 +834,7 @@ fn launch_payload(
     } else {
         None
     };
-    let live_broker = if let Some((broker, socket, view)) = live_broker {
+    let live_broker = if let Some((broker, socket, view, read, write)) = live_broker {
         command.args(["--ro-bind-fd", &socket.as_raw_fd().to_string(), "/bus"]);
         super::mount::inherit(&mut command, socket);
         if let Some(view) = view {
@@ -817,6 +844,22 @@ fn launch_payload(
                 "/bundle-live-doc",
             ]);
             super::mount::inherit(&mut command, view);
+        }
+        if let Some(read) = read {
+            command.args([
+                "--ro-bind-fd",
+                &read.as_raw_fd().to_string(),
+                "/bundle-live-read",
+            ]);
+            super::mount::inherit(&mut command, read);
+        }
+        if let Some(write) = write {
+            command.args([
+                "--bind-fd",
+                &write.as_raw_fd().to_string(),
+                "/bundle-live-write",
+            ]);
+            super::mount::inherit(&mut command, write);
         }
         Some(broker)
     } else {
@@ -1272,6 +1315,20 @@ fn launch_payload(
             "--bind",
             "/bundle-live-doc",
             &format!("{runtime}/bundle-live-doc"),
+        ]);
+    }
+    if live_files && manifest.builtins().any(|p| p == Permission::Documents) {
+        command.args([
+            "--ro-bind",
+            "/bundle-live-read",
+            &format!("{runtime}/bundle-live-read"),
+        ]);
+    }
+    if live_files && manifest.builtins().any(|p| p == Permission::DocumentsWrite) {
+        command.args([
+            "--bind",
+            "/bundle-live-write",
+            &format!("{runtime}/bundle-live-write"),
         ]);
     }
     if let Some((_, virtual_path)) = selected_copy {

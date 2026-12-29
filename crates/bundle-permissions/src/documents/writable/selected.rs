@@ -636,6 +636,14 @@ impl WriteSource {
         }
         Ok(())
     }
+    pub(in crate::documents) fn check_live_write(&self) -> Result<()> {
+        // Live SaveFile is runtime-only, never a host-read witness.
+        if !self.ctx.is_profile_v2() || self.ctx.exclusion().is_none() || self.host.is_some() {
+            return Err("live writable file requires active native profile".into());
+        }
+        self.check(true)
+    }
+
     // Copy-only callers may refuse the actual HOME mount before descending
     // below it. The existing writer uses the original no-op check.
     fn open_checked(
@@ -997,6 +1005,45 @@ fn selected_uri(message: &Message, owner: &str, request: &str) -> Result<Option<
         return Err(INVALID.into());
     }
     Ok(Some(uri))
+}
+
+/// Strict one-file response to the native host SaveFile picker. No raw
+/// selection metadata or opaque URI is returned outside Documents code.
+pub(in crate::documents) fn live_save_response(
+    message: &Message,
+    owner: &str,
+    request: &str,
+    caller: &str,
+) -> Result<PathBuf> {
+    let h = message.header();
+    let body = message.body();
+    if !bus::authentic(message, MessageType::Signal, owner)
+        || h.path().is_none_or(|p| p.as_str() != request)
+        || h.destination().is_none_or(|d| d.as_str() != caller)
+        || h.interface().is_none_or(|i| i.as_str() != REQUEST)
+        || h.member().is_none_or(|m| m.as_str() != "Response")
+        || h.unix_fds().unwrap_or(0) != 0
+        || body.len() > 64 * 1024
+        || body.signature() != &zbus::signature!("(ua{sv})")
+    {
+        return Err("unexpected live SaveFile response".into());
+    }
+    body.validate()?;
+    let (code, mut results): (u32, PickerResults) = body.deserialize()?;
+    if code == 1 {
+        return Err(portal::PickerCancelled.into());
+    }
+    if code != 0 {
+        return Err("host SaveFile selection failed".into());
+    }
+    let uris = Vec::<String>::try_from(results.0.remove("uris").ok_or(INVALID)?)?;
+    let [uri]: [String; 1] = uris.try_into().map_err(|_| invalid())?;
+    if uri.len() > MAX_URI {
+        return Err(INVALID.into());
+    }
+    let path = portal::read::local_uri(&uri)?;
+    validate_path(&path)?;
+    Ok(path)
 }
 
 async fn picker(
@@ -2157,5 +2204,48 @@ impl Export {
             ),
         )
         .map_err(|_| FAILED.into())
+    }
+}
+
+#[cfg(test)]
+mod live_save_response_tests {
+    use super::*;
+
+    #[test]
+    fn live_write_chooser_requires_exact_host_request_and_one_local_file() {
+        let path = "/org/freedesktop/portal/desktop/request/1_42/bundle_test";
+        let message = |code: u32, uris: Vec<&str>| {
+            Message::signal(path, REQUEST, "Response")
+                .sender(":1.9")
+                .destination(":1.42")
+                .build(&(code, HashMap::from([("uris", Variant::from(uris))])))
+                .unwrap()
+        };
+        let valid = message(0, vec!["file:///home/guest/Documents/new%20file.txt"]);
+        assert_eq!(
+            live_save_response(&valid, ":1.9", path, ":1.42").unwrap(),
+            PathBuf::from("/home/guest/Documents/new file.txt")
+        );
+        for (owner, handle, recipient) in [
+            (":1.8", path, ":1.42"),
+            (":1.9", "/other", ":1.42"),
+            (":1.9", path, ":1.43"),
+        ] {
+            assert!(live_save_response(&valid, owner, handle, recipient).is_err());
+        }
+        assert!(
+            live_save_response(&message(1, vec![]), ":1.9", path, ":1.42")
+                .unwrap_err()
+                .is::<portal::PickerCancelled>()
+        );
+        for uris in [
+            vec![],
+            vec!["file:///home/a", "file:///home/b"],
+            vec!["https://example.org/test.txt"],
+            vec!["file:///home/foo%2fbar"],
+            vec!["file:///home/.hidden"],
+        ] {
+            assert!(live_save_response(&message(0, uris), ":1.9", path, ":1.42").is_err());
+        }
     }
 }

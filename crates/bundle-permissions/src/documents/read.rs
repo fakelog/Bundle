@@ -4,6 +4,8 @@
 mod batch;
 mod existing;
 pub(crate) mod folder;
+pub(crate) mod live;
+pub(crate) mod live_write;
 pub(super) use batch::decode_many;
 pub(crate) use batch::{commit_many, launch_views, rollback_many, select_many};
 pub use existing::validate_existing_document_id;

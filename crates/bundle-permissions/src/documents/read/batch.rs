@@ -110,10 +110,10 @@ pub(crate) fn select_many(
 }
 
 type PinnedView = (Arc<File>, File);
-struct Entry<'a> {
-    id: &'a str,
-    source: &'a Source,
-    previous: Option<&'a PinnedView>,
+pub(super) struct Entry<'a> {
+    pub(super) id: &'a str,
+    pub(super) source: &'a Source,
+    pub(super) previous: Option<&'a PinnedView>,
 }
 
 #[derive(Debug)]
@@ -129,7 +129,7 @@ impl std::error::Error for InventoryChanged {}
 
 // All entries come from one authenticated bus lifetime and one actual FUSE
 // directory. Do not assemble independent single-file results into a batch.
-async fn verify_view(
+pub(super) async fn verify_view(
     session: &Session,
     app: &str,
     entries: &[Entry<'_>],

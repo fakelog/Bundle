@@ -313,6 +313,11 @@ fn exact_review(
         }
     }
     let package = verified_review_package(path, digest)?;
+    if package.manifest.live_file_chooser_files_v1() {
+        return Err(
+            "files-v1 uses transient instance grants, not persistent document entries".into(),
+        );
+    }
     match action {
         ReviewAction::Inventory => {
             let report =

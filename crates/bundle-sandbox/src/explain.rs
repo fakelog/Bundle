@@ -204,7 +204,7 @@ pub fn observe(
                 "Exact saved grant and trusted per-request HTTPS confirmation in a private broker. No host handler contacted.",
             ),
             DesktopSettings
-                if manifest.live_file_chooser_directory_write_v1() || manifest.open_uri_https() =>
+                if manifest.live_file_chooser_enabled() || manifest.open_uri_https() =>
             {
                 Observation::new(
                     Dynamic,

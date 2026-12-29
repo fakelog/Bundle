@@ -1,5 +1,6 @@
 //! Write authority is deliberately separate from the read-only portal flow.
 pub(crate) mod selected;
+pub(crate) use super::read::live_write as live;
 use super::{
     DOC_PATH, DOCUMENTS, Results, Selection, account_home, activate, bus, choose, filesystem,
     listed_ids, mount_point, needs_version, printable_id, revoke_rights,

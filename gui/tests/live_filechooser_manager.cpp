@@ -31,8 +31,9 @@ int main(int argc, char **argv) {
             && (manager->findChild<QLabel *>("packageId") || error->isVisible());
     }), "manager report did not settle");
     const bool withSettings = mode == "settings-off" || mode == "settings-on";
-    const bool withUri = mode == "uri-off" || mode == "uri-on" || mode == "uri-live";
-    if (mode != "valid" && !withSettings && !withUri) {
+    const bool withFiles = mode == "files-read" || mode == "files-write" || mode == "files-both" || mode == "files-uri-settings";
+    const bool withUri = mode == "uri-off" || mode == "uri-on" || mode == "uri-live" || mode == "files-uri-settings";
+    if (mode != "valid" && !withSettings && !withUri && !withFiles) {
         require(error->isVisible() && !manager->findChild<QLabel *>("packageId"),
                 "malformed live chooser declaration was accepted");
         return 0;
@@ -41,7 +42,16 @@ int main(int argc, char **argv) {
     const QString key = "document-folders-write";
     require(!button("grant-" + key) && !button("revoke-" + key) && !button("retry-" + key)
         && !button("portal-items-" + key), "live rights were shown as a persisted scope");
-    bool describesLive = false, scopeFound = false, describesSettings = false;
+    if (withFiles) {
+        for (const auto &fileScope : {QString("documents"), QString("documents-write")}) {
+            require(!button("grant-" + fileScope) && !button("revoke-" + fileScope)
+                && !button("retry-" + fileScope) && !button("portal-items-" + fileScope),
+                "live file scope masquerades as persistent file access");
+        }
+        require(!button("choose-many") && !button("reserve"),
+                "live chooser offered host persistent selection");
+    }
+    bool describesLive = false, scopeFound = false, describesSettings = false, describesFiles = false;
     if (withUri) {
         require((button("grant-open-uri-https") != nullptr) == (mode != "uri-on")
             && (button("revoke-open-uri-https") != nullptr) == (mode == "uri-on"),
@@ -50,8 +60,8 @@ int main(int argc, char **argv) {
         require(!button("grant-open-uri-https") && !button("revoke-open-uri-https"),
                 "undeclared OpenURI became a permission action");
     }
-    if (withSettings || mode == "uri-off") {
-        require((button("grant-desktop-settings") != nullptr) == (mode == "settings-off" || mode == "uri-off")
+    if (withSettings || mode == "uri-off" || mode == "files-uri-settings") {
+        require((button("grant-desktop-settings") != nullptr) == (mode == "settings-off" || mode == "uri-off" || mode == "files-uri-settings")
             && (button("revoke-desktop-settings") != nullptr) == (mode == "settings-on"),
             "Settings consent must be independent of live folder selection");
     } else {
@@ -61,13 +71,15 @@ int main(int argc, char **argv) {
     for (const auto *label : manager->findChildren<QLabel *>()) {
         describesLive |= label->text().contains("Доступ изолирован для этого экземпляра");
         scopeFound |= label->text() == "Редактирование выбранной папки проекта";
+        describesFiles |= label->text().contains("Нет сохранённой выдачи; каждый запрос требует нового выбора");
         describesSettings |= label->text().contains("через приватный XDG-брокер, без прямого доступа к шине хоста");
         require(!label->text().contains("--bundle-edit-folder"),
                 "live chooser suggested unrelated stage-1 launch argument");
     }
-    const bool expectChooser = !withUri || mode == "uri-live";
+    const bool expectChooser = (!withUri && !withFiles) || mode == "uri-live";
     require(describesLive == expectChooser && scopeFound == expectChooser,
             "live chooser mode and transient lifetime mismatch");
-    require(describesSettings == (withSettings || mode == "uri-off"), "private Settings scope description mismatch");
+    require(describesFiles == withFiles, "live file declaration description mismatch");
+    require(describesSettings == (withSettings || mode == "uri-off" || mode == "files-uri-settings"), "private Settings scope description mismatch");
     return 0;
 }

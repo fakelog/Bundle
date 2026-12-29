@@ -177,6 +177,8 @@ where
 pub enum LiveFileChooser {
     #[serde(rename = "directory-write-v1")]
     DirectoryWriteV1,
+    #[serde(rename = "files-v1")]
+    FilesV1,
 }
 
 fn deserialize_live_file_chooser<'de, D>(
@@ -189,9 +191,10 @@ where
     let value = String::deserialize(deserializer)?;
     match value.as_str() {
         "directory-write-v1" => Ok(Some(LiveFileChooser::DirectoryWriteV1)),
+        "files-v1" => Ok(Some(LiveFileChooser::FilesV1)),
         _ => Err(serde::de::Error::unknown_variant(
             &value,
-            &["directory-write-v1"],
+            &["directory-write-v1", "files-v1"],
         )),
     }
 }
@@ -370,6 +373,16 @@ impl Manifest {
         )
     }
 
+    /// A private per-instance portal may select ordinary files, without a
+    /// workspace declaration or a preselected persistent Documents grant.
+    pub const fn live_file_chooser_files_v1(&self) -> bool {
+        matches!(self.live_file_chooser, Some(LiveFileChooser::FilesV1))
+    }
+
+    pub const fn live_file_chooser_enabled(&self) -> bool {
+        self.live_file_chooser.is_some()
+    }
+
     /// Whether this manifest declares the private HTTPS handoff interface.
     /// This is not a saved grant and never authorizes dispatching a URI.
     pub fn open_uri_https(&self) -> bool {
@@ -496,15 +509,29 @@ impl Manifest {
         {
             return Err("managed_launch_actions = permission-workspace-v1 requires document_recipient = profile-v2 and grouped optional document-folders-write".into());
         }
-        let live_chooser = self.live_file_chooser_directory_write_v1();
+        let live_chooser = self.live_file_chooser_enabled();
+        let live_files = self.live_file_chooser_files_v1();
         if self.open_uri_https() && !live_chooser && !self.profile_contract().documents_disabled() {
             return Err("standalone open-uri-https requires local_profile = native-v1".into());
         }
-        if live_chooser && (!self.document_recipient_profile_v2() || !workspace) {
+        if self.live_file_chooser_directory_write_v1()
+            && (!self.document_recipient_profile_v2() || !workspace)
+        {
             return Err("live_file_chooser = directory-write-v1 requires document_recipient = profile-v2 and grouped optional document-folders-write".into());
         }
+        if live_files
+            && (!self.document_recipient_profile_v2()
+                || !self
+                    .permission
+                    .as_ref()
+                    .is_some_and(|r| r.optional.documents || r.optional.documents_write))
+        {
+            return Err("live_file_chooser = files-v1 requires document_recipient = profile-v2 and grouped optional documents or documents-write".into());
+        }
         if live_chooser || self.open_uri_https() {
-            let mode = if live_chooser {
+            let mode = if live_files {
+                "live_file_chooser = files-v1"
+            } else if live_chooser {
                 "live_file_chooser = directory-write-v1"
             } else {
                 "open-uri-https"
@@ -519,13 +546,17 @@ impl Manifest {
             for permission in self.builtins() {
                 if matches!(
                     permission,
-                    Permission::Documents
-                        | Permission::DocumentFolders
-                        | Permission::DocumentsWrite
+                    Permission::DocumentFolders
                         | Permission::Notifications
                         | Permission::Network
                         | Permission::X11
-                ) {
+                ) || (!live_files
+                    && matches!(
+                        permission,
+                        Permission::Documents | Permission::DocumentsWrite
+                    ))
+                    || (live_files && permission == Permission::DocumentFoldersWrite)
+                {
                     return Err(format!("{mode} conflicts with {}", permission.name()).into());
                 }
             }

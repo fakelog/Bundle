@@ -137,7 +137,7 @@ pub fn explain_permissions_with_scratch(
     let system_app = diagnosis::observe(&input, file, &package);
     let tree = package.filesystem == bundle_fs::tree::NAME;
     let manifest = &package.manifest;
-    let live_file_chooser = manifest.live_file_chooser_directory_write_v1();
+    let live_file_chooser = manifest.live_file_chooser_enabled();
     let legacy = manifest.permission.is_none();
     let unsigned_required_x11 = package.publisher.is_none() && manifest.required(Permission::X11);
     let unsigned_required_cups = package.publisher.is_none() && manifest.required(Permission::Cups);
@@ -248,10 +248,18 @@ pub fn explain_permissions_with_scratch(
         } else {
             None
         };
-        let state = view
-            .as_ref()
-            .and_then(|v| v.scope_status(&scope).ok())
-            .filter(|_| builtin.is_some() || mode.is_some());
+        let ephemeral_file = manifest.live_file_chooser_files_v1()
+            && matches!(
+                builtin,
+                Some(Permission::Documents | Permission::DocumentsWrite)
+            );
+        let state = if outside && ephemeral_file {
+            Some((false, None))
+        } else {
+            view.as_ref()
+                .and_then(|v| v.scope_status(&scope).ok())
+                .filter(|_| builtin.is_some() || mode.is_some())
+        };
         let device_access = mode.as_ref().map(|m| m.as_str());
         let selected_path_count = match &mode {
             Some(bundle_permissions::DeviceGrantMode::SelectedPaths(paths)) => Some(paths.len()),
@@ -394,15 +402,17 @@ pub fn explain_permissions_with_scratch(
     let proxy_required = granted.contains(Permission::Notifications.name())
         && !explain::resource_optional(manifest, Permission::Notifications);
     for row in &mut rows {
-        if live_file_chooser
-            && row.scope == Permission::DocumentFoldersWrite.name()
+        if ((manifest.live_file_chooser_directory_write_v1()
+            && row.scope == Permission::DocumentFoldersWrite.name())
+            || (manifest.live_file_chooser_files_v1()
+                && matches!(row.scope.as_str(), "documents" | "documents-write")))
             && outside
             && row.decision != "state_error"
         {
             row.fact = "dynamic_unchecked";
             row.effect = "unverified";
             row.reason_code = "live_file_chooser_confirmation_required";
-            row.detail = "A fresh request in an installed managed instance needs explicit user confirmation; neither the declaration nor a saved marker authorizes mounting a project.";
+            row.detail = "A fresh request in an installed managed instance needs explicit user confirmation; neither the declaration nor a saved marker authorizes mounting previously selected content.";
             continue;
         }
         if unsigned_required_x11 && row.scope == Permission::X11.name() {

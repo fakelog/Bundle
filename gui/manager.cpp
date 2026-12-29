@@ -171,7 +171,10 @@ bool validPackage(const QJsonObject &data)
         return false;
 
     const bool liveChooser = data.contains("live_file_chooser");
-    if (liveChooser && data["live_file_chooser"].toString() != "directory-write-v1")
+    const auto liveMode = data["live_file_chooser"].toString();
+    const bool liveWorkspace = liveMode == "directory-write-v1";
+    const bool liveFiles = liveMode == "files-v1";
+    if (liveChooser && ((!liveWorkspace && !liveFiles) || data.contains("local_profile")))
         return false;
     QSet<QString> seen;
     bool hasSerial = false;
@@ -196,9 +199,18 @@ bool validPackage(const QJsonObject &data)
         }
         // The declared live mode is not a broad portal or host-bus grant.
         // Conflicting resource scopes indicate an inconsistent CLI report.
-        if (liveChooser && (name == "documents" || name == "document-folders"
-                || name == "documents-write" || name == "network" || name == "x11"
-                || name == "notifications"))
+        if (liveChooser && (name == "document-folders"
+                || name == "network" || name == "x11" || name == "notifications"))
+            return false;
+        if (liveWorkspace && (name == "documents" || name == "documents-write"))
+            return false;
+        if (liveFiles && name == "document-folders-write")
+            return false;
+        // Live file scopes are eligibility declarations. Do not trust
+        // a report claiming an aggregate saved file grant for this mode.
+        if (liveFiles && (name == "documents" || name == "documents-write")
+            && (!permission["required"].isBool() || permission["required"].toBool()
+                || !permission["granted"].isBool() || permission["granted"].toBool()))
             return false;
         if ((liveChooser || data.contains("local_profile")) && name == "desktop-settings"
             && (!permission["required"].isBool() || permission["required"].toBool()))
@@ -238,13 +250,16 @@ bool validPackage(const QJsonObject &data)
         if ((liveChooser && data.contains("local_profile"))
             || (!liveChooser && data["local_profile"].toString() != "native-v1"))
             return false;
-        for (const auto &name : {"documents", "documents-write", "document-folders", "network", "x11", "notifications"})
+        for (const auto &name : {"document-folders", "network", "x11", "notifications"})
             if (seen.contains(name))
                 return false;
+        if (!liveFiles && (seen.contains("documents") || seen.contains("documents-write")))
+            return false;
         if (!liveChooser && seen.contains("document-folders-write"))
             return false;
     }
-    return (!liveChooser || seen.contains("document-folders-write"))
+    return (!liveWorkspace || seen.contains("document-folders-write"))
+        && (!liveFiles || seen.contains("documents") || seen.contains("documents-write"))
         && (!hasSerial || activeDeviceRows == 1);
 }
 
@@ -1855,8 +1870,19 @@ private:
                     "приложение сможет создавать, изменять и удалять файлы всего выбранного дерева, включая скрытые. "
                     "Доступ изолирован для этого экземпляра, не является сохранённой выдачей. "
                     "Этот экран не проверяет разрешения работающих экземпляров.";
+            const bool liveFiles = shownPackage["live_file_chooser"].toString() == "files-v1"
+                && (name == "documents" || name == "documents-write");
+            if (liveFiles) {
+                scope.description = name == "documents"
+                    ? "Только чтение файлов, выбранных пользователем через системный диалог работающего экземпляра. "
+                    : "Чтение, изменение или удаление только выбранных пользователем файлов через системный диалог работающего экземпляра. "
+                      "Отзыв доступа не отменяет уже сделанные изменения. ";
+                scope.description += "Нет сохранённой выдачи; каждый запрос требует нового выбора. "
+                    "Этот экран не проверяет файлы работающего экземпляра. "
+                    "Для прекращения доступа завершите приложение; выберите сохранение работы перед завершением. Этот экран не проверяет закрытие файловых дескрипторов.";
+            }
             if (name == "desktop-settings"
-                && (uriBroker || shownPackage["live_file_chooser"].toString() == "directory-write-v1"))
+                && (uriBroker || shownPackage.contains("live_file_chooser")))
                 scope.description = "Отдельное разрешение на ограниченные стандартные настройки внешнего вида "
                     "через приватный XDG-брокер, без прямого доступа к шине хоста. "
                     "Выдача учитывается при запуске; включение не расширяет права текущего экземпляра. "
@@ -1874,7 +1900,9 @@ private:
             QString state = documents ? (granted ? "Включено" : "Отключено")
                                       : (granted ? "Доступ есть" : "Нет доступа");
             // A saved project record is not access on this or a later launch.
-            if (workspace)
+            if (liveFiles)
+                state = "Отдельный выбор в каждом экземпляре";
+            else if (workspace)
                 state = liveWorkspace ? "Отдельный выбор в каждом экземпляре" : "Только при явном выборе";
             else if (name == "x11")
                 state = granted ? "Разрешено" : "Не выдано";
@@ -1908,7 +1936,7 @@ private:
             auto *actions = new QVBoxLayout;
             // Only the signed, trusted managed entry can choose an editable
             // project. Never fall back to a generic grant or bulk action.
-            if (documents && !workspace)
+            if (documents && !workspace && !liveFiles)
                 actions->addWidget(action("grant", folders ? (granted ? "Добавить папку…" : "Выбрать папку…")
                                                        : editable ? "Выбрать файл для изменения…"
                                                        : (granted ? "Добавить файл…" : "Выбрать файл…"), name));
@@ -1919,11 +1947,11 @@ private:
             else if (!named && !documents && !granted)
                 actions->addWidget(action("grant", "Разрешить", name));
             // Persistent entry inventory is not an inventory of live grants.
-            if (documents && !liveWorkspace)
+            if (documents && !liveWorkspace && !liveFiles)
                 actions->addWidget(portalItemsAction(name));
-            if (name == "documents")
+            if (name == "documents" && !liveFiles)
                 actions->addWidget(action("choose-many", "Выбрать несколько файлов…"));
-            if (editable)
+            if (editable && !liveFiles)
                 actions->addWidget(action("reserve", "Выбрать новое имя…"));
             if (!serial && allowed && decision == "denied")
                 actions->addWidget(action("retry", "Спросить при следующем открытии", name));
@@ -1931,7 +1959,7 @@ private:
                 actions->addWidget(action("revoke", "Отозвать", name));
             else if (decision == "pending")
                 actions->addWidget(action("revoke", "Запретить", name));
-            else if (!workspace && (granted || documents || (named && deviceMode.isEmpty())))
+            else if (!workspace && !liveFiles && (granted || documents || (named && deviceMode.isEmpty())))
                 actions->addWidget(action("revoke", documents ? "Отозвать всё" : "Отозвать", name));
             grid->addLayout(actions, row++, 3);
         }

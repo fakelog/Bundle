@@ -160,8 +160,12 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
                 "  managed_launch_actions: permission-workspace-v1 (declared; runtime not checked)"
             );
         }
-        if let Some(bundle_core::LiveFileChooser::DirectoryWriteV1) = manifest.live_file_chooser {
-            println!("  live_file_chooser: directory-write-v1 (declared; runtime not checked)");
+        if let Some(mode) = manifest.live_file_chooser {
+            let mode = match mode {
+                bundle_core::LiveFileChooser::DirectoryWriteV1 => "directory-write-v1",
+                bundle_core::LiveFileChooser::FilesV1 => "files-v1",
+            };
+            println!("  live_file_chooser: {mode} (declared; runtime not checked)");
         }
         if manifest.open_uri_https() {
             println!(

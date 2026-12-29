@@ -143,6 +143,7 @@ fn local_mode(
 
 pub(super) struct PortalDecisions {
     selection: SelectionKind,
+    live_files: bool,
     rows: Vec<Row>,
 }
 
@@ -189,12 +190,20 @@ impl PortalDecisions {
         }
         // Only inspect the marker vector after all declared recipient locks
         // are owned. No D-Bus calls or portal/FUSE views in this transaction.
+        let live_files = manifest.live_file_chooser_files_v1();
+        if live_files && selection != SelectionKind::None {
+            return Err("live file mode cannot use a saved selection".into());
+        }
         let mut rows = Vec::new();
         for (scope, guard) in guards {
             let recipient = policy.document_binding.for_permission(scope)?;
             let marker = LaunchLeaf::capture(dir, recipient.marker(), 0)?;
             let saved = local_saved(policy, scope, &marker)?;
-            let mode = local_mode(policy, selection, scope, &marker, saved)?;
+            let mode = if live_files {
+                Mode::Disabled
+            } else {
+                local_mode(policy, selection, scope, &marker, saved)?
+            };
             rows.push(Row {
                 scope,
                 guard,
@@ -204,7 +213,11 @@ impl PortalDecisions {
                 mode,
             });
         }
-        let access = Self { selection, rows };
+        let access = Self {
+            selection,
+            live_files,
+            rows,
+        };
         access.validate(policy)?;
         Ok(access)
     }
@@ -231,7 +244,11 @@ impl PortalDecisions {
             row.marker.validate(dir)?;
             let saved = local_saved(policy, row.scope, &row.marker)?;
             if saved != row.saved
-                || local_mode(policy, self.selection, row.scope, &row.marker, saved)? != row.mode
+                || (if self.live_files {
+                    Mode::Disabled
+                } else {
+                    local_mode(policy, self.selection, row.scope, &row.marker, saved)?
+                }) != row.mode
             {
                 return Err(CHANGED.into());
             }

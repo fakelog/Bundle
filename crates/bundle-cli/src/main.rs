@@ -160,6 +160,10 @@ fn change_permissions(path: &Path, expected: Option<&str>, name: &str, grant: bo
             grant,
         );
     }
+    // Validate scalar names before acquiring a writable profile. In
+    // particular, --documents / --documents-write are not aliases; only
+    // typed device names support the optional -- prefix above.
+    Permission::parse(name)?;
     if name == "open-uri-https" {
         let mut file = bundle_runtime::open_explain_input(path)?;
         if grant {
@@ -330,7 +334,15 @@ fn report_permissions(path: &Path) -> Result<()> {
             continue;
         }
         seen.push(p);
-        let mut row = scope_row(p.name())?;
+        // New live file declarations describe eligibility to ask. An old
+        // local marker is not evidence of active, per-instance rights.
+        let mut row = if package.manifest.live_file_chooser_files_v1()
+            && matches!(p, Permission::Documents | Permission::DocumentsWrite)
+        {
+            serde_json::json!({"name": p.name(), "granted": false})
+        } else {
+            scope_row(p.name())?
+        };
         if package.manifest.permission.is_some() {
             row["required"] = package.manifest.required(p).into();
         }
@@ -672,6 +684,14 @@ fn main() -> Result<()> {
             println!("{} {}", package.manifest.id, package.key());
             for p in package.manifest.builtins() {
                 let key = p.name();
+                if package.manifest.live_file_chooser_files_v1()
+                    && matches!(p, Permission::Documents | Permission::DocumentsWrite)
+                {
+                    println!(
+                        "{key}: independent per-request live selection (no saved grant; running instance not inspected)"
+                    );
+                    continue;
+                }
                 let (granted, decision) = policy.scope_status(key)?;
                 if let Some(decision) = decision {
                     println!("{key}: {granted} (required) [{}]", decision.as_str());

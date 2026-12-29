@@ -24,6 +24,34 @@ elif mode == "required":
     row["required"] = True
 elif mode == "mixed":
     report["permissions"].append(dict(name="notifications", granted=False, required=False))
+elif mode.startswith("files-"):
+    report["live_file_chooser"] = "files-v1"
+    report["permissions"] = []
+    rows = [dict(name="documents", granted=False, required=False),
+            dict(name="documents-write", granted=False, required=False)]
+    if mode == "files-read":
+        report["permissions"] = rows[:1]
+    elif mode == "files-write":
+        report["permissions"] = rows[1:]
+    elif mode == "files-missing":
+        pass
+    else:
+        report["permissions"] = rows
+        if mode == "files-mixed":
+            report["permissions"].append(row)
+        elif mode == "files-required":
+            rows[0]["required"] = True
+        elif mode == "files-saved":
+            rows[1]["granted"] = True
+        elif mode == "files-legacy":
+            del rows[0]["required"]
+        elif mode == "files-uri-settings":
+            report["permissions"].append(dict(name="open-uri-https", granted=False, required=False))
+            report["permissions"].append(dict(name="desktop-settings", granted=False, required=False))
+        elif mode == "files-wrong-profile":
+            report["local_profile"] = "native-v1"
+        else:
+            assert mode == "files-both"
 elif mode.startswith("uri-"):
     uri = dict(name="open-uri-https", granted=mode == "uri-on", required=mode == "uri-required")
     if mode != "uri-live":
@@ -49,6 +77,6 @@ else:
 print(json.dumps(report))
 PY
 chmod 700 "$tmp/bundle"
-for mode in valid settings-off settings-on unknown null missing-scope required mixed settings-required settings-legacy uri-off uri-on uri-live uri-required uri-legacy uri-scope-legacy uri-network; do
+for mode in valid settings-off settings-on unknown null missing-scope required mixed settings-required settings-legacy uri-off uri-on uri-live uri-required uri-legacy uri-scope-legacy uri-network files-read files-write files-both files-missing files-mixed files-required files-saved files-legacy files-uri-settings files-wrong-profile; do
     FIXTURE_MODE="$mode" QT_QPA_PLATFORM=offscreen "$tmp/manager-test"
 done

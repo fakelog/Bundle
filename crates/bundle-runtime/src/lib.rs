@@ -285,6 +285,9 @@ fn verified_permission_package(
     if expected.is_some_and(|key| key != package.key()) {
         return Err("package SHA-256 does not match expected digest".into());
     }
+    if document_operation && package.manifest.live_file_chooser_files_v1() {
+        return Err("files-v1 uses only in-app per-request FileChooser; persistent document operations are unavailable".into());
+    }
     if document_operation && package.manifest.profile_contract().documents_disabled() {
         return Err("document recipient unavailable".into());
     }
@@ -558,13 +561,12 @@ fn check_live_chooser_origin(
     action: &Action<'_>,
     admitted: bool,
 ) -> Result<()> {
-    if !(package.manifest.live_file_chooser_directory_write_v1()
-        || package.manifest.open_uri_https())
+    if !(package.manifest.live_file_chooser_enabled() || package.manifest.open_uri_https())
         || !matches!(action, Action::Launch(_))
     {
         return Ok(());
     }
-    let interface = if package.manifest.live_file_chooser_directory_write_v1() {
+    let interface = if package.manifest.live_file_chooser_enabled() {
         "live FileChooser"
     } else {
         "OpenURI"
@@ -2027,7 +2029,7 @@ fn launch(
     check_system()?;
     let required_signer = if admission.is_some()
         || tree_preflight.is_some()
-        || package.manifest.live_file_chooser_directory_write_v1()
+        || package.manifest.live_file_chooser_enabled()
         || package.manifest.open_uri_https()
     {
         Some(

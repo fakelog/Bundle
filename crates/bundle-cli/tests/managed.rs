@@ -615,3 +615,81 @@ fn open_uri_https_passive_explain_and_refused_routes_create_no_grant() {
         "refused/inspect routes provisioned state"
     );
 }
+
+#[test]
+fn live_files_v1_refuses_persistent_document_commands() {
+    let t = Case::new();
+    let m: Manifest = serde_json::from_value(serde_json::json!({
+        "version":1, "id":ID, "entrypoint":"AppRun",
+        "document_recipient":"profile-v2","live_file_chooser":"files-v1",
+        "permission":{"optional":{"documents":true,"documents-write":true}}
+    }))
+    .unwrap();
+    t.make_manifest("editor.bundle", &m);
+    let report: Value =
+        serde_json::from_str(&t.ok(&["permissions", "explain", "editor.bundle", "--json"]))
+            .unwrap();
+    let rows = report["permissions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["required_declared"], false);
+        // This fixture's temporary HOME is not the canonical native account
+        // root; an unavailable local observation is not a saved grant.
+        assert_ne!(row["granted"], true);
+    }
+    let digest = report["sha256"].as_str().unwrap();
+    for args in [
+        vec![
+            "documents",
+            "inventory",
+            "--sha256",
+            digest,
+            "editor.bundle",
+            "--json",
+        ],
+        vec![
+            "documents",
+            "writable",
+            "inventory",
+            "--sha256",
+            digest,
+            "editor.bundle",
+            "--json",
+        ],
+        vec!["grant", "editor.bundle", "documents"],
+        vec!["grant", "editor.bundle", "documents-write"],
+        vec!["revoke", "editor.bundle", "documents"],
+        vec!["revoke", "editor.bundle", "documents-write"],
+        vec!["documents", "choose", "editor.bundle"],
+        vec!["documents", "choose-many", "editor.bundle"],
+        vec!["documents", "list", "editor.bundle"],
+        vec!["documents", "path", "editor.bundle", "abcd"],
+        vec!["documents", "revoke", "editor.bundle", "abcd"],
+        vec!["documents", "writable", "list", "editor.bundle"],
+        vec!["documents", "writable", "reserve", "editor.bundle"],
+        vec!["documents", "writable", "path", "editor.bundle", "abcd"],
+        vec!["documents", "writable", "revoke", "editor.bundle", "abcd"],
+    ] {
+        let denied = t.fail(&args);
+        assert!(
+            denied.contains("files-v1")
+                || (args.get(1) == Some(&"choose-many")
+                    && denied.contains("could not verify the package")),
+            "{args:?}: {denied}"
+        );
+    }
+    for scope in ["--documents", "--documents-write"] {
+        assert!(
+            t.fail(&["revoke", "editor.bundle", scope])
+                .contains("unknown permission")
+        );
+        assert!(
+            t.fail(&["grant", "editor.bundle", scope])
+                .contains("unknown permission")
+        );
+    }
+    assert!(
+        !t.path("xdg-state").exists(),
+        "refused routes provisioned state"
+    );
+}
