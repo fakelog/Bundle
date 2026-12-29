@@ -31,9 +31,9 @@ Flatpak API**. Цель — стандартные интерфейсы прил
 
 | Интерфейс | Поддержка в текущей разработке |
 | --- | --- |
-| [FileChooser](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html) | **Host, поднабор**: явный `OpenFile` (файлы и папки), `SaveFile` (отдельный редактируемый документ/выбор имени). [Выбор writable-папки при запуске](workspaces.md) монтирует только выбранный каталог портала. **App, начальный поднабор**: [live FileChooser](live-file-chooser.md) — `directory-write-v1`, `OpenFile` только для одного writable-каталога, свойства версии 3 и `Request.Response`/`Close`, изолированное представление для одного экземпляра. `SaveFile`, `SaveFiles`, произвольные опции и выбор файлов из работающего приложения в этом режиме отсутствуют. |
+| [FileChooser](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html) | **Host, поднабор**: явный `OpenFile` (файлы и папки), `SaveFile` (отдельный редактируемый документ/выбор имени). [Выбор writable-папки при запуске](workspaces.md) монтирует только выбранный каталог портала. **App, начальный поднабор**: [live FileChooser](live-file-chooser.md) — `directory-write-v1`, `OpenFile` только для одного writable-каталога, свойства версии 3 и `Request.Response`/`Close`, изолированное представление для одного экземпляра. `SaveFile`, `SaveFiles` и выбор отдельных файлов из работающего приложения отсутствуют. Принимаются только ограниченные toolkit-shaped подсказки (пустые фильтры и варианты, пустая надпись, корректный `current_folder`); они не становятся полномочием выбора, а остальные опции отклоняются. |
 | [Documents](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Documents.html) | **Host, поднабор**: проверенные явные экспорты, получение FUSE-представлений и точные отзывы. Четыре отдельные области `documents`, `document-folders`, `documents-write`, `document-folders-write`; [profile-v2](document-recipient-profile-v2.md). Новое временное представление live-режима не переиспользует сохранённые разрешения. Это не предоставление приложениям всего интерфейса Documents D-Bus. |
-| [Settings](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Settings.html) | **App, поднабор**: `Read`, `ReadOne`, `ReadAll` и входящий `SettingChanged` по объявленному `desktop-settings`; [границы фильтра](filtered-bus.md). Нужны проверка свойств версии и совместимость конкретных клиентов. С начальным live-режимом не совмещается. |
+| [Settings](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Settings.html) | **App, поднабор**: вне live-режима работают существующие `Read`, `ReadOne`, `ReadAll` и входящий `SettingChanged` через [узкий фильтр](filtered-bus.md) по выданному `desktop-settings`. В live-режиме собственный API версии 2 обслуживает только пять стандартизованных ключей `org.freedesktop.appearance`: `color-scheme`, `contrast`, `reduced-motion`, `accent-color`, `button-placement`. Требуется отдельная сохранённая выдача `desktop-settings` на момент запуска; собственный проверенный снимок, локальные методы/свойства и восстановленные сигналы об изменениях, а не передача D-Bus-сообщений хосту. Совместимость конкретных клиентов ещё не подтверждена. |
 
 [Workspaces](workspaces.md) и [live FileChooser](live-file-chooser.md) имеют разные
 контракты. Первый требует нового выбора при специальном управляемом запуске.
@@ -46,14 +46,27 @@ Flatpak API**. Цель — стандартные интерфейсы прил
 достоверно, реализация останавливает экземпляр и пытается отозвать его записи: отзыв
 имени сам по себе не закрывает ранее открытые файловые дескрипторы. Успех Close
 в таком случае не обещается. Он не совмещается с другими
-декларациями документов, `managed_launch_actions`, `desktop-settings`,
-`notifications`, `network` и `x11`. Ни один из режимов не означает полного
+декларациями документов, `managed_launch_actions`, `notifications`, `network`
+и `x11`. Отдельно сохранённое optional `desktop-settings` теперь может
+сочетаться с live-режимом: без выдачи обработчик не создаётся, при изменении
+проверенного локального разрешения/издателя прекращается выдача новых данных.
+Данные Settings — ограниченный проверенный снимок, а не синхронная гарантия
+актуального состояния рабочего стола. Снимок обновляется периодически и
+после сигнала известного хостового ключа; при проверке перед отправкой
+допускается возраст снимка до семи секунд;
+сигналы в приложении строятся из проверенных разниц и могут объединять
+быстрые изменения. При выявленной смене владельца/недоступности источника
+снимок сбрасывается; повторное подключение к новому владельцу требует нового
+запуска. Отсутствие значения не подменяется придуманным.
+Ни один из режимов не означает полного
 доступа к файловой системе или стандартной поддержке всех методов FileChooser.
 
 **Статус целевых графических/FUSE-проверок workspace и live FileChooser: NOT
 RUN в среде разработки.** Нужна одноразовая реальная VM (см. сценарии
 [workspace-vm.sh](../tests/workspace-vm.sh) и
-[live-filechooser-vm.sh](../tests/live-filechooser-vm.sh)). Не считать успешную
+[live-filechooser-vm.sh](../tests/live-filechooser-vm.sh), а также отдельный
+сценарий [GTK3](../tests/live-gtk3-filechooser-vm.sh), в том числе опциональная
+проверка Appearance Settings). Не считать успешную
 сборку, unit-тесты, offscreen GUI или mock D-Bus доказательством работы с
 реальными порталами или IDE.
 
@@ -148,9 +161,9 @@ IDE/обычным desktop, L: полезно специализированны
    Особо проверить [OpenURI](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.OpenURI.html),
    включая ограничения URI/FD; [Notification](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Notification.html),
    включая действия и активацию; [FileTransfer](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileTransfer.html),
-   включая перенос через Documents Portal. Безопасно объединить новые
-   интерфейсы с существующим Settings и другими разрешёнными режимами до
-   заявления о совместимости обычной IDE.
+   включая перенос через Documents Portal. Новый ограниченный Settings уже может сочетаться с live FileChooser при
+   независимо сохранённой выдаче. Безопасно расширить совместимые режимы и
+   проверить все сочетания до заявления о совместимости обычной IDE.
 3. **Информация об окружении, длительная работа и личные данные**, затем
    аппаратные/мультимедийные интерфейсы. У [Usb](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Usb.html)
    есть дополнительные правила отбора устройств; [Clipboard](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Clipboard.html)

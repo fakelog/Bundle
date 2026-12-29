@@ -479,7 +479,6 @@ fn launch_payload(
             Permission::Network,
             Permission::X11,
             Permission::Notifications,
-            Permission::DesktopSettings,
             Permission::Documents,
             Permission::DocumentFolders,
             Permission::DocumentsWrite,
@@ -658,7 +657,10 @@ fn launch_payload(
     // when all requested resources are optional, omit the entire proxy.
     let notifications = access.allows(Permission::Notifications)?;
     let settings = access.allows(Permission::DesktopSettings)?;
-    let proxy = if notifications || settings {
+    // In a live portal instance, the independently effective Settings
+    // scope is handled by that instance's typed broker, never the legacy
+    // proxy or a second bus mount. Non-live routing stays unchanged.
+    let proxy = if !live_file_chooser && (notifications || settings) {
         // A failed profile/lease witness is never an ordinary optional
         // service failure, and must not trigger a host-context fallback.
         let exclusion = access.bus_exclusion()?;

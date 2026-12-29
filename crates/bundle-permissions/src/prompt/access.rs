@@ -602,11 +602,13 @@ impl<'p> LaunchAccess<'p> {
         }
         self.validate_portal_local()?;
         self.with_trust(None, || Ok(()))?;
+        let settings = self.decisions.saved_settings_grant(self.policy)?;
         super::live_file_chooser::Broker::prepare(
             self.policy,
             self.manifest,
             self.publisher
                 .ok_or("live FileChooser requires a signed build")?,
+            settings,
         )
     }
 

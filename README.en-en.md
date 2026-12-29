@@ -19,6 +19,7 @@ Bundle is AppImage-like in the way it distributes a single application file. Its
 
 A signed, locally trusted installed IDE can opt into [a selected writable project folder](docs/workspaces.md) through the XDG Documents Portal. An ordinary launch does not mount previous projects.
 An independent opt-in [live directory chooser](docs/live-file-chooser.md) exposes a limited private FileChooser D-Bus interface to a running IDE, with fresh user confirmation and instance-only grants. It is not full Desktop Portal compatibility.
+The same private portal can expose a separately granted, restricted standardized appearance Settings interface; ordinary applications retain their existing filtered-bus settings contract.
 See the [XDG Desktop Portal compatibility matrix and roadmap](docs/xdg-portal-compatibility.md) (Russian) for implemented subsets and outstanding interfaces.
 
 ## Get started (development version)

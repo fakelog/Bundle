@@ -30,7 +30,8 @@ int main(int argc, char **argv) {
         return (button("refresh") && button("refresh")->isEnabled())
             && (manager->findChild<QLabel *>("packageId") || error->isVisible());
     }), "manager report did not settle");
-    if (mode != "valid") {
+    const bool withSettings = mode == "settings-off" || mode == "settings-on";
+    if (mode != "valid" && !withSettings) {
         require(error->isVisible() && !manager->findChild<QLabel *>("packageId"),
                 "malformed live chooser declaration was accepted");
         return 0;
@@ -39,13 +40,23 @@ int main(int argc, char **argv) {
     const QString key = "document-folders-write";
     require(!button("grant-" + key) && !button("revoke-" + key) && !button("retry-" + key)
         && !button("portal-items-" + key), "live rights were shown as a persisted scope");
-    bool describesLive = false, scopeFound = false;
+    bool describesLive = false, scopeFound = false, describesSettings = false;
+    if (withSettings) {
+        require((button("grant-desktop-settings") != nullptr) == (mode == "settings-off")
+            && (button("revoke-desktop-settings") != nullptr) == (mode == "settings-on"),
+            "Settings consent must be independent of live folder selection");
+    } else {
+        require(!button("grant-desktop-settings") && !button("revoke-desktop-settings"),
+                "missing Settings declaration became an action");
+    }
     for (const auto *label : manager->findChildren<QLabel *>()) {
         describesLive |= label->text().contains("Доступ изолирован для этого экземпляра");
         scopeFound |= label->text() == "Редактирование выбранной папки проекта";
+        describesSettings |= label->text().contains("через приватный брокер FileChooser, без прямого доступа к шине хоста");
         require(!label->text().contains("--bundle-edit-folder"),
                 "live chooser suggested unrelated stage-1 launch argument");
     }
     require(describesLive && scopeFound, "live chooser mode and transient lifetime not visible");
+    require(describesSettings == withSettings, "private Settings scope description mismatch");
     return 0;
 }

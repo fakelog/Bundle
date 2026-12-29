@@ -24,11 +24,16 @@ elif mode == "required":
     row["required"] = True
 elif mode == "mixed":
     report["permissions"].append(dict(name="notifications", granted=False, required=False))
+elif mode in ("settings-off", "settings-on", "settings-required", "settings-legacy"):
+    settings = dict(name="desktop-settings", granted=mode == "settings-on", required=mode == "settings-required")
+    if mode == "settings-legacy":
+        del settings["required"]
+    report["permissions"].append(settings)
 else:
     assert mode == "valid"
 print(json.dumps(report))
 PY
 chmod 700 "$tmp/bundle"
-for mode in valid unknown null missing-scope required mixed; do
+for mode in valid settings-off settings-on unknown null missing-scope required mixed settings-required settings-legacy; do
     FIXTURE_MODE="$mode" QT_QPA_PLATFORM=offscreen "$tmp/manager-test"
 done

@@ -252,6 +252,46 @@ fn live_file_chooser_explain_does_not_claim_direct_or_pinned_support() {
 }
 
 #[test]
+fn live_file_chooser_settings_declaration_is_not_saved_permission_or_runtime_evidence() {
+    let t = Case::new();
+    let manifest: Manifest = serde_json::from_value(serde_json::json!({
+        "version":1, "id":ID, "entrypoint":"AppRun",
+        "live_file_chooser":"directory-write-v1", "document_recipient":"profile-v2",
+        "permission":{"optional":{"document-folders-write":true,"desktop-settings":true}},
+    }))
+    .unwrap();
+    t.make_manifest("live-settings.bundle", &manifest);
+    // A static explanation may observe absent permissions, or report
+    // unknown on filesystems which cannot authenticate a native profile.
+    // Neither a declaration nor an unreadable observation grants access.
+    let report: Value =
+        serde_json::from_str(&t.ok(&["permissions", "explain", "live-settings.bundle", "--json"]))
+            .unwrap();
+    let settings = report["permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["scope"] == "desktop-settings")
+        .unwrap();
+    assert_eq!(settings["required_declared"], false);
+    assert_ne!(settings["granted"], true);
+    if settings["decision"] == "not_granted" {
+        assert_eq!(settings["granted"], false);
+        assert_eq!(settings["effect"], "not_exposed");
+    } else {
+        assert!(matches!(
+            settings["decision"].as_str(),
+            Some("state_error" | "unchecked")
+        ));
+        assert!(settings["granted"].is_null());
+    }
+    assert!(
+        !t.path("xdg-state").exists(),
+        "passive report provisioned state"
+    );
+}
+
+#[test]
 fn lifecycle_survives_missing_source_preserves_profiles_and_rollback() {
     let t = Case::new();
     t.make("a", ID, "first");

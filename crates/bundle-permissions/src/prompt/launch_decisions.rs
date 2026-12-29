@@ -99,6 +99,34 @@ struct Builtin {
     required: Option<ReviewedState>,
 }
 
+/// Independent optional authority for a Settings handler in a private
+/// portal instance. Unlike launch-time effective booleans, the original
+/// exact saved marker (and its decision leaves) remains witnessed throughout
+/// live queries. A recreated grant cannot enable this running instance.
+pub(super) struct SavedSettingsGrant(Markers);
+
+impl SavedSettingsGrant {
+    pub(super) fn validate(&self, policy: &Policy) -> Result<()> {
+        if !policy.profile_contract.requires_native_local()
+            || !policy.document_runtime
+            || policy.host_administration
+            || policy.system.is_some()
+            || !policy.requested.contains(&Permission::DesktopSettings)
+            || policy
+                .required
+                .iter()
+                .any(|key| key == Permission::DesktopSettings.name())
+        {
+            return Err("expected ordinary native optional desktop-settings authority".into());
+        }
+        self.0.validate(profile(policy)?)?;
+        if !self.0.grant.strict_regular() || !self.0.valid_details() {
+            return Err("desktop-settings grant no longer confirmed".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct KnownDevice {
     saved: DeviceGrantMode,
@@ -318,6 +346,36 @@ impl Decisions {
     }
     pub(super) fn builtin(&self, p: Permission) -> bool {
         self.builtins.get(p.name()).is_some_and(|b| b.effective)
+    }
+
+    /// Capture only an independently saved, effective optional scope while
+    /// the launch's original choices guard and frozen decision are held.
+    /// Missing/denied authority never creates a handler or host connection.
+    pub(super) fn saved_settings_grant(
+        &self,
+        policy: &Policy,
+    ) -> Result<Option<SavedSettingsGrant>> {
+        let Some(b) = self.builtins.get(Permission::DesktopSettings.name()) else {
+            return Ok(None);
+        };
+        if !b.effective {
+            return Ok(None);
+        }
+        if !b.saved || b.required.is_some() || !b.markers.native_local {
+            return Err("private Settings requires the exact saved optional grant".into());
+        }
+        let dir = profile(policy)?;
+        b.markers.validate(dir)?;
+        let grant = SavedSettingsGrant(Markers::capture(
+            dir,
+            Permission::DesktopSettings.name(),
+            false,
+            true,
+            true,
+        )?);
+        grant.validate(policy)?;
+        b.markers.validate(dir)?;
+        Ok(Some(grant))
     }
     pub(super) fn device(&self, key: &str) -> Result<DeviceGrantMode> {
         self.named

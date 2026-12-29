@@ -3,7 +3,9 @@
 //! live grant authority is the verified runtime policy, explicit trusted
 //! host picker, and a fresh, separately mounted Documents Portal recipient.
 mod private_bus;
+mod settings;
 use super::PublisherStamp;
+use super::launch_decisions::SavedSettingsGrant;
 use crate::{
     Permission, Policy,
     documents::{
@@ -117,6 +119,7 @@ pub struct Broker<'p> {
     authority: Authority<'p>,
     view: LiveView,
     bus: PrivateBus,
+    settings: Option<settings::Settings<'p>>,
     fatal: AtomicBool,
 }
 impl<'p> Broker<'p> {
@@ -124,6 +127,7 @@ impl<'p> Broker<'p> {
         policy: &'p Policy,
         manifest: &'p Manifest,
         publisher: [u8; 32],
+        settings_grant: Option<SavedSettingsGrant>,
     ) -> Result<Self> {
         manifest.validate()?;
         let stamp = policy.with_captured_publisher(Some(&publisher), Ok)?;
@@ -134,6 +138,9 @@ impl<'p> Broker<'p> {
             stamp,
         };
         authority.trusted()?;
+        let settings = settings_grant
+            .map(|grant| settings::Settings::prepare(policy, manifest, publisher, grant))
+            .transpose()?;
         let ctx = policy.bus_context()?;
         let exclusion = ctx
             .exclusion()
@@ -147,6 +154,7 @@ impl<'p> Broker<'p> {
             authority,
             view,
             bus,
+            settings,
             fatal: AtomicBool::new(false),
         };
         this.recheck()?;
@@ -187,12 +195,14 @@ impl<'p> Broker<'p> {
         let (tx, rx) = mpsc::sync_channel::<std::result::Result<(), String>>(1);
         let authority = &self.authority;
         let view = &self.view;
+        let settings = self.settings.as_ref();
         let fatal = &self.fatal;
         let result = thread::scope(|scope| {
             let stop = &stop;
+            let settings_worker = settings.map(|s| scope.spawn(move || s.run_host(stop)));
             let service = scope.spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    service_thread(stream, authority, view, stop, fatal, tx)
+                    service_thread(stream, authority, view, settings, stop, fatal, tx)
                 }));
                 match result {
                     Ok(Ok(())) => Ok(()),
@@ -215,7 +225,13 @@ impl<'p> Broker<'p> {
                 Err(_) => Err("live FileChooser service did not become ready".into()),
             };
             stop.store(true, Ordering::Release);
-            if !matches!(service.join(), Ok(Ok(()))) && result.is_ok() {
+            let service_ok = matches!(service.join(), Ok(Ok(())));
+            // Independent optional worker; it clears unavailable/stale
+            // samples itself and never grants another portal capability.
+            if let Some(worker) = settings_worker {
+                let _ = worker.join();
+            }
+            if !service_ok && result.is_ok() {
                 return Err("live FileChooser service failed; instance supervision ended".into());
             }
             result
@@ -254,17 +270,107 @@ fn path_for(sender: &str, token: &str) -> Result<String> {
     ))
 }
 
+const MAX_OPTIONS: usize = 8;
+const MAX_FOLDER_HINT: usize = 4097; // at most 4096 filesystem bytes plus NUL
+
+// An ordinary HashMap deserializer silently overwrites duplicate keys. Keep
+// the exact allowed dictionary shape and reject ambiguous or unknown options
+// before a request can reach the trusted picker. The outer body is bounded
+// independently before deserializing any variant.
+struct OpenOptions(HashMap<String, OwnedVariant>);
+impl zbus::Type for OpenOptions {
+    const SIGNATURE: &'static zbus::Signature =
+        <HashMap<String, OwnedVariant> as zbus::Type>::SIGNATURE;
+}
+impl<'de> serde::Deserialize<'de> for OpenOptions {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, Visitor};
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = OpenOptions;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("bounded unique live FileChooser options")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<OpenOptions, A::Error> {
+                let mut opts = HashMap::new();
+                while let Some(key) = map.next_key::<&str>()? {
+                    if opts.len() >= MAX_OPTIONS
+                        || opts.contains_key(key)
+                        || !matches!(
+                            key,
+                            "directory"
+                                | "multiple"
+                                | "modal"
+                                | "handle_token"
+                                | "filters"
+                                | "choices"
+                                | "current_folder"
+                                | "accept_label"
+                        )
+                    {
+                        return Err(A::Error::custom(
+                            "unsupported or duplicate FileChooser option",
+                        ));
+                    }
+                    opts.insert(key.to_owned(), map.next_value()?);
+                }
+                Ok(OpenOptions(opts))
+            }
+        }
+        de.deserialize_map(V)
+    }
+}
+
+fn empty_array_hint(
+    opts: &HashMap<String, OwnedVariant>,
+    key: &str,
+    signature: &zbus::Signature,
+) -> Result<()> {
+    if let Some(value) = opts.get(key) {
+        let array = <&zbus::Array<'_>>::try_from(value)?;
+        if array.signature() != signature || !array.is_empty() {
+            return Err("unsupported nonempty or mistyped FileChooser filter/choice list".into());
+        }
+    }
+    Ok(())
+}
+
+fn check_folder_hint(opts: &HashMap<String, OwnedVariant>) -> Result<()> {
+    if let Some(value) = opts.get("current_folder") {
+        let array = <&zbus::Array<'_>>::try_from(value)?;
+        if array.signature() != &zbus::signature!("ay")
+            || array.is_empty()
+            || array.len() > MAX_FOLDER_HINT
+        {
+            return Err("invalid FileChooser current_folder hint".into());
+        }
+        let bytes = Vec::<u8>::try_from(value.try_clone()?)?;
+        if !bytes
+            .strip_suffix(&[0])
+            .is_some_and(|path| !path.contains(&0))
+        {
+            return Err("FileChooser current_folder must be a NUL-terminated byte string".into());
+        }
+        // OpenFile specifies that this suggestion may be ignored. Never
+        // decode it as a path, resolve it on the host, or forward it. Only
+        // the independently chosen host directory can become a grant.
+    }
+    Ok(())
+}
+
 fn open_options(message: &Message) -> Result<String> {
     let body = message.body();
     if body.len() > MAX_BODY || body.signature() != &zbus::signature!("(ssa{sv})") {
         return Err("invalid FileChooser request signature or size".into());
     }
     body.validate()?;
-    let (parent, title, opts): (String, String, HashMap<String, OwnedVariant>) =
-        body.deserialize()?;
+    let (parent, title, OpenOptions(opts)): (String, String, OpenOptions) = body.deserialize()?;
     // Caller parent and title are bounded but never forwarded: the dialog
     // is labelled exclusively with trusted build and read/write authority.
-    if parent.len() > 512 || title.len() > 512 || opts.len() > 4 {
+    if parent.len() > 512 || title.len() > 512 {
         return Err("unsupported FileChooser options".into());
     }
     let option = |name: &str| -> Result<Option<bool>> {
@@ -272,18 +378,24 @@ fn open_options(message: &Message) -> Result<String> {
             .map(|v| bool::try_from(v).map_err(Into::into))
             .transpose()
     };
-    if option("directory")? != Some(true)
-        || option("multiple")? == Some(true)
-        || !opts.keys().all(|name| {
-            matches!(
-                name.as_str(),
-                "directory" | "multiple" | "modal" | "handle_token"
-            )
-        })
-    {
+    if option("directory")? != Some(true) || option("multiple")? == Some(true) {
         return Err("only one explicitly selected directory is supported".into());
     }
     let _ = option("modal")?; // typed hint ignored, trusted picker owns modality
+    // GTK sends an empty filter list even for ordinary directory selection.
+    // Empty typed arrays express no requested filter or returned choice.
+    // Nonempty filters/current_filter/choices are unsupported, not silently
+    // discarded or simulated. See the FileChooser OpenFile specification.
+    empty_array_hint(&opts, "filters", &zbus::signature!("a(sa(us))"))?;
+    empty_array_hint(&opts, "choices", &zbus::signature!("a(ssa(ss)s)"))?;
+    check_folder_hint(&opts)?;
+    if let Some(label) = opts.get("accept_label")
+        && !<&str>::try_from(label)?.is_empty()
+    {
+        // The accept button describes read/write/delete consent. A caller
+        // cannot customize it. An empty label requests no customization.
+        return Err("custom FileChooser accept labels are unsupported".into());
+    }
     let token = String::try_from(
         opts.get("handle_token")
             .ok_or("missing handle token")?
@@ -421,6 +533,7 @@ fn service_thread(
     stream: UnixStream,
     authority: &Authority<'_>,
     view: &LiveView,
+    settings: Option<&settings::Settings<'_>>,
     stop: &AtomicBool,
     fatal: &AtomicBool,
     ready: mpsc::SyncSender<std::result::Result<(), String>>,
@@ -450,6 +563,7 @@ fn service_thread(
             };
             let mut seen = HashSet::new();
             let mut pending: Option<Pending> = None;
+            let mut last_settings = settings.map_or_else(settings::Values::new, settings::Settings::initial_values);
             while !stop.load(Ordering::Acquire) {
                 if fatal.load(Ordering::Acquire) { return Err("uncertain live grant; terminating instance".into()); }
                 if let Ok(outcome) = rx.try_recv() {
@@ -493,6 +607,9 @@ fn service_thread(
                         _ => { fatal.store(true, Ordering::Release); return Err("invalid live completion state".into()); }
                     }
                 }
+                if let Some(settings) = settings {
+                    settings.emit_changes(&conn, &mut last_settings).await?;
+                }
                 let msg = match tokio::time::timeout(Duration::from_millis(40), messages.next()).await {
                     Ok(Some(msg)) => msg?, Ok(None) => return Err("private FileChooser connection closed".into()), Err(_) => continue,
                 };
@@ -516,6 +633,7 @@ fn service_thread(
                 let path = h.path().map(|p| p.as_str()).unwrap_or("");
                 let interface = h.interface().map(|i| i.as_str()).unwrap_or("");
                 let member = h.member().map(|m| m.as_str()).unwrap_or("");
+                if settings::handle(settings, &conn, &msg).await? { continue; }
                 if path == DESKTOP && interface == CHOOSER && member == "OpenFile" {
                     if pending.is_some() || seen.len() >= MAX_REQUESTS {
                         bounded(conn.reply_error(&h, NOT_ALLOWED, &"one pending request and at most eight requests per instance")).await?;
@@ -555,7 +673,15 @@ fn service_thread(
                     }
                 }
                 if interface == "org.freedesktop.DBus.Introspectable" && member == "Introspect" && msg.body().is_empty() {
-                    if path == DESKTOP { bounded(conn.reply(&h, &INTRO_DESKTOP)).await?; continue; }
+                    if path == DESKTOP {
+                        if settings.is_some_and(settings::Settings::authorized) {
+                            let intro = format!("{}{}</node>", INTRO_DESKTOP.strip_suffix("</node>").expect("fixed desktop introspection"), settings::INTRO);
+                            bounded(conn.reply(&h, &intro)).await?;
+                        } else {
+                            bounded(conn.reply(&h, &INTRO_DESKTOP)).await?;
+                        }
+                        continue;
+                    }
                     if pending.as_ref().is_some_and(|p| p.path == path && p.sender == sender) {
                         bounded(conn.reply(&h, &INTRO_REQUEST)).await?; continue;
                     }
@@ -563,7 +689,7 @@ fn service_thread(
                 if path == DESKTOP && interface == "org.freedesktop.DBus.Peer" && member == "Ping" && msg.body().is_empty() {
                     bounded(conn.reply(&h, &())).await?; continue;
                 }
-                bounded(conn.reply_error(&h, UNKNOWN, &"only the directory FileChooser subset is supported")).await?;
+                bounded(conn.reply_error(&h, UNKNOWN, &"unsupported private portal method")).await?;
             }
             // Pending's Drop cancels the host picker even when connection fails.
             Ok(())
@@ -621,6 +747,110 @@ mod tests {
         );
         assert!(path_for("org.untrusted", "ok").is_err());
         assert!(path_for(":1.42", "/not-an-id").is_err());
+    }
+    #[test]
+    fn live_file_chooser_gtk_and_qt_directory_request_shapes() {
+        // GTK FileChooserNative emits all four base options and an empty
+        // a(sa(us)) filter array even when no file filters are configured.
+        // Qt's portal platform theme sends the base options and may add
+        // the NUL-terminated, filesystem-encoded current_folder byte array.
+        type Filter = (String, Vec<(u32, String)>);
+        type Choice = (String, String, Vec<(String, String)>, String);
+        let gtk = HashMap::from([
+            ("handle_token", Variant::from("gtk_42")),
+            ("directory", Variant::from(true)),
+            ("multiple", Variant::from(false)),
+            ("modal", Variant::from(true)),
+            ("filters", Variant::from(Vec::<Filter>::new())),
+        ]);
+        assert_eq!(open_options(&request(gtk)).unwrap(), "gtk_42");
+        let qt = HashMap::from([
+            ("handle_token", Variant::from("qt42")),
+            ("directory", Variant::from(true)),
+            ("multiple", Variant::from(false)),
+            ("modal", Variant::from(false)),
+            (
+                "current_folder",
+                Variant::from(b"/sandbox/project\0".to_vec()),
+            ),
+        ]);
+        assert_eq!(open_options(&request(qt)).unwrap(), "qt42");
+        // All eight allowed options may appear. Bytes are a nonauthorizing
+        // hint, not a UTF-8 path to be resolved; non-UTF-8 is valid here.
+        let all = HashMap::from([
+            ("directory", Variant::from(true)),
+            ("handle_token", Variant::from("all_42")),
+            ("multiple", Variant::from(false)),
+            ("modal", Variant::from(true)),
+            ("filters", Variant::from(Vec::<Filter>::new())),
+            ("choices", Variant::from(Vec::<Choice>::new())),
+            ("current_folder", Variant::from(vec![b'/', 0xff, 0])),
+            ("accept_label", Variant::from("")),
+        ]);
+        assert_eq!(open_options(&request(all)).unwrap(), "all_42");
+    }
+
+    #[test]
+    fn live_file_chooser_rejects_unsupported_semantics_and_invalid_hints() {
+        let nonempty_filter = Variant::from(vec![("Text", vec![(0u32, "*.txt")])]);
+        let nonempty_choice =
+            Variant::from(vec![("option", "Option", vec![("yes", "Yes")], "yes")]);
+        let mut too_long = vec![b'a'; MAX_FOLDER_HINT];
+        too_long.push(0);
+        for (key, value) in [
+            ("filters", nonempty_filter),
+            ("filters", Variant::from(Vec::<String>::new())),
+            ("choices", nonempty_choice),
+            ("choices", Variant::from(Vec::<String>::new())),
+            ("current_filter", Variant::new(("All", vec![(0u32, "*")]))),
+            (
+                "current_folder",
+                Variant::from(b"/missing/terminator".to_vec()),
+            ),
+            (
+                "current_folder",
+                Variant::from(b"/embedded\0nul\0".to_vec()),
+            ),
+            ("current_folder", Variant::from(Vec::<u8>::new())),
+            ("current_folder", Variant::from(too_long)),
+            ("current_folder", Variant::from(vec![0u32])),
+            ("accept_label", Variant::from("Custom approval")),
+            ("accept_label", Variant::from(true)),
+            ("cancel_label", Variant::from("Custom cancel")),
+        ] {
+            let mut opts = HashMap::from([
+                ("directory", Variant::from(true)),
+                ("handle_token", Variant::from("request_1")),
+            ]);
+            opts.insert(key, value);
+            assert!(open_options(&request(opts)).is_err(), "{key}");
+        }
+    }
+
+    #[test]
+    fn live_file_chooser_does_not_overwrite_duplicate_options() {
+        struct Duplicate;
+        impl zbus::Type for Duplicate {
+            const SIGNATURE: &'static zbus::Signature = <OpenOptions as zbus::Type>::SIGNATURE;
+        }
+        impl serde::Serialize for Duplicate {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                s: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                use serde::ser::SerializeMap;
+                let mut m = s.serialize_map(Some(3))?;
+                m.serialize_entry("directory", &Variant::from(false))?;
+                m.serialize_entry("directory", &Variant::from(true))?;
+                m.serialize_entry("handle_token", &Variant::from("duplicate"))?;
+                m.end()
+            }
+        }
+        let message = Message::method_call(DESKTOP, "OpenFile")
+            .interface(CHOOSER)
+            .build(&("", "", Duplicate))
+            .unwrap();
+        assert!(open_options(&message).is_err());
     }
     #[test]
     fn only_virtual_uri_and_cancellation_state() {

@@ -76,7 +76,7 @@ def rejected(method, opts):
     else:
         raise AssertionError("unsupported request was admitted: " + method)
 
-def request(token, close=False):
+def request(token, close=False, **extra):
     sender = str(bus.get_unique_name()).removeprefix(":").replace(".", "_")
     expected = DESKTOP_PATH + "/request/" + sender + "/" + token
     loop = GLib.MainLoop()
@@ -94,7 +94,7 @@ def request(token, close=False):
     timer = None
     try:
         handle = chooser.get_dbus_method("OpenFile", CHOOSER)(
-            "", "Bundle live folder acceptance", options(token), timeout=10)
+            "", "Bundle live folder acceptance", options(token, **extra), timeout=10)
         assert str(handle) == expected, (handle, expected)
         if close:
             bus.get_object(DESKTOP, expected, introspect=False).get_dbus_method(
@@ -122,7 +122,12 @@ def cancelled(token):
     assert not result.get("uris")
 
 def selected(token, label):
-    code, result = request(token)
+    # Toolkit-shaped empty arrays are harmless. A path hint naming the
+    # deliberately unselected neighbor must never become an export; the
+    # operator explicitly picks the random-guarded Project A/B instead.
+    code, result = request(token, modal=dbus.Boolean(True),
+        filters=dbus.Array([], signature="(sa(us))"),
+        current_folder=dbus.ByteArray(os.fsencode(fixture["originals"]["neighbor"]) + b"\0"))
     assert code == 0 and len(result.get("uris", [])) == 1, (code, result)
     uri = urlsplit(str(result["uris"][0]))
     assert uri.scheme == "file" and not uri.netloc and not uri.query and not uri.fragment
@@ -173,8 +178,8 @@ rejected("SaveFile", options("unsupported_save"))
 rejected("SaveFiles", options("unsupported_saves"))
 rejected("OpenFile", options("unsupported_file", directory=dbus.Boolean(False)))
 rejected("OpenFile", options("unsupported_many", multiple=dbus.Boolean(True)))
-rejected("OpenFile", options("unsupported_hint",
-    current_folder=dbus.ByteArray(os.fsencode(fixture["originals"]["A"]) + b"\0")))
+rejected("OpenFile", options("malformed_hint",
+    current_folder=dbus.ByteArray(os.fsencode(fixture["originals"]["A"]))))
 check_roots([])
 emit("unsupported calls rejected")
 cancelled("initial_cancel")

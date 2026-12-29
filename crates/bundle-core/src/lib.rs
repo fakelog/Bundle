@@ -495,9 +495,10 @@ impl Manifest {
                         .into(),
                 );
             }
-            // A single private broker is the app's session bus. This first
-            // live mode does not mix it with saved document lanes, another
-            // session-bus policy, or ambient network/X11 access.
+            // A single private broker is the app's session bus. Its limited
+            // Settings surface may be enabled separately by the existing
+            // optional desktop-settings grant. No saved document lane,
+            // Notifications policy, or ambient network/X11 access may join it.
             for permission in self.builtins() {
                 if matches!(
                     permission,
@@ -505,7 +506,6 @@ impl Manifest {
                         | Permission::DocumentFolders
                         | Permission::DocumentsWrite
                         | Permission::Notifications
-                        | Permission::DesktopSettings
                         | Permission::Network
                         | Permission::X11
                 ) {

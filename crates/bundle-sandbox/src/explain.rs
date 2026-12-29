@@ -198,6 +198,11 @@ pub fn observe(
                 let (code, detail) = regional.observation();
                 Observation::new(Candidate, code, detail)
             }
+            DesktopSettings if manifest.live_file_chooser_directory_write_v1() => Observation::new(
+                Dynamic,
+                "private_appearance_settings_unchecked",
+                "Independently granted standardized appearance subset in the private portal instance; authenticated host snapshot, supported keys and changes are not checked.",
+            ),
             Notifications | DesktopSettings => *proxy.get_or_insert_with(filtered_bus),
         };
         out.scopes.insert(p.name().into(), o);

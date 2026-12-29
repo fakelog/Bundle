@@ -195,7 +195,10 @@ bool validPackage(const QJsonObject &data)
         // Conflicting resource scopes indicate an inconsistent CLI report.
         if (liveChooser && (name == "documents" || name == "document-folders"
                 || name == "documents-write" || name == "network" || name == "x11"
-                || name == "notifications" || name == "desktop-settings"))
+                || name == "notifications"))
+            return false;
+        if (liveChooser && name == "desktop-settings"
+            && (!permission["required"].isBool() || permission["required"].toBool()))
             return false;
         // A writable project is never an implicit, required or legacy right.
         if (name == "document-folders-write"
@@ -1836,6 +1839,12 @@ private:
                     "приложение сможет создавать, изменять и удалять файлы всего выбранного дерева, включая скрытые. "
                     "Доступ изолирован для этого экземпляра, не является сохранённой выдачей. "
                     "Этот экран не проверяет разрешения работающих экземпляров.";
+            if (name == "desktop-settings"
+                && shownPackage["live_file_chooser"].toString() == "directory-write-v1")
+                scope.description = "Отдельное разрешение на ограниченные стандартные настройки внешнего вида "
+                    "через приватный брокер FileChooser, без прямого доступа к шине хоста. "
+                    "Выдача учитывается при запуске; включение не расширяет права текущего экземпляра. "
+                    "Сохранённая выдача не подтверждает доступность настроек сейчас.";
             if (permission.contains("required"))
                 scope.description.prepend(permission["required"].toBool()
                     ? "Обязательно для запуска. " : "Необязательно. ");

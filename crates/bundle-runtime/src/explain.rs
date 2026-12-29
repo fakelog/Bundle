@@ -471,7 +471,7 @@ pub fn explain_permissions_with_scratch(
         consent_address_resolved: None,
         proxy_version_and_startup: if !outside
             || granted.contains(Permission::Notifications.name())
-            || granted.contains(Permission::DesktopSettings.name())
+            || (!live_file_chooser && granted.contains(Permission::DesktopSettings.name()))
         {
             "unchecked"
         } else {

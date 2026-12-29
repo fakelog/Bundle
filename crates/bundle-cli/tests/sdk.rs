@@ -320,7 +320,6 @@ fn live_file_chooser_mode_requires_exact_grouped_authority_and_private_bus_contr
         "document-folders",
         "documents-write",
         "notifications",
-        "desktop-settings",
         "network",
         "x11",
     ] {
@@ -342,6 +341,53 @@ fn live_file_chooser_mode_requires_exact_grouped_authority_and_private_bus_contr
     m["permission"]["required"] = json!({"wayland":true});
     m["permission"]["optional"]["audio"] = json!(true);
     assert!(valid(m));
+}
+
+#[test]
+fn live_file_chooser_settings_are_optional_separate_and_do_not_widen_other_scopes() {
+    use bundle_core::{Manifest, Permission};
+    use serde_json::json;
+    let mut value = live_directory_manifest();
+    value["permission"]["optional"]["desktop-settings"] = json!(true);
+    let manifest: Manifest = serde_json::from_value(value.clone()).unwrap();
+    manifest.validate().unwrap();
+    assert!(manifest.live_file_chooser_directory_write_v1());
+    assert_eq!(
+        manifest.builtins().collect::<Vec<_>>(),
+        [
+            Permission::DocumentFoldersWrite,
+            Permission::DesktopSettings,
+        ]
+    );
+    assert!(!manifest.required(Permission::DesktopSettings));
+    assert!(!manifest.required(Permission::DocumentFoldersWrite));
+    // Additional opt-in does not make conflicting declarations legal.
+    let mut mixed = value.clone();
+    mixed["permission"]["optional"]["notifications"] = json!(true);
+    let mixed: Manifest = serde_json::from_value(mixed).unwrap();
+    assert!(mixed.validate().is_err());
+    let mut required = live_directory_manifest();
+    required["permission"]["required"] = json!({"desktop-settings":true});
+    let required: Manifest = serde_json::from_value(required).unwrap();
+    assert!(required.validate().is_err());
+    // Omit the live mode and workspace declaration: existing Settings-only
+    // manifests continue to use their own normal session bus policy.
+    value.as_object_mut().unwrap().remove("live_file_chooser");
+    value.as_object_mut().unwrap().remove("document_recipient");
+    value["permission"]["optional"] = json!({"desktop-settings":true});
+    let ordinary: Manifest = serde_json::from_value(value).unwrap();
+    ordinary.validate().unwrap();
+    assert!(!ordinary.live_file_chooser_directory_write_v1());
+    assert_eq!(
+        ordinary.builtins().collect::<Vec<_>>(),
+        [Permission::DesktopSettings]
+    );
+    assert!(
+        serde_json::to_value(ordinary)
+            .unwrap()
+            .get("live_file_chooser")
+            .is_none()
+    );
 }
 
 #[test]
