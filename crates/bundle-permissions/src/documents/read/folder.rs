@@ -1051,7 +1051,22 @@ impl LiveMutationGate {
         self.cancel.store(true, Ordering::Release);
         old == Self::MUTATING
     }
-    fn begin(&self) -> Result<()> {
+    pub(crate) fn try_cancel_before_dispatch(&self) -> bool {
+        let pending = self
+            .state
+            .compare_exchange(
+                Self::PENDING,
+                Self::CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok();
+        // Also interrupt a committed host request, but cannot guarantee that
+        // the external handler has not already acted in that case.
+        self.cancel.store(true, Ordering::Release);
+        pending
+    }
+    pub(crate) fn begin(&self) -> Result<()> {
         self.state
             .compare_exchange(
                 Self::PENDING,

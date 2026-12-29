@@ -7,6 +7,7 @@ case "${1:-}" in
     native)
         cargo fmt --all -- --check
         cargo build --workspace --locked
+        bash ci/runtime-framework-check.sh
         cargo test --workspace --locked --no-fail-fast
         cargo clippy --workspace --all-targets --locked -- -D warnings
         python3 -m unittest discover -s ci -p 'test_*.py'

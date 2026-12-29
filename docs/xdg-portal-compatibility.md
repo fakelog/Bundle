@@ -33,7 +33,8 @@ Flatpak API**. Цель — стандартные интерфейсы прил
 | --- | --- |
 | [FileChooser](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html) | **Host, поднабор**: явный `OpenFile` (файлы и папки), `SaveFile` (отдельный редактируемый документ/выбор имени). [Выбор writable-папки при запуске](workspaces.md) монтирует только выбранный каталог портала. **App, начальный поднабор**: [live FileChooser](live-file-chooser.md) — `directory-write-v1`, `OpenFile` только для одного writable-каталога, свойства версии 3 и `Request.Response`/`Close`, изолированное представление для одного экземпляра. `SaveFile`, `SaveFiles` и выбор отдельных файлов из работающего приложения отсутствуют. Принимаются только ограниченные toolkit-shaped подсказки (пустые фильтры и варианты, пустая надпись, корректный `current_folder`); они не становятся полномочием выбора, а остальные опции отклоняются. |
 | [Documents](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Documents.html) | **Host, поднабор**: проверенные явные экспорты, получение FUSE-представлений и точные отзывы. Четыре отдельные области `documents`, `document-folders`, `documents-write`, `document-folders-write`; [profile-v2](document-recipient-profile-v2.md). Новое временное представление live-режима не переиспользует сохранённые разрешения. Это не предоставление приложениям всего интерфейса Documents D-Bus. |
-| [Settings](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Settings.html) | **App, поднабор**: вне live-режима работают существующие `Read`, `ReadOne`, `ReadAll` и входящий `SettingChanged` через [узкий фильтр](filtered-bus.md) по выданному `desktop-settings`. В live-режиме собственный API версии 2 обслуживает только пять стандартизованных ключей `org.freedesktop.appearance`: `color-scheme`, `contrast`, `reduced-motion`, `accent-color`, `button-placement`. Требуется отдельная сохранённая выдача `desktop-settings` на момент запуска; собственный проверенный снимок, локальные методы/свойства и восстановленные сигналы об изменениях, а не передача D-Bus-сообщений хосту. Совместимость конкретных клиентов ещё не подтверждена. |
+| [Settings](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Settings.html) | **App, поднабор**: вне приватного брокера работают существующие `Read`, `ReadOne`, `ReadAll` и входящий `SettingChanged` через [узкий фильтр](filtered-bus.md) по выданному `desktop-settings`. В приватном брокере (live FileChooser или отдельный OpenURI) собственный API версии 2 обслуживает только пять стандартизованных ключей `org.freedesktop.appearance`: `color-scheme`, `contrast`, `reduced-motion`, `accent-color`, `button-placement`. Требуется отдельная сохранённая выдача `desktop-settings` на момент запуска; собственный проверенный снимок, локальные методы/свойства и восстановленные сигналы об изменениях, а не передача D-Bus-сообщений хосту. Совместимость конкретных клиентов ещё не подтверждена. |
+| [OpenURI](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.OpenURI.html) | **App, поднабор**: один метод `OpenURI` приватного брокера для ограниченных HTTPS-адресов. Отдельный optional `open-uri-https`, проверенная сборка и согласие на точный адрес при каждом вызове; не даёт `network` или доступа к документам. Доступен автономно (`local_profile = "native-v1"`, без workspace) или как независимая область рядом с live FileChooser. Нет FD-методов `OpenFile`/`OpenDirectory`, запуска произвольных обработчиков или иных схем. [Ограничения и нативная приёмка GIO/Qt](open-uri.md). |
 
 [Workspaces](workspaces.md) и [live FileChooser](live-file-chooser.md) имеют разные
 контракты. Первый требует нового выбора при специальном управляемом запуске.
@@ -61,12 +62,12 @@ Flatpak API**. Цель — стандартные интерфейсы прил
 Ни один из режимов не означает полного
 доступа к файловой системе или стандартной поддержке всех методов FileChooser.
 
-**Статус целевых графических/FUSE-проверок workspace и live FileChooser: NOT
+**Статус целевых графических/FUSE-проверок workspace, live FileChooser и OpenURI: NOT
 RUN в среде разработки.** Нужна одноразовая реальная VM (см. сценарии
 [workspace-vm.sh](../tests/workspace-vm.sh) и
 [live-filechooser-vm.sh](../tests/live-filechooser-vm.sh), а также отдельный
 сценарий [GTK3](../tests/live-gtk3-filechooser-vm.sh), в том числе опциональная
-проверка Appearance Settings). Не считать успешную
+проверка Appearance Settings), и [нативный OpenURI с гостевым HTTPS-обработчиком](open-uri.md). Не считать успешную
 сборку, unit-тесты, offscreen GUI или mock D-Bus доказательством работы с
 реальными порталами или IDE.
 
@@ -79,7 +80,7 @@ RUN в среде разработки.** Нужна одноразовая ре
   идентификации посредством cgroup.
 - [Request](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Request.html):
   используется хостом для системных диалогов, в начальном live-режиме — также
-  как API приложения для одной операции выбора. Отдельный статус поддержки
+  как API приложения для выбора папки и отдельно для открытия HTTPS-ссылки. Отдельный статус поддержки
   для каждого нового интерфейса.
 - [Session](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Session.html):
   общий протокол длительных сессий; приложениям пока не предоставляется.
@@ -103,7 +104,7 @@ RUN в среде разработки.** Нужна одноразовая ре
   данными сами по себе не являются XDG Portal API. Сохранить прежнюю семантику
   и отдельно назвать новые поддерживаемые возможности.
 
-## Остальные 27 стабильных интерфейсов и приоритеты
+## Остальные 26 стабильных интерфейсов и приоритеты
 
 Приоритет — предлагаемая очерёдность разработки после проверки двух режимов
 выбора проекта, не обязательство выпускать общую выдачу доступа. U: востребовано
@@ -112,7 +113,6 @@ IDE/обычным desktop, L: полезно специализированны
 
 | Интерфейс (все пока **нет**) | Применение и порядок |
 | --- | --- |
-| OpenURI | **1/U**: открытие справки, ссылок и документации через системный выбор; сначала web URI, отдельно FD-методы для файлов/каталогов; не произвольный запуск команд. |
 | Notification | **1/U**: завершение сборки, действия в уведомлениях. Изолированные ID, проверяемый жизненный цикл, отдельно активация после выхода. |
 | FileTransfer | **2/U**: перенос файлов между приложениями через drag-and-drop/copy-paste и Documents Portal, ограниченные выдачи и время жизни transfer. |
 | Print | **2/U**: системный диалог и печать переданного документа, отдельный короткоживущий запрос и проверяемые FD, без расширения CUPS. |
@@ -156,7 +156,7 @@ IDE/обычным desktop, L: полезно специализированны
    [FileChooser](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html)
    и [Documents](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Documents.html)
    раздельными контрактами.
-2. **OpenURI → Notification → FileTransfer**, затем Print/Trash. Каждый новый
+2. **Проверить HTTPS-поднабор OpenURI → Notification → FileTransfer**, затем Print/Trash. Каждый новый
    интерфейс — самостоятельное opt-in, не универсальное пересылание сообщений.
    Особо проверить [OpenURI](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.OpenURI.html),
    включая ограничения URI/FD; [Notification](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Notification.html),

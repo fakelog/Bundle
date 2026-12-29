@@ -163,6 +163,11 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
         if let Some(bundle_core::LiveFileChooser::DirectoryWriteV1) = manifest.live_file_chooser {
             println!("  live_file_chooser: directory-write-v1 (declared; runtime not checked)");
         }
+        if manifest.open_uri_https() {
+            println!(
+                "  open-uri-https: optional HTTPS handoff via managed portal (declared; runtime not checked)"
+            );
+        }
         for (path, obj) in &s.objects {
             println!("  {:?}: {} {}", path, obj.class, obj.machine);
             for dep in dependencies(&s, path, obj, &names) {
@@ -224,6 +229,9 @@ fn report(
     }
     if let Some(actions) = m.managed_launch_actions {
         result["managed_launch_actions"] = json!(actions);
+    }
+    if m.open_uri_https() {
+        result["open_uri_https_declared"] = json!(true);
     }
     if let Some(mode) = m.live_file_chooser {
         result["live_file_chooser"] = json!(mode);

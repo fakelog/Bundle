@@ -109,6 +109,7 @@ impl Policy {
                 Permission::RegionalSettings => {
                     return Err("regional-settings must be optional".into());
                 }
+                Permission::OpenUriHttps => return Err("open-uri-https must be optional".into()),
                 Permission::DesktopSettings => {
                     return Err("desktop-settings must be optional".into());
                 }

@@ -998,7 +998,7 @@ impl Policy {
                     | Permission::Cups
                     | Permission::Pcsc
             )
-            || (p == Permission::X11 && publisher.is_none())
+            || (matches!(p, Permission::X11 | Permission::OpenUriHttps) && publisher.is_none())
         {
             return Err("expected verified non-document scope for explicit grant".into());
         }

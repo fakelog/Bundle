@@ -389,6 +389,29 @@ fn policy_pinned_inner(
     Ok((package, policy))
 }
 
+/// Save permission to ask for an HTTPS handoff, not permission to open a URL.
+pub fn grant_open_uri_pinned(file: &mut std::fs::File, expected: Option<&str>) -> Result<()> {
+    // SAFETY: getuid and geteuid have no preconditions.
+    let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+    if uid == 0 || uid != euid {
+        return Err("OpenURI grant requires the target non-root user".into());
+    }
+    let package = verified_permission_package(file, expected, false)?;
+    if !package.manifest.open_uri_https()
+        || !package.manifest.profile_contract().requires_native_local()
+    {
+        return Err(
+            "open-uri-https must be declared as a grouped optional native permission".into(),
+        );
+    }
+    let publisher = package
+        .publisher
+        .as_ref()
+        .ok_or("open-uri-https requires a signed, locally trusted publisher")?;
+    let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
+    policy.change_verified(Permission::OpenUriHttps.name(), Some(publisher))
+}
+
 /// Explicitly grant PC/SC only to the immutable verified build and its
 /// already trusted signing key. Check before opening a writable profile.
 pub fn grant_pcsc_pinned(file: &mut std::fs::File, expected: Option<&str>) -> Result<()> {
@@ -535,25 +558,33 @@ fn check_live_chooser_origin(
     action: &Action<'_>,
     admitted: bool,
 ) -> Result<()> {
-    if !package.manifest.live_file_chooser_directory_write_v1()
+    if !(package.manifest.live_file_chooser_directory_write_v1()
+        || package.manifest.open_uri_https())
         || !matches!(action, Action::Launch(_))
     {
         return Ok(());
     }
+    let interface = if package.manifest.live_file_chooser_directory_write_v1() {
+        "live FileChooser"
+    } else {
+        "OpenURI"
+    };
     let Action::Launch(Launch::Managed(managed)) = action else {
-        return Err("live FileChooser requires the ordinary installed managed launcher".into());
+        return Err(format!("{interface} requires the ordinary installed managed launcher").into());
     };
     if admitted || !matches!(managed.intent, managed::ManagedIntent::Application(_)) {
-        return Err("live FileChooser cannot use system-slot or another managed selection".into());
+        return Err(
+            format!("{interface} cannot use system-slot or another managed selection").into(),
+        );
     }
     if package.publisher.is_none() {
-        return Err("live FileChooser requires a signed, locally trusted publisher".into());
+        return Err(format!("{interface} requires a signed, locally trusted publisher").into());
     }
     if !managed.input.interactive() {
-        return Err(
-            "live FileChooser requires eligible inherited stdin and a non-root graphical session"
-                .into(),
-        );
+        return Err(format!(
+            "{interface} requires eligible inherited stdin and a non-root graphical session"
+        )
+        .into());
     }
     Ok(())
 }
@@ -1997,6 +2028,7 @@ fn launch(
     let required_signer = if admission.is_some()
         || tree_preflight.is_some()
         || package.manifest.live_file_chooser_directory_write_v1()
+        || package.manifest.open_uri_https()
     {
         Some(
             package

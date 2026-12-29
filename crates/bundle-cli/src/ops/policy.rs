@@ -25,6 +25,7 @@ const BUILTINS: &[&str] = &[
     "documents-write",
     "network",
     "notifications",
+    "open-uri-https",
     "pcsc",
     "regional-settings",
     "user-fonts",

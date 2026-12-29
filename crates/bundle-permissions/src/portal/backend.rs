@@ -78,6 +78,7 @@ fn options(purpose: Purpose) -> HashMap<&'static str, Variant<'static>> {
             Variant::from(match purpose {
                 Purpose::Permission => "Подтвердить выбор",
                 Purpose::Publisher => "Доверять ключу издателя",
+                Purpose::OpenUri => "Открыть эту ссылку один раз",
             }),
         ),
         ("icon", Variant::from("dialog-warning-symbolic")),
@@ -92,6 +93,7 @@ fn decision(purpose: Purpose, response: u32, mut results: Results) -> Result<u32
     match response {
         // Some backend implementations map Esc/window close to the same code
         // as the negative button. Never persist a denial from that response.
+        2 if purpose == Purpose::OpenUri => return Err("AccessDialog request failed".into()),
         1 | 2 => return Ok(CANCEL),
         0 => {}
         _ => return Err("invalid AccessDialog response".into()),
@@ -100,17 +102,21 @@ fn decision(purpose: Purpose, response: u32, mut results: Results) -> Result<u32
         Some(value) => value
             .try_into()
             .map_err(|_| "invalid AccessDialog choices")?,
-        None if purpose == Purpose::Publisher => Vec::new(),
+        None if purpose != Purpose::Permission => Vec::new(),
         None => return Err("AccessDialog did not return explicit choices".into()),
     };
     if !results.is_empty() {
         return Err("unexpected AccessDialog response fields".into());
     }
-    if purpose == Purpose::Publisher {
+    if purpose != Purpose::Permission {
         return if selected.is_empty() {
-            Ok(ALWAYS)
+            Ok(if purpose == Purpose::Publisher {
+                ALWAYS
+            } else {
+                ONCE
+            })
         } else {
-            Err("unexpected publisher dialog choices".into())
+            Err("unexpected dialog choices".into())
         };
     }
     let mut allow = None;
@@ -169,6 +175,20 @@ impl Session {
         let conn = bus::connect_pinned_with_timeout(&proof, DIALOG_LIMIT)
             .await
             .map_err(|e| e.to_string())?;
+        Ok(Self { conn, proof, ctx })
+    }
+
+    pub(super) fn open_uri_connection(
+        ctx: bus::Context,
+        conn: Connection,
+        proof: Arc<SessionBusProof>,
+    ) -> Result<Self, String> {
+        if !ctx.is_profile_v2()
+            || !proof.is_strict_profile()
+            || proof.exclusion() != ctx.exclusion()
+        {
+            return Err("unexpected OpenURI host session".into());
+        }
         Ok(Self { conn, proof, ctx })
     }
 
@@ -349,7 +369,7 @@ pub(super) async fn present(
         Purpose::Permission => format!(
             "{body}\nОтметьте «Разрешить доступ», если согласны. «Запомнить решение» сохраняет выбранное разрешение или отказ. Отмена ничего не меняет."
         ),
-        Purpose::Publisher => body.to_owned(),
+        Purpose::Publisher | Purpose::OpenUri => body.to_owned(),
     };
     // Never send a caller-supplied printf-format title to older GTK backend.
     let args = (
@@ -372,7 +392,10 @@ pub(super) async fn present(
             Err(_) => return Ok(Outcome::Unanswered(NoAnswer::Expired)),
         };
         let body = reply.body();
-        if body.len() > 8192 || reply.header().signature() != &zbus::signature!("(ua{sv})") {
+        if reply.header().unix_fds().unwrap_or(0) != 0
+            || body.len() > 8192
+            || reply.header().signature() != &zbus::signature!("(ua{sv})")
+        {
             return Err("invalid AccessDialog reply".into());
         }
         body.validate().map_err(|e| e.to_string())?;
@@ -496,6 +519,26 @@ mod tests {
             .unwrap(),
         )]);
         assert!(decision(Purpose::Permission, 0, out).is_err());
+    }
+
+    #[test]
+    fn open_uri_consent_is_for_one_link_and_never_remembered() {
+        assert!(!options(Purpose::OpenUri).contains_key("choices"));
+        assert_eq!(decision(Purpose::OpenUri, 0, Results::new()), Ok(ONCE));
+        // KDE returns an explicitly typed empty choices array even without
+        // any checkboxes. GTK commonly omits the key.
+        let empty = Variant::from(Vec::<(String, String)>::new());
+        assert_eq!(
+            decision(
+                Purpose::OpenUri,
+                0,
+                HashMap::from([("choices".into(), OwnedVariant::try_from(empty).unwrap())])
+            ),
+            Ok(ONCE)
+        );
+        assert_eq!(decision(Purpose::OpenUri, 1, Results::new()), Ok(CANCEL));
+        assert!(decision(Purpose::OpenUri, 2, Results::new()).is_err());
+        assert!(decision(Purpose::OpenUri, 0, selected("true", "true")).is_err());
     }
 
     #[test]

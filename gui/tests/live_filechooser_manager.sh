@@ -24,6 +24,21 @@ elif mode == "required":
     row["required"] = True
 elif mode == "mixed":
     report["permissions"].append(dict(name="notifications", granted=False, required=False))
+elif mode.startswith("uri-"):
+    uri = dict(name="open-uri-https", granted=mode == "uri-on", required=mode == "uri-required")
+    if mode != "uri-live":
+        del report["live_file_chooser"]
+        report["local_profile"] = "native-v1"
+        report["permissions"] = []
+    report["permissions"].append(uri)
+    if mode == "uri-legacy":
+        del report["local_profile"]
+    elif mode == "uri-scope-legacy":
+        del uri["required"]
+    elif mode == "uri-network":
+        report["permissions"].append(dict(name="network", granted=False, required=False))
+    elif mode == "uri-off":
+        report["permissions"].append(dict(name="desktop-settings", granted=False, required=False))
 elif mode in ("settings-off", "settings-on", "settings-required", "settings-legacy"):
     settings = dict(name="desktop-settings", granted=mode == "settings-on", required=mode == "settings-required")
     if mode == "settings-legacy":
@@ -34,6 +49,6 @@ else:
 print(json.dumps(report))
 PY
 chmod 700 "$tmp/bundle"
-for mode in valid settings-off settings-on unknown null missing-scope required mixed settings-required settings-legacy; do
+for mode in valid settings-off settings-on unknown null missing-scope required mixed settings-required settings-legacy uri-off uri-on uri-live uri-required uri-legacy uri-scope-legacy uri-network; do
     FIXTURE_MODE="$mode" QT_QPA_PLATFORM=offscreen "$tmp/manager-test"
 done

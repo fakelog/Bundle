@@ -419,3 +419,93 @@ fn live_file_chooser_sdk_reports_only_the_opted_in_declaration() {
             .is_none()
     );
 }
+
+#[test]
+fn open_uri_https_scope_is_optional_native_and_independent() {
+    use bundle_core::{Manifest, Permission};
+    use serde_json::json;
+    fn valid(v: &Value) -> bool {
+        serde_json::from_value::<Manifest>(v.clone()).is_ok_and(|m| m.validate().is_ok())
+    }
+    let ordinary = json!({
+        "version":1, "id":"org.example.Links","entrypoint":"AppRun",
+        "local_profile":"native-v1",
+        "permission":{"optional":{"open-uri-https":true}}
+    });
+    let m: Manifest = serde_json::from_value(ordinary.clone()).unwrap();
+    m.validate().unwrap();
+    assert!(m.open_uri_https());
+    assert_eq!(m.builtins().collect::<Vec<_>>(), [Permission::OpenUriHttps]);
+    assert!(m.profile_contract().documents_disabled());
+    assert!(!m.live_file_chooser_directory_write_v1());
+    assert!(!m.required(Permission::OpenUriHttps));
+    assert!(!Permission::OpenUriHttps.supports_optional_launch_request());
+    assert_eq!(
+        Permission::parse("open-uri-https").unwrap(),
+        Permission::OpenUriHttps
+    );
+    let mut mixed = live_directory_manifest();
+    mixed["permission"]["optional"]["open-uri-https"] = json!(true);
+    mixed["permission"]["optional"]["desktop-settings"] = json!(true);
+    assert!(valid(&mixed));
+    for base in [&ordinary, &mixed] {
+        for scope in [
+            "network",
+            "notifications",
+            "x11",
+            "documents",
+            "documents-write",
+            "document-folders",
+        ] {
+            let mut v = base.clone();
+            v["permission"]["optional"][scope] = json!(true);
+            assert!(!valid(&v), "{scope}");
+        }
+        let mut v = base.clone();
+        v["permission"]["optional"]["audio"] = json!(true);
+        v["managed_launch_actions"] = json!("permission-v1");
+        assert!(!valid(&v));
+        let mut v = base.clone();
+        v["permission"]["optional"]
+            .as_object_mut()
+            .unwrap()
+            .remove("open-uri-https");
+        v["permission"]["required"] = json!({"open-uri-https":true});
+        assert!(!valid(&v));
+    }
+    let mut legacy = ordinary.clone();
+    legacy.as_object_mut().unwrap().remove("local_profile");
+    assert!(!valid(&legacy));
+    legacy.as_object_mut().unwrap().remove("permission");
+    legacy["permissions"] = json!(["open-uri-https"]);
+    assert!(!valid(&legacy));
+    for val in [json!(1), json!("true"), json!(null)] {
+        let mut malformed = ordinary.clone();
+        malformed["permission"]["optional"]["open-uri-https"] = val;
+        assert!(!valid(&malformed));
+    }
+}
+
+#[test]
+fn open_uri_https_sdk_reports_declaration_only_for_opt_in() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path();
+    executable(&p.join("AppRun"), b"#!/bin/sh\nexit 0\n");
+    let manifest = p.join("manifest.json");
+    let mut m = serde_json::json!({
+        "version":1,"entrypoint":"AppRun","id":"org.example.Links","local_profile":"native-v1",
+        "permission":{"optional":{"open-uri-https":true}}
+    });
+    let args = ["--manifest", manifest.to_str().unwrap()];
+    fs::write(&manifest, serde_json::to_vec(&m).unwrap()).unwrap();
+    let scoped = report(&invoke(p, &args));
+    assert_eq!(scoped["open_uri_https_declared"], true);
+    assert!(scoped.get("live_file_chooser").is_none());
+    m["permission"]["optional"]["open-uri-https"] = false.into();
+    fs::write(&manifest, serde_json::to_vec(&m).unwrap()).unwrap();
+    assert!(
+        report(&invoke(p, &args))
+            .get("open_uri_https_declared")
+            .is_none()
+    );
+}

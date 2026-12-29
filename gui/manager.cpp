@@ -81,6 +81,9 @@ const QMap<QString, Scope> scopes{
                     "Приложение сможет прочитать и скопировать сами файлы шрифтов. Выдача и отзыв действуют со следующего запуска; уже сохранённые копии останутся."}},
     {"regional-settings", {"preferences-desktop-locale", "Язык, форматы и часовой пояс",
                            "Приложение узнает язык сеанса, форматы и часовой пояс, по которым можно приблизительно определить регион. Изменение действует со следующего запуска."}},
+    {"open-uri-https", {"internet-web-browser", "HTTPS-ссылки через системный портал",
+                        "Установленная доверенная сборка может попросить открыть HTTPS-ссылку в приложении хоста. "
+                        "Каждый адрес требует отдельного подтверждения; это не сетевой доступ приложения."}},
     {"desktop-settings", {"preferences-desktop", "Настройки рабочего стола (D-Bus)",
                           "Чтение всех опубликованных порталом настроек и получение сигналов их изменений через фильтрованную шину. "
                           "Это не общий режим только чтения: исходящие широковещательные сигналы без адресата могут проходить."}},
@@ -197,11 +200,11 @@ bool validPackage(const QJsonObject &data)
                 || name == "documents-write" || name == "network" || name == "x11"
                 || name == "notifications"))
             return false;
-        if (liveChooser && name == "desktop-settings"
+        if ((liveChooser || data.contains("local_profile")) && name == "desktop-settings"
             && (!permission["required"].isBool() || permission["required"].toBool()))
             return false;
         // A writable project is never an implicit, required or legacy right.
-        if (name == "document-folders-write"
+        if ((name == "document-folders-write" || name == "open-uri-https")
             && (!permission["required"].isBool() || permission["required"].toBool()))
             return false;
         hasSerial |= serial;
@@ -230,6 +233,16 @@ bool validPackage(const QJsonObject &data)
                 return false;
         }
         seen.insert(name);
+    }
+    if (seen.contains("open-uri-https")) {
+        if ((liveChooser && data.contains("local_profile"))
+            || (!liveChooser && data["local_profile"].toString() != "native-v1"))
+            return false;
+        for (const auto &name : {"documents", "documents-write", "document-folders", "network", "x11", "notifications"})
+            if (seen.contains(name))
+                return false;
+        if (!liveChooser && seen.contains("document-folders-write"))
+            return false;
     }
     return (!liveChooser || seen.contains("document-folders-write"))
         && (!hasSerial || activeDeviceRows == 1);
@@ -1786,6 +1799,9 @@ private:
             return list;
         }
         grid->setColumnStretch(1, 1);
+        const bool uriBroker = std::any_of(items.constBegin(), items.constEnd(), [](const QJsonValue &v) {
+            return v.toObject()["name"].toString() == "open-uri-https";
+        });
         int row = 0;
         for (const auto &item : items) {
             if (row) {
@@ -1840,9 +1856,9 @@ private:
                     "Доступ изолирован для этого экземпляра, не является сохранённой выдачей. "
                     "Этот экран не проверяет разрешения работающих экземпляров.";
             if (name == "desktop-settings"
-                && shownPackage["live_file_chooser"].toString() == "directory-write-v1")
+                && (uriBroker || shownPackage["live_file_chooser"].toString() == "directory-write-v1"))
                 scope.description = "Отдельное разрешение на ограниченные стандартные настройки внешнего вида "
-                    "через приватный брокер FileChooser, без прямого доступа к шине хоста. "
+                    "через приватный XDG-брокер, без прямого доступа к шине хоста. "
                     "Выдача учитывается при запуске; включение не расширяет права текущего экземпляра. "
                     "Сохранённая выдача не подтверждает доступность настроек сейчас.";
             if (permission.contains("required"))
@@ -1862,7 +1878,7 @@ private:
                 state = liveWorkspace ? "Отдельный выбор в каждом экземпляре" : "Только при явном выборе";
             else if (name == "x11")
                 state = granted ? "Разрешено" : "Не выдано";
-            else if (name == "cups" || name == "pcsc")
+            else if (name == "cups" || name == "pcsc" || name == "open-uri-https")
                 state = granted ? "Разрешение сохранено" : "Не выдано";
             if (serial) {
                 if (deviceMode == "selected_paths")

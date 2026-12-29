@@ -160,6 +160,19 @@ fn change_permissions(path: &Path, expected: Option<&str>, name: &str, grant: bo
             grant,
         );
     }
+    if name == "open-uri-https" {
+        let mut file = bundle_runtime::open_explain_input(path)?;
+        if grant {
+            bundle_runtime::grant_open_uri_pinned(&mut file, digest.as_deref())?;
+            eprintln!(
+                "HTTPS handoff enabled for future managed launches. Opening each URL requires separate confirmation."
+            );
+        } else {
+            let (_, policy) = bundle_runtime::policy_pinned(&mut file, digest.as_deref())?;
+            policy.change(name, false)?;
+        }
+        return Ok(());
+    }
     if name == "pcsc" {
         // This scope's new explicit commands authenticate a regular inode
         // before any data open; never open a caller-supplied device or FIFO.
@@ -360,6 +373,11 @@ fn report_permissions(path: &Path) -> Result<()> {
     });
     // Passive declaration only. Per-launch FileChooser recipient grants
     // are not saved grants and must not be presented as such by the manager.
+    if package.manifest.open_uri_https()
+        && let Some(profile) = package.manifest.local_profile
+    {
+        report["local_profile"] = serde_json::to_value(profile)?;
+    }
     if let Some(mode) = package.manifest.live_file_chooser {
         report["live_file_chooser"] = serde_json::to_value(mode)?;
     }
@@ -542,7 +560,9 @@ A typed serial selector requires a signed, locally trusted build. Select 1..16 e
 eligible /dev/ttyUSB<N> or /dev/ttyACM<N> paths with devices grant-paths and the
 reviewed --sha256 DIGEST; no wide grant.
 Raw serial data and hardware control can be exposed; see bundle devices --help.
-notifications and desktop-settings use a filtered local session bus.
+open-uri-https allows an installed, signed, locally trusted app to request a host HTTPS
+handoff via the private portal. Each URL still requires confirmation. No network grant.
+Outside the private portal, notifications and desktop-settings use a filtered local session bus.
 The addressed service calls are restricted; outgoing destinationless broadcast
 signals may pass. This is not a read-only or all-message D-Bus filter.
 tree-v1 is manifest-only pack; it does not support AppImage import or EROFS reproducible options.

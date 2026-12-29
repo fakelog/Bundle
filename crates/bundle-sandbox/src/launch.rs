@@ -457,14 +457,16 @@ fn launch_payload(
     // even before staging the first setup-only sealed-copy duplicate.
     access.validate_portal_local()?;
     let live_file_chooser = manifest.live_file_chooser_directory_write_v1();
-    if live_file_chooser {
+    let private_portal = live_file_chooser || manifest.open_uri_https();
+    if private_portal {
         // A dedicated isolated bus/recipient pair is not an aggregate grant,
         // a previously selected workspace, or a proxy for the host session.
         // Validate the exact launch lane even if a caller bypassed manifest
         // parsing, and reject effective conflicts before resource staging.
         manifest.validate()?;
         if required_signer.is_none()
-            || !access.document_recipient_profile_v2()
+            || !access.requires_native_local_profile()
+            || (live_file_chooser && !access.document_recipient_profile_v2())
             || explicit.is_some()
             || access.selected_document_view().is_some()
             || access.selected_folder().is_some()
@@ -473,7 +475,7 @@ fn launch_payload(
             || access.selected_copy().is_some()
             || access.selected_copies().is_some()
         {
-            return Err("live FileChooser requires a signed ordinary profile-v2 launch without another selection".into());
+            return Err("private portal requires a signed ordinary native-profile launch without another selection".into());
         }
         for conflict in [
             Permission::Network,
@@ -486,7 +488,7 @@ fn launch_payload(
         ] {
             if access.allows(conflict)? {
                 return Err(format!(
-                    "live FileChooser conflicts with effective {}",
+                    "private portal conflicts with effective {}",
                     conflict.name()
                 )
                 .into());
@@ -660,7 +662,7 @@ fn launch_payload(
     // In a live portal instance, the independently effective Settings
     // scope is handled by that instance's typed broker, never the legacy
     // proxy or a second bus mount. Non-live routing stays unchanged.
-    let proxy = if !live_file_chooser && (notifications || settings) {
+    let proxy = if !private_portal && (notifications || settings) {
         // A failed profile/lease witness is never an ordinary optional
         // service failure, and must not trigger a host-context fallback.
         let exclusion = access.bus_exclusion()?;
@@ -686,7 +688,7 @@ fn launch_payload(
     } else {
         None
     };
-    let live_broker = if live_file_chooser {
+    let live_broker = if private_portal {
         use std::os::unix::fs::FileTypeExt;
         // The dedicated broker creates a fresh empty per-instance recipient,
         // with only its exact authenticated FUSE view and private socket.
@@ -698,14 +700,22 @@ fn launch_payload(
         let broker = access.prepare_live_file_chooser()?;
         let exclusion = access
             .bus_exclusion()?
-            .ok_or("missing live FileChooser snapshot lease")?;
+            .ok_or("missing private portal snapshot lease")?;
         if !broker.socket().metadata()?.file_type().is_socket()
-            || !broker.view().metadata()?.is_dir()
+            || broker
+                .view()
+                .map(|v| v.metadata())
+                .transpose()?
+                .is_some_and(|m| !m.is_dir())
+            || broker.view().is_some() != live_file_chooser
         {
-            return Err("invalid live FileChooser broker staging descriptors".into());
+            return Err("invalid private portal staging descriptors".into());
         }
         let socket = exclusion.duplicate_setup(broker.socket())?;
-        let view = exclusion.duplicate_setup(broker.view())?;
+        let view = broker
+            .view()
+            .map(|file| exclusion.duplicate_setup(file))
+            .transpose()?;
         Some((broker, socket, view))
     } else {
         None
@@ -800,12 +810,14 @@ fn launch_payload(
     let live_broker = if let Some((broker, socket, view)) = live_broker {
         command.args(["--ro-bind-fd", &socket.as_raw_fd().to_string(), "/bus"]);
         super::mount::inherit(&mut command, socket);
-        command.args([
-            "--bind-fd",
-            &view.as_raw_fd().to_string(),
-            "/bundle-live-doc",
-        ]);
-        super::mount::inherit(&mut command, view);
+        if let Some(view) = view {
+            command.args([
+                "--bind-fd",
+                &view.as_raw_fd().to_string(),
+                "/bundle-live-doc",
+            ]);
+            super::mount::inherit(&mut command, view);
+        }
         Some(broker)
     } else {
         None
@@ -1255,7 +1267,7 @@ fn launch_payload(
             &format!("{runtime}/doc"),
         ]);
     }
-    if live_broker.is_some() {
+    if live_file_chooser {
         command.args([
             "--bind",
             "/bundle-live-doc",
@@ -1416,6 +1428,9 @@ fn launch_payload(
         // bus advertises the supported FileChooser subset; it cannot route
         // any other desktop service to the host.
         command.args(["--setenv", "GTK_USE_PORTAL", "1"]);
+        if manifest.open_uri_https() {
+            command.args(["--setenv", "GIO_USE_PORTALS", "1"]);
+        }
     }
     if network {
         for path in ["/etc/resolv.conf", "/etc/hosts", "/etc/ssl/certs"] {

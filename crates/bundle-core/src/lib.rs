@@ -370,6 +370,14 @@ impl Manifest {
         )
     }
 
+    /// Whether this manifest declares the private HTTPS handoff interface.
+    /// This is not a saved grant and never authorizes dispatching a URI.
+    pub fn open_uri_https(&self) -> bool {
+        self.permission
+            .as_ref()
+            .is_some_and(|r| r.optional.open_uri_https)
+    }
+
     pub fn builtins(&self) -> impl Iterator<Item = Permission> {
         self.permissions.iter().copied().chain(
             self.permission
@@ -413,6 +421,9 @@ impl Manifest {
         }
         if self.permissions.contains(&Permission::RegionalSettings) {
             return Err("regional-settings must be declared in permission.optional".into());
+        }
+        if self.permissions.contains(&Permission::OpenUriHttps) {
+            return Err("open-uri-https must be declared in permission.optional".into());
         }
         if self.permissions.contains(&Permission::DesktopSettings) {
             return Err("desktop-settings must be declared in permission.optional".into());
@@ -485,20 +496,26 @@ impl Manifest {
         {
             return Err("managed_launch_actions = permission-workspace-v1 requires document_recipient = profile-v2 and grouped optional document-folders-write".into());
         }
-        if self.live_file_chooser_directory_write_v1() {
-            if !self.document_recipient_profile_v2() || !workspace {
-                return Err("live_file_chooser = directory-write-v1 requires document_recipient = profile-v2 and grouped optional document-folders-write".into());
-            }
+        let live_chooser = self.live_file_chooser_directory_write_v1();
+        if self.open_uri_https() && !live_chooser && !self.profile_contract().documents_disabled() {
+            return Err("standalone open-uri-https requires local_profile = native-v1".into());
+        }
+        if live_chooser && (!self.document_recipient_profile_v2() || !workspace) {
+            return Err("live_file_chooser = directory-write-v1 requires document_recipient = profile-v2 and grouped optional document-folders-write".into());
+        }
+        if live_chooser || self.open_uri_https() {
+            let mode = if live_chooser {
+                "live_file_chooser = directory-write-v1"
+            } else {
+                "open-uri-https"
+            };
             if self.managed_launch_actions.is_some() {
-                return Err(
-                    "live_file_chooser = directory-write-v1 conflicts with managed_launch_actions"
-                        .into(),
-                );
+                return Err(format!("{mode} conflicts with managed_launch_actions").into());
             }
-            // A single private broker is the app's session bus. Its limited
-            // Settings surface may be enabled separately by the existing
-            // optional desktop-settings grant. No saved document lane,
-            // Notifications policy, or ambient network/X11 access may join it.
+            // A single private broker is the app's session bus. Settings
+            // and HTTPS handoff each require an independent optional grant.
+            // No saved document lane, Notifications policy, or ambient
+            // network/X11 access may join it.
             for permission in self.builtins() {
                 if matches!(
                     permission,
@@ -509,11 +526,7 @@ impl Manifest {
                         | Permission::Network
                         | Permission::X11
                 ) {
-                    return Err(format!(
-                        "live_file_chooser = directory-write-v1 conflicts with {}",
-                        permission.name()
-                    )
-                    .into());
+                    return Err(format!("{mode} conflicts with {}", permission.name()).into());
                 }
             }
         }
@@ -615,6 +628,8 @@ pub enum Permission {
     UserFonts,
     #[serde(rename = "document-folders-write")]
     DocumentFoldersWrite,
+    #[serde(rename = "open-uri-https")]
+    OpenUriHttps,
 }
 
 impl Permission {
@@ -653,6 +668,7 @@ impl Permission {
             Self::DocumentFoldersWrite => "document-folders-write",
             Self::Notifications => "notifications",
             Self::DesktopSettings => "desktop-settings",
+            Self::OpenUriHttps => "open-uri-https",
             Self::RegionalSettings => "regional-settings",
             Self::UserFonts => "user-fonts",
         }
@@ -672,6 +688,7 @@ impl Permission {
             "document-folders-write" => Ok(Self::DocumentFoldersWrite),
             "notifications" => Ok(Self::Notifications),
             "desktop-settings" => Ok(Self::DesktopSettings),
+            "open-uri-https" => Ok(Self::OpenUriHttps),
             "regional-settings" => Ok(Self::RegionalSettings),
             "user-fonts" => Ok(Self::UserFonts),
             _ => Err("unknown permission".into()),

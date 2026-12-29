@@ -31,7 +31,8 @@ int main(int argc, char **argv) {
             && (manager->findChild<QLabel *>("packageId") || error->isVisible());
     }), "manager report did not settle");
     const bool withSettings = mode == "settings-off" || mode == "settings-on";
-    if (mode != "valid" && !withSettings) {
+    const bool withUri = mode == "uri-off" || mode == "uri-on" || mode == "uri-live";
+    if (mode != "valid" && !withSettings && !withUri) {
         require(error->isVisible() && !manager->findChild<QLabel *>("packageId"),
                 "malformed live chooser declaration was accepted");
         return 0;
@@ -41,8 +42,16 @@ int main(int argc, char **argv) {
     require(!button("grant-" + key) && !button("revoke-" + key) && !button("retry-" + key)
         && !button("portal-items-" + key), "live rights were shown as a persisted scope");
     bool describesLive = false, scopeFound = false, describesSettings = false;
-    if (withSettings) {
-        require((button("grant-desktop-settings") != nullptr) == (mode == "settings-off")
+    if (withUri) {
+        require((button("grant-open-uri-https") != nullptr) == (mode != "uri-on")
+            && (button("revoke-open-uri-https") != nullptr) == (mode == "uri-on"),
+            "OpenURI permission must have its own grant/revoke control");
+    } else {
+        require(!button("grant-open-uri-https") && !button("revoke-open-uri-https"),
+                "undeclared OpenURI became a permission action");
+    }
+    if (withSettings || mode == "uri-off") {
+        require((button("grant-desktop-settings") != nullptr) == (mode == "settings-off" || mode == "uri-off")
             && (button("revoke-desktop-settings") != nullptr) == (mode == "settings-on"),
             "Settings consent must be independent of live folder selection");
     } else {
@@ -52,11 +61,13 @@ int main(int argc, char **argv) {
     for (const auto *label : manager->findChildren<QLabel *>()) {
         describesLive |= label->text().contains("Доступ изолирован для этого экземпляра");
         scopeFound |= label->text() == "Редактирование выбранной папки проекта";
-        describesSettings |= label->text().contains("через приватный брокер FileChooser, без прямого доступа к шине хоста");
+        describesSettings |= label->text().contains("через приватный XDG-брокер, без прямого доступа к шине хоста");
         require(!label->text().contains("--bundle-edit-folder"),
                 "live chooser suggested unrelated stage-1 launch argument");
     }
-    require(describesLive && scopeFound, "live chooser mode and transient lifetime not visible");
-    require(describesSettings == withSettings, "private Settings scope description mismatch");
+    const bool expectChooser = !withUri || mode == "uri-live";
+    require(describesLive == expectChooser && scopeFound == expectChooser,
+            "live chooser mode and transient lifetime mismatch");
+    require(describesSettings == (withSettings || mode == "uri-off"), "private Settings scope description mismatch");
     return 0;
 }

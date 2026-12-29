@@ -569,3 +569,49 @@ fn audit_reports_revocation_separately_from_verified_bytes() {
     assert_eq!(report["apps"][0]["active"]["trust"], "revoked");
     assert!(!Path::new(t.report()["active"]["profile"].as_str().unwrap()).exists());
 }
+
+#[test]
+fn open_uri_https_passive_explain_and_refused_routes_create_no_grant() {
+    let t = Case::new();
+    let m: Manifest = serde_json::from_value(serde_json::json!({
+        "version":1, "id":ID, "entrypoint":"AppRun","local_profile":"native-v1",
+        "permission":{"optional":{"open-uri-https":true}}
+    }))
+    .unwrap();
+    t.make_manifest("links.bundle", &m);
+    let report: Value =
+        serde_json::from_str(&t.ok(&["permissions", "explain", "links.bundle", "--json"])).unwrap();
+    for route in ["direct", "pinned"] {
+        let path = &report["entry_paths"][route];
+        assert_eq!(path["status"], "blocked");
+        let blockers = path["blockers"].as_array().unwrap();
+        for code in [
+            "open_uri_managed_launch_required",
+            "open_uri_signed_publisher_required",
+        ] {
+            assert!(blockers.contains(&Value::from(code)), "{report}");
+        }
+    }
+    let row = report["permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["scope"] == "open-uri-https")
+        .unwrap();
+    assert_eq!(row["required_declared"], false);
+    assert_ne!(row["granted"], true);
+    assert!(
+        t.fail(&["--internal-open-v1", "links.bundle"])
+            .contains("ordinary installed managed launcher")
+    );
+    let denied = t.fail(&["grant", "links.bundle", "open-uri-https"]);
+    assert!(
+        denied.contains("signed, locally trusted publisher")
+            || denied.contains("target non-root user"),
+        "{denied}"
+    );
+    assert!(
+        !t.path("xdg-state").exists(),
+        "refused/inspect routes provisioned state"
+    );
+}

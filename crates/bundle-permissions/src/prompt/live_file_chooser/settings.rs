@@ -5,7 +5,7 @@
 use super::{DESKTOP, INVALID, MAX_BODY, NOT_ALLOWED, PROPS, SERVICE, UNKNOWN, bounded};
 use crate::{
     Policy, bus,
-    prompt::{PublisherStamp, launch_decisions::SavedSettingsGrant},
+    prompt::{PublisherStamp, launch_decisions::SavedPortalGrant},
 };
 use bundle_core::{Manifest, Permission, Result};
 use futures_util::StreamExt;
@@ -332,7 +332,7 @@ pub(super) struct Settings<'p> {
     manifest: &'p Manifest,
     publisher: [u8; 32],
     stamp: PublisherStamp,
-    grant: SavedSettingsGrant,
+    grant: SavedPortalGrant,
     disabled: AtomicBool,
     epoch: Option<Arc<bus::EndpointEpoch>>,
     sample: Mutex<Option<Sample>>,
@@ -342,7 +342,7 @@ impl<'p> Settings<'p> {
         policy: &'p Policy,
         manifest: &'p Manifest,
         publisher: [u8; 32],
-        grant: SavedSettingsGrant,
+        grant: SavedPortalGrant,
     ) -> Result<Self> {
         let stamp = policy.with_captured_publisher(Some(&publisher), Ok)?;
         let mut settings = Self {
@@ -383,12 +383,14 @@ impl<'p> Settings<'p> {
             return Err("private Settings authority unavailable".into());
         }
         self.policy.validate_document_root()?;
-        self.grant.validate(self.policy)?;
+        self.grant
+            .validate(self.policy, Permission::DesktopSettings)?;
         {
             let _publisher = self
                 .policy
                 .selection_publisher_guard(&self.stamp, Some(&self.publisher))?;
-            self.grant.validate(self.policy)?;
+            self.grant
+                .validate(self.policy, Permission::DesktopSettings)?;
         }
         Ok(())
     }

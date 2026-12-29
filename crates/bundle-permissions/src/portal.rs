@@ -61,6 +61,8 @@ impl std::fmt::Display for NoAnswer {
 enum Purpose {
     Permission,
     Publisher,
+    // Internal only: the compatibility service cannot request a URI dispatch.
+    OpenUri,
 }
 impl Purpose {
     #[cfg(feature = "portal-service")]
@@ -177,6 +179,31 @@ fn ask(purpose: Purpose, app_id: &str, body: &str, ctx: bus::Context) -> Result<
 
 pub(super) fn request_consent(app_id: &str, body: &str, ctx: bus::Context) -> Result<Outcome> {
     ask(Purpose::Permission, app_id, body, ctx)
+}
+
+pub(super) async fn until_cancelled(cancel: &std::sync::atomic::AtomicBool) {
+    while !cancel.load(std::sync::atomic::Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+/// One trusted, non-persistent prompt on the pinned host connection used by
+/// this OpenURI operation. The caller must check its exact authority again at
+/// dispatch. Never expose this purpose via the public compatibility service.
+pub(crate) async fn confirm_open_uri(
+    ctx: bus::Context,
+    proof: std::sync::Arc<crate::session_bus::SessionBusProof>,
+    conn: zbus::Connection,
+    app_id: &str,
+    body: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Outcome> {
+    validate_request(app_id, body)?;
+    let session = backend::Session::open_uri_connection(ctx, conn, proof)?;
+    let stop = until_cancelled(cancel);
+    backend::present(async { Ok(session) }, Purpose::OpenUri, app_id, body, stop)
+        .await
+        .map_err(|_| "could not confirm the host link dialog".into())
 }
 
 /// Trusted host opener asks the user to independently verify a new publisher

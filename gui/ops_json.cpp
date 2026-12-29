@@ -191,7 +191,7 @@ void documentAuthority(const QVariantMap &m, const char *operation, const QStrin
 bool builtinScope(const QString &scope) {
     return oneOf(scope, {"audio", "cups", "desktop-settings", "device=dri",
                          "document-folders", "document-folders-write", "documents", "documents-write", "network",
-                         "notifications", "pcsc", "regional-settings", "user-fonts", "wayland", "x11"});
+                         "notifications", "open-uri-https", "pcsc", "regional-settings", "user-fonts", "wayland", "x11"});
 }
 bool preapprovalScope(const QString &scope) {
     return oneOf(scope, {"audio", "device=dri", "network", "notifications", "wayland"});
