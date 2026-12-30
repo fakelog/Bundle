@@ -5,7 +5,7 @@
 use super::{
     CHANGED, DirectoryStamp, IDENTITY_MASK, Identity, InputKind, InputPin, InspectionInput, Kind,
     NAME_MAX, RetryWitness, RootLeaf, SLOT_PREFIX, Stamp, UNSAFE, User, checked_id, directory,
-    full_identity_map, open_at, proc_anchors, same_anchors,
+    full_identity_map, full_user_maps, open_at, proc_anchors, same_anchors, trusted_leaf,
 };
 use bundle_core::Result;
 use serde::Serialize;
@@ -359,16 +359,16 @@ fn exact_absence(root: &SlotRoot, process: &ProcessWitness, id: &str) -> Result<
 
 fn exact_leaf(root: &SlotRoot, process: &ProcessWitness, leaf: &RootLeaf, id: &str) -> Result<()> {
     root.compare_leaf(leaf)?;
-    leaf.stamp.trusted_leaf()?;
+    trusted_leaf(leaf.stamp)?;
     leaf.revalidate_metadata(id)?;
     access(&leaf.file, libc::R_OK | libc::X_OK)?;
     // Observe the actual numeric procfd link of this exact regular read
     // descriptor, not the original supplied spelling or the CLI executable.
     let proc = InputPin::open(&leaf.file)?;
-    same_anchors(&process.anchors, &proc.anchors[..4])?;
-    if proc.path != canonical_slot_path(id)?
+    same_anchors(&process.anchors, &proc.anchors()[..4])?;
+    if proc.path() != canonical_slot_path(id)?
         || Stamp::read(&leaf.file)? != leaf.stamp
-        || Stamp::read(&proc.actual)? != leaf.stamp
+        || Stamp::read(proc.actual())? != leaf.stamp
         || User::read()? != process.user
     {
         return Err(CHANGED.into());
@@ -631,7 +631,7 @@ impl ObservedSlot {
     pub(in crate::system_apps) fn retry_metadata(&self) -> Result<()> {
         self.process.check_retry_metadata()?;
         self.root.compare_leaf(&self.leaf)?;
-        self.leaf.stamp.trusted_leaf()?;
+        trusted_leaf(self.leaf.stamp)?;
         self.leaf.revalidate_metadata(&self.id)?;
         access(&self.leaf.file, libc::R_OK | libc::X_OK)?;
         if self.input.kind != InputKind::Reserved
@@ -651,11 +651,11 @@ impl ObservedSlot {
         matched.current()?;
         let fresh = InputPin::open(&self.leaf.file)?;
         input.same(&fresh)?;
-        same_anchors(&self.process.anchors, &fresh.anchors[..4])?;
-        if input.path != canonical_slot_path(&self.id)?
+        same_anchors(&self.process.anchors, &fresh.anchors()[..4])?;
+        if input.path() != canonical_slot_path(&self.id)?
             || Stamp::read(&self.leaf.file)? != self.leaf.stamp
-            || Stamp::read(&input.actual)? != self.leaf.stamp
-            || Stamp::read(&fresh.actual)? != self.leaf.stamp
+            || Stamp::read(input.actual())? != self.leaf.stamp
+            || Stamp::read(fresh.actual())? != self.leaf.stamp
             || matched.stamp != self.leaf.stamp
         {
             return Err(CHANGED.into());
@@ -679,13 +679,13 @@ impl ObservedSlot {
         }
         let input = self.input.input.as_ref().ok_or(CHANGED)?;
         let matched = self.input.slot.as_ref().ok_or(CHANGED)?;
-        if input.path != canonical_slot_path(&self.id)?
-            || Stamp::read(&input.actual)? != self.leaf.stamp
+        if input.path() != canonical_slot_path(&self.id)?
+            || Stamp::read(input.actual())? != self.leaf.stamp
             || matched.stamp != self.leaf.stamp
         {
             return Err(CHANGED.into());
         }
-        same_anchors(&self.process.anchors, &input.anchors[..4])?;
+        same_anchors(&self.process.anchors, &input.anchors()[..4])?;
         self.root.compare_leaf(matched)?;
         // Existing diagnostic proof independently observes the original
         // numeric procfd and the actual fixed slot. No bytes are read here.
@@ -747,7 +747,7 @@ pub(in crate::system_apps) fn open_observed_slot(
             SlotFailure::changed()
         }
     };
-    if original.trusted_leaf().is_err() {
+    if trusted_leaf(original).is_err() {
         return Err(unavailable());
     }
     let leaf = match RootLeaf::open(id, Kind::Slot) {
@@ -790,17 +790,17 @@ pub(crate) fn reopen_anonymous_inspection_snapshot(file: &File) -> Result<File> 
         return Err(UNSAFE.into());
     }
     let input = InputPin::open(file)?;
-    same_anchors(&process.anchors, &input.anchors[..4])?;
-    input.full_maps()?;
-    if Stamp::read(&input.actual)? != stamp || Stamp::read(file)? != stamp {
+    same_anchors(&process.anchors, &input.anchors()[..4])?;
+    full_user_maps(&input)?;
+    if Stamp::read(input.actual())? != stamp || Stamp::read(file)? != stamp {
         return Err(CHANGED.into());
     }
     let reopened = input.reopen(file)?;
     let fresh = InputPin::open(&reopened)?;
-    same_anchors(&input.anchors[..5], &fresh.anchors[..5])?;
-    fresh.full_maps()?;
-    if fresh.path != input.path
-        || Stamp::read(&fresh.actual)? != stamp
+    same_anchors(&input.anchors()[..5], &fresh.anchors()[..5])?;
+    full_user_maps(&fresh)?;
+    if fresh.path() != input.path()
+        || Stamp::read(fresh.actual())? != stamp
         || Stamp::read(&reopened)? != stamp
         || Stamp::read(file)? != stamp
     {

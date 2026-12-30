@@ -7,6 +7,7 @@ edition.workspace = true
 bundle-sandbox.workspace = true
 bundle-permissions.workspace = true
 bundle-core.workspace = true
+bundle-deploy.workspace = true
 bundle-format.workspace = true
 bundle-fs.workspace = true
 bundle-fs-dwarfs.workspace = true

@@ -78,8 +78,10 @@ version = "0.4.0-rc2"
 dependencies = [
  "bundle-core",
  "bundle-format",
+ "libc",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -178,6 +180,7 @@ name = "bundle-runtime"
 version = "0.4.0-rc2"
 dependencies = [
  "bundle-core",
+ "bundle-deploy",
  "bundle-format",
  "bundle-fs",
  "bundle-fs-dwarfs",

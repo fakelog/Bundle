@@ -70,7 +70,7 @@ See docs/service-v1.md for required administrator provisioning.";
 fn regular(path: &Path) -> Result<std::fs::File> {
     // Explicit no-symlink regular O_PATH acquisition, native inode stamp,
     // authenticated procfd reopen and recheck. No opens of special input.
-    bundle_runtime::open_service_candidate_input(path)
+    bundle_deploy::native::open_service_candidate_input(path)
 }
 
 fn manifest(path: &Path) -> Result<Manifest> {
@@ -109,7 +109,7 @@ fn pack(root: &Path, manifest: &Manifest, output: &Path) -> Result<()> {
 }
 
 fn verify(path: &Path, json: bool) -> Result<()> {
-    let checked = service::verify(&mut regular(path)?)?;
+    let checked = bundle_deploy::verify_service_candidate(path)?;
     let package = checked.package();
     let publisher = package.publisher().map(super::fingerprint);
     if json {
@@ -154,7 +154,7 @@ fn output(report: &impl serde::Serialize, json: bool, code: i32) -> Result<()> {
 
 fn plan(path: &Path, json: bool) -> Result<()> {
     let admin = store::Administrator::acquire()?;
-    let verified = service::verify(&mut regular(path)?)?;
+    let verified = bundle_deploy::verify_service_candidate(path)?;
     output(&store::plan(&admin, &verified)?, json, 0)
 }
 
@@ -164,7 +164,7 @@ fn install(path: &Path, digest: &str, publisher: &str, plan_sha: &str, json: boo
     store::validate_approval(digest, publisher, plan_sha, true)?;
     let attempt = || -> Result<store::InstallReceipt> {
         let admin = store::Administrator::acquire()?;
-        let verified = service::verify(&mut regular(path)?)?;
+        let verified = bundle_deploy::verify_service_candidate(path)?;
         store::install(&admin, &verified, digest, publisher, plan_sha, true)
     };
     match attempt() {
@@ -187,7 +187,7 @@ fn update_plan(id: &str, path: &Path, json: bool) -> Result<()> {
     // input acquisition. The signed manifest must match the requested ID.
     bundle_core::service::validate_id(id)?;
     let admin = store::Administrator::acquire()?;
-    let verified = service::verify(&mut regular(path)?)?;
+    let verified = bundle_deploy::verify_service_candidate(path)?;
     output(&store::update_plan(&admin, id, &verified)?, json, 0)
 }
 
