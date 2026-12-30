@@ -2,4 +2,4 @@
 //! system-administrator authority is available through this component.
 mod directory;
 mod personal;
-pub use personal::{Operation, PersonalStore, Plan, Selection};
+pub use personal::{Operation, PersonalStore, Plan, Selection, StartPlan};

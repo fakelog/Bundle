@@ -9,6 +9,7 @@ use std::{
 const HELP: &str = "Personal service deployment experiment (ordinary user; no execution)
   bundle service personal list [--json]
   bundle service personal info ID [--json]
+  bundle service personal start-plan ID [--json]
   bundle service personal install-plan FILE [--json]
   bundle service personal install FILE --expected-plan-sha256 H --confirm [--json]
   bundle service personal update-plan FILE [--json]
@@ -20,7 +21,8 @@ const HELP: &str = "Personal service deployment experiment (ordinary user; no ex
 
 Only signed service-v1 artifacts can be selected. The OS account's own private
 store is separate from system service administration. Install/update/rollback
-change the selected revision only; remove retains data and objects. This slice
+change the selected revision only, not service data; remove retains data and objects.
+start-plan verifies the selected signed artifact without running it. This slice
 has no start, stop, boot enrollment, or system-manager fallback.
 ";
 fn text(value: &OsStr) -> Result<&str> {
@@ -71,6 +73,15 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
         [cmd] if cmd == "list" => super::output(&PersonalStore::open()?.list()?, json, 0)?,
         [cmd, id] if cmd == "info" => {
             super::output(&PersonalStore::open()?.info(text(id)?)?, json, 0)?
+        }
+        [cmd, id] if cmd == "start-plan" => {
+            let plan = PersonalStore::open()?.plan_start(text(id)?)?;
+            let digest = plan.hash()?;
+            super::output(
+                &serde_json::json!({"plan_sha256":digest,"plan":plan,"execution_attempted":false,"readiness_claimed":false}),
+                json,
+                0,
+            )?;
         }
         [cmd, file] if cmd == "install-plan" || cmd == "update-plan" => {
             let snapshot = bundle_deploy::verify_service_candidate(Path::new(file))?;
@@ -139,6 +150,7 @@ mod tests {
             vec!["install", "file.bundle", "--expected-plan-sha256", "hash"],
             vec!["rollback", "org.example.x", "--confirm"],
             vec!["start", "org.example.x"],
+            vec!["start-plan", "org.example.x", "--confirm"],
             vec!["stop", "org.example.x"],
             vec!["enable-boot", "org.example.x"],
         ] {

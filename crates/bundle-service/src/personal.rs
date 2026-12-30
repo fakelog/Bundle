@@ -50,6 +50,30 @@ impl Plan {
     }
 }
 
+/// A review of the exact selected signed artifact, not a launch authorization
+/// or a report of a running process.
+#[derive(Debug, Serialize)]
+pub struct StartPlan {
+    version: u32,
+    scope: &'static str,
+    operation: &'static str,
+    uid: u32,
+    id: String,
+    generation: u64,
+    revision: RevisionId,
+    entrypoint: String,
+    resources: Resources,
+    selection_sha256: String,
+}
+impl StartPlan {
+    pub fn hash(&self) -> Result<String> {
+        let mut hash = Sha256::new();
+        hash.update(b"Bundle.PersonalStart.v1\0");
+        hash.update(serde_json::to_vec(self)?);
+        Ok(hex(&hash.finalize()))
+    }
+}
+
 /// A personal account's selection, not an authorization to start an executable.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Selection {
@@ -221,6 +245,11 @@ impl PersonalStore {
         };
         Ok(service.state()?.map(|state| state.selection()))
     }
+    pub fn plan_start(&self, id: &str) -> Result<StartPlan> {
+        self.lookup(id, false)?
+            .ok_or("personal service not installed")?
+            .plan_start()
+    }
     pub fn plan_install(&self, snapshot: &VerifiedServiceSnapshot) -> Result<Plan> {
         let id = &snapshot.package().manifest().id;
         match self.lookup(id, false)? {
@@ -361,6 +390,27 @@ impl LockedService {
                 .ok_or("stored personal revision missing")?,
             revision,
         )
+    }
+    fn plan_start(&self) -> Result<StartPlan> {
+        let state = self.state()?.ok_or("personal service not installed")?;
+        let revision = state
+            .current
+            .as_ref()
+            .ok_or("personal service not installed")?;
+        let snapshot = self.snapshot(revision)?;
+        let manifest = snapshot.package().manifest();
+        Ok(StartPlan {
+            version: 1,
+            scope: "personal-user",
+            operation: "start",
+            uid: self.uid,
+            id: self.id.clone(),
+            generation: state.generation,
+            revision: revision.clone(),
+            entrypoint: manifest.entrypoint.clone(),
+            resources: manifest.resources.clone(),
+            selection_sha256: hex(&Sha256::digest(serde_json::to_vec(&state)?)),
+        })
     }
     fn plan_install(&self, snapshot: &VerifiedServiceSnapshot) -> Result<Plan> {
         let state = self.state()?;

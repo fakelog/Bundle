@@ -172,6 +172,65 @@ fn reviewed_install_update_rollback_and_remove_are_data_only() {
     assert!(store.plan_install(&foreign).is_err());
 }
 #[test]
+fn reviewed_start_is_read_only_and_bound_to_selection_generation() {
+    let (home, store) = store();
+    let temp = tempfile::tempdir().unwrap();
+    let signer = key(&temp, "signer.pem");
+    assert!(store.plan_start(ID).is_err());
+    assert!(!home.path().join(".local").exists());
+    let (a, _) = candidate(&temp, "a.bundle", 50, Some(&signer));
+    let (b, b_path) = candidate(&temp, "b.bundle", 60, Some(&signer));
+    let install = store.plan_install(&a).unwrap();
+    let first = store.apply_install(&a, &install.hash().unwrap()).unwrap();
+    let dir = home
+        .path()
+        .join(".local/state/bundle/personal-services-v1")
+        .join(ID);
+    let before = fs::read(dir.join(RECORD)).unwrap();
+    let names = || fs::read_dir(&dir).unwrap().count();
+    let count = names();
+    let preview_a = store.plan_start(ID).unwrap();
+    assert_eq!(preview_a.revision, first.current.clone().unwrap());
+    assert_eq!(preview_a.generation, first.generation);
+    assert_eq!(preview_a.entrypoint, "bin/worker");
+    assert_eq!(preview_a.resources, a.package().manifest().resources);
+    assert_eq!(
+        preview_a.hash().unwrap(),
+        store.plan_start(ID).unwrap().hash().unwrap()
+    );
+    assert_eq!(before, fs::read(dir.join(RECORD)).unwrap());
+    assert_eq!(count, names());
+
+    let object = dir.join(LockedService::object_name(&preview_a.revision));
+    let held = dir.join("held.bundle");
+    fs::rename(&object, &held).unwrap();
+    assert!(store.plan_start(ID).is_err());
+    fs::write(&object, b"corrupt").unwrap();
+    fs::set_permissions(&object, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(store.plan_start(ID).is_err());
+    fs::copy(b_path.unwrap(), &object).unwrap();
+    fs::set_permissions(&object, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(store.plan_start(ID).is_err());
+    fs::rename(&held, &object).unwrap();
+    assert_eq!(
+        preview_a.hash().unwrap(),
+        store.plan_start(ID).unwrap().hash().unwrap()
+    );
+
+    let update = store.plan_install(&b).unwrap();
+    store.apply_install(&b, &update.hash().unwrap()).unwrap();
+    let preview_b = store.plan_start(ID).unwrap();
+    assert_ne!(preview_a.revision, preview_b.revision);
+    let rollback = store.plan_rollback(ID).unwrap();
+    store.apply_rollback(ID, &rollback.hash().unwrap()).unwrap();
+    let preview_a_again = store.plan_start(ID).unwrap();
+    assert_eq!(preview_a.revision, preview_a_again.revision);
+    assert_ne!(preview_a.hash().unwrap(), preview_a_again.hash().unwrap());
+    let remove = store.plan_remove(ID).unwrap();
+    store.apply_remove(ID, &remove.hash().unwrap()).unwrap();
+    assert!(store.plan_start(ID).is_err());
+}
+#[test]
 fn private_records_and_lock_have_fail_closed_boundaries() {
     use std::os::unix::fs::symlink;
     let (home, store) = store();
