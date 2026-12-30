@@ -383,10 +383,10 @@ fn build_plan(records: &[RecordSpec]) -> TreeResult<Plan> {
         if path_bytes > MAX_TOTAL_PATH_BYTES {
             return Err(TreeError::Bounds);
         }
-        if let Some((parent, _)) = path.rsplit_once('/') {
-            if !directories.contains(parent) {
-                return Err(TreeError::Parent);
-            }
+        if let Some((parent, _)) = path.rsplit_once('/')
+            && !directories.contains(parent)
+        {
+            return Err(TreeError::Parent);
         }
         match &record.kind {
             RecordKind::Directory => {

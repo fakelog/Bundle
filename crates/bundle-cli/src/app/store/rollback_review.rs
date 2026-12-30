@@ -150,7 +150,10 @@ impl ScopeRow {
                 _ => 0,
             })
         });
-        let documents = matches!(name, "documents" | "document-folders" | "documents-write");
+        let documents = matches!(
+            name,
+            "documents" | "document-folders" | "documents-write" | "document-folders-write"
+        );
         Self {
             scope: name.to_owned(),
             kind: declaration.kind,

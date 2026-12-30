@@ -12,17 +12,19 @@ pub(super) enum DocumentScope {
     Read,
     Folder,
     Write,
+    Workspace,
 }
 
 impl DocumentScope {
-    /// Lock acquisition order: read, folder, write (including disabled).
-    pub(super) const ALL: [Self; 3] = [Self::Read, Self::Folder, Self::Write];
+    /// Lock acquisition order: read, folder, write, workspace (including disabled).
+    pub(super) const ALL: [Self; 4] = [Self::Read, Self::Folder, Self::Write, Self::Workspace];
 
     pub(super) fn from_permission(p: Permission) -> Result<Self> {
         match p {
             Permission::Documents => Ok(Self::Read),
             Permission::DocumentFolders => Ok(Self::Folder),
             Permission::DocumentsWrite => Ok(Self::Write),
+            Permission::DocumentFoldersWrite => Ok(Self::Workspace),
             _ => Err("expected file or folder permission".into()),
         }
     }
@@ -32,6 +34,7 @@ impl DocumentScope {
             Self::Read => Permission::Documents,
             Self::Folder => Permission::DocumentFolders,
             Self::Write => Permission::DocumentsWrite,
+            Self::Workspace => Permission::DocumentFoldersWrite,
         }
     }
 
@@ -40,6 +43,7 @@ impl DocumentScope {
             Self::Read => "documents.lock",
             Self::Folder => "document-folders.lock",
             Self::Write => "documents-write.lock",
+            Self::Workspace => "document-folders-write.lock",
         }
     }
 
@@ -48,6 +52,7 @@ impl DocumentScope {
             Self::Read => c"documents.lock",
             Self::Folder => c"document-folders.lock",
             Self::Write => c"documents-write.lock",
+            Self::Workspace => c"document-folders-write.lock",
         }
     }
 
@@ -56,6 +61,7 @@ impl DocumentScope {
             Self::Read => "documents",
             Self::Folder => "document-folders",
             Self::Write => "documents-write",
+            Self::Workspace => "document-folders-write",
         }
     }
 
@@ -64,14 +70,16 @@ impl DocumentScope {
             Self::Read => c"documents",
             Self::Folder => c"document-folders",
             Self::Write => c"documents-write",
+            Self::Workspace => c"document-folders-write",
         }
     }
 
-    pub(super) const fn prefix(self) -> &'static str {
+    const fn legacy_prefix(self) -> Option<&'static str> {
         match self {
-            Self::Read => "os.medusa.Bundle.h",
-            Self::Folder => "os.medusa.Bundle.f",
-            Self::Write => "os.medusa.Bundle.w",
+            Self::Read => Some("os.medusa.Bundle.h"),
+            Self::Folder => Some("os.medusa.Bundle.f"),
+            Self::Write => Some("os.medusa.Bundle.w"),
+            Self::Workspace => None,
         }
     }
 
@@ -80,7 +88,11 @@ impl DocumentScope {
             scope: self,
             profile_v2: false,
             digest: *digest,
-            id: format!("{}{}", self.prefix(), digest_key(digest)),
+            id: format!(
+                "{}{}",
+                self.legacy_prefix().expect("legacy document scope"),
+                digest_key(digest)
+            ),
             marker: MarkerName {
                 text: self.marker().to_owned(),
                 leaf: self.marker_leaf().to_owned(),
@@ -93,6 +105,7 @@ impl DocumentScope {
             Self::Read => "io.github.fakelog.Bundle.h2",
             Self::Folder => "io.github.fakelog.Bundle.f2",
             Self::Write => "io.github.fakelog.Bundle.w2",
+            Self::Workspace => "io.github.fakelog.Bundle.p2",
         }
     }
 
@@ -112,7 +125,9 @@ impl DocumentScope {
     // from a caller string to another recipient. All producers still start
     // with the verified package's immutable typed binding.
     pub(super) fn has_recipient_prefix(self, app: &str) -> bool {
-        app.starts_with(self.prefix()) || app.starts_with(self.profile_v2_prefix())
+        self.legacy_prefix()
+            .is_some_and(|prefix| app.starts_with(prefix))
+            || app.starts_with(self.profile_v2_prefix())
     }
 
     fn valid_suffix(prefix: &str, app: &str) -> bool {
@@ -125,7 +140,8 @@ impl DocumentScope {
     }
 
     pub(super) fn valid_legacy_recipient(self, app: &str) -> bool {
-        Self::valid_suffix(self.prefix(), app)
+        self.legacy_prefix()
+            .is_some_and(|prefix| Self::valid_suffix(prefix, app))
     }
 
     pub(super) fn valid_profile_v2_recipient(self, app: &str) -> bool {
@@ -177,6 +193,7 @@ impl DocumentRecipient {
             DocumentScope::Read => Selection::File,
             DocumentScope::Folder => Selection::Folder,
             DocumentScope::Write => Selection::WritableFile,
+            DocumentScope::Workspace => Selection::WritableFolderExplicit,
         }
     }
 
@@ -211,6 +228,7 @@ struct Recipients {
     read: DocumentRecipient,
     folder: DocumentRecipient,
     write: DocumentRecipient,
+    workspace: Option<DocumentRecipient>,
     choosing: String,
 }
 
@@ -221,6 +239,7 @@ impl DocumentBinding {
                 read: DocumentScope::Read.legacy_recipient(digest),
                 folder: DocumentScope::Folder.legacy_recipient(digest),
                 write: DocumentScope::Write.legacy_recipient(digest),
+                workspace: None,
                 choosing: CHOOSING.to_owned(),
             }),
         }
@@ -243,6 +262,7 @@ impl DocumentBinding {
                 read: DocumentScope::Read.profile_v2_recipient(digest, &hash)?,
                 folder: DocumentScope::Folder.profile_v2_recipient(digest, &hash)?,
                 write: DocumentScope::Write.profile_v2_recipient(digest, &hash)?,
+                workspace: Some(DocumentScope::Workspace.profile_v2_recipient(digest, &hash)?),
                 choosing: format!("{CHOOSING}-v2-{hash}"),
             }),
         })
@@ -305,6 +325,10 @@ impl DocumentBinding {
             DocumentScope::Read => &recipients.read,
             DocumentScope::Folder => &recipients.folder,
             DocumentScope::Write => &recipients.write,
+            DocumentScope::Workspace => recipients
+                .workspace
+                .as_ref()
+                .ok_or("workspace requires profile-v2")?,
         })
     }
 

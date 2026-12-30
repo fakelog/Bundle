@@ -32,6 +32,13 @@ fn changed() -> io::Error {
     io::Error::other(CHANGED)
 }
 
+// libc stat fields have different integer widths across Linux ABIs. Keep
+// the same comparison widths as MetadataExt and reject lossy conversions
+// at compile time, including when the native typedef already has that width.
+fn stat_number<T, U: From<T>>(value: T) -> U {
+    U::from(value)
+}
+
 fn stat(file: &File) -> io::Result<libc::stat> {
     let mut value = MaybeUninit::uninit();
     // SAFETY: file is live, stat writes this initialized-on-success buffer.
@@ -90,13 +97,13 @@ pub(super) struct DirStamp {
 }
 impl DirStamp {
     fn from_stat(s: &libc::stat) -> io::Result<Self> {
-        if s.st_mode as u32 & libc::S_IFMT != libc::S_IFDIR {
+        if s.st_mode & libc::S_IFMT != libc::S_IFDIR {
             return Err(changed());
         }
         Ok(Self {
-            dev: s.st_dev as u64,
-            ino: s.st_ino as u64,
-            mode: s.st_mode as u32,
+            dev: stat_number(s.st_dev),
+            ino: stat_number(s.st_ino),
+            mode: stat_number(s.st_mode),
             uid: s.st_uid,
             gid: s.st_gid,
         })
@@ -144,22 +151,22 @@ pub(super) struct FileStamp {
 }
 impl FileStamp {
     fn from_stat(s: &libc::stat) -> io::Result<Self> {
-        if s.st_mode as u32 & libc::S_IFMT != libc::S_IFREG {
+        if s.st_mode & libc::S_IFMT != libc::S_IFREG {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "expected regular store file",
             ));
         }
         Ok(Self {
-            dev: s.st_dev as u64,
-            ino: s.st_ino as u64,
-            mode: s.st_mode as u32,
+            dev: stat_number(s.st_dev),
+            ino: stat_number(s.st_ino),
+            mode: stat_number(s.st_mode),
             uid: s.st_uid,
             gid: s.st_gid,
-            links: s.st_nlink as u64,
+            links: stat_number(s.st_nlink),
             bytes: u64::try_from(s.st_size).map_err(|_| changed())?,
-            mtime: (s.st_mtime as i64, s.st_mtime_nsec as i64),
-            ctime: (s.st_ctime as i64, s.st_ctime_nsec as i64),
+            mtime: (stat_number(s.st_mtime), stat_number(s.st_mtime_nsec)),
+            ctime: (stat_number(s.st_ctime), stat_number(s.st_ctime_nsec)),
         })
     }
     pub(super) fn read(f: &File) -> io::Result<Self> {
@@ -542,7 +549,7 @@ pub(super) fn reopen_repair(pin: &File, mark: FileStamp, location: MountStamp) -
             return Err(io::Error::last_os_error().into());
         }
         let info = unsafe { info.assume_init() };
-        if info.f_type as i64 != libc::PROC_SUPER_MAGIC as i64
+        if i128::from(info.f_type) != i128::from(libc::PROC_SUPER_MAGIC)
             || MountStamp::read(file)?.kind != libc::S_IFDIR
             || !MountStamp::read(file)?.on(location)
         {

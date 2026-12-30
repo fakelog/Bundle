@@ -19,6 +19,17 @@ const RET: u16 = 0x06;
 const DENY: u32 = SECCOMP_RET_ERRNO | EPERM as u32;
 const ALLOW: u32 = SECCOMP_RET_ALLOW;
 
+// Linux x86_64 UAPI: sync_file.h and dma-buf.h. Check the full request,
+// including direction and payload size; neither ioctl family is GPU-exclusive.
+const GPU_SYNC_REQUESTS: [u32; 6] = [
+    _IOWR::<[u8; 48]>(b'>' as u32, 3) as u32, // SYNC_IOC_MERGE
+    _IOWR::<[u8; 56]>(b'>' as u32, 4) as u32, // SYNC_IOC_FILE_INFO
+    _IOW::<[u64; 2]>(b'>' as u32, 5) as u32,  // SYNC_IOC_SET_DEADLINE
+    _IOW::<u64>(b'b' as u32, 0) as u32,       // DMA_BUF_IOCTL_SYNC
+    _IOWR::<[u32; 2]>(b'b' as u32, 2) as u32, // DMA_BUF_IOCTL_EXPORT_SYNC_FILE
+    _IOW::<[u32; 2]>(b'b' as u32, 3) as u32,  // DMA_BUF_IOCTL_IMPORT_SYNC_FILE
+];
+
 // Little-endian x86_64 seccomp_data.args. Integer selectors use their low
 // 32 bits. Pointer comparisons must also test the high word.
 const fn arg(index: u32) -> u32 {
@@ -148,14 +159,17 @@ fn compile(profile: Profile) -> Vec<sock_filter> {
             // profile only after verifying the actual staged character nodes.
             match access {
                 DeviceAccess::None => {}
-                DeviceAccess::Drm => rule(&mut out, SYS_ioctl, |b| {
-                    instruction(b, LOAD, 0, 0, arg(1));
-                    // Linux x86_64 _IOC_TYPE: all DRM drivers use 'd'.
-                    instruction(b, 0x54, 0, 0, 0xff00); // BPF_ALU | BPF_AND | BPF_K
-                    instruction(b, JEQ, 0, 1, u32::from(b'd') << 8);
-                    instruction(b, RET, 0, 0, ALLOW);
-                    instruction(b, LOAD, 0, 0, 0); // restore syscall for the base rules
-                }),
+                DeviceAccess::Drm => {
+                    requests.extend(GPU_SYNC_REQUESTS);
+                    rule(&mut out, SYS_ioctl, |b| {
+                        instruction(b, LOAD, 0, 0, arg(1));
+                        // Linux x86_64 _IOC_TYPE: all DRM drivers use 'd'.
+                        instruction(b, 0x54, 0, 0, 0xff00); // BPF_ALU | BPF_AND | BPF_K
+                        instruction(b, JEQ, 0, 1, u32::from(b'd') << 8);
+                        instruction(b, RET, 0, 0, ALLOW);
+                        instruction(b, LOAD, 0, 0, 0); // restore syscall for the base rules
+                    });
+                }
                 DeviceAccess::Serial => {
                     // Exact Linux x86_64 UAPI commands for termios/termios2,
                     // modem bits, break, flow/flush and queue status. These
@@ -458,6 +472,15 @@ mod tests {
         use DeviceAccess::*;
         for (profile, drm, custom) in [
             (Profile::Driver { check: false }, EPERM, EPERM),
+            (Profile::Driver { check: true }, EPERM, EPERM),
+            (
+                Profile::Application {
+                    network: false,
+                    access: Serial,
+                },
+                EPERM,
+                EPERM,
+            ),
             (
                 Profile::Application {
                     network: false,
@@ -469,6 +492,14 @@ mod tests {
             (
                 Profile::Application {
                     network: false,
+                    access: Drm,
+                },
+                EBADF,
+                EPERM,
+            ),
+            (
+                Profile::Application {
+                    network: true,
                     access: Drm,
                 },
                 EBADF,
@@ -493,6 +524,18 @@ mod tests {
             let cases = [
                 (0xc01064fe_u32, drm),
                 (0xc00846fe, custom),
+                // Independent x86_64 Linux UAPI numbers, not the policy list.
+                (0xc030_3e03, drm),    // SYNC_IOC_MERGE
+                (0xc038_3e04, drm),    // SYNC_IOC_FILE_INFO
+                (0x4010_3e05, drm),    // SYNC_IOC_SET_DEADLINE
+                (0x4008_6200, drm),    // DMA_BUF_IOCTL_SYNC
+                (0xc008_6202, drm),    // DMA_BUF_IOCTL_EXPORT_SYNC_FILE
+                (0x4008_6203, drm),    // DMA_BUF_IOCTL_IMPORT_SYNC_FILE
+                (0xc028_3e03, custom), // merge number, wrong size
+                (0x4030_3e03, custom), // merge number, wrong direction
+                (0x4010_3e06, custom), // unknown sync_file operation
+                (0x4008_6201, custom), // DMA_BUF_SET_NAME
+                (0xc018_4800, custom), // DMA_HEAP_IOCTL_ALLOC
                 (FIONREAD as u32, EBADF),
                 (TIOCSTI as u32, EPERM),
                 (TIOCLINUX as u32, EPERM),

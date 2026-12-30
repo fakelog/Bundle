@@ -13,11 +13,12 @@ document_recipient = "profile-v2"
 documents = true
 document-folders = true
 documents-write = true
+document-folders-write = true
 ```
 
 Это схема имени получателя Documents Portal, а не выдача права и не версия
 контейнера Bundle (отдельный формат подписи v1/v2 остаётся без изменений). Поле допустимо
-только при хотя бы одном из этих трех явно объявленных optional-разрешений.
+только при хотя бы одном из этих четырёх явно объявленных optional-разрешений.
 При отсутствии как `document_recipient`, так и `local_profile` сохраняются
 прежний формат, локальные маркеры и алгоритм имени. Независимый режим
 [`local_profile = "native-v1"`](format.md#локальный-профиль-без-получателей-документов)
@@ -44,9 +45,9 @@ documents-write = true
 
 Для каждого вида права используется отдельный получатель
 `io.github.fakelog.Bundle.h2<H>`, `io.github.fakelog.Bundle.f2<H>` или
-`io.github.fakelog.Bundle.w2<H>`, где H — 64 строчные шестнадцатеричные цифры.
+`io.github.fakelog.Bundle.w2<H>` или, только для рабочего проекта, `io.github.fakelog.Bundle.p2<H>`, где H — 64 строчные шестнадцатеричные цифры.
 Локальные маркеры соответствуют только текущему H:
-`documents-v2-H`, `document-folders-v2-H`, `documents-write-v2-H`.
+`documents-v2-H`, `document-folders-v2-H`, `documents-write-v2-H`, `document-folders-write-v2-H`. Сохранённый маркер проекта сам по себе не монтирует папку. См. [рабочий проект](workspaces.md).
 Временный маркер выбора для записи не является правом.
 
 Одинаковая сборка в двух различных логических профилях не наследует удалённые

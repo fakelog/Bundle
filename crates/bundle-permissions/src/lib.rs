@@ -78,16 +78,23 @@ mod native_choice;
 mod profile_route;
 use document_recipient::{DocumentBinding, DocumentScope};
 mod documents;
+pub use documents::read::recovery::{
+    RecoveryInventory, RecoveryReview, live_recovery_cleanup, live_recovery_inspect,
+    live_recovery_inventory,
+};
 pub use documents::read::{validate_exact_read_path, validate_existing_document_id};
 mod folder_source;
 #[doc(hidden)]
 pub mod protected_paths;
 pub use account::{account_home, account_home_path, managed_data_home};
 pub mod instances;
+pub mod live_control;
 mod portal;
 #[cfg(feature = "portal-service")]
 pub use portal::{confirm_publisher, serve_portal};
 mod prompt;
+#[doc(hidden)]
+pub use prompt::live_file_chooser;
 pub use prompt::{
     BatchFailure, LaunchAccess, OnceConsent, ReadDocumentBatch, ReadDocumentPath, ReadFolderPath,
     SelectedCopies, SelectedCopy, SelectedDocument, SelectedFolder, SelectedWritable,
@@ -991,11 +998,15 @@ impl Policy {
                 p,
                 Permission::Documents
                     | Permission::DocumentFolders
+                    | Permission::DocumentFoldersWrite
                     | Permission::DocumentsWrite
                     | Permission::Cups
                     | Permission::Pcsc
             )
-            || (p == Permission::X11 && publisher.is_none())
+            || (matches!(
+                p,
+                Permission::X11 | Permission::OpenUriHttps | Permission::PortalNotifications
+            ) && publisher.is_none())
         {
             return Err("expected verified non-document scope for explicit grant".into());
         }
@@ -1303,7 +1314,7 @@ impl Policy {
                 &host,
                 recipient,
                 selected,
-                &current,
+                current,
                 || {
                     let guard = stamp.guard(self, publisher, true)?;
                     current()?;
@@ -1499,18 +1510,27 @@ impl Policy {
     }
 
     pub fn set(&self, p: Permission, grant: bool) -> Result<()> {
+        if p == Permission::PortalNotifications && grant {
+            return Err("use the signed private notification portal grant".into());
+        }
         if p == Permission::Pcsc && grant {
             return Err("use the publisher-checked PC/SC grant".into());
         }
         if p == Permission::Cups && grant {
             return Err("use the publisher-checked CUPS grant".into());
         }
+        if p == Permission::DocumentFoldersWrite && grant {
+            return Err("workspace requires a verified managed folder selection".into());
+        }
         if p == Permission::DocumentsWrite && grant {
             return Err("use the publisher-checked writable file chooser".into());
         }
         if !matches!(
             p,
-            Permission::Documents | Permission::DocumentFolders | Permission::DocumentsWrite
+            Permission::Documents
+                | Permission::DocumentFolders
+                | Permission::DocumentFoldersWrite
+                | Permission::DocumentsWrite
         ) {
             return self.set_marker(p, grant);
         }
@@ -1618,8 +1638,8 @@ impl Policy {
                 id,
                 &before.entry_state_sha256,
                 &current,
-                &current,
-                &current,
+                current,
+                current,
             );
             if outcome.status != "confirmed" {
                 return Err(

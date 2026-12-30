@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Bundle Notifications
+NoDisplay=true
+Terminal=false
+DBusActivatable=false
+Exec=/usr/bin/false

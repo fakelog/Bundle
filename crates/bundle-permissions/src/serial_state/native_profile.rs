@@ -720,14 +720,16 @@ impl Stage {
     // Before a publication attempt, cleanup is permitted only by an actual
     // current named/held inode proof. A failed check leaves the private stage.
     fn cleanup(self, authority: Authority<'_>, check: &dyn Fn() -> Result<()>) {
-        if check().is_ok() && self.leaf.current(authority, &self.name).is_ok() && check().is_ok() {
-            if let Ok(dir) = authority.dir() {
-                // SAFETY: proof above identified the exact private staging leaf.
-                if unsafe { libc::unlinkat(dir.as_raw_fd(), self.name.as_ptr(), 0) } == 0 {
-                    if check().is_ok() {
-                        let _ = dir.sync_all();
-                    }
-                }
+        if check().is_ok()
+            && self.leaf.current(authority, &self.name).is_ok()
+            && check().is_ok()
+            && let Ok(dir) = authority.dir()
+        {
+            // SAFETY: proof above identified the exact private staging leaf.
+            if unsafe { libc::unlinkat(dir.as_raw_fd(), self.name.as_ptr(), 0) } == 0
+                && check().is_ok()
+            {
+                let _ = dir.sync_all();
             }
         }
     }

@@ -4,6 +4,9 @@
 mod batch;
 mod existing;
 pub(crate) mod folder;
+pub(crate) mod live;
+pub(crate) mod live_write;
+pub(crate) mod recovery;
 pub(super) use batch::decode_many;
 pub(crate) use batch::{commit_many, launch_views, rollback_many, select_many};
 pub use existing::validate_existing_document_id;
@@ -439,6 +442,7 @@ pub(crate) fn select_exact(
             &mut epoch,
             Some(parent),
             ctx,
+            false,
         ),
     )
     .map_err(|e| {
@@ -524,6 +528,11 @@ pub(crate) fn select(
         }),
     )
     .map_err(|_| "selection is not an unchanged, readable regular file with a safe filename".into())
+}
+
+struct FirstEnable<'a> {
+    first: bool,
+    cleanup_pending: &'a mut bool,
 }
 
 struct Session {
@@ -722,8 +731,10 @@ impl Session {
     async fn prepare(
         &self,
         app: &str,
-        first: bool,
-        cleanup_pending: &mut bool,
+        FirstEnable {
+            first,
+            cleanup_pending,
+        }: FirstEnable<'_>,
         current: &impl Fn() -> Result<()>,
         leased: Option<crate::protected_paths::Inode>,
         authorize_reduction: &impl Fn() -> Result<Option<File>>,
@@ -1034,8 +1045,10 @@ pub(crate) fn commit(
         let before = session
             .prepare(
                 app,
-                first,
-                &mut false,
+                FirstEnable {
+                    first,
+                    cleanup_pending: &mut false,
+                },
                 &current,
                 source.leased,
                 &authorize_reduction,
@@ -1097,7 +1110,7 @@ pub(crate) fn commit(
     if export.launch_view(&current).is_err() || current().is_err() {
         // An acknowledged AddFull yields a known ID; ambiguous/timeout replies above do not.
         // Never erase an older selection when reuse_existing returns the same ID.
-        export.rollback(&current, &authorize_reduction)?;
+        export.rollback(current, &authorize_reduction)?;
         return Err("export not confirmed in this build's read-only portal view; inspect the current document list".into());
     }
     Ok(export)

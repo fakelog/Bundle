@@ -153,6 +153,30 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
                 "  managed_launch_actions: permission-documents-folders-write-copy-v1 (declared; runtime not checked)"
             );
         }
+        if let Some(bundle_core::ManagedLaunchActions::PermissionWorkspaceV1) =
+            manifest.managed_launch_actions
+        {
+            println!(
+                "  managed_launch_actions: permission-workspace-v1 (declared; runtime not checked)"
+            );
+        }
+        if let Some(mode) = manifest.live_file_chooser {
+            let mode = match mode {
+                bundle_core::LiveFileChooser::DirectoryWriteV1 => "directory-write-v1",
+                bundle_core::LiveFileChooser::FilesV1 => "files-v1",
+            };
+            println!("  live_file_chooser: {mode} (declared; runtime not checked)");
+        }
+        if manifest.portal_notifications() {
+            println!(
+                "  portal-notifications: optional private Notification interface (declared; runtime not checked)"
+            );
+        }
+        if manifest.open_uri_https() {
+            println!(
+                "  open-uri-https: optional HTTPS handoff via managed portal (declared; runtime not checked)"
+            );
+        }
         for (path, obj) in &s.objects {
             println!("  {:?}: {} {}", path, obj.class, obj.machine);
             for dep in dependencies(&s, path, obj, &names) {
@@ -214,6 +238,15 @@ fn report(
     }
     if let Some(actions) = m.managed_launch_actions {
         result["managed_launch_actions"] = json!(actions);
+    }
+    if m.portal_notifications() {
+        result["portal_notifications_declared"] = json!(true);
+    }
+    if m.open_uri_https() {
+        result["open_uri_https_declared"] = json!(true);
+    }
+    if let Some(mode) = m.live_file_chooser {
+        result["live_file_chooser"] = json!(mode);
     }
     result
 }

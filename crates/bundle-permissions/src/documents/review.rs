@@ -307,6 +307,51 @@ pub(super) fn decode_profile_info(
     ))
 }
 
+// The live views retain exact receipt IDs and original List bytes. An
+// unchanged document registered for another recipient can remain after our
+// reduction; require positively authenticated Info with this recipient key
+// absent, not an untyped error, empty rights key, or missing result.
+fn decode_profile_info_absence(
+    reply: &zbus::Message,
+    app: &str,
+    expected_path: &[u8],
+) -> Result<()> {
+    let body = reply.body();
+    if reply.header().signature() != &zbus::signature!("(aya{sas})")
+        || reply.header().unix_fds().unwrap_or(0) != 0
+        || body.len() > MAX_INFO
+        || expected_path.len() > MAX_PATH
+        || !expected_path
+            .strip_suffix(&[0])
+            .is_some_and(|p| p.starts_with(b"/") && !p.contains(&0))
+    {
+        return Err(INVALID.into());
+    }
+    body.validate()?;
+    let (raw, all): (Vec<u8>, Recipients) = body.deserialize()?;
+    if raw != expected_path || all.0.contains_key(app) {
+        return Err(CHANGED.into());
+    }
+    Ok(())
+}
+
+/// Require a successful unchanged Info path and absent exact recipient key.
+/// Portal service/owner epoch and independent List observations are checked
+/// by the caller around this single read.
+pub(super) async fn confirm_profile_absence(
+    conn: &Connection,
+    owner: &str,
+    app: &str,
+    id: &str,
+    expected_path: &[u8],
+) -> Result<()> {
+    if !printable_id(id) {
+        return Err(INVALID.into());
+    }
+    let reply = bus::call(conn, owner, DOC_PATH, DOCUMENTS, "Info", &id).await?;
+    decode_profile_info_absence(&reply, app, expected_path)
+}
+
 struct Info {
     raw: Vec<u8>,
     rights: Option<Vec<String>>, // target only; never retain other recipients
@@ -745,5 +790,52 @@ pub(crate) fn revoke_if_guarded(
         Ok(Conditional::Confirmed) if attempted && acknowledged => RevokeOutcome::confirmed(),
         _ if attempted => RevokeOutcome::unconfirmed(acknowledged),
         _ => RevokeOutcome::before("blocked"),
+    }
+}
+
+#[cfg(test)]
+mod live_absence_tests {
+    use super::*;
+    fn observation(path: &[u8], rights: HashMap<&str, Vec<&str>>) -> zbus::Message {
+        let before = zbus::Message::method_call(DOC_PATH, "Info")
+            .sender(":1.8")
+            .build(&"doc1")
+            .unwrap();
+        zbus::Message::method_return(&before.header())
+            .sender(":1.9")
+            .build(&(path, rights))
+            .unwrap()
+    }
+
+    #[test]
+    fn live_absence_requires_same_path_and_absent_exact_recipient() {
+        let path = b"/home/guest/selected.txt\0";
+        let recipient = "org.example.Target";
+        assert!(
+            decode_profile_info_absence(
+                &observation(path, HashMap::from([("org.example.Other", vec!["read"])])),
+                recipient,
+                path
+            )
+            .is_ok()
+        );
+        for rights in [vec![], vec!["read"], vec!["read", "write"]] {
+            assert!(
+                decode_profile_info_absence(
+                    &observation(path, HashMap::from([(recipient, rights)])),
+                    recipient,
+                    path
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            decode_profile_info_absence(
+                &observation(b"/home/guest/replaced.txt\0", HashMap::new()),
+                recipient,
+                path
+            )
+            .is_err()
+        );
     }
 }

@@ -17,6 +17,14 @@ Bundle packages an application, its resources, a manifest and an executable runt
 
 Bundle is AppImage-like in the way it distributes a single application file. Its explicit permission model addresses some of the same goals as Flatpak. It is a separate format and runtime, not a compatible AppImage or Flatpak loader, and does not replace their repositories or SDKs.
 
+A signed, locally trusted installed IDE can opt into [a selected writable project folder](docs/workspaces.md) through the XDG Documents Portal. An ordinary launch does not mount previous projects.
+An independent opt-in [live directory chooser](docs/live-file-chooser.md) exposes a limited private FileChooser D-Bus interface to a running IDE, with fresh user confirmation and instance-only grants. It is not full Desktop Portal compatibility.
+The independent [`files-v1` mode](docs/live-files.md) supports read-only `OpenFile` (single or multiple), `SaveFile` (existing file or new name), and [`SaveFiles`](docs/live-files.md#пакетное-сохранение-savefiles) (1–8 new filenames with separate confirmation of the exact list, without granting their parent directory). Temporary per-instance grants can be [reviewed and revoked individually via CLI or Bundle Manager](docs/live-files.md#остановка-отзыв-и-повторный-запуск) without stopping the app when withdrawal is confirmed. Withdrawal does not guarantee closure of existing descriptors or undo copies and edits; uncertain mutations may terminate the affected instance.
+A separate [crash-recovery journal](docs/live-file-recovery.md) allows host-side review and withdrawal for an exact inactive recipient of a signed build, only on the original authenticated Documents owner and bus. Unconfirmed records are retained, including after a backend restart or reboot; pre-journal grants cannot be reconstructed.
+The runtime is independent of GTK/Qt. Native Wayland/FUSE acceptance of these file workflows is still **NOT RUN**.
+The same private portal can expose a separately granted, restricted standardized appearance Settings interface; ordinary applications retain their existing filtered-bus settings contract.
+See the [XDG Desktop Portal compatibility matrix and roadmap](docs/xdg-portal-compatibility.md) (Russian) for implemented subsets and outstanding interfaces.
+
 ## Get started (development version)
 
 Build the trusted CLI and runtime together from the same checkout using
@@ -142,7 +150,8 @@ An unsigned bundle has no verified publisher identity. A valid signature is not 
 | Version | Status |
 | --- | --- |
 | [0.3.0](https://github.com/fakelog/Bundle/releases/tag/v0.3.0) | Published release |
-| `0.4.0-rc2` (`main`) | Source-based release candidate; development commands are not included in the published 0.3.0 archives |
+| `0.4.1` (`main`) | The DRM profile supports sync_file and DMA-BUF synchronization; native desktop and independent qualification remain incomplete |
+| `0.5.0-alpha.1` (`v0.5.0-service`) | Experimental personal revision deployment; execution and native qualification remain incomplete |
 
 The primary target is CachyOS x86_64 with KDE Plasma 6 and Wayland. Other Linux configurations require testing. The project is not a universal Linux application runtime or a production-audited security boundary.
 
@@ -187,6 +196,7 @@ Report a reproducible issue with the Bundle revision, distribution, desktop sess
 
 The project is released under the [MIT License](LICENSE).
 
+The independently granted [text-only XDG Notification subset](docs/portal-notifications.md) supports add, replace and withdraw through the private portal on signed managed launches. It requires the packaged inert system desktop identity. It is not the legacy `notifications` filtered bus permission. Actual desktop presentation has not been verified here.
 
 ### Service Bundle v1 (v0.5.0-service branch)
 

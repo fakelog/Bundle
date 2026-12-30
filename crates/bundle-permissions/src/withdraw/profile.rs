@@ -541,6 +541,15 @@ impl NativeDocumentChain {
     // Used only BEFORE ordinary runtime snapshot acquisition, or by a
     // managing Policy with no lease. All host path reopens are finished before
     // returning the original profile/root FDs and lease-safe witnesses.
+    /// Recovery observes only an existing profile; no new policy state.
+    pub(crate) fn recovery_policy(
+        digest: &[u8; 32],
+        manifest: &bundle_core::Manifest,
+    ) -> Result<Policy> {
+        let existing = Self::inspect_inner(digest, false, false, &mut false)?.into_ordinary()?;
+        Policy::open_acquired_inner(digest, manifest, existing, false)
+    }
+
     pub(super) fn acquire_ordinary(
         digest: &[u8; 32],
         allow_existing_alias: bool,

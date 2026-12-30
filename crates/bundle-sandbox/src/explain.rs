@@ -178,6 +178,11 @@ pub fn observe(
                 "host_network_namespace",
                 "Launch would share the host network namespace; no destination contacted.",
             ),
+            DocumentFoldersWrite => Observation::new(
+                Dynamic,
+                "workspace_selection_required",
+                "Ordinary launches do not mount a workspace. An explicit managed folder selection and its exact portal view are required.",
+            ),
             Documents | DocumentFolders | DocumentsWrite => Observation::new(
                 Dynamic,
                 "portal_runtime_unchecked",
@@ -193,6 +198,21 @@ pub fn observe(
                 let (code, detail) = regional.observation();
                 Observation::new(Candidate, code, detail)
             }
+            OpenUriHttps => Observation::new(
+                Dynamic,
+                "open_uri_host_consent_unchecked",
+                "Exact saved grant and trusted per-request HTTPS confirmation in a private broker. No host handler contacted.",
+            ),
+            PortalNotifications => Observation::new(
+                Dynamic,
+                "portal_notification_host_unchecked",
+                "Independent saved grant for the private notification interface. Neither host acceptance nor presentation was checked.",
+            ),
+            DesktopSettings if manifest.private_portal_enabled() => Observation::new(
+                Dynamic,
+                "private_appearance_settings_unchecked",
+                "Independently granted standardized appearance subset in the private portal instance; authenticated host snapshot, supported keys and changes are not checked.",
+            ),
             Notifications | DesktopSettings => *proxy.get_or_insert_with(filtered_bus),
         };
         out.scopes.insert(p.name().into(), o);

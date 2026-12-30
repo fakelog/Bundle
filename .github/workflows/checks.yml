@@ -28,6 +28,11 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+      - name: Install desktop registration prerequisites for native launcher tests
+        if: matrix.gate == 'native'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends desktop-file-utils shared-mime-info
       - name: Install system prerequisites for headless integration
         if: matrix.gate == 'headless' || matrix.gate == 'portability-headless'
         run: |

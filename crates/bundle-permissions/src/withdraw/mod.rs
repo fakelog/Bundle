@@ -30,10 +30,14 @@ pub(super) fn acquire_document_profile(
 }
 
 const CHOICES: &str = "permission-choices.lock";
-const PORTALS: [(Permission, &str); 3] = [
+const PORTALS: [(Permission, &str); 4] = [
     (Permission::Documents, DocumentScope::Read.lock()),
     (Permission::DocumentFolders, DocumentScope::Folder.lock()),
     (Permission::DocumentsWrite, DocumentScope::Write.lock()),
+    (
+        Permission::DocumentFoldersWrite,
+        DocumentScope::Workspace.lock(),
+    ),
 ];
 
 #[derive(Serialize)]
@@ -428,9 +432,9 @@ fn apply_portals(
             Some(h) => host::disable(h, &guard, binding, name, touched),
             None => local::disable_marker(base, name, touched),
         };
-        let marker = binding.marker_name(p.name()).and_then(|name| disable(name));
+        let marker = binding.marker_name(p.name()).and_then(&mut disable);
         let cancel = if p == Permission::DocumentsWrite {
-            binding.choosing_marker().and_then(|name| disable(name))
+            binding.choosing_marker().and_then(disable)
         } else {
             Ok(())
         };

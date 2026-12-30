@@ -77,6 +77,7 @@ impl RowGuard {
                     | "documents-write-picker.lock"
                     | "documents-write.lock"
                     | "document-folders.lock"
+                    | "document-folders-write.lock"
             ) {
                 return Err("invalid document management lock".into());
             }
@@ -85,7 +86,8 @@ impl RowGuard {
             let file = if let Some(dir) = host.profile_fd() {
                 let stamp = DirStamp::read_profile_route(dir)?;
                 let uid = unsafe { libc::geteuid() };
-                let file = match FileStamp::at(dir, &leaf)? {
+
+                match FileStamp::at(dir, &leaf)? {
                     Some(mark) => {
                         mark.launch_empty_marker(uid, stamp.id.mount, true)?;
                         let pin = strict_open(dir, &leaf, libc::O_PATH, 0)?;
@@ -120,8 +122,7 @@ impl RowGuard {
                         Some(f)
                     }
                     None => None,
-                };
-                file
+                }
             } else {
                 None
             };

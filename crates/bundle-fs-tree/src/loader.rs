@@ -181,7 +181,7 @@ pub fn check_loader_capability(loader: &mut File) -> Result<()> {
     let mut ranges = Vec::new();
     let mut executable = false;
     let mut total = 0usize;
-    for ph in programs.chunks_exact(PH_SIZE) {
+    for ph in programs.as_chunks::<PH_SIZE>().0 {
         let kind = le32(ph, 0)?;
         let flags = le32(ph, 4)?;
         let off = le64(ph, 8)?;

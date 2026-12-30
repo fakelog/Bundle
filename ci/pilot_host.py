@@ -188,7 +188,7 @@ def copy_pinned(kit, source, out, expected):
     need(count == info.st_size and digest.hexdigest() == expected, "input_changed_during_copy")
 
 
-def stage_inputs(args, work, descriptor, profile, archive, fixtures):
+def stage_release_tools(args, work, descriptor, profile, archive):
     # Copy exactly the checked bytes into a private, new, short-lived directory.
     # Never use extractall, follow links, restore archived uid/mode, or execute a .bundle directly.
     output = work / "bin"
@@ -215,6 +215,11 @@ def stage_inputs(args, work, descriptor, profile, archive, fixtures):
             path.chmod(0o700)
             found.add(name)
     need(found == set(profile["elf"]), "release_elf_set_missing")
+    return output / "bundle"
+
+
+def stage_inputs(args, work, descriptor, profile, archive, fixtures):
+    cli = stage_release_tools(args, work, descriptor, profile, archive)
     portable_dir = work / "fixtures"
     portable_dir.mkdir(mode=0o700)
     with release.Kit(args.fixtures) as kit:
@@ -225,7 +230,7 @@ def stage_inputs(args, work, descriptor, profile, archive, fixtures):
     if args.portal_package is not None:
         with release.Kit(args.portal_package.parent) as kit:
             copy_pinned(kit, args.portal_package.name, work / PORTAL_NAME, args.portal_sha256)
-    return output / "bundle", portable_dir
+    return cli, portable_dir
 
 
 def call(argv, *, env=None):

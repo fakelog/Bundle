@@ -140,6 +140,13 @@ fn open_regular_bundle(path: &Path) -> Result<File> {
 }
 
 fn change_permissions(path: &Path, expected: Option<&str>, name: &str, grant: bool) -> Result<()> {
+    if name == "document-folders-write" {
+        return Err(if grant {
+            "use the installed application's --bundle-edit-folder or opted-in live FileChooser; no generic workspace grant"
+        } else {
+            "review and revoke a saved workspace entry with bundle documents workspaces; end the live chooser instance to withdraw its session access"
+        }.into());
+    }
     let digest = expected.map(expected_digest).transpose()?;
     if let Some(name) = name
         .strip_prefix("--")
@@ -153,6 +160,28 @@ fn change_permissions(path: &Path, expected: Option<&str>, name: &str, grant: bo
             name,
             grant,
         );
+    }
+    // Validate scalar names before acquiring a writable profile. In
+    // particular, --documents / --documents-write are not aliases; only
+    // typed device names support the optional -- prefix above.
+    Permission::parse(name)?;
+    if name == "open-uri-https" || name == "portal-notifications" {
+        let mut file = bundle_runtime::open_explain_input(path)?;
+        if grant && name == "portal-notifications" {
+            bundle_runtime::grant_portal_notifications_pinned(&mut file, digest.as_deref())?;
+            eprintln!(
+                "Notification requests enabled for future managed launches. Display is up to the desktop."
+            );
+        } else if grant {
+            bundle_runtime::grant_open_uri_pinned(&mut file, digest.as_deref())?;
+            eprintln!(
+                "HTTPS handoff enabled for future managed launches. Opening each URL requires separate confirmation."
+            );
+        } else {
+            let (_, policy) = bundle_runtime::policy_pinned(&mut file, digest.as_deref())?;
+            policy.change(name, false)?;
+        }
+        return Ok(());
     }
     if name == "pcsc" {
         // This scope's new explicit commands authenticate a regular inode
@@ -311,7 +340,15 @@ fn report_permissions(path: &Path) -> Result<()> {
             continue;
         }
         seen.push(p);
-        let mut row = scope_row(p.name())?;
+        // New live file declarations describe eligibility to ask. An old
+        // local marker is not evidence of active, per-instance rights.
+        let mut row = if package.manifest.live_file_chooser_files_v1()
+            && matches!(p, Permission::Documents | Permission::DocumentsWrite)
+        {
+            serde_json::json!({"name": p.name(), "granted": false})
+        } else {
+            scope_row(p.name())?
+        };
         if package.manifest.permission.is_some() {
             row["required"] = package.manifest.required(p).into();
         }
@@ -342,7 +379,7 @@ fn report_permissions(path: &Path) -> Result<()> {
         };
         permissions.push(row);
     }
-    let report = serde_json::json!({
+    let mut report = serde_json::json!({
         "id": &package.manifest.id,
         "sha256": key,
         "desktop_name": package.manifest.desktop.as_ref().map(|d| d.name.as_str()),
@@ -352,6 +389,16 @@ fn report_permissions(path: &Path) -> Result<()> {
         "desktop_status": desktop_status,
         "permissions": permissions,
     });
+    // Passive declaration only. Per-launch FileChooser recipient grants
+    // are not saved grants and must not be presented as such by the manager.
+    if (package.manifest.open_uri_https() || package.manifest.portal_notifications())
+        && let Some(profile) = package.manifest.local_profile
+    {
+        report["local_profile"] = serde_json::to_value(profile)?;
+    }
+    if let Some(mode) = package.manifest.live_file_chooser {
+        report["live_file_chooser"] = serde_json::to_value(mode)?;
+    }
     println!("{}", serde_json::to_string(&report)?);
     Ok(())
 }
@@ -532,7 +579,10 @@ A typed serial selector requires a signed, locally trusted build. Select 1..16 e
 eligible /dev/ttyUSB<N> or /dev/ttyACM<N> paths with devices grant-paths and the
 reviewed --sha256 DIGEST; no wide grant.
 Raw serial data and hardware control can be exposed; see bundle devices --help.
-notifications and desktop-settings use a filtered local session bus.
+open-uri-https allows an installed, signed, locally trusted app to request a host HTTPS
+handoff via the private portal. Each URL still requires confirmation. No network grant.
+portal-notifications allows plain notifications via the private portal, not legacy host bus access.
+Outside the private portal, notifications and desktop-settings use a filtered local session bus.
 The addressed service calls are restricted; outgoing destinationless broadcast
 signals may pass. This is not a read-only or all-message D-Bus filter.
 tree-v1 is manifest-only pack; it does not support AppImage import or EROFS reproducible options.
@@ -643,6 +693,14 @@ fn main() -> Result<()> {
             println!("{} {}", package.manifest.id, package.key());
             for p in package.manifest.builtins() {
                 let key = p.name();
+                if package.manifest.live_file_chooser_files_v1()
+                    && matches!(p, Permission::Documents | Permission::DocumentsWrite)
+                {
+                    println!(
+                        "{key}: independent per-request live selection (no saved grant; running instance not inspected)"
+                    );
+                    continue;
+                }
                 let (granted, decision) = policy.scope_status(key)?;
                 if let Some(decision) = decision {
                     println!("{key}: {granted} (required) [{}]", decision.as_str());

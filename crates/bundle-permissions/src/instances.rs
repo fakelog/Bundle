@@ -16,6 +16,8 @@ use std::{
     path::Path,
 };
 
+mod control_socket;
+pub use control_socket::{LiveControlServer, exchange_live};
 mod tree_peer;
 #[doc(hidden)]
 pub use tree_peer::TreePeerProof;
@@ -70,6 +72,51 @@ pub fn open_dir(profile: &File) -> Result<Option<File>> {
     };
     check_dir(&dir)?;
     Ok(Some(dir))
+}
+
+/// Nonprovisioning native profile custody for files-v1 management. This
+/// branch must not fall back to the legacy instance-discovery spelling.
+pub struct NativeProfileView(crate::withdraw::NativeDocumentChain);
+impl NativeProfileView {
+    pub fn passive(digest: &[u8; 32]) -> Result<Self> {
+        let view = Self(crate::withdraw::NativeDocumentChain::passive(digest)?);
+        view.current()?;
+        Ok(view)
+    }
+    pub fn current(&self) -> Result<()> {
+        self.0.held_current()
+    }
+    pub fn profile(&self) -> Option<&File> {
+        self.0.profile_fd()
+    }
+}
+
+pub fn open_live_dir(profile: &File) -> Result<Option<File>> {
+    check_dir(profile)?;
+    match control_socket::protected_child(
+        profile,
+        OsStr::new(DIR),
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    ) {
+        Ok(dir) => {
+            check_dir(&dir)?;
+            Ok(Some(dir))
+        }
+        Err(e)
+            if e.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub fn pin_live_lease(dir: &File, name: &OsStr) -> Result<File> {
+    if !lease_name(name) {
+        return Err("invalid live lease name".into());
+    }
+    control_socket::protected_child(dir, name, libc::O_PATH | libc::O_NOFOLLOW)
 }
 
 pub fn check_file(file: &File) -> Result<Metadata> {
@@ -268,6 +315,12 @@ pub struct SupervisorLease {
 
 impl SupervisorLease {
     pub fn register(profile: &File, snapshot: &File) -> Result<Self> {
+        Self::register_impl(profile, snapshot, false)
+    }
+    pub fn register_live(profile: &File, snapshot: &File) -> Result<Self> {
+        Self::register_impl(profile, snapshot, true)
+    }
+    fn register_impl(profile: &File, snapshot: &File, strict: bool) -> Result<Self> {
         let raw = snapshot.as_raw_fd();
         // SAFETY: F_GETFD queries a live fd.
         let flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
@@ -282,7 +335,12 @@ impl SupervisorLease {
                 return Err(error.into());
             }
         }
-        let dir = open_dir(profile)?.ok_or("instance directory disappeared")?;
+        let dir = if strict {
+            open_live_dir(profile)?
+        } else {
+            open_dir(profile)?
+        }
+        .ok_or("instance directory disappeared")?;
         let file = tempfile::Builder::new()
             .prefix("lease-")
             .rand_bytes(16)

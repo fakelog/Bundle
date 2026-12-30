@@ -23,6 +23,7 @@ use std::{
 };
 
 mod executable;
+pub(crate) use executable::PRIVATE_BUS_PATH;
 pub use executable::{PROXY_PATH, ProxyExecutableProof};
 
 const PIN: libc::c_int = libc::O_PATH | libc::O_CLOEXEC;

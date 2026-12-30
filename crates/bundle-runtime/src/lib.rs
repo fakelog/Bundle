@@ -290,6 +290,9 @@ fn verified_permission_package(
     if expected.is_some_and(|key| key != package.key()) {
         return Err("package SHA-256 does not match expected digest".into());
     }
+    if document_operation && package.manifest.live_file_chooser_files_v1() {
+        return Err("files-v1 uses only in-app per-request FileChooser; persistent document operations are unavailable".into());
+    }
     if document_operation && package.manifest.profile_contract().documents_disabled() {
         return Err("document recipient unavailable".into());
     }
@@ -394,6 +397,51 @@ fn policy_pinned_inner(
     Ok((package, policy))
 }
 
+/// Save permission to ask for an HTTPS handoff, not permission to open a URL.
+pub fn grant_open_uri_pinned(file: &mut std::fs::File, expected: Option<&str>) -> Result<()> {
+    grant_private_portal_pinned(file, expected, Permission::OpenUriHttps)
+}
+
+pub fn grant_portal_notifications_pinned(
+    file: &mut std::fs::File,
+    expected: Option<&str>,
+) -> Result<()> {
+    grant_private_portal_pinned(file, expected, Permission::PortalNotifications)
+}
+
+fn grant_private_portal_pinned(
+    file: &mut std::fs::File,
+    expected: Option<&str>,
+    scope: Permission,
+) -> Result<()> {
+    // SAFETY: getuid and geteuid have no preconditions.
+    let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+    if uid == 0 || uid != euid {
+        return Err(format!("{} grant requires the target non-root user", scope.name()).into());
+    }
+    let package = verified_permission_package(file, expected, false)?;
+    let declared = match scope {
+        Permission::OpenUriHttps => package.manifest.open_uri_https(),
+        Permission::PortalNotifications => package.manifest.portal_notifications(),
+        _ => false,
+    };
+    if !declared || !package.manifest.profile_contract().requires_native_local() {
+        return Err(format!(
+            "{} must be declared as a grouped optional native permission",
+            scope.name()
+        )
+        .into());
+    }
+    let publisher = package.publisher.as_ref().ok_or_else(|| {
+        format!(
+            "{} requires a signed, locally trusted publisher",
+            scope.name()
+        )
+    })?;
+    let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
+    policy.change_verified(scope.name(), Some(publisher))
+}
+
 /// Explicitly grant PC/SC only to the immutable verified build and its
 /// already trusted signing key. Check before opening a writable profile.
 pub fn grant_pcsc_pinned(file: &mut std::fs::File, expected: Option<&str>) -> Result<()> {
@@ -454,7 +502,10 @@ pub fn retry_permission(
             || policy.retry_required(scope),
         );
     }
-    let document_operation = matches!(scope, "documents" | "document-folders" | "documents-write");
+    let document_operation = matches!(
+        scope,
+        "documents" | "document-folders" | "documents-write" | "document-folders-write"
+    );
     let (package, policy) = policy_pinned_inner(file, expected, document_operation)?;
     if package.manifest.profile_contract().requires_native_local() {
         return policy.retry_required_verified(scope, package.publisher.as_ref());
@@ -527,6 +578,44 @@ fn desktop_session() -> bool {
     let present = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
     // The consent transport resolves and validates the local session bus itself.
     present("WAYLAND_DISPLAY") || present("DISPLAY")
+}
+
+/// The live FileChooser transport exists only in an ordinary managed launch
+/// of an opted-in installed build. A direct package, embedded runtime or
+/// administrator admission must not accidentally inherit this new authority.
+fn check_live_chooser_origin(
+    package: &bundle_format::Package,
+    action: &Action<'_>,
+    admitted: bool,
+) -> Result<()> {
+    if !package.manifest.private_portal_enabled() || !matches!(action, Action::Launch(_)) {
+        return Ok(());
+    }
+    let interface = if package.manifest.live_file_chooser_enabled() {
+        "live FileChooser"
+    } else if package.manifest.portal_notifications() {
+        "Notification"
+    } else {
+        "OpenURI"
+    };
+    let Action::Launch(Launch::Managed(managed)) = action else {
+        return Err(format!("{interface} requires the ordinary installed managed launcher").into());
+    };
+    if admitted || !matches!(managed.intent, managed::ManagedIntent::Application(_)) {
+        return Err(
+            format!("{interface} cannot use system-slot or another managed selection").into(),
+        );
+    }
+    if package.publisher.is_none() {
+        return Err(format!("{interface} requires a signed, locally trusted publisher").into());
+    }
+    if !managed.input.interactive() {
+        return Err(format!(
+            "{interface} requires eligible inherited stdin and a non-root graphical session"
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn copy_files_switch(arg: &std::ffi::OsStr) -> bool {
@@ -829,6 +918,7 @@ fn launch(
             // immutable image before publishing its lease. No UI in either pass.
             let contract = package.manifest.profile_contract();
             let native_local = contract.requires_native_local();
+            check_live_chooser_origin(package, &action, admission.is_some())?;
             if let Action::Launch(Launch::Managed(selected)) = &action {
                 selected.check(package)?;
             }
@@ -990,6 +1080,13 @@ fn launch(
     )?;
     let package = &shared.package;
     let native_local = package.manifest.profile_contract().requires_native_local();
+    // Recheck the actual source-context boundary before any consent or
+    // resource setup as well as on the source and immutable snapshot.
+    check_live_chooser_origin(
+        package,
+        &action,
+        admission.is_some() || shared.system.is_some(),
+    )?;
     if !package
         .manifest
         .devices()
@@ -1190,7 +1287,7 @@ fn launch(
                         "managed sealed copy selection cannot use system-slot approval"
                     } else if intent.edit_existing() {
                         "managed existing-file edit cannot use system-slot approval"
-                    } else if intent.folder_selection() {
+                    } else if intent.folder_selection().is_some() {
                         "managed folder selection cannot use system-slot approval"
                     } else if intent.read_selection().is_some() {
                         "managed document selection cannot use system-slot approval"
@@ -1243,8 +1340,11 @@ fn launch(
         Launch::Managed(m) => m.intent.read_selection(),
         _ => None,
     };
-    let managed_folder_expected =
-        matches!(&action, Launch::Managed(m) if m.intent.folder_selection());
+    let managed_folder_scope = match &action {
+        Launch::Managed(m) => m.intent.folder_selection(),
+        _ => None,
+    };
+    let managed_folder_expected = managed_folder_scope.is_some();
     let managed_edit_expected = matches!(&action, Launch::Managed(m) if m.intent.edit_existing());
     // Copy authority is a different selection from persistent read exports.
     // Retain its exact one-versus-batch intent even if no receipt was returned.
@@ -1332,7 +1432,7 @@ fn launch(
                 managed_selected = Some(batch);
                 (&[][..], once)
             }
-            managed::ManagedIntent::ReadFolder => {
+            managed::ManagedIntent::ReadFolder | managed::ManagedIntent::EditFolder => {
                 // Separate signed ordinary profile-v2 folder action, never
                 // an embedded OpenFolder or an ordinary saved-folder launch.
                 let once = launch_consent(true, Some((&m.input, m.intent)))?;
@@ -1346,12 +1446,16 @@ fn launch(
                     .as_ref()
                     .ok_or("managed folder selection requires the verified publisher")?;
                 m.intent.require_interactive(&m.input)?;
-                let receipt = policy.choose_read_folder(
-                    &package.manifest,
-                    &package.digest,
-                    Some(publisher),
-                )?;
-                // Read rights already confirmed by the chooser can survive a
+                let receipt = if matches!(m.intent, managed::ManagedIntent::EditFolder) {
+                    policy.choose_writable_folder(&package.manifest, &package.digest, publisher)?
+                } else {
+                    policy.choose_read_folder(
+                        &package.manifest,
+                        &package.digest,
+                        Some(publisher),
+                    )?
+                };
+                // Rights already confirmed by the chooser can survive a
                 // later failed launch. Keep its actual opaque receipt and
                 // record only its confirmed virtual path, never a host path.
                 m.intent.require_interactive(&m.input)?;
@@ -1750,6 +1854,7 @@ fn launch(
             || access.explicit_optional_scope().is_some()
             || access.selected_document_view().is_some()
             || access.selected_folder().is_some()
+            || access.selected_workspace().is_some()
             || access.selected_writable().is_some()
         {
             return Err(
@@ -1802,6 +1907,7 @@ fn launch(
         if !access.document_recipient_profile_v2()
             || access.selected_document_view().is_some()
             || access.selected_folder().is_some()
+            || access.selected_workspace().is_some()
             || id != expected_id.as_str()
             || path != expected_path.as_path()
         {
@@ -1810,7 +1916,7 @@ fn launch(
         access
     } else if managed_edit.is_some() {
         return Err("unexpected managed existing-file edit selection".into());
-    } else if managed_folder_expected {
+    } else if let Some(scope) = managed_folder_scope {
         let (receipt, expected_path) =
             managed_folder.ok_or("missing confirmed managed folder selection")?;
         // A managed folder action has precisely its one concrete receipt.
@@ -1842,11 +1948,17 @@ fn launch(
         // Existing LaunchAccess verifies receipt/marker/root/publisher and
         // the authenticated FUSE view and phase guards. Explicitly require
         // that exact selected virtual folder, not an aggregate fallback.
-        let (_, path) = access
-            .selected_folder()
-            .ok_or("missing confirmed managed folder view")?;
+        let (_, path) = match (scope, access.selected_folder(), access.selected_workspace()) {
+            (Permission::DocumentFolders, Some(folder), None) => folder,
+            (Permission::DocumentFoldersWrite, None, Some(workspace)) => workspace,
+            _ => return Err("missing exclusive confirmed managed folder view".into()),
+        };
         if !access.document_recipient_profile_v2()
             || access.selected_document_view().is_some()
+            || access.selected_writable().is_some()
+            || access.explicit_optional_scope().is_some()
+            || access.selected_copy().is_some()
+            || access.selected_copies().is_some()
             || path != std::path::Path::new(&expected_path)
         {
             return Err("managed folder view differs from the confirmed selection".into());
@@ -1942,7 +2054,10 @@ fn launch(
         }
     };
     check_system()?;
-    let required_signer = if admission.is_some() || tree_preflight.is_some() {
+    let required_signer = if admission.is_some()
+        || tree_preflight.is_some()
+        || package.manifest.private_portal_enabled()
+    {
         Some(
             package
                 .publisher
@@ -1959,15 +2074,17 @@ fn launch(
             (shared.profile.as_ref(), &shared.image),
             access,
             args,
-            required_signer,
             serial_stdio,
-            check_system,
-            || {
-                require_tree_launch_credentials()?;
-                if let Some(admission) = admission {
-                    admission.revalidate_metadata(file)?;
-                }
-                Ok(())
+            bundle_sandbox::LaunchChecks {
+                required_signer,
+                before_publisher: check_system,
+                before_spawn: || {
+                    require_tree_launch_credentials()?;
+                    if let Some(admission) = admission {
+                        admission.revalidate_metadata(file)?;
+                    }
+                    Ok(())
+                },
             },
         );
     }
@@ -1994,6 +2111,48 @@ fn launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_file_chooser_does_not_enter_direct_or_embedded_launch() {
+        let manifest: bundle_core::Manifest = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "id": "org.example.LiveChooser",
+            "entrypoint": "bin/app",
+            "document_recipient": "profile-v2",
+            "live_file_chooser": "directory-write-v1",
+            "permission": {"optional": {"document-folders-write": true}}
+        }))
+        .unwrap();
+        manifest.validate().unwrap();
+        let mut package = bundle_format::Package {
+            publisher: Some([7; 32]),
+            digest: [11; 32],
+            filesystem: "tree-v1",
+            offset: 0,
+            size: 0,
+            manifest,
+        };
+        for action in [
+            Action::Launch(Launch::Run(&[])),
+            Action::Launch(Launch::Desktop(&[])),
+            Action::Launch(Launch::ChooseFile),
+            Action::Launch(Launch::OpenFolder),
+            Action::Launch(Launch::RequestOptional(None)),
+        ] {
+            for admitted in [false, true] {
+                assert!(
+                    check_live_chooser_origin(&package, &action, admitted)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("installed managed launcher")
+                );
+            }
+        }
+        // A state-only host action is not a launch or a portal request.
+        check_live_chooser_origin(&package, &Action::GrantRequired, false).unwrap();
+        package.manifest.live_file_chooser = None;
+        check_live_chooser_origin(&package, &Action::Launch(Launch::Run(&[])), false).unwrap();
+    }
 
     #[test]
     fn embedded_execution_preserves_application_arguments_and_control_switches() {
@@ -2041,7 +2200,11 @@ pub use profile_transfer::transfer_profile;
 mod instances;
 mod shared;
 mod snapshot;
-pub use instances::{InstanceReport, InstanceTarget, StopReport, instances, stop_instances};
+pub use instances::{
+    InstanceReport, InstanceTarget, LiveInspectReport, LiveInventoryReport, LiveRevokeReport,
+    StopReport, instances, live_files_inspect, live_files_inventory, live_files_revoke,
+    stop_instances,
+};
 
 pub fn check(file: &mut std::fs::File) -> Result<&'static str> {
     let mut image = snapshot::snapshot(file)?;

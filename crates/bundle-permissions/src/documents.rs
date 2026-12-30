@@ -35,6 +35,9 @@ const REQUEST: &str = "org.freedesktop.portal.Request";
 const DOCUMENTS: &str = "org.freedesktop.portal.Documents";
 const DOC_PATH: &str = "/org/freedesktop/portal/documents";
 type Results = HashMap<String, OwnedVariant>;
+/// Bounded exact chooser hints, validated by the private application broker.
+pub(crate) type LiveFilter = (String, Vec<(u32, String)>);
+pub(crate) type LiveFilters = Vec<LiveFilter>;
 
 async fn activate(conn: &Connection, service: &str) -> Result<String> {
     bus::call(
@@ -154,7 +157,7 @@ fn response_with(
 }
 
 #[derive(Debug)]
-struct PickerCancelled;
+pub(crate) struct PickerCancelled;
 
 impl std::fmt::Display for PickerCancelled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -200,6 +203,7 @@ pub(super) enum Selection {
     File,
     ReadOnlyFileExplicit,
     ReadOnlyFolderExplicit,
+    WritableFolderExplicit,
     MultipleRead,
     Folder,
     WritableFile,
@@ -218,7 +222,10 @@ impl Selection {
     fn rights(self) -> Vec<&'static str> {
         if matches!(
             self,
-            Self::WritableFile | Self::WritableName | Self::WritableExistingExplicit
+            Self::WritableFile
+                | Self::WritableName
+                | Self::WritableExistingExplicit
+                | Self::WritableFolderExplicit
         ) {
             vec!["read", "write"]
         } else {
@@ -274,7 +281,9 @@ async fn choose_in(app: &str, selection: Selection, ctx: bus::Context) -> Result
     if ctx.is_profile_v2()
         || matches!(
             selection,
-            Selection::MultipleRead | Selection::ReadOnlyFolderExplicit
+            Selection::MultipleRead
+                | Selection::ReadOnlyFolderExplicit
+                | Selection::WritableFolderExplicit
         )
     {
         return Err("selection requires an epoch-aware consumer".into());
@@ -291,7 +300,7 @@ async fn choose_paths(
     epoch: &mut Option<std::sync::Arc<PortalEpoch>>,
     ctx: bus::Context,
 ) -> Result<Vec<PathBuf>> {
-    choose_paths_hint(app, selection, count, epoch, None, ctx).await
+    choose_paths_hint(app, selection, count, epoch, None, ctx, false).await
 }
 
 async fn choose_paths_hint(
@@ -301,9 +310,82 @@ async fn choose_paths_hint(
     epoch: &mut Option<std::sync::Arc<PortalEpoch>>,
     hint_parent: Option<&Path>,
     ctx: bus::Context,
+    live: bool,
 ) -> Result<Vec<PathBuf>> {
+    choose_paths_with_live_filters(
+        app,
+        selection,
+        count,
+        epoch,
+        hint_parent,
+        ctx,
+        live,
+        &[],
+        None,
+        None,
+    )
+    .await
+}
+
+// Only the broker's parsed typed hints reach this layer. These options do
+// not authorize a host path; the authenticated selection is still validated.
+fn insert_live_filters(
+    options: &mut HashMap<&str, Variant<'_>>,
+    filters: &[LiveFilter],
+    initial_filter: Option<&LiveFilter>,
+) {
+    if !filters.is_empty() {
+        options.insert("filters", Variant::new(filters.to_vec()));
+    }
+    if let Some(filter) = initial_filter {
+        options.insert("current_filter", Variant::new(filter.clone()));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn choose_paths_with_live_filters(
+    app: &str,
+    selection: Selection,
+    count: &mut Option<usize>,
+    epoch: &mut Option<std::sync::Arc<PortalEpoch>>,
+    hint_parent: Option<&Path>,
+    ctx: bus::Context,
+    live: bool,
+    filters: &[LiveFilter],
+    initial_filter: Option<&LiveFilter>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Vec<PathBuf>> {
+    // Reserve time inside the outer 300s bound for an explicit Request.Close.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(290);
+    let live_read = live
+        && matches!(
+            selection,
+            Selection::ReadOnlyFileExplicit | Selection::MultipleRead
+        );
+    if live {
+        if !live_read && selection != Selection::WritableFolderExplicit {
+            return Err("invalid live chooser scope".into());
+        }
+        if !ctx.is_profile_v2() || ctx.lease_inode().is_none() || hint_parent.is_some() {
+            return Err("live chooser requires exact leased profile-v2 runtime".into());
+        }
+    }
+    if cancel.is_some() && !live_read {
+        return Err("explicit live cancellation requires live regular-file selection".into());
+    }
+    if (!filters.is_empty() || initial_filter.is_some()) && !live_read {
+        return Err("filters require a live regular-file selection".into());
+    }
+    if initial_filter.is_some_and(|f| !filters.contains(f)) {
+        return Err("initial filter is not in validated filters".into());
+    }
     if selection == Selection::WritableExistingExplicit {
         return Err("selected writable file requires its dedicated epoch-aware chooser".into());
+    }
+    if selection == Selection::WritableFolderExplicit
+        && (!ctx.is_profile_v2() || ctx.lease_inode().is_none())
+    {
+        return Err("workspace chooser requires exact leased profile-v2 runtime".into());
     }
     if hint_parent.is_some() && selection != Selection::ReadOnlyFileExplicit {
         return Err("file chooser hint requires explicit single-file selection".into());
@@ -354,7 +436,9 @@ async fn choose_paths_hint(
             DOC_PATH,
             DOCUMENTS,
             match selection {
-                Selection::Folder | Selection::ReadOnlyFolderExplicit => 4,
+                Selection::Folder
+                | Selection::ReadOnlyFolderExplicit
+                | Selection::WritableFolderExplicit => 4,
                 Selection::WritableName => 3,
                 _ => 2,
             },
@@ -364,7 +448,9 @@ async fn choose_paths_hint(
             || hint_parent.is_some()
             || matches!(
                 selection,
-                Selection::MultipleRead | Selection::ReadOnlyFolderExplicit
+                Selection::MultipleRead
+                    | Selection::ReadOnlyFolderExplicit
+                    | Selection::WritableFolderExplicit
             )
         {
             let endpoint = match proof {
@@ -412,11 +498,20 @@ async fn choose_paths_hint(
     let mut options = HashMap::from([("handle_token", Variant::from(token.as_str()))]);
     if matches!(
         selection,
-        Selection::Folder | Selection::ReadOnlyFolderExplicit
+        Selection::Folder | Selection::ReadOnlyFolderExplicit | Selection::WritableFolderExplicit
     ) {
         options.insert("directory", Variant::from(true));
         options.insert("multiple", Variant::from(false));
-        options.insert("writable", Variant::from(false));
+        if selection == Selection::WritableFolderExplicit {
+            // FileChooser selects the directory. Only our verified
+            // Documents.AddFull, never a chooser hint, grants write.
+            options.insert(
+                "accept_label",
+                Variant::from("Разрешить изменение всей папки"),
+            );
+        } else {
+            options.insert("writable", Variant::from(false));
+        }
     }
     if selection.explicit_read() {
         // FileChooser v1 defaults to a file rather than a directory;
@@ -425,7 +520,18 @@ async fn choose_paths_hint(
             "multiple",
             Variant::from(selection == Selection::MultipleRead),
         );
-        options.insert("accept_label", Variant::from("Разрешить постоянное чтение"));
+        options.insert(
+            "accept_label",
+            Variant::from(if live_read {
+                "Разрешить чтение для этого запуска"
+            } else {
+                "Разрешить постоянное чтение"
+            }),
+        );
+        if live_read {
+            options.insert("writable", Variant::from(false));
+            insert_live_filters(&mut options, filters, initial_filter);
+        }
     }
     if let Some(parent) = hint_parent {
         // OpenFile accepts current_folder (ay), not current_file. This is
@@ -444,6 +550,12 @@ async fn choose_paths_hint(
         options.insert("accept_label", Variant::from("Разрешить создание файла"));
     }
     let title = match selection {
+        Selection::WritableFolderExplicit if live => format!(
+            "Bundle: разрешить работающему приложению {app} читать, изменять и удалять всё в выбранном проекте, включая скрытые, новые и жёстко связанные файлы. Доступ для этого экземпляра приложения; при новом запуске потребуется новый выбор."
+        ),
+        Selection::WritableFolderExplicit => format!(
+            "Bundle: разрешить {app} изменять и удалять всё в выбранном проекте, включая скрытые, новые и жёстко связанные файлы. Портал сохранит выдачу; для запуска нужен новый выбор."
+        ),
         Selection::ReadOnlyFolderExplicit => format!(
             "Bundle: разрешить этой сборке постоянно читать всю папку, включая вложенные, скрытые и жёстко связанные файлы ({app})"
         ),
@@ -460,6 +572,12 @@ async fn choose_paths_hint(
             "Bundle: приложение сможет создать, изменить, заменить или удалить файл по выбранному новому имени ({app})"
         ),
         Selection::File => format!("Bundle {app}"),
+        Selection::MultipleRead if live_read => format!(
+            "Bundle: разрешить работающему приложению {app} читать до 16 выбранных файлов. Доступ только для этого экземпляра; при новом запуске потребуется новый выбор."
+        ),
+        Selection::ReadOnlyFileExplicit if live_read => format!(
+            "Bundle: разрешить работающему приложению {app} читать выбранный файл. Доступ только для этого экземпляра; при новом запуске потребуется новый выбор."
+        ),
         Selection::MultipleRead => {
             format!("Bundle: разрешить этой сборке постоянно читать до 16 выбранных файлов ({app})")
         }
@@ -476,76 +594,127 @@ async fn choose_paths_hint(
     if let Some(endpoint) = epoch.as_ref().and_then(|epoch| epoch.endpoint.as_ref()) {
         endpoint.current(&conn).await?;
     }
-    let reply = bus::call(
-        &conn,
-        &owner,
-        DESKTOP_PATH,
-        "org.freedesktop.portal.FileChooser",
-        if matches!(selection, Selection::WritableFile | Selection::WritableName) {
-            "SaveFile"
-        } else {
-            "OpenFile"
-        },
-        &("", title, options),
-    )
-    .await?;
-    if reply.body().deserialize::<OwnedObjectPath>()?.as_str() != path {
-        return Err("unexpected portal request handle".into());
-    }
-    while let Some(message) = messages.next().await {
-        let message = message?;
-        let response = if hint_parent.is_some() {
-            response_uris(&message, &owner, &path, Some(64 * 1024)).and_then(|uris| {
-                uris.map(|uris| {
-                    *count = Some(uris.len());
-                    if uris.len() != 1 {
-                        return Err("expected exactly one selected local file".into());
-                    }
-                    read::decode_many(&uris)
-                })
-                .transpose()
-            })
-        } else if selection == Selection::MultipleRead {
-            // 256 KiB of URIs plus 64 KiB for D-Bus containers and metadata.
-            response_uris(&message, &owner, &path, Some(320 * 1024)).and_then(|uris| {
-                uris.map(|uris| {
-                    *count = Some(uris.len());
-                    read::decode_many(&uris)
-                })
-                .transpose()
-            })
-        } else if selection == Selection::ReadOnlyFolderExplicit {
-            response_uris(&message, &owner, &path, Some(64 * 1024)).and_then(|uris| {
-                uris.map(|uris| read::folder::decode(&uris).map(|path| vec![path]))
-                    .transpose()
-            })
-        } else {
-            let decode = if selection.explicit_read() {
-                read::local_uri
+    let request = async {
+        let reply = bus::call(
+            &conn,
+            &owner,
+            DESKTOP_PATH,
+            "org.freedesktop.portal.FileChooser",
+            if matches!(selection, Selection::WritableFile | Selection::WritableName) {
+                "SaveFile"
             } else {
-                local_file
-            };
-            response_with(&message, &owner, &path, decode).map(|path| path.map(|p| vec![p]))
-        };
-        if !matches!(response, Ok(None)) {
-            if bus::owner(&conn, DESKTOP).await? != owner {
-                return Err("desktop portal changed".into());
-            }
-            if let Some(epoch) = epoch.as_ref()
-                && bus::owner(&conn, DOCUMENTS).await? != epoch.owner
-            {
-                return Err("documents portal changed during selection".into());
-            }
-            if let Some(endpoint) = &desktop_endpoint {
-                endpoint.current(&conn).await?;
-            }
-            if let Some(endpoint) = epoch.as_ref().and_then(|epoch| epoch.endpoint.as_ref()) {
-                endpoint.current(&conn).await?;
-            }
-            return response?.ok_or_else(|| "missing picker result".into());
+                "OpenFile"
+            },
+            &("", title, options),
+        )
+        .await?;
+        if reply.body().deserialize::<OwnedObjectPath>()?.as_str() != path {
+            return Err("unexpected portal request handle".into());
         }
+        while let Some(message) = messages.next().await {
+            let message = message?;
+            let response = if live_read {
+                response_uris(&message, &owner, &path, Some(320 * 1024)).and_then(|uris| {
+                    uris.map(|uris| {
+                        *count = Some(uris.len());
+                        if selection == Selection::ReadOnlyFileExplicit && uris.len() != 1 {
+                            return Err("expected exactly one selected local file".into());
+                        }
+                        read::decode_many(&uris)
+                    })
+                    .transpose()
+                })
+            } else if hint_parent.is_some() {
+                response_uris(&message, &owner, &path, Some(64 * 1024)).and_then(|uris| {
+                    uris.map(|uris| {
+                        *count = Some(uris.len());
+                        if uris.len() != 1 {
+                            return Err("expected exactly one selected local file".into());
+                        }
+                        read::decode_many(&uris)
+                    })
+                    .transpose()
+                })
+            } else if selection == Selection::MultipleRead {
+                // 256 KiB of URIs plus 64 KiB for D-Bus containers and metadata.
+                response_uris(&message, &owner, &path, Some(320 * 1024)).and_then(|uris| {
+                    uris.map(|uris| {
+                        *count = Some(uris.len());
+                        read::decode_many(&uris)
+                    })
+                    .transpose()
+                })
+            } else if matches!(
+                selection,
+                Selection::ReadOnlyFolderExplicit | Selection::WritableFolderExplicit
+            ) {
+                response_uris(&message, &owner, &path, Some(64 * 1024)).and_then(|uris| {
+                    uris.map(|uris| read::folder::decode(&uris).map(|path| vec![path]))
+                        .transpose()
+                })
+            } else {
+                let decode = if selection.explicit_read() {
+                    read::local_uri
+                } else {
+                    local_file
+                };
+                response_with(&message, &owner, &path, decode).map(|path| path.map(|p| vec![p]))
+            };
+            if !matches!(response, Ok(None)) {
+                if bus::owner(&conn, DESKTOP).await? != owner {
+                    return Err("desktop portal changed".into());
+                }
+                if let Some(epoch) = epoch.as_ref()
+                    && bus::owner(&conn, DOCUMENTS).await? != epoch.owner
+                {
+                    return Err("documents portal changed during selection".into());
+                }
+                if let Some(endpoint) = &desktop_endpoint {
+                    endpoint.current(&conn).await?;
+                }
+                if let Some(endpoint) = epoch.as_ref().and_then(|epoch| epoch.endpoint.as_ref()) {
+                    endpoint.current(&conn).await?;
+                }
+                return response?.ok_or_else(|| "missing picker result".into());
+            }
+        }
+        Err("file chooser disconnected".into())
+    };
+    let Some(cancel) = cancel else {
+        return request.await;
+    };
+    if cancel.load(std::sync::atomic::Ordering::Acquire) || tokio::time::Instant::now() >= deadline
+    {
+        return Err("live file selection cancelled or expired before request".into());
     }
-    Err("file chooser disconnected".into())
+    // Once a host request might be dispatched, attempt Close on the exact
+    // predicted handle and authenticated owner before dropping connection.
+    // Backend closure remains a best-effort property to verify on a native VM.
+    let outcome = tokio::time::timeout_at(deadline, async {
+        use futures_util::future::{Either, select};
+        match select(
+            Box::pin(crate::portal::until_cancelled(cancel)),
+            Box::pin(request),
+        )
+        .await
+        {
+            Either::Left(_) => Err("live file selection cancelled".into()),
+            Either::Right((result, _)) => result,
+        }
+    })
+    .await;
+    if !matches!(&outcome, Ok(Ok(_))) {
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            let desktop = desktop_endpoint
+                .as_ref()
+                .ok_or("missing live desktop endpoint")?;
+            desktop.current(&conn).await?;
+            bus::call(&conn, &owner, &path, REQUEST, "Close", &()).await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+        .await;
+    }
+    outcome.map_err(|_| "live file selection expired")?
 }
 
 fn export_fd(path: &Path) -> Result<File> {
@@ -737,8 +906,8 @@ async fn documents(
     selection: Selection,
     selected: Option<PathBuf>,
 ) -> Result<()> {
-    if selection.explicit_read() {
-        return Err("explicit read documents require a verified host selection".into());
+    if selection.explicit_read() || selection == Selection::WritableFolderExplicit {
+        return Err("explicit document operation requires a verified host selection".into());
     }
     if matches!(
         selection,
@@ -754,6 +923,7 @@ async fn documents(
                 Selection::Folder => export_folder_fd(&path),
                 Selection::ReadOnlyFileExplicit
                 | Selection::ReadOnlyFolderExplicit
+                | Selection::WritableFolderExplicit
                 | Selection::MultipleRead
                 | Selection::WritableFile
                 | Selection::WritableName
@@ -851,6 +1021,9 @@ pub(super) fn profile_view(
     if !recipient.is_profile_v2() || !scope.valid_profile_v2_recipient(&app) {
         return Err("invalid profile-v2 document recipient".into());
     }
+    if scope == crate::DocumentScope::Workspace {
+        return Err("workspace access requires one exact selected portal directory".into());
+    }
     let min_version = if scope == crate::DocumentScope::Folder {
         4
     } else {
@@ -883,8 +1056,8 @@ pub(super) fn portal(operation: &str, app: &str, selection: Selection) -> Result
     if selection == Selection::WritableExistingExplicit {
         return Err("selected writable file requires its dedicated epoch-aware chooser".into());
     }
-    if selection.explicit_read() {
-        return Err("explicit read documents require a verified host selection".into());
+    if selection.explicit_read() || selection == Selection::WritableFolderExplicit {
+        return Err("explicit document operation requires a verified host selection".into());
     }
     let file = if matches!(operation, "add" | "first") {
         if matches!(selection, Selection::WritableFile | Selection::WritableName) {
@@ -906,6 +1079,32 @@ pub(super) fn portal(operation: &str, app: &str, selection: Selection) -> Result
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn live_read_hints_keep_portal_filter_types() -> Result<()> {
+        let filter = (
+            "Images".to_owned(),
+            vec![(0u32, "*.png".to_owned()), (1u32, "image/png".to_owned())],
+        );
+        let mut options = HashMap::new();
+        insert_live_filters(&mut options, std::slice::from_ref(&filter), Some(&filter));
+        let message = Message::method_call(DESKTOP_PATH, "OpenFile")
+            .interface("org.freedesktop.portal.FileChooser")
+            .build(&("", "trusted title", options))?;
+        let (_, _, mut decoded): (String, String, Results) = message.body().deserialize()?;
+        let filters = decoded.remove("filters").ok_or("missing filters")?;
+        let current = decoded
+            .remove("current_filter")
+            .ok_or("missing current filter")?;
+        assert_eq!(filters.value_signature(), &zbus::signature!("a(sa(us))"));
+        assert_eq!(current.value_signature(), &zbus::signature!("(sa(us))"));
+        let filters = LiveFilters::try_from(filters)?;
+        let current = LiveFilter::try_from(&*current)?;
+        assert_eq!(filters.as_slice(), std::slice::from_ref(&filter));
+        assert_eq!(current, filter);
+        assert!(decoded.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn only_one_local_uri_from_the_expected_request() -> Result<()> {

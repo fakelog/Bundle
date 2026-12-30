@@ -49,6 +49,11 @@ impl Case {
         serde_json::from_str(&self.ok(&["app", "info", ID, "--json"])).unwrap()
     }
     fn make(&self, name: &str, id: &str, rev: &str) {
+        let mut manifest = Manifest::new(id.into(), "AppRun".into(), vec![]);
+        manifest.argv.push(rev.into());
+        self.make_manifest(name, &manifest);
+    }
+    fn make_manifest(&self, name: &str, manifest: &Manifest) {
         let mut image = [0; 4096];
         image[1024..1028].copy_from_slice(&0xe0f5e1e2u32.to_le_bytes());
         image[1036] = 12;
@@ -56,8 +61,6 @@ impl Case {
         let mut elf = [0; 64];
         elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
         elf[18] = 62;
-        let mut manifest = Manifest::new(id.into(), "AppRun".into(), vec![]);
-        manifest.argv.push(rev.into());
         let mut output = fs::OpenOptions::new()
             .create_new(true)
             .read(true)
@@ -68,12 +71,226 @@ impl Case {
             &mut output,
             &mut &elf[..],
             &mut &image[..],
-            &manifest,
+            manifest,
             &Erofs,
         )
         .unwrap();
     }
 }
+#[test]
+fn workspace_managed_entry_requires_interactive_selection_not_a_host_path() {
+    let t = Case::new();
+    let manifest: Manifest = serde_json::from_value(serde_json::json!({
+        "version":1, "id":ID, "entrypoint":"AppRun",
+        "managed_launch_actions":"permission-workspace-v1", "document_recipient":"profile-v2",
+        "permission":{"optional":{"document-folders-write":true}},
+    }))
+    .unwrap();
+    t.make_manifest("ide.bundle", &manifest);
+    t.ok(&["app", "install", "ide.bundle"]);
+    t.ok(&["app", "shortcut", ID]);
+    let entry = t.ok(&["app", "launcher-path", ID]);
+    let entry = Path::new(entry.trim_end());
+    for (switch, diagnostic) in [
+        (
+            "--bundle-edit-folder=/tmp",
+            "use exactly --bundle-edit-folder",
+        ),
+        ("--bundle-edit-folder", "non-root graphical session"),
+    ] {
+        let out = Command::new(entry)
+            .arg(switch)
+            .current_dir(t.0.path())
+            .env("HOME", t.0.path())
+            .env("XDG_DATA_HOME", t.path("xdg-data"))
+            .env("XDG_STATE_HOME", t.path("xdg-state"))
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("XDG_SESSION_TYPE")
+            .stdin(Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{switch}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(diagnostic),
+            "{:?}",
+            out.stderr
+        );
+    }
+}
+
+#[test]
+fn live_file_chooser_requires_signed_graphical_managed_launch_before_portal_setup() {
+    let t = Case::new();
+    let manifest: Manifest = serde_json::from_value(serde_json::json!({
+        "version":1, "id":ID, "entrypoint":"AppRun",
+        "live_file_chooser":"directory-write-v1", "document_recipient":"profile-v2",
+        "permission":{"optional":{"document-folders-write":true}},
+    }))
+    .unwrap();
+    t.make_manifest("ide.bundle", &manifest);
+    // A direct desktop open is not the ordinary managed launcher. This
+    // checks the actual runtime path, not a synthetic parser alone.
+    assert!(
+        t.fail(&["--internal-open-v1", "ide.bundle"])
+            .contains("live FileChooser requires the ordinary installed managed launcher")
+    );
+    t.ok(&["app", "install", "ide.bundle"]);
+    t.ok(&["app", "shortcut", ID]);
+    let entry = t.ok(&["app", "launcher-path", ID]);
+    let entry = Path::new(entry.trim_end());
+    let failed_launch = |expected: &str| {
+        let out = Command::new(entry)
+            .current_dir(t.0.path())
+            .env("HOME", t.0.path())
+            .env("XDG_DATA_HOME", t.path("xdg-data"))
+            .env("XDG_STATE_HOME", t.path("xdg-state"))
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("XDG_SESSION_TYPE")
+            .stdin(Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(expected),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let profile = t.report()["active"]["profile"].as_str().unwrap().to_owned();
+        assert!(
+            !Path::new(&profile).exists(),
+            "refused launcher created digest profile"
+        );
+    };
+    failed_launch("live FileChooser requires a signed, locally trusted publisher");
+    // Trust grants no live project; even a signed revision must pass the
+    // managed launch eligibility checks before any portal setup.
+    // Remove the temporary unsigned fixture before pinning a publisher; the
+    // registry correctly refuses to transition through an unsigned revision
+    // after that ID requires a signature.
+    t.ok(&["app", "remove", ID]);
+    for args in [
+        vec!["genpkey", "-algorithm", "ED25519", "-out", "key.pem"],
+        vec!["pkey", "-in", "key.pem", "-pubout", "-out", "pub.pem"],
+    ] {
+        assert!(
+            Command::new("/usr/bin/openssl")
+                .current_dir(t.0.path())
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    t.ok(&["sign", "ide.bundle", "key.pem", "-o", "signed.bundle"]);
+    t.ok(&["trust", ID, "pub.pem"]);
+    t.ok(&["app", "install", "signed.bundle"]);
+    t.ok(&["app", "shortcut", ID]);
+    assert_eq!(
+        t.ok(&["app", "launcher-path", ID]).trim_end(),
+        entry.to_str().unwrap()
+    );
+    failed_launch(
+        "live FileChooser requires eligible inherited stdin and a non-root graphical session",
+    );
+}
+
+#[test]
+fn live_file_chooser_explain_does_not_claim_direct_or_pinned_support() {
+    let t = Case::new();
+    let mut manifest: Manifest = serde_json::from_value(serde_json::json!({
+        "version":1, "id":ID, "entrypoint":"AppRun",
+        "live_file_chooser":"directory-write-v1", "document_recipient":"profile-v2",
+        "permission":{"optional":{"document-folders-write":true}},
+    }))
+    .unwrap();
+    let explain = |name| {
+        serde_json::from_str::<Value>(&t.ok(&["permissions", "explain", name, "--json"])).unwrap()
+    };
+    t.make_manifest("live.bundle", &manifest);
+    let report = explain("live.bundle");
+    for route in ["direct", "pinned"] {
+        let path = &report["entry_paths"][route];
+        assert_eq!(path["status"], "blocked", "{report}");
+        let blockers = path["blockers"].as_array().unwrap();
+        assert!(blockers.contains(&Value::from("live_file_chooser_managed_launch_required")));
+        assert!(blockers.contains(&Value::from("live_file_chooser_signed_publisher_required")));
+        assert!(path["consent"].is_null());
+    }
+    assert!(
+        report["runtime_unchecked"]
+            .as_array()
+            .unwrap()
+            .contains(&Value::from(
+                "managed_live_file_chooser_transport_and_response"
+            ))
+    );
+    // Omission of the opt-in must keep the previous diagnostic contract.
+    manifest.live_file_chooser = None;
+    t.make_manifest("ordinary.bundle", &manifest);
+    let ordinary = explain("ordinary.bundle");
+    for route in ["direct", "pinned"] {
+        assert!(
+            !ordinary["entry_paths"][route]["blockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|value| value
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("live_file_chooser_")))
+        );
+    }
+    assert!(
+        !ordinary["runtime_unchecked"]
+            .as_array()
+            .unwrap()
+            .contains(&Value::from(
+                "managed_live_file_chooser_transport_and_response"
+            ))
+    );
+}
+
+#[test]
+fn live_file_chooser_settings_declaration_is_not_saved_permission_or_runtime_evidence() {
+    let t = Case::new();
+    let manifest: Manifest = serde_json::from_value(serde_json::json!({
+        "version":1, "id":ID, "entrypoint":"AppRun",
+        "live_file_chooser":"directory-write-v1", "document_recipient":"profile-v2",
+        "permission":{"optional":{"document-folders-write":true,"desktop-settings":true}},
+    }))
+    .unwrap();
+    t.make_manifest("live-settings.bundle", &manifest);
+    // A static explanation may observe absent permissions, or report
+    // unknown on filesystems which cannot authenticate a native profile.
+    // Neither a declaration nor an unreadable observation grants access.
+    let report: Value =
+        serde_json::from_str(&t.ok(&["permissions", "explain", "live-settings.bundle", "--json"]))
+            .unwrap();
+    let settings = report["permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["scope"] == "desktop-settings")
+        .unwrap();
+    assert_eq!(settings["required_declared"], false);
+    assert_ne!(settings["granted"], true);
+    if settings["decision"] == "not_granted" {
+        assert_eq!(settings["granted"], false);
+        assert_eq!(settings["effect"], "not_exposed");
+    } else {
+        assert!(matches!(
+            settings["decision"].as_str(),
+            Some("state_error" | "unchecked")
+        ));
+        assert!(settings["granted"].is_null());
+    }
+    assert!(
+        !t.path("xdg-state").exists(),
+        "passive report provisioned state"
+    );
+}
+
 #[test]
 fn lifecycle_survives_missing_source_preserves_profiles_and_rollback() {
     let t = Case::new();
@@ -351,4 +568,241 @@ fn audit_reports_revocation_separately_from_verified_bytes() {
     assert_eq!(report["apps"][0]["active"]["integrity"], "ok");
     assert_eq!(report["apps"][0]["active"]["trust"], "revoked");
     assert!(!Path::new(t.report()["active"]["profile"].as_str().unwrap()).exists());
+}
+
+#[test]
+fn open_uri_https_passive_explain_and_refused_routes_create_no_grant() {
+    let t = Case::new();
+    let m: Manifest = serde_json::from_value(serde_json::json!({
+        "version":1, "id":ID, "entrypoint":"AppRun","local_profile":"native-v1",
+        "permission":{"optional":{"open-uri-https":true}}
+    }))
+    .unwrap();
+    t.make_manifest("links.bundle", &m);
+    let report: Value =
+        serde_json::from_str(&t.ok(&["permissions", "explain", "links.bundle", "--json"])).unwrap();
+    for route in ["direct", "pinned"] {
+        let path = &report["entry_paths"][route];
+        assert_eq!(path["status"], "blocked");
+        let blockers = path["blockers"].as_array().unwrap();
+        for code in [
+            "open_uri_managed_launch_required",
+            "open_uri_signed_publisher_required",
+        ] {
+            assert!(blockers.contains(&Value::from(code)), "{report}");
+        }
+    }
+    let row = report["permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["scope"] == "open-uri-https")
+        .unwrap();
+    assert_eq!(row["required_declared"], false);
+    assert_ne!(row["granted"], true);
+    assert!(
+        t.fail(&["--internal-open-v1", "links.bundle"])
+            .contains("ordinary installed managed launcher")
+    );
+    let denied = t.fail(&["grant", "links.bundle", "open-uri-https"]);
+    assert!(
+        denied.contains("signed, locally trusted publisher")
+            || denied.contains("target non-root user"),
+        "{denied}"
+    );
+    assert!(
+        !t.path("xdg-state").exists(),
+        "refused/inspect routes provisioned state"
+    );
+}
+
+#[test]
+fn live_files_v1_refuses_persistent_document_commands() {
+    let t = Case::new();
+    let m: Manifest = serde_json::from_value(serde_json::json!({
+        "version":1, "id":ID, "entrypoint":"AppRun",
+        "document_recipient":"profile-v2","live_file_chooser":"files-v1",
+        "permission":{"optional":{"documents":true,"documents-write":true}}
+    }))
+    .unwrap();
+    t.make_manifest("editor.bundle", &m);
+    let report: Value =
+        serde_json::from_str(&t.ok(&["permissions", "explain", "editor.bundle", "--json"]))
+            .unwrap();
+    let rows = report["permissions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["required_declared"], false);
+        // This fixture's temporary HOME is not the canonical native account
+        // root; an unavailable local observation is not a saved grant.
+        assert_ne!(row["granted"], true);
+    }
+    let digest = report["sha256"].as_str().unwrap();
+    for args in [
+        vec![
+            "documents",
+            "inventory",
+            "--sha256",
+            digest,
+            "editor.bundle",
+            "--json",
+        ],
+        vec![
+            "documents",
+            "writable",
+            "inventory",
+            "--sha256",
+            digest,
+            "editor.bundle",
+            "--json",
+        ],
+        vec!["grant", "editor.bundle", "documents"],
+        vec!["grant", "editor.bundle", "documents-write"],
+        vec!["revoke", "editor.bundle", "documents"],
+        vec!["revoke", "editor.bundle", "documents-write"],
+        vec!["documents", "choose", "editor.bundle"],
+        vec!["documents", "choose-many", "editor.bundle"],
+        vec!["documents", "list", "editor.bundle"],
+        vec!["documents", "path", "editor.bundle", "abcd"],
+        vec!["documents", "revoke", "editor.bundle", "abcd"],
+        vec!["documents", "writable", "list", "editor.bundle"],
+        vec!["documents", "writable", "reserve", "editor.bundle"],
+        vec!["documents", "writable", "path", "editor.bundle", "abcd"],
+        vec!["documents", "writable", "revoke", "editor.bundle", "abcd"],
+    ] {
+        let denied = t.fail(&args);
+        assert!(
+            denied.contains("files-v1")
+                || (args.get(1) == Some(&"choose-many")
+                    && denied.contains("could not verify the package")),
+            "{args:?}: {denied}"
+        );
+    }
+    for scope in ["--documents", "--documents-write"] {
+        assert!(
+            t.fail(&["revoke", "editor.bundle", scope])
+                .contains("unknown permission")
+        );
+        assert!(
+            t.fail(&["grant", "editor.bundle", scope])
+                .contains("unknown permission")
+        );
+    }
+    assert!(
+        !t.path("xdg-state").exists(),
+        "refused routes provisioned state"
+    );
+}
+
+#[test]
+fn live_file_review_requires_exact_signed_files_build_before_profile() {
+    let t = Case::new();
+    let m: Manifest = serde_json::from_value(serde_json::json!({
+        "version":1, "id":ID, "entrypoint":"AppRun",
+        "document_recipient":"profile-v2","live_file_chooser":"files-v1",
+        "permission":{"optional":{"documents":true}}
+    }))
+    .unwrap();
+    t.make_manifest("editor.bundle", &m);
+    let package =
+        bundle_runtime::verify(&mut fs::File::open(t.path("editor.bundle")).unwrap()).unwrap();
+    let digest = package.key();
+    let grant = "b".repeat(32);
+    let review = "c".repeat(32);
+    let instance = "lease-AbCdEf0123456789";
+    for args in [
+        vec![
+            "documents",
+            "live",
+            "inventory",
+            "--sha256",
+            &digest,
+            "editor.bundle",
+            "--json",
+        ],
+        vec![
+            "documents",
+            "live",
+            "inspect",
+            "--sha256",
+            &digest,
+            "editor.bundle",
+            instance,
+            &grant,
+            "--json",
+        ],
+        vec![
+            "documents",
+            "live",
+            "revoke",
+            "--sha256",
+            &digest,
+            "--if-entry-state",
+            &review,
+            "editor.bundle",
+            instance,
+            &grant,
+            "--json",
+        ],
+    ] {
+        let reason = t.fail(&args);
+        assert!(
+            reason.contains("exact signed files-v1 build") || reason.contains("non-root owner"),
+            "{args:?}: {reason}"
+        );
+    }
+    let reason = t.fail(&[
+        "documents",
+        "live",
+        "revoke",
+        "--sha256",
+        &digest,
+        "editor.bundle",
+        instance,
+        &grant,
+        "--json",
+    ]);
+    assert!(reason.contains("--if-entry-state"), "{reason}");
+    assert!(
+        !t.path("xdg-state").exists(),
+        "refused live review modified profile"
+    );
+}
+
+#[test]
+fn portal_notifications_explain_and_direct_launch_do_not_acquire_authority() {
+    let t = Case::new();
+    let manifest = serde_json::from_value(serde_json::json!({
+        "version":1, "id":ID, "entrypoint":"AppRun","local_profile":"native-v1",
+        "permission":{"optional":{"portal-notifications":true}}
+    }))
+    .unwrap();
+    t.make_manifest("notify.bundle", &manifest);
+    let report: Value =
+        serde_json::from_str(&t.ok(&["permissions", "explain", "notify.bundle", "--json"]))
+            .unwrap();
+    for key in ["pinned", "direct"] {
+        assert_eq!(report["entry_paths"][key]["status"], "blocked");
+        let reasons = report["entry_paths"][key]["blockers"].as_array().unwrap();
+        for code in [
+            "portal_notifications_managed_launch_required",
+            "portal_notifications_signed_publisher_required",
+        ] {
+            assert!(reasons.contains(&Value::from(code)), "{report}");
+        }
+    }
+    assert_eq!(report["permissions"].as_array().unwrap().len(), 1);
+    assert_eq!(report["permissions"][0]["scope"], "portal-notifications");
+    assert_ne!(report["permissions"][0]["granted"], true);
+    assert!(
+        t.fail(&["--internal-open-v1", "notify.bundle"])
+            .contains("ordinary installed managed launcher")
+    );
+    let denied = t.fail(&["grant", "notify.bundle", "portal-notifications"]);
+    assert!(
+        denied.contains("signed, locally trusted publisher")
+            || denied.contains("target non-root user"),
+        "{denied}"
+    );
+    assert!(!t.path("xdg-state").exists());
 }

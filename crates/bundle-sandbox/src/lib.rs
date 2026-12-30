@@ -44,7 +44,7 @@ mod tree_payload;
 mod x11;
 use bundle_core::Result;
 pub use launch::{
-    SerialStdio, launch, launch_checked, launch_checked_with_serial_stdio,
+    LaunchChecks, SerialStdio, launch, launch_checked, launch_checked_with_serial_stdio,
     launch_tree_checked_with_serial_stdio,
 };
 pub use mount::enter_if_helper;

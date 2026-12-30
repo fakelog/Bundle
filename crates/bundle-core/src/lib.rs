@@ -132,6 +132,8 @@ pub enum ManagedLaunchActions {
     PermissionDocumentsFoldersWriteV1,
     #[serde(rename = "permission-documents-folders-write-copy-v1")]
     PermissionDocumentsFoldersWriteCopyV1,
+    #[serde(rename = "permission-workspace-v1")]
+    PermissionWorkspaceV1,
 }
 
 fn deserialize_managed_launch_actions<'de, D>(
@@ -154,6 +156,7 @@ where
         "permission-documents-folders-write-copy-v1" => Ok(Some(
             ManagedLaunchActions::PermissionDocumentsFoldersWriteCopyV1,
         )),
+        "permission-workspace-v1" => Ok(Some(ManagedLaunchActions::PermissionWorkspaceV1)),
         _ => Err(serde::de::Error::unknown_variant(
             &value,
             &[
@@ -162,7 +165,37 @@ where
                 "permission-documents-folders-v1",
                 "permission-documents-folders-write-v1",
                 "permission-documents-folders-write-copy-v1",
+                "permission-workspace-v1",
             ],
+        )),
+    }
+}
+
+/// Opt-in to the narrowly scoped, per-launch FileChooser broker. This is
+/// not permission to a project, not an instruction to interpret the
+/// application's argv, and not access to the host session bus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LiveFileChooser {
+    #[serde(rename = "directory-write-v1")]
+    DirectoryWriteV1,
+    #[serde(rename = "files-v1")]
+    FilesV1,
+}
+
+fn deserialize_live_file_chooser<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<LiveFileChooser>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Only absence retains the old launcher and session-bus contract.
+    let value = String::deserialize(deserializer)?;
+    match value.as_str() {
+        "directory-write-v1" => Ok(Some(LiveFileChooser::DirectoryWriteV1)),
+        "files-v1" => Ok(Some(LiveFileChooser::FilesV1)),
+        _ => Err(serde::de::Error::unknown_variant(
+            &value,
+            &["directory-write-v1", "files-v1"],
         )),
     }
 }
@@ -207,6 +240,12 @@ pub struct Manifest {
         deserialize_with = "deserialize_managed_launch_actions"
     )]
     pub managed_launch_actions: Option<ManagedLaunchActions>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_live_file_chooser"
+    )]
+    pub live_file_chooser: Option<LiveFileChooser>,
 }
 
 pub fn validate_id(id: &str) -> Result<()> {
@@ -235,6 +274,7 @@ impl Manifest {
             local_profile: None,
             document_recipient: None,
             managed_launch_actions: None,
+            live_file_chooser: None,
         }
     }
 
@@ -314,6 +354,55 @@ impl Manifest {
         )
     }
 
+    /// Authorizes interpretation of the workspace chooser switch by the
+    /// managed entry. It neither exports a directory nor implies read-folder
+    /// or single-file write permission.
+    #[doc(hidden)]
+    pub const fn managed_permission_workspace_v1(&self) -> bool {
+        matches!(
+            self.managed_launch_actions,
+            Some(ManagedLaunchActions::PermissionWorkspaceV1)
+        )
+    }
+
+    /// The exact live broker mode does not imply any existing saved grants
+    /// or widen the meaning of an optional document permission.
+    pub const fn live_file_chooser_directory_write_v1(&self) -> bool {
+        matches!(
+            self.live_file_chooser,
+            Some(LiveFileChooser::DirectoryWriteV1)
+        )
+    }
+
+    /// A private per-instance portal may select ordinary files, without a
+    /// workspace declaration or a preselected persistent Documents grant.
+    pub const fn live_file_chooser_files_v1(&self) -> bool {
+        matches!(self.live_file_chooser, Some(LiveFileChooser::FilesV1))
+    }
+
+    pub const fn live_file_chooser_enabled(&self) -> bool {
+        self.live_file_chooser.is_some()
+    }
+
+    /// Whether this manifest declares the private HTTPS handoff interface.
+    /// This is not a saved grant and never authorizes dispatching a URI.
+    pub fn open_uri_https(&self) -> bool {
+        self.permission
+            .as_ref()
+            .is_some_and(|r| r.optional.open_uri_https)
+    }
+
+    /// Independent private Notification interface; declaration is not a grant.
+    pub fn portal_notifications(&self) -> bool {
+        self.permission
+            .as_ref()
+            .is_some_and(|r| r.optional.portal_notifications)
+    }
+
+    pub fn private_portal_enabled(&self) -> bool {
+        self.live_file_chooser_enabled() || self.open_uri_https() || self.portal_notifications()
+    }
+
     pub fn builtins(&self) -> impl Iterator<Item = Permission> {
         self.permissions.iter().copied().chain(
             self.permission
@@ -358,6 +447,12 @@ impl Manifest {
         if self.permissions.contains(&Permission::RegionalSettings) {
             return Err("regional-settings must be declared in permission.optional".into());
         }
+        if self.permissions.contains(&Permission::PortalNotifications) {
+            return Err("portal-notifications must be declared in permission.optional".into());
+        }
+        if self.permissions.contains(&Permission::OpenUriHttps) {
+            return Err("open-uri-https must be declared in permission.optional".into());
+        }
         if self.permissions.contains(&Permission::DesktopSettings) {
             return Err("desktop-settings must be declared in permission.optional".into());
         }
@@ -366,6 +461,9 @@ impl Manifest {
         }
         if self.permissions.contains(&Permission::DocumentFolders) {
             return Err("document-folders must be declared in permission.optional".into());
+        }
+        if self.permissions.contains(&Permission::DocumentFoldersWrite) {
+            return Err("document-folders-write must be declared in permission.optional".into());
         }
         if let Some(r) = &self.permission {
             r.validate()?;
@@ -385,19 +483,30 @@ impl Manifest {
                     p,
                     Permission::Documents
                         | Permission::DocumentFolders
+                        | Permission::DocumentFoldersWrite
                         | Permission::DocumentsWrite
                 )
             }) {
                 return Err("local_profile = native-v1 does not allow document permissions".into());
             }
         }
+        let workspace = self
+            .permission
+            .as_ref()
+            .is_some_and(|r| r.optional.document_folders_write);
+        if workspace && !self.document_recipient_profile_v2() {
+            return Err("document-folders-write requires document_recipient = profile-v2".into());
+        }
         if self.document_recipient_profile_v2()
             && !self.permission.as_ref().is_some_and(|r| {
-                r.optional.documents || r.optional.document_folders || r.optional.documents_write
+                r.optional.documents
+                    || r.optional.document_folders
+                    || r.optional.documents_write
+                    || r.optional.document_folders_write
             })
         {
             return Err(
-                "document_recipient = profile-v2 requires a grouped optional documents, document-folders or documents-write declaration"
+                "document_recipient = profile-v2 requires a grouped optional documents, document-folders, documents-write or document-folders-write declaration"
                     .into(),
             );
         }
@@ -409,6 +518,73 @@ impl Manifest {
             })
         {
             return Err("managed_launch_actions = permission-v1 requires a declared non-portal optional builtin permission".into());
+        }
+        if self.managed_permission_workspace_v1()
+            && (!self.document_recipient_profile_v2() || !workspace)
+        {
+            return Err("managed_launch_actions = permission-workspace-v1 requires document_recipient = profile-v2 and grouped optional document-folders-write".into());
+        }
+        let live_chooser = self.live_file_chooser_enabled();
+        let live_files = self.live_file_chooser_files_v1();
+        if self.portal_notifications()
+            && !live_chooser
+            && !self.profile_contract().documents_disabled()
+        {
+            return Err(
+                "standalone portal-notifications requires local_profile = native-v1".into(),
+            );
+        }
+        if self.open_uri_https() && !live_chooser && !self.profile_contract().documents_disabled() {
+            return Err("standalone open-uri-https requires local_profile = native-v1".into());
+        }
+        if self.live_file_chooser_directory_write_v1()
+            && (!self.document_recipient_profile_v2() || !workspace)
+        {
+            return Err("live_file_chooser = directory-write-v1 requires document_recipient = profile-v2 and grouped optional document-folders-write".into());
+        }
+        if live_files
+            && (!self.document_recipient_profile_v2()
+                || !self
+                    .permission
+                    .as_ref()
+                    .is_some_and(|r| r.optional.documents || r.optional.documents_write))
+        {
+            return Err("live_file_chooser = files-v1 requires document_recipient = profile-v2 and grouped optional documents or documents-write".into());
+        }
+        if self.private_portal_enabled() {
+            let mode = if live_files {
+                "live_file_chooser = files-v1"
+            } else if live_chooser {
+                "live_file_chooser = directory-write-v1"
+            } else if self.portal_notifications() {
+                "portal-notifications"
+            } else {
+                "open-uri-https"
+            };
+            if self.managed_launch_actions.is_some() {
+                return Err(format!("{mode} conflicts with managed_launch_actions").into());
+            }
+            // A single private broker is the app's session bus. Settings
+            // and each side-effecting portal require independent optional grants.
+            // No saved document lane, Notifications policy, or ambient
+            // network/X11 access may join it.
+            for permission in self.builtins() {
+                if matches!(
+                    permission,
+                    Permission::DocumentFolders
+                        | Permission::Notifications
+                        | Permission::Network
+                        | Permission::X11
+                ) || (!live_files
+                    && matches!(
+                        permission,
+                        Permission::Documents | Permission::DocumentsWrite
+                    ))
+                    || (live_files && permission == Permission::DocumentFoldersWrite)
+                {
+                    return Err(format!("{mode} conflicts with {}", permission.name()).into());
+                }
+            }
         }
         if self.managed_permission_documents_v1()
             && (!self.document_recipient_profile_v2()
@@ -506,6 +682,12 @@ pub enum Permission {
     RegionalSettings,
     #[serde(rename = "user-fonts")]
     UserFonts,
+    #[serde(rename = "document-folders-write")]
+    DocumentFoldersWrite,
+    #[serde(rename = "open-uri-https")]
+    OpenUriHttps,
+    #[serde(rename = "portal-notifications")]
+    PortalNotifications,
 }
 
 impl Permission {
@@ -541,8 +723,11 @@ impl Permission {
             Self::Documents => "documents",
             Self::DocumentsWrite => "documents-write",
             Self::DocumentFolders => "document-folders",
+            Self::DocumentFoldersWrite => "document-folders-write",
             Self::Notifications => "notifications",
             Self::DesktopSettings => "desktop-settings",
+            Self::OpenUriHttps => "open-uri-https",
+            Self::PortalNotifications => "portal-notifications",
             Self::RegionalSettings => "regional-settings",
             Self::UserFonts => "user-fonts",
         }
@@ -559,8 +744,11 @@ impl Permission {
             "documents" => Ok(Self::Documents),
             "documents-write" => Ok(Self::DocumentsWrite),
             "document-folders" => Ok(Self::DocumentFolders),
+            "document-folders-write" => Ok(Self::DocumentFoldersWrite),
             "notifications" => Ok(Self::Notifications),
             "desktop-settings" => Ok(Self::DesktopSettings),
+            "open-uri-https" => Ok(Self::OpenUriHttps),
+            "portal-notifications" => Ok(Self::PortalNotifications),
             "regional-settings" => Ok(Self::RegionalSettings),
             "user-fonts" => Ok(Self::UserFonts),
             _ => Err("unknown permission".into()),

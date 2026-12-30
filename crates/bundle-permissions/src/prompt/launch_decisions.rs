@@ -99,6 +99,32 @@ struct Builtin {
     required: Option<ReviewedState>,
 }
 
+/// Independent optional authority for a typed handler in a private
+/// portal instance. Unlike launch-time effective booleans, the original
+/// exact saved marker (and its decision leaves) remains witnessed throughout
+/// live queries. A recreated grant cannot enable this running instance.
+pub(super) struct SavedPortalGrant(Permission, Markers);
+
+impl SavedPortalGrant {
+    pub(super) fn validate(&self, policy: &Policy, expected: Permission) -> Result<()> {
+        if self.0 != expected
+            || !policy.profile_contract.requires_native_local()
+            || !policy.document_runtime
+            || policy.host_administration
+            || policy.system.is_some()
+            || !policy.requested.contains(&self.0)
+            || policy.required.iter().any(|key| key == self.0.name())
+        {
+            return Err("expected ordinary native optional private portal authority".into());
+        }
+        self.1.validate(profile(policy)?)?;
+        if !self.1.grant.strict_regular() || !self.1.valid_details() {
+            return Err("private portal grant no longer confirmed".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct KnownDevice {
     saved: DeviceGrantMode,
@@ -236,7 +262,12 @@ impl Decisions {
         let native_local = policy.profile_contract.requires_native_local();
         let mut builtins = BTreeMap::new();
         for p in manifest.builtins() {
-            if !optional_request_key(p.name()) {
+            if !optional_request_key(p.name())
+                && !matches!(
+                    p,
+                    Permission::OpenUriHttps | Permission::PortalNotifications
+                )
+            {
                 if manifest.required(p) {
                     return Err("portal permission cannot be required".into());
                 }
@@ -319,6 +350,42 @@ impl Decisions {
     pub(super) fn builtin(&self, p: Permission) -> bool {
         self.builtins.get(p.name()).is_some_and(|b| b.effective)
     }
+
+    /// Capture only an independently saved, effective optional scope while
+    /// the launch's original choices guard and frozen decision are held.
+    /// Missing/denied authority never creates a handler or host connection.
+    pub(super) fn saved_portal_grant(
+        &self,
+        policy: &Policy,
+        scope: Permission,
+    ) -> Result<Option<SavedPortalGrant>> {
+        if !matches!(
+            scope,
+            Permission::OpenUriHttps
+                | Permission::DesktopSettings
+                | Permission::PortalNotifications
+        ) {
+            return Err("not a saved private portal scope".into());
+        }
+        let Some(b) = self.builtins.get(scope.name()) else {
+            return Ok(None);
+        };
+        if !b.effective {
+            return Ok(None);
+        }
+        if !b.saved || b.required.is_some() || !b.markers.native_local {
+            return Err("private portal requires the exact saved optional grant".into());
+        }
+        let dir = profile(policy)?;
+        b.markers.validate(dir)?;
+        let grant = SavedPortalGrant(
+            scope,
+            Markers::capture(dir, scope.name(), false, true, true)?,
+        );
+        grant.validate(policy, scope)?;
+        b.markers.validate(dir)?;
+        Ok(Some(grant))
+    }
     pub(super) fn device(&self, key: &str) -> Result<DeviceGrantMode> {
         self.named
             .get(key)
@@ -373,5 +440,50 @@ impl Decisions {
             n.markers.validate(dir)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod private_portal_tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    };
+
+    #[test]
+    fn open_uri_witness_rejects_withdrawn_and_recreated_saved_grant() {
+        let t = tempfile::tempdir().unwrap();
+        fs::set_permissions(t.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = File::open(t.path()).unwrap();
+        let key = Permission::OpenUriHttps.name();
+        let path = t.path().join(key);
+        let create = || {
+            drop(
+                fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&path)
+                    .unwrap(),
+            );
+        };
+        // A running instance that observed absence cannot acquire a fresh
+        // grant. An equal-content recreation also cannot revive an old one.
+        let absent = Markers::capture(&dir, key, false, true, true).unwrap();
+        create();
+        assert!(absent.validate(&dir).is_err());
+        let original = Markers::capture(&dir, key, false, true, true).unwrap();
+        assert!(original.grant.strict_regular());
+        fs::remove_file(&path).unwrap();
+        assert!(original.validate(&dir).is_err());
+        create();
+        assert!(original.validate(&dir).is_err());
+        assert!(
+            Markers::capture(&dir, key, false, true, true)
+                .unwrap()
+                .grant
+                .strict_regular()
+        );
     }
 }

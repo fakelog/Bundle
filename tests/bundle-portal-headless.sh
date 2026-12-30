@@ -29,9 +29,21 @@ timeout 15s "$bin/bundle-portal" open "$d/signed.bundle" > "$d/err" 2>&1
 status=$?
 set -e
 [[ $status == 1 ]]
-grep -F 'cannot connect to the verified local session bus for bundle-portal' "$d/err"
+# This sandbox has deliberately set a noncanonical environment. The shared
+# session-bus proof must reject it before contacting any consent service.
+if ! grep -F 'Expected the canonical local per-user session-bus environment.' "$d/err"; then
+    cat "$d/err" >&2
+    exit 1
+fi
 [[ ! -e "$XDG_STATE_HOME/bundle/publishers/org.example.PortalTest" ]]
 make -C packaging/bundle-portal BINARY="$bin/bundle-portal" DESTDIR="$d/stage" install
 [[ -x "$d/stage/usr/bin/bundle-portal" ]]
 grep -Fx 'Exec=/usr/bin/bundle-portal serve'     "$d/stage/usr/share/dbus-1/services/io.github.fakelog.Bundle.Portal.service"
+# Host-only Registry identity. It must not be a second activation service,
+# MIME handler or launcher for an untrusted application.
+notif=io.github.fakelog.Bundle.Notifications
+cmp "packaging/bundle-portal/$notif.desktop" "$d/stage/usr/share/applications/$notif.desktop"
+grep -Fx 'DBusActivatable=false' "$d/stage/usr/share/applications/$notif.desktop"
+grep -Fx 'Exec=/usr/bin/false' "$d/stage/usr/share/applications/$notif.desktop"
+[[ ! -e "$d/stage/usr/share/dbus-1/services/$notif.service" ]]
 echo 'PASS: non-executable signed input, fail-closed publisher consent, no FIFO hang, independent portal staging.'

@@ -360,11 +360,20 @@ pub fn launch_checked_with_serial_stdio(
         original,
         access,
         args,
-        required_signer,
         serial_stdio,
-        before_publisher,
-        before_spawn,
+        LaunchChecks {
+            required_signer,
+            before_publisher,
+            before_spawn,
+        },
     )
+}
+
+/// Signer requirement and independently timed checks for a single guarded launch.
+pub struct LaunchChecks<'a, P, S> {
+    pub required_signer: Option<&'a [u8; 32]>,
+    pub before_publisher: P,
+    pub before_spawn: S,
 }
 
 /// Explicit small tree-v1 backend. This shares the complete existing
@@ -375,25 +384,23 @@ pub fn launch_tree_checked_with_serial_stdio(
     original: (&File, &File),
     access: LaunchAccess<'_>,
     args: &[std::ffi::OsString],
-    required_signer: Option<&[u8; 32]>,
     serial_stdio: Option<SerialStdio>,
-    before_publisher: impl FnOnce() -> Result<()>,
-    before_spawn: impl FnOnce() -> Result<()>,
+    checks: LaunchChecks<'_, impl FnOnce() -> Result<()>, impl FnOnce() -> Result<()>>,
 ) -> Result<i32> {
     // This new backend never runs without an exact locally trusted signer.
-    // Keep the same callback ABI as the legacy common launch, but fail
+    // Keep the same staged checks as the legacy common launch, but fail
     // before any resource or payload staging if the caller omitted it.
-    let signer = required_signer.ok_or("tree-v1 launch requires an exact trusted signer")?;
+    checks
+        .required_signer
+        .ok_or("tree-v1 launch requires an exact trusted signer")?;
     launch_payload(
         bwrap,
         LaunchPayload::Tree(tree),
         original,
         access,
         args,
-        Some(signer),
         serial_stdio,
-        before_publisher,
-        before_spawn,
+        checks,
     )
 }
 
@@ -412,11 +419,14 @@ fn launch_payload(
     original: (&File, &File),
     access: LaunchAccess<'_>,
     args: &[std::ffi::OsString],
-    required_signer: Option<&[u8; 32]>,
     serial_stdio: Option<SerialStdio>,
-    before_publisher: impl FnOnce() -> Result<()>,
-    before_spawn: impl FnOnce() -> Result<()>,
+    checks: LaunchChecks<'_, impl FnOnce() -> Result<()>, impl FnOnce() -> Result<()>>,
 ) -> Result<i32> {
+    let LaunchChecks {
+        required_signer,
+        before_publisher,
+        before_spawn,
+    } = checks;
     // SAFETY: identity queries have no preconditions. Map these IDs in a
     // fresh user namespace so D-Bus EXTERNAL uses the actual peer identity.
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
@@ -456,6 +466,46 @@ fn launch_payload(
     // The exact explicit selection and local portal choices must be valid
     // even before staging the first setup-only sealed-copy duplicate.
     access.validate_portal_local()?;
+    let live_file_chooser = manifest.live_file_chooser_directory_write_v1();
+    let live_files = manifest.live_file_chooser_files_v1();
+    let private_portal = manifest.private_portal_enabled();
+    if private_portal {
+        // A dedicated isolated bus/recipient pair is not an aggregate grant,
+        // a previously selected workspace, or a proxy for the host session.
+        // Validate the exact launch lane even if a caller bypassed manifest
+        // parsing, and reject effective conflicts before resource staging.
+        manifest.validate()?;
+        if required_signer.is_none()
+            || !access.requires_native_local_profile()
+            || (manifest.live_file_chooser_enabled() && !access.document_recipient_profile_v2())
+            || explicit.is_some()
+            || access.selected_document_view().is_some()
+            || access.selected_folder().is_some()
+            || access.selected_workspace().is_some()
+            || access.selected_writable().is_some()
+            || access.selected_copy().is_some()
+            || access.selected_copies().is_some()
+        {
+            return Err("private portal requires a signed ordinary native-profile launch without another selection".into());
+        }
+        for conflict in [
+            Permission::Network,
+            Permission::X11,
+            Permission::Notifications,
+            Permission::Documents,
+            Permission::DocumentFolders,
+            Permission::DocumentsWrite,
+            Permission::DocumentFoldersWrite,
+        ] {
+            if access.allows(conflict)? {
+                return Err(format!(
+                    "private portal conflicts with effective {}",
+                    conflict.name()
+                )
+                .into());
+            }
+        }
+    }
     // No payload copy or setup descriptor preparation until the common
     // consent/selection path has returned with the exact entry authority.
     let prepared_tree = match tree.as_ref() {
@@ -620,7 +670,10 @@ fn launch_payload(
     // when all requested resources are optional, omit the entire proxy.
     let notifications = access.allows(Permission::Notifications)?;
     let settings = access.allows(Permission::DesktopSettings)?;
-    let proxy = if notifications || settings {
+    // In a live portal instance, the independently effective Settings
+    // scope is handled by that instance's typed broker, never the legacy
+    // proxy or a second bus mount. Non-live routing stays unchanged.
+    let proxy = if !private_portal && (notifications || settings) {
         // A failed profile/lease witness is never an ordinary optional
         // service failure, and must not trigger a host-context fallback.
         let exclusion = access.bus_exclusion()?;
@@ -643,6 +696,64 @@ fn launch_payload(
             (!notifications || optional(Permission::Notifications))
                 && (!settings || optional(Permission::DesktopSettings)),
         )?
+    } else {
+        None
+    };
+    let live_broker = if private_portal {
+        use std::os::unix::fs::FileTypeExt;
+        // The dedicated broker creates a fresh empty per-instance recipient,
+        // with only its exact authenticated FUSE view and private socket.
+        // Duplicate them through the existing snapshot-lease exclusion and
+        // consume duplicates only as setup descriptors. No original source
+        // directory, host bus, recipient parent, or host runtime path enters
+        // either sandbox. This explicit opt-in must never fall back to
+        // ordinary host session forwarding or an old saved Documents view.
+        let broker = access.prepare_live_file_chooser()?;
+        let exclusion = access
+            .bus_exclusion()?
+            .ok_or("missing private portal snapshot lease")?;
+        if !broker.socket().metadata()?.file_type().is_socket()
+            || broker
+                .view()
+                .map(|v| v.metadata())
+                .transpose()?
+                .is_some_and(|m| !m.is_dir())
+            || broker.view().is_some() != live_file_chooser
+        {
+            return Err("invalid private portal staging descriptors".into());
+        }
+        let read_expected = live_files && manifest.builtins().any(|p| p == Permission::Documents);
+        let write_expected =
+            live_files && manifest.builtins().any(|p| p == Permission::DocumentsWrite);
+        if broker.read_view().is_some() != read_expected
+            || broker.write_view().is_some() != write_expected
+            || broker
+                .read_view()
+                .map(|v| v.metadata())
+                .transpose()?
+                .is_some_and(|m| !m.is_dir())
+            || broker
+                .write_view()
+                .map(|v| v.metadata())
+                .transpose()?
+                .is_some_and(|m| !m.is_dir())
+        {
+            return Err("invalid private live file staging descriptors".into());
+        }
+        let read = broker
+            .read_view()
+            .map(|v| exclusion.duplicate_setup(v))
+            .transpose()?;
+        let write = broker
+            .write_view()
+            .map(|v| exclusion.duplicate_setup(v))
+            .transpose()?;
+        let socket = exclusion.duplicate_setup(broker.socket())?;
+        let view = broker
+            .view()
+            .map(|file| exclusion.duplicate_setup(file))
+            .transpose()?;
+        Some((broker, socket, view, read, write))
     } else {
         None
     };
@@ -733,6 +844,37 @@ fn launch_payload(
     } else {
         None
     };
+    let live_broker = if let Some((broker, socket, view, read, write)) = live_broker {
+        command.args(["--ro-bind-fd", &socket.as_raw_fd().to_string(), "/bus"]);
+        super::mount::inherit(&mut command, socket);
+        if let Some(view) = view {
+            command.args([
+                "--bind-fd",
+                &view.as_raw_fd().to_string(),
+                "/bundle-live-doc",
+            ]);
+            super::mount::inherit(&mut command, view);
+        }
+        if let Some(read) = read {
+            command.args([
+                "--ro-bind-fd",
+                &read.as_raw_fd().to_string(),
+                "/bundle-live-read",
+            ]);
+            super::mount::inherit(&mut command, read);
+        }
+        if let Some(write) = write {
+            command.args([
+                "--bind-fd",
+                &write.as_raw_fd().to_string(),
+                "/bundle-live-write",
+            ]);
+            super::mount::inherit(&mut command, write);
+        }
+        Some(broker)
+    } else {
+        None
+    };
     // Reject changed/missing local recipient authority and any mismatched
     // explicit selection before the optional external portal backend calls.
     // available(..., optional) may omit an unavailable remote resource, never
@@ -740,6 +882,28 @@ fn launch_payload(
     access.validate_portal_local()?;
     let selected = access.selected_document_view();
     let selected_folder = access.selected_folder();
+    let selected_workspace = access.selected_workspace();
+    if access.allows(Permission::DocumentFoldersWrite)? != selected_workspace.is_some() {
+        return Err("workspace requires the exact selected portal directory".into());
+    }
+    if let Some((pin, path)) = selected_workspace {
+        if !access.document_recipient_profile_v2()
+            || !manifest.managed_permission_workspace_v1()
+            || !args.is_empty()
+            || explicit.is_some()
+            || !pin.metadata()?.is_dir()
+            || path != Path::new(&format!("{runtime}/bundle-workspace"))
+        {
+            return Err("invalid workspace launch".into());
+        }
+        let fd = super::bwrap::dup_setup(pin)?;
+        command.args([
+            "--bind-fd",
+            &fd.as_raw_fd().to_string(),
+            "/bundle-selected-workspace",
+        ]);
+        super::mount::inherit(&mut command, fd);
+    }
     let selected_writable = access.selected_writable();
     let selected_copy = access.selected_copy();
     if selected_copy.is_some()
@@ -1156,6 +1320,27 @@ fn launch_payload(
             &format!("{runtime}/doc"),
         ]);
     }
+    if live_file_chooser {
+        command.args([
+            "--bind",
+            "/bundle-live-doc",
+            &format!("{runtime}/bundle-live-doc"),
+        ]);
+    }
+    if live_files && manifest.builtins().any(|p| p == Permission::Documents) {
+        command.args([
+            "--ro-bind",
+            "/bundle-live-read",
+            &format!("{runtime}/bundle-live-read"),
+        ]);
+    }
+    if live_files && manifest.builtins().any(|p| p == Permission::DocumentsWrite) {
+        command.args([
+            "--bind",
+            "/bundle-live-write",
+            &format!("{runtime}/bundle-live-write"),
+        ]);
+    }
     if let Some((_, virtual_path)) = selected_copy {
         let root = format!("{runtime}/bundle-file-copy");
         command.args([
@@ -1181,6 +1366,11 @@ fn launch_payload(
         }
         // No BUNDLE_DOCUMENTS, env list or aggregate mount. Only these
         // numbered child dirs and exact read-only copies enter inner root.
+    }
+    if let Some((_, path)) = selected_workspace {
+        command
+            .args(["--bind", "/bundle-selected-workspace"])
+            .arg(path);
     }
     if folders {
         let target = format!("{runtime}/bundle-folders");
@@ -1290,7 +1480,7 @@ fn launch_payload(
         command.args(["--setenv", "LANG", super::regional::DEFAULT_LANG]);
     }
     command.args(["--chdir", "/app"]);
-    if proxy.is_some() {
+    if proxy.is_some() || live_broker.is_some() {
         command.args([
             "--ro-bind",
             "/bus",
@@ -1299,6 +1489,15 @@ fn launch_payload(
             "DBUS_SESSION_BUS_ADDRESS",
             &format!("unix:path={runtime}/bus"),
         ]);
+    }
+    if live_broker.is_some() {
+        // Only the opted-in toolkit portal path is requested. The private
+        // bus advertises the supported FileChooser subset; it cannot route
+        // any other desktop service to the host.
+        command.args(["--setenv", "GTK_USE_PORTAL", "1"]);
+        if manifest.open_uri_https() || manifest.portal_notifications() {
+            command.args(["--setenv", "GIO_USE_PORTALS", "1"]);
+        }
     }
     if network {
         for path in ["/etc/resolv.conf", "/etc/hosts", "/etc/ssl/certs"] {
@@ -1424,6 +1623,8 @@ fn launch_payload(
         } else {
             command.args(paths);
         }
+    } else if let Some((_, virtual_path)) = selected_workspace {
+        command.arg(virtual_path);
     } else if let Some((_, virtual_path)) = selected_folder {
         command.arg(virtual_path);
     } else if let Some((_, _, virtual_path)) = selected_writable {
@@ -1450,110 +1651,189 @@ fn launch_payload(
     }
     super::bwrap::seal_exec(&mut command)?;
     let signals = super::supervisor::Signals::install()?;
-    let mut child = access.start_checked(
-        required_signer,
-        || {
-            before_publisher()?;
-            // Re-read the exact bounded authority and account outside the short
-            // publisher guard. A staged resource that changed is now a launch
-            // failure, not an opportunity to silently alter prepared arguments.
-            if let Some(view) = &x11 {
-                view.recheck()?;
-            }
-            if let Some(view) = &cups {
-                view.recheck()?;
-            }
-            if let Some(view) = &pcsc {
-                view.recheck()?;
-            }
-            if let Some(selection) = &serial {
-                selection.recheck()?;
-            }
-            if let Some(view) = &proxy {
-                view.recheck()?;
-            }
-            if let Some(home) = &private_home {
-                home.recheck()?;
-            }
-            // Last host ABI path/topology checkpoint BEFORE the global
-            // publisher guard. Even fixed existing /usr paths may reside on a
-            // filesystem with blocking metadata operations. The pinned /usr
-            // setup source and immutable plan, not another host pathname
-            // traversal under that guard, feed the outer helper. It reopens
-            // and compares the exact staged paths before starting the driver
-            // and again before constructing/spawning the inner sandbox.
-            abi.recheck()?;
-            // The selected exact driver, higher-priority absence proofs and
-            // authenticated regular ELF/capability observations can involve
-            // filesystem I/O. Keep that out of the global publisher guard.
-            if let Some(driver) = &driver {
-                driver.recheck()?;
-            }
-            if let Some(tree) = &tree {
-                tree.current(original.1)?;
-            }
-            Ok(())
-        },
-        || {
-            bwrap.recheck()?;
-            before_spawn()?;
-            if let Some(view) = &x11 {
-                view.recheck_metadata()?;
-            }
-            if let Some(view) = &cups {
-                view.recheck_metadata()?;
-            }
-            if let Some(view) = &pcsc {
-                view.recheck_metadata()?;
-            }
-            if let Some(selection) = &serial {
-                selection.recheck_metadata()?;
-            }
-            if let Some(view) = &proxy {
-                view.recheck_metadata()?;
-            }
-            if let Some(home) = &private_home {
-                home.recheck_metadata()?;
-            }
-            if let Some(tree) = &tree {
-                tree.current_metadata(original.1)?;
-            }
-            Ok(command.spawn()?)
-        },
-    )?;
-    // Release parent copies of setup descriptors, including sealed fonts,
-    // X11 proof/transport, CUPS proof/account records and the PC/SC socket proof.
-    drop(command);
-    drop(x11);
-    drop(cups);
-    drop(pcsc);
-    // Keep supervising even if optional registration fails. Only a real
-    // spawned child can have an instance record, never a consent dialog.
-    let lease =
-        match bundle_permissions::instances::SupervisorLease::register(original.0, original.1) {
+    // Run the exact original guarded spawn and supervision while the private
+    // live service exists. Its lifetime never outlasts this one application,
+    // including a failed pre-spawn witness or failed supervisor wait.
+    let live_review_required = manifest.live_file_chooser_files_v1();
+    let run = || -> Result<i32> {
+        let mut child = access.start_checked(
+            required_signer,
+            || {
+                before_publisher()?;
+                // Re-read the exact bounded authority and account outside the short
+                // publisher guard. A staged resource that changed is now a launch
+                // failure, not an opportunity to silently alter prepared arguments.
+                if let Some(view) = &x11 {
+                    view.recheck()?;
+                }
+                if let Some(view) = &cups {
+                    view.recheck()?;
+                }
+                if let Some(view) = &pcsc {
+                    view.recheck()?;
+                }
+                if let Some(selection) = &serial {
+                    selection.recheck()?;
+                }
+                if let Some(view) = &proxy {
+                    view.recheck()?;
+                }
+                if let Some(broker) = &live_broker {
+                    broker.recheck()?;
+                }
+                if let Some(home) = &private_home {
+                    home.recheck()?;
+                }
+                // Last host ABI path/topology checkpoint BEFORE the global
+                // publisher guard. Even fixed existing /usr paths may reside on a
+                // filesystem with blocking metadata operations. The pinned /usr
+                // setup source and immutable plan, not another host pathname
+                // traversal under that guard, feed the outer helper. It reopens
+                // and compares the exact staged paths before starting the driver
+                // and again before constructing/spawning the inner sandbox.
+                abi.recheck()?;
+                // The selected exact driver, higher-priority absence proofs and
+                // authenticated regular ELF/capability observations can involve
+                // filesystem I/O. Keep that out of the global publisher guard.
+                if let Some(driver) = &driver {
+                    driver.recheck()?;
+                }
+                if let Some(tree) = &tree {
+                    tree.current(original.1)?;
+                }
+                Ok(())
+            },
+            || {
+                bwrap.recheck()?;
+                before_spawn()?;
+                if let Some(view) = &x11 {
+                    view.recheck_metadata()?;
+                }
+                if let Some(view) = &cups {
+                    view.recheck_metadata()?;
+                }
+                if let Some(view) = &pcsc {
+                    view.recheck_metadata()?;
+                }
+                if let Some(selection) = &serial {
+                    selection.recheck_metadata()?;
+                }
+                if let Some(view) = &proxy {
+                    view.recheck_metadata()?;
+                }
+                if let Some(broker) = &live_broker {
+                    broker.recheck_metadata()?;
+                    broker.check_serving()?;
+                }
+                if let Some(home) = &private_home {
+                    home.recheck_metadata()?;
+                }
+                if let Some(tree) = &tree {
+                    tree.current_metadata(original.1)?;
+                }
+                Ok(command.spawn()?)
+            },
+        )?;
+        // Release parent copies of setup descriptors, including sealed fonts,
+        // X11 proof/transport, CUPS proof/account records and the PC/SC socket proof.
+        drop(command);
+        drop(x11);
+        drop(cups);
+        drop(pcsc);
+        if let Some(broker) = &live_broker
+            && let Err(error) = broker.check_serving()
+        {
+            // An app can make its first request immediately. Check before
+            // doing even the optional instance-record registration.
+            super::supervisor::stop_owned_child(&mut child)?;
+            return Err(error);
+        }
+        // Only a real spawned child can have an instance record, never a
+        // consent dialog. The files-v1 broker requires this live review
+        // transport before allowing any file requests.
+        let registration = if live_review_required {
+            bundle_permissions::instances::SupervisorLease::register_live(original.0, original.1)
+        } else {
+            bundle_permissions::instances::SupervisorLease::register(original.0, original.1)
+        };
+        let lease = match registration {
             Ok(lease) => Some(lease),
             Err(error) => {
+                if live_review_required {
+                    super::supervisor::stop_owned_child(&mut child)?;
+                    return Err("live file instance lease unavailable".into());
+                }
                 eprintln!("instance control unavailable: {error}");
                 None
             }
         };
-    let status = signals.wait(&mut child, lease)?;
-    // Hold proxy control, child, canonical upstream and exact output pins
-    // for this application lifetime; Drop terminates the trusted proxy.
-    drop(proxy);
-    // The outer helper checks the staged mount identities before starting
-    // the application. Keep the host pins through supervision (there is no
-    // separate staged-ready acknowledgement); they have never been inherited.
-    drop(device_pins);
-    drop(serial);
-    // Retain original private-layout pins through the supervisor lifetime;
-    // only setup-only duplicates of data/config/cache reach Bubblewrap.
-    drop(private_home);
-    drop(abi);
-    drop(driver);
-    Ok(status
-        .code()
-        .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))
+        let live_control = if live_review_required {
+            let registered = (|| {
+                let endpoint = live_broker
+                    .as_ref()
+                    .and_then(|broker| broker.control_endpoint())
+                    .ok_or("missing live file review endpoint")?;
+                let profile = live_broker
+                    .as_ref()
+                    .and_then(|broker| broker.control_profile())
+                    .ok_or("missing exact live review profile")?;
+                if profile.as_raw_fd() != original.0.as_raw_fd() {
+                    return Err("live review profile fd differs".into());
+                }
+                lease
+                    .as_ref()
+                    .ok_or("missing live instance lease")?
+                    .live_control(profile, endpoint)
+            })();
+            match registered {
+                Ok(server) => Some(server),
+                Err(_) => {
+                    super::supervisor::stop_owned_child(&mut child)?;
+                    return Err("live file review transport unavailable".into());
+                }
+            }
+        } else {
+            None
+        };
+        let status = signals.wait(&mut child, lease, live_review_required, || {
+            if let Some(server) = &live_control {
+                server.check()?;
+            }
+            if let Some(broker) = &live_broker {
+                broker.check_serving()?;
+            }
+            Ok(())
+        });
+        if status.is_err() && live_broker.is_some() {
+            // Stop the exact owned child before ending the broker lifetime on
+            // a failed wait, including an uncertain request/cleanup or a
+            // lost broker. Never keep an unsupervised live recipient mounted.
+            super::supervisor::stop_owned_child(&mut child)?;
+        }
+        drop(live_control);
+        let status = status?;
+        // Hold proxy control, child, canonical upstream and exact output pins
+        // for this application lifetime; Drop terminates the trusted proxy.
+        drop(proxy);
+        // The outer helper checks the staged mount identities before starting
+        // the application. Keep the host pins through supervision (there is no
+        // separate staged-ready acknowledgement); they have never been inherited.
+        drop(device_pins);
+        drop(serial);
+        // Retain original private-layout pins through the supervisor lifetime;
+        // only setup-only duplicates of data/config/cache reach Bubblewrap.
+        drop(private_home);
+        drop(abi);
+        drop(driver);
+        Ok(status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))
+    };
+    if let Some(broker) = &live_broker {
+        broker.serve(run)
+    } else {
+        run()
+    }
 }
 
 #[cfg(test)]

@@ -178,10 +178,7 @@ impl ManagedRegistry {
             (Some((file, _, _)), Some(location))
                 if location.on(mount)
                     && MountStamp::read(file)? == location
-                    && MountStamp::named(root, REGISTRY)? == Some(location) =>
-            {
-                ()
-            }
+                    && MountStamp::named(root, REGISTRY)? == Some(location) => {}
             (None, None) if MountStamp::named(root, REGISTRY)?.is_none() => (),
             _ => return Err(CHANGED.into()),
         }

@@ -73,10 +73,19 @@ const QMap<QString, Scope> scopes{
                          "Приложение сможет изменить, заменить или удалить каждый выбранный файл. Не выбирайте программы или настройки."}},
     {"document-folders", {"folder-open", "Выбранные папки",
                          "Чтение всего содержимого выбранных папок. Отдельно от разрешения на файлы."}},
+    {"document-folders-write", {"folder-open", "Редактирование выбранной папки проекта",
+                               "При запуске установленной доверенной сборки с --bundle-edit-folder пользователь выбирает одну папку через портал. "
+                               "Приложение сможет создавать, изменять и удалять файлы во всём выбранном дереве, в том числе скрытые. "
+                               "Обычный запуск не подключает ранее выбранные проекты."}},
     {"user-fonts", {"preferences-desktop-font", "Пользовательские шрифты (чтение)",
                     "Приложение сможет прочитать и скопировать сами файлы шрифтов. Выдача и отзыв действуют со следующего запуска; уже сохранённые копии останутся."}},
     {"regional-settings", {"preferences-desktop-locale", "Язык, форматы и часовой пояс",
                            "Приложение узнает язык сеанса, форматы и часовой пояс, по которым можно приблизительно определить регион. Изменение действует со следующего запуска."}},
+    {"portal-notifications", {"preferences-desktop-notification", "Уведомления через XDG-портал",
+                               "Отдельное разрешение для установленной доверенной сборки: текстовые уведомления через приватный брокер, без подключения к шине хоста. Показ зависит от рабочего стола."}},
+    {"open-uri-https", {"internet-web-browser", "HTTPS-ссылки через системный портал",
+                        "Установленная доверенная сборка может попросить открыть HTTPS-ссылку в приложении хоста. "
+                        "Каждый адрес требует отдельного подтверждения; это не сетевой доступ приложения."}},
     {"desktop-settings", {"preferences-desktop", "Настройки рабочего стола (D-Bus)",
                           "Чтение всех опубликованных порталом настроек и получение сигналов их изменений через фильтрованную шину. "
                           "Это не общий режим только чтения: исходящие широковещательные сигналы без адресата могут проходить."}},
@@ -163,6 +172,12 @@ bool validPackage(const QJsonObject &data)
         || !data["permissions"].isArray())
         return false;
 
+    const bool liveChooser = data.contains("live_file_chooser");
+    const auto liveMode = data["live_file_chooser"].toString();
+    const bool liveWorkspace = liveMode == "directory-write-v1";
+    const bool liveFiles = liveMode == "files-v1";
+    if (liveChooser && ((!liveWorkspace && !liveFiles) || data.contains("local_profile")))
+        return false;
     QSet<QString> seen;
     bool hasSerial = false;
     int activeDeviceRows = 0;
@@ -184,6 +199,28 @@ bool validPackage(const QJsonObject &data)
         } else if (name == "device=dri") {
             ++activeDeviceRows;
         }
+        // The declared live mode is not a broad portal or host-bus grant.
+        // Conflicting resource scopes indicate an inconsistent CLI report.
+        if (liveChooser && (name == "document-folders"
+                || name == "network" || name == "x11" || name == "notifications"))
+            return false;
+        if (liveWorkspace && (name == "documents" || name == "documents-write"))
+            return false;
+        if (liveFiles && name == "document-folders-write")
+            return false;
+        // Live file scopes are eligibility declarations. Do not trust
+        // a report claiming an aggregate saved file grant for this mode.
+        if (liveFiles && (name == "documents" || name == "documents-write")
+            && (!permission["required"].isBool() || permission["required"].toBool()
+                || !permission["granted"].isBool() || permission["granted"].toBool()))
+            return false;
+        if ((liveChooser || data.contains("local_profile")) && name == "desktop-settings"
+            && (!permission["required"].isBool() || permission["required"].toBool()))
+            return false;
+        // A writable project is never an implicit, required or legacy right.
+        if ((name == "document-folders-write" || name == "open-uri-https" || name == "portal-notifications")
+            && (!permission["required"].isBool() || permission["required"].toBool()))
+            return false;
         hasSerial |= serial;
         if ((name == "x11" || name == "cups" || name == "pcsc") && !permission["required"].isBool())
             return false;
@@ -211,7 +248,21 @@ bool validPackage(const QJsonObject &data)
         }
         seen.insert(name);
     }
-    return !hasSerial || activeDeviceRows == 1;
+    if (seen.contains("open-uri-https") || seen.contains("portal-notifications")) {
+        if ((liveChooser && data.contains("local_profile"))
+            || (!liveChooser && data["local_profile"].toString() != "native-v1"))
+            return false;
+        for (const auto &name : {"document-folders", "network", "x11", "notifications"})
+            if (seen.contains(name))
+                return false;
+        if (!liveFiles && (seen.contains("documents") || seen.contains("documents-write")))
+            return false;
+        if (!liveChooser && seen.contains("document-folders-write"))
+            return false;
+    }
+    return (!liveWorkspace || seen.contains("document-folders-write"))
+        && (!liveFiles || seen.contains("documents") || seen.contains("documents-write"))
+        && (!hasSerial || activeDeviceRows == 1);
 }
 
 QLabel *label(const QString &text, bool bold = false)
@@ -261,11 +312,13 @@ QVBoxLayout *description(const QString &title, const QString &text)
 // portal receipt is reused as a command-line path or broad grant.
 struct PortalTarget {
     QString file, id, digest, scope, publisher; // publisher is display-only
+    bool live = false;
 };
 
 bool documentScope(const QString &scope)
 {
-    return scope == "documents" || scope == "document-folders" || scope == "documents-write";
+    return scope == "documents" || scope == "document-folders" || scope == "documents-write"
+        || scope == "document-folders-write";
 }
 
 class PortalItemsDialog final : public QDialog
@@ -274,7 +327,7 @@ public:
     PortalItemsDialog(const PortalTarget &pinned, const QString &program, QWidget *parent)
         : QDialog(parent), target(pinned), executable(program)
     {
-        setWindowTitle("Сохранённые записи портала");
+        setWindowTitle(target.live ? "Файлы работающих экземпляров" : "Сохранённые записи портала");
         setWindowModality(Qt::WindowModal);
         resize(790, 520);
         auto *layout = new QVBoxLayout(this);
@@ -282,19 +335,28 @@ public:
                                                            : target.publisher;
         layout->addWidget(valueLabel("portalIdentity",
             "ID приложения: " + target.id + "\nSHA-256 сборки: " + target.digest
-            + "\nОбласть: " + target.scope
+            + "\nОбласть: " + (target.live ? QString("Временные файловые выдачи") : target.scope)
             + "\nИздатель в предыдущем снимке: " + publisher));
+        if (target.live)
+            localMarker->setText("Только временные выдачи работающих экземпляров; не сохранённые разрешения.");
         layout->addWidget(localMarker);
         layout->addWidget(status);
-        auto *hint = label("Каждая строка — отдельная сохранённая запись портала, не путь хоста. "
+        auto *hint = label(target.live
+            ? "Выберите одну выдачу. Её отзыв ограничит последующее открытие через этот портал, "
+              "но не отменит изменения и не закроет уже открытые файловые дескрипторы. "
+              "Обычный подтверждённый отзыв не запрашивает остановку. При неопределённом результате Bundle может завершить затронутый экземпляр. Список может быть неполным."
+            : "Каждая строка — отдельная сохранённая запись портала, не путь хоста. "
                            "Локальное разрешение и записи портала могут отличаться. "
                            "Выберите одну строку; её актуальные права будут проверены перед подтверждением.");
         hint->setWordWrap(true);
         layout->addWidget(hint);
         table->setObjectName("portalItems");
-        table->setAccessibleName("Сохранённые записи портала");
-        table->setColumnCount(2);
-        table->setHorizontalHeaderLabels({"ID записи", "Имя"});
+        table->setAccessibleName(target.live ? "Временные записи портала" : "Сохранённые записи портала");
+        table->setColumnCount(target.live ? 6 : 2);
+        if (target.live)
+            table->setHorizontalHeaderLabels({"Экземпляр", "Выдача", "ID документа", "Имя", "Область", "Права"});
+        else
+            table->setHorizontalHeaderLabels({"ID записи", "Имя"});
         table->setEditTriggers(QAbstractItemView::NoEditTriggers);
         table->setSelectionBehavior(QAbstractItemView::SelectRows);
         table->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -386,7 +448,8 @@ private:
     QByteArray output;
     qsizetype errorSize = 0;
     QVector<Ops::DocumentEntry> rows;
-    QString selectedId;
+    QVector<Ops::LiveFileEntry> liveRows;
+    QString selectedId, selectedInstance;
     QMessageBox *confirmation = nullptr;
     QTableWidget *table = new QTableWidget;
     QPushButton *refresh = new QPushButton("Обновить список");
@@ -407,6 +470,8 @@ private:
 
     void marker(std::optional<bool> enabled)
     {
+        if (target.live)
+            return;
         localMarker->setText(!enabled.has_value() ? "Локальное разрешение: состояние неизвестно"
                             : *enabled ? "Локальное разрешение: включено"
                                        : "Локальное разрешение: выключено");
@@ -415,10 +480,10 @@ private:
     std::optional<QString> explicitRow() const
     {
         const int row = table->currentRow();
-        if (!inventoryKnown || row < 0 || row >= rows.size()
+        if (!inventoryKnown || row < 0 || row >= (target.live ? liveRows.size() : rows.size())
             || !table->item(row, 0) || !table->item(row, 0)->isSelected())
             return {};
-        return rows.at(row).id;
+        return target.live ? liveRows.at(row).grant : rows.at(row).id;
     }
 
     void updateButtons()
@@ -433,6 +498,7 @@ private:
     {
         inventoryKnown = false;
         rows.clear();
+        liveRows.clear();
         table->clearSelection();
         table->setRowCount(0);
     }
@@ -448,16 +514,23 @@ private:
                      const QString &token = {}) const
     {
         QStringList argv{"documents"};
-        if (target.scope == "document-folders")
+        if (target.live)
+            argv.append("live");
+        else if (target.scope == "document-folders")
             argv.append("folders");
         else if (target.scope == "documents-write")
             argv.append("writable");
+        else if (target.scope == "document-folders-write")
+            argv.append("workspaces");
         argv += QStringList{operation, "--sha256", target.digest};
         if (!token.isEmpty())
             argv += QStringList{"--if-entry-state", token};
         argv.append(target.file);
-        if (!id.isEmpty())
+        if (!id.isEmpty()) {
+            if (target.live)
+                argv.append(selectedInstance);
             argv.append(id);
+        }
         argv.append("--json");
         return argv;
     }
@@ -466,9 +539,10 @@ private:
     {
         clearRows();
         marker({});
-        status->setText("Чтение сохранённых записей…");
+        status->setText(target.live ? "Чтение временных записей…" : "Чтение сохранённых записей…");
         if (!afterRevoke) {
             selectedId.clear();
+            selectedInstance.clear();
             notice->clear();
         }
         start(afterRevoke ? Stage::Verify : Stage::Inventory, args("inventory"));
@@ -482,6 +556,8 @@ private:
         if (!id)
             return;
         selectedId = *id;
+        if (target.live)
+            selectedInstance = liveRows.at(table->currentRow()).instance;
         notice->clear();
         status->setText("Проверка текущей записи и фактических прав…");
         start(Stage::Inspect, args("inspect", selectedId));
@@ -561,7 +637,7 @@ private:
             if (current(process, serial))
                 complete(process, serial, exit == QProcess::NormalExit, code);
         });
-        QTimer::singleShot(60000, this, [this, process, serial] {
+        QTimer::singleShot(target.live ? 90000 : 60000, this, [this, process, serial] {
             if (!current(process, serial) || process->state() == QProcess::NotRunning)
                 return;
             if (readOnly(stage)) {
@@ -628,6 +704,127 @@ private:
         idle();
     }
 
+    void showLiveInventory(const Ops::LiveFileInventory &inventory, bool afterRevoke)
+    {
+        clearRows();
+        liveRows = inventory.entries;
+        table->setRowCount(static_cast<int>(liveRows.size()));
+        for (qsizetype i = 0; i < liveRows.size(); ++i) {
+            const auto &r = liveRows.at(i);
+            table->setItem(static_cast<int>(i), 0, new QTableWidgetItem(r.instance));
+            table->setItem(static_cast<int>(i), 1, new QTableWidgetItem(r.grant));
+            table->setItem(static_cast<int>(i), 2, new QTableWidgetItem(r.documentId));
+            table->setItem(static_cast<int>(i), 3, new QTableWidgetItem(r.name.value_or(QString("Имя недоступно"))));
+            table->setItem(static_cast<int>(i), 4, new QTableWidgetItem(r.scope));
+            table->setItem(static_cast<int>(i), 5, new QTableWidgetItem(r.rights.join(", ")));
+        }
+        table->setCurrentCell(-1, -1);
+        table->clearSelection();
+        table->resizeColumnsToContents();
+        inventoryKnown = inventory.status == "ok";
+        if (!inventoryKnown) {
+            status->setText(QString("Неполный список: неизвестных наблюдений %1").arg(inventory.unknown));
+            notice->setText("Неполное состояние не подтверждает отсутствие файлов. Обновите вручную; отзыв недоступен.");
+            if (afterRevoke)
+                uncertainty = true;
+        } else {
+            uncertainty = false;
+            status->setText(QString("Подтверждённый снимок проверенных экземпляров: %1 выдач").arg(liveRows.size()));
+            if (afterRevoke) {
+                const bool present = std::any_of(liveRows.begin(), liveRows.end(), [this](const auto &r) {
+                    return r.instance == selectedInstance && r.grant == selectedId;
+                });
+                uncertainty = present;
+                notice->setText(present
+                    ? "Отзыв подтверждался, но эта выдача есть в новом списке. Состояние неизвестно; повтора нет."
+                    : "Точная выдача отозвана; в новом снимке её нет. Уже открытые дескрипторы не отозваны.");
+            } else {
+                notice->setText("Это снимок проверенных экземпляров, а не перечень открытых файловых дескрипторов.");
+            }
+        }
+        selectedId.clear();
+        selectedInstance.clear();
+        idle();
+    }
+
+    void confirmLiveSelection(const Ops::LiveFileEntry &entry)
+    {
+        stage = Stage::Confirm;
+        updateButtons();
+        QMessageBox confirm(QMessageBox::Warning, "Отозвать одну временную выдачу?",
+            "ID приложения: " + target.id + "\nSHA-256 сборки: " + target.digest
+            + "\nЭкземпляр: " + entry.instance + "\nВыдача: " + entry.grant
+            + "\nОбласть: " + entry.scope + "\nID документа: " + entry.documentId
+            + "\nИмя: " + entry.name.value_or(QString("Имя недоступно"))
+            + "\nПрава: " + entry.rights.join(", ")
+            + "\n\nОтзыв ограничивает последующее открытие через эту точную выдачу. "
+              "Он не закрывает уже открытые файловые дескрипторы, не отменяет "
+              "изменения или копии. Обычный подтверждённый отзыв не запрашивает остановку. "
+              "При неопределённом результате Bundle может завершить затронутый экземпляр для изоляции; "
+              "несохранённая работа может быть потеряна. Продолжить?",
+            QMessageBox::Yes | QMessageBox::Cancel, this);
+        confirmation = &confirm;
+        confirm.setTextFormat(Qt::PlainText);
+        confirm.setDefaultButton(QMessageBox::Cancel);
+        confirm.setEscapeButton(QMessageBox::Cancel);
+        const int choice = confirm.exec();
+        confirmation = nullptr;
+        if (closePending) {
+            idle();
+            QDialog::reject();
+            return;
+        }
+        if (choice != QMessageBox::Yes || selectedId != entry.grant
+            || selectedInstance != entry.instance || !entry.entryState) {
+            table->clearSelection();
+            status->setText("Предыдущий снимок списка");
+            notice->setText("Отзыв не начат. Для нового выбора будет заново проверена текущая выдача.");
+            idle();
+            return;
+        }
+        clearRows();
+        status->setText("Отзыв одной точной временной выдачи…");
+        uncertainty = true;
+        start(Stage::Apply, args("revoke", selectedId, *entry.entryState));
+    }
+
+    void completeLive(Stage completed, bool response, int code, const QByteArray &wire)
+    {
+        if (completed == Stage::Inventory || completed == Stage::Verify) {
+            const bool afterRevoke = completed == Stage::Verify;
+            const auto inventory = response ? Ops::liveFileInventory(wire, target.id, target.digest) : std::nullopt;
+            if (inventory && (inventory->status == "ok" ? code == 0 : code != 0)) {
+                showLiveInventory(*inventory, afterRevoke);
+                return;
+            }
+            if (afterRevoke)
+                uncertainty = true;
+            unknown("Текущие временные выдачи не подтверждены. Обновите список вручную.");
+        } else if (completed == Stage::Inspect) {
+            const auto observed = response ? Ops::liveFileInspect(wire, target.id, target.digest,
+                selectedInstance, selectedId) : std::nullopt;
+            if (observed && observed->status == "ok" && code == 0 && observed->entry) {
+                confirmLiveSelection(*observed->entry);
+                return;
+            }
+            unknown("Выбранную временную выдачу не удалось подтвердить. Отзыв не начат; обновите список.");
+        } else if (completed == Stage::Apply) {
+            const auto receipt = response ? Ops::liveFileRevoke(wire, target.id, target.digest,
+                selectedInstance, selectedId) : std::nullopt;
+            if (receipt && code == 0 && receipt->status == "confirmed"
+                && receipt->attempted == true && receipt->acknowledged == true && receipt->selectedAbsent == true) {
+                loadInventory(true);
+                return;
+            }
+            uncertainty = true;
+            unknown(receipt && code != 0 && receipt->status == "stale"
+                ? "Выдача изменилась после проверки. Отзыв не начат; обновите список."
+                : receipt && code != 0 && receipt->status == "blocked"
+                ? "Отзыв заблокирован до выполнения. Обновите список."
+                : "Результат отзыва не подтверждён. Выдача могла измениться; автоматического повтора нет.");
+        }
+    }
+
     void confirmSelection(const Ops::DocumentDetails &entry)
     {
         stage = Stage::Confirm;
@@ -685,6 +882,10 @@ private:
         if (closePending && readOnly(completed)) {
             idle();
             QDialog::reject();
+            return;
+        }
+        if (target.live) {
+            completeLive(completed, response, code, wire);
             return;
         }
         // No arbitrary output or stderr is displayed. A valid unavailable
@@ -1124,7 +1325,12 @@ private:
         static const QRegularExpression idPattern(R"(\A[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\z)");
         if (!details || target.file != path || target.id != appId || target.digest != digest
             || target.id.size() > 255 || !idPattern.match(target.id).hasMatch()
-            || !Ops::isSha(target.digest) || !documentScope(target.scope))
+            || !Ops::isSha(target.digest))
+            return false;
+        const bool liveFiles = shownPackage["live_file_chooser"].toString() == "files-v1";
+        if (target.live)
+            return liveFiles && target.scope.isEmpty();
+        if (liveFiles || !documentScope(target.scope))
             return false;
         for (const auto &row : shownPackage["permissions"].toArray())
             if (row.toObject()["name"].toString() == target.scope)
@@ -1151,8 +1357,9 @@ private:
         open->setEnabled(true);
         refresh->setEnabled(true);
         if (dialog.currentStateUnconfirmed())
-            showError("Текущее состояние портальной записи не подтверждено. "
-                      "Откройте «Сохранённые записи…» для нового наблюдения.");
+            showError(QString("Текущее состояние портальной записи не подтверждено. ")
+                      + (target.live ? QString("Откройте «Текущие выдачи…» для нового наблюдения.")
+                                     : QString("Откройте «Сохранённые записи…» для нового наблюдения.")));
         if (portalParentCloseRequested) {
             portalParentCloseRequested = false;
             close();
@@ -1167,6 +1374,17 @@ private:
         PortalTarget target{path, appId, digest, name, publisherSha};
         // Withdrawal/inventory remain available after local disable, unsigned
         // or blocked publisher policy. Exact digest and scope are still required.
+        button->setEnabled(portalTargetStillShown(target));
+        connect(button, &QPushButton::clicked, this, [this, target] { beginPortalItems(target); });
+        return button;
+    }
+
+    QPushButton *liveFileItemsAction()
+    {
+        auto *button = new QPushButton("Текущие выдачи…");
+        button->setObjectName("live-file-items");
+        button->setAccessibleName("Проверить временные файловые выдачи работающих экземпляров");
+        PortalTarget target{path, appId, digest, {}, publisherSha, true};
         button->setEnabled(portalTargetStillShown(target));
         connect(button, &QPushButton::clicked, this, [this, target] { beginPortalItems(target); });
         return button;
@@ -1762,7 +1980,12 @@ private:
             return list;
         }
         grid->setColumnStretch(1, 1);
+        const bool standalonePortal = std::any_of(items.constBegin(), items.constEnd(), [](const QJsonValue &v) {
+            const auto scope = v.toObject()["name"].toString();
+            return scope == "open-uri-https" || scope == "portal-notifications";
+        });
         int row = 0;
+        bool addedLiveInventory = false;
         for (const auto &item : items) {
             if (row) {
                 auto *line = new QFrame;
@@ -1806,21 +2029,53 @@ private:
                     scope.description += "\nВыбор отдельных путей: bundle devices grant-paths.";
                 }
             }
+            const bool workspace = name == "document-folders-write";
+            const bool liveWorkspace = workspace
+                && shownPackage["live_file_chooser"].toString() == "directory-write-v1";
+            if (liveWorkspace)
+                scope.description = "Установленная доверенная сборка может обратиться к FileChooser во время работы. "
+                    "Каждая папка выбирается в системном диалоге отдельно; "
+                    "приложение сможет создавать, изменять и удалять файлы всего выбранного дерева, включая скрытые. "
+                    "Доступ изолирован для этого экземпляра, не является сохранённой выдачей. "
+                    "Этот экран не проверяет разрешения работающих экземпляров.";
+            const bool liveFiles = shownPackage["live_file_chooser"].toString() == "files-v1"
+                && (name == "documents" || name == "documents-write");
+            if (liveFiles) {
+                scope.description = name == "documents"
+                    ? "Только чтение файлов, выбранных пользователем через системный диалог работающего экземпляра. "
+                    : "Чтение, изменение или удаление только выбранных пользователем файлов через системный диалог работающего экземпляра. "
+                      "Отзыв доступа не отменяет уже сделанные изменения. ";
+                scope.description += "Нет сохранённой выдачи; каждый запрос требует нового выбора. "
+                    "Временные выдачи проверяются отдельно кнопкой «Текущие выдачи…». "
+                    "Отзыв не закрывает уже открытые файловые дескрипторы. При неопределённом результате Bundle "
+                    "может завершить экземпляр для защиты изоляции.";
+            }
+            if (name == "desktop-settings"
+                && (standalonePortal || shownPackage.contains("live_file_chooser")))
+                scope.description = "Отдельное разрешение на ограниченные стандартные настройки внешнего вида "
+                    "через приватный XDG-брокер, без прямого доступа к шине хоста. "
+                    "Выдача учитывается при запуске; включение не расширяет права текущего экземпляра. "
+                    "Сохранённая выдача не подтверждает доступность настроек сейчас.";
             if (permission.contains("required"))
                 scope.description.prepend(permission["required"].toBool()
                     ? "Обязательно для запуска. " : "Необязательно. ");
             const bool granted = permission["granted"].toBool();
             const bool folders = name == "document-folders";
             const bool editable = name == "documents-write";
-            const bool documents = name == "documents" || folders || editable;
+            const bool documents = documentScope(name);
             grid->addWidget(symbol(scope.icon), row, 0);
             grid->addLayout(description(scope.title, scope.description), row, 1);
             const QString decision = permission["decision"].toString();
             QString state = documents ? (granted ? "Включено" : "Отключено")
                                       : (granted ? "Доступ есть" : "Нет доступа");
-            if (name == "x11")
+            // A saved project record is not access on this or a later launch.
+            if (liveFiles)
+                state = "Отдельный выбор в каждом экземпляре";
+            else if (workspace)
+                state = liveWorkspace ? "Отдельный выбор в каждом экземпляре" : "Только при явном выборе";
+            else if (name == "x11")
                 state = granted ? "Разрешено" : "Не выдано";
-            else if (name == "cups" || name == "pcsc")
+            else if (name == "cups" || name == "pcsc" || name == "open-uri-https" || name == "portal-notifications")
                 state = granted ? "Разрешение сохранено" : "Не выдано";
             if (serial) {
                 if (deviceMode == "selected_paths")
@@ -1848,7 +2103,9 @@ private:
             }
             grid->addWidget(stateLabel, row, 2);
             auto *actions = new QVBoxLayout;
-            if (documents)
+            // Only the signed, trusted managed entry can choose an editable
+            // project. Never fall back to a generic grant or bulk action.
+            if (documents && !workspace && !liveFiles)
                 actions->addWidget(action("grant", folders ? (granted ? "Добавить папку…" : "Выбрать папку…")
                                                        : editable ? "Выбрать файл для изменения…"
                                                        : (granted ? "Добавить файл…" : "Выбрать файл…"), name));
@@ -1856,13 +2113,18 @@ private:
                 actions->addWidget(serialPickerAction(name, deviceMode));
             else if (named && !serial && deviceMode != "all_matching")
                 actions->addWidget(action("grant", "Разрешить все совпадения…", name));
-            else if (!named && !granted)
+            else if (!named && !documents && !granted)
                 actions->addWidget(action("grant", "Разрешить", name));
-            if (documents)
+            // Persistent entry inventory is not an inventory of live grants.
+            if (documents && !liveWorkspace && !liveFiles)
                 actions->addWidget(portalItemsAction(name));
-            if (name == "documents")
+            if (liveFiles && !addedLiveInventory) {
+                actions->addWidget(liveFileItemsAction());
+                addedLiveInventory = true;
+            }
+            if (name == "documents" && !liveFiles)
                 actions->addWidget(action("choose-many", "Выбрать несколько файлов…"));
-            if (editable)
+            if (editable && !liveFiles)
                 actions->addWidget(action("reserve", "Выбрать новое имя…"));
             if (!serial && allowed && decision == "denied")
                 actions->addWidget(action("retry", "Спросить при следующем открытии", name));
@@ -1870,7 +2132,7 @@ private:
                 actions->addWidget(action("revoke", "Отозвать", name));
             else if (decision == "pending")
                 actions->addWidget(action("revoke", "Запретить", name));
-            else if (granted || documents || (named && deviceMode.isEmpty()))
+            else if (!workspace && !liveFiles && (granted || documents || (named && deviceMode.isEmpty())))
                 actions->addWidget(action("revoke", documents ? "Отозвать всё" : "Отозвать", name));
             grid->addLayout(actions, row++, 3);
         }

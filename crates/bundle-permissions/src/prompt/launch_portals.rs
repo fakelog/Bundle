@@ -11,10 +11,11 @@ use std::{fs::File, sync::Arc};
 
 // Match withdraw::apply_portals. Always acquire all declared rows in this
 // order, including disabled ones, with try-exclusive (never a wait).
-const SCOPES: [Permission; 3] = [
+const SCOPES: [Permission; 4] = [
     DocumentScope::Read.permission(),
     DocumentScope::Folder.permission(),
     DocumentScope::Write.permission(),
+    DocumentScope::Workspace.permission(),
 ];
 const CHANGED: &str = "local document permissions changed; reopen the application";
 
@@ -25,6 +26,7 @@ pub(super) enum SelectionKind {
     ChosenRead,
     ExistingRead,
     Folder,
+    Workspace,
     Edit,
     Copy,
     Copies,
@@ -38,6 +40,7 @@ impl SelectionKind {
                 Some(Permission::Documents)
             }
             Self::Folder => Some(Permission::DocumentFolders),
+            Self::Workspace => Some(Permission::DocumentFoldersWrite),
             Self::Edit => Some(Permission::DocumentsWrite),
         }
     }
@@ -90,6 +93,16 @@ fn local_saved(policy: &Policy, scope: Permission, marker: &LaunchLeaf) -> Resul
     Ok(saved)
 }
 
+// A workspace marker is for review/revocation, not permission to mount
+// a previously selected project on ordinary launches or other actions.
+fn unselected_mode(scope: Permission, saved: bool) -> Mode {
+    if saved && scope != Permission::DocumentFoldersWrite {
+        Mode::Aggregate
+    } else {
+        Mode::Disabled
+    }
+}
+
 fn local_mode(
     policy: &Policy,
     selection: SelectionKind,
@@ -98,11 +111,7 @@ fn local_mode(
     saved: bool,
 ) -> Result<Mode> {
     if selection.scope() != Some(scope) {
-        return Ok(if saved {
-            Mode::Aggregate
-        } else {
-            Mode::Disabled
-        });
+        return Ok(unselected_mode(scope, saved));
     }
     match selection {
         SelectionKind::Copy | SelectionKind::Copies => {
@@ -117,6 +126,7 @@ fn local_mode(
         | SelectionKind::ChosenRead
         | SelectionKind::ExistingRead
         | SelectionKind::Folder
+        | SelectionKind::Workspace
         | SelectionKind::Edit => {
             if !saved {
                 return Err("selected document access is disabled; reopen the package".into());
@@ -133,6 +143,7 @@ fn local_mode(
 
 pub(super) struct PortalDecisions {
     selection: SelectionKind,
+    live_files: bool,
     rows: Vec<Row>,
 }
 
@@ -179,12 +190,20 @@ impl PortalDecisions {
         }
         // Only inspect the marker vector after all declared recipient locks
         // are owned. No D-Bus calls or portal/FUSE views in this transaction.
+        let live_files = manifest.live_file_chooser_files_v1();
+        if live_files && selection != SelectionKind::None {
+            return Err("live file mode cannot use a saved selection".into());
+        }
         let mut rows = Vec::new();
         for (scope, guard) in guards {
             let recipient = policy.document_binding.for_permission(scope)?;
             let marker = LaunchLeaf::capture(dir, recipient.marker(), 0)?;
             let saved = local_saved(policy, scope, &marker)?;
-            let mode = local_mode(policy, selection, scope, &marker, saved)?;
+            let mode = if live_files {
+                Mode::Disabled
+            } else {
+                local_mode(policy, selection, scope, &marker, saved)?
+            };
             rows.push(Row {
                 scope,
                 guard,
@@ -194,7 +213,11 @@ impl PortalDecisions {
                 mode,
             });
         }
-        let access = Self { selection, rows };
+        let access = Self {
+            selection,
+            live_files,
+            rows,
+        };
         access.validate(policy)?;
         Ok(access)
     }
@@ -221,7 +244,11 @@ impl PortalDecisions {
             row.marker.validate(dir)?;
             let saved = local_saved(policy, row.scope, &row.marker)?;
             if saved != row.saved
-                || local_mode(policy, self.selection, row.scope, &row.marker, saved)? != row.mode
+                || (if self.live_files {
+                    Mode::Disabled
+                } else {
+                    local_mode(policy, self.selection, row.scope, &row.marker, saved)?
+                }) != row.mode
             {
                 return Err(CHANGED.into());
             }
@@ -266,5 +293,24 @@ impl PortalDecisions {
     }
     pub(super) fn aggregate(&self, scope: Permission) -> bool {
         self.mode(scope) == Mode::Aggregate
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+    #[test]
+    fn saved_workspace_never_implies_an_aggregate_mount() {
+        assert!(unselected_mode(Permission::DocumentFoldersWrite, true) == Mode::Disabled);
+        assert!(unselected_mode(Permission::DocumentFoldersWrite, false) == Mode::Disabled);
+        assert!(unselected_mode(Permission::DocumentFolders, true) == Mode::Aggregate);
+        assert_eq!(
+            SelectionKind::Workspace.scope(),
+            Some(Permission::DocumentFoldersWrite)
+        );
+        assert_eq!(
+            SelectionKind::Folder.scope(),
+            Some(Permission::DocumentFolders)
+        );
     }
 }

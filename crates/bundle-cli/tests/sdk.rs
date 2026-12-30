@@ -262,3 +262,387 @@ fn scanner_limits_large_elf_and_preserves_non_utf8_path_bytes() {
             .any(|item| item["code"] == "elf_size_limit")
     );
 }
+
+fn live_directory_manifest() -> Value {
+    serde_json::json!({
+        "version": 1,
+        "id": "org.example.Ide",
+        "entrypoint": "AppRun",
+        "document_recipient": "profile-v2",
+        "live_file_chooser": "directory-write-v1",
+        "permission": {"optional": {"document-folders-write": true}}
+    })
+}
+
+#[test]
+fn live_file_chooser_mode_requires_exact_grouped_authority_and_private_bus_contract() {
+    use bundle_core::{Manifest, Permission};
+    use serde_json::json;
+    fn valid(value: Value) -> bool {
+        serde_json::from_value::<Manifest>(value).is_ok_and(|m| m.validate().is_ok())
+    }
+    let m: Manifest = serde_json::from_value(live_directory_manifest()).unwrap();
+    m.validate().unwrap();
+    assert!(m.live_file_chooser_directory_write_v1());
+    assert_eq!(
+        m.builtins().collect::<Vec<_>>(),
+        [Permission::DocumentFoldersWrite]
+    );
+    assert!(!m.required(Permission::DocumentFoldersWrite));
+    for invalid in [
+        json!(null),
+        json!(true),
+        json!(1),
+        json!("directory-read-v1"),
+        json!({"DirectoryWriteV1":null}),
+    ] {
+        let mut m = live_directory_manifest();
+        m["live_file_chooser"] = invalid;
+        assert!(!valid(m));
+    }
+    let mut m = live_directory_manifest();
+    m.as_object_mut().unwrap().remove("document_recipient");
+    assert!(!valid(m));
+    let mut m = live_directory_manifest();
+    m["local_profile"] = json!("native-v1");
+    assert!(!valid(m));
+    let mut m = live_directory_manifest();
+    m["permission"] = json!({"required":{"document-folders-write":true}});
+    assert!(!valid(m));
+    let mut m = live_directory_manifest();
+    m["permission"] = json!({"optional":{"document-folders":true}});
+    assert!(!valid(m));
+    let mut m = live_directory_manifest();
+    m["permission"] = json!({"optional":{"documents-write":true}});
+    assert!(!valid(m));
+    for scope in [
+        "documents",
+        "document-folders",
+        "documents-write",
+        "notifications",
+        "network",
+        "x11",
+    ] {
+        for group in ["required", "optional"] {
+            let mut m = live_directory_manifest();
+            if group == "required" {
+                m["permission"]["required"] = json!({(scope):true});
+            } else {
+                m["permission"]["optional"][scope] = json!(true);
+            }
+            assert!(!valid(m), "{group}.{scope}");
+        }
+    }
+    let mut m = live_directory_manifest();
+    m["managed_launch_actions"] = json!("permission-workspace-v1");
+    assert!(!valid(m));
+    // Other, nonconflicting display/resource permissions remain declarable.
+    let mut m = live_directory_manifest();
+    m["permission"]["required"] = json!({"wayland":true});
+    m["permission"]["optional"]["audio"] = json!(true);
+    assert!(valid(m));
+}
+
+#[test]
+fn live_file_chooser_settings_are_optional_separate_and_do_not_widen_other_scopes() {
+    use bundle_core::{Manifest, Permission};
+    use serde_json::json;
+    let mut value = live_directory_manifest();
+    value["permission"]["optional"]["desktop-settings"] = json!(true);
+    let manifest: Manifest = serde_json::from_value(value.clone()).unwrap();
+    manifest.validate().unwrap();
+    assert!(manifest.live_file_chooser_directory_write_v1());
+    assert_eq!(
+        manifest.builtins().collect::<Vec<_>>(),
+        [
+            Permission::DocumentFoldersWrite,
+            Permission::DesktopSettings,
+        ]
+    );
+    assert!(!manifest.required(Permission::DesktopSettings));
+    assert!(!manifest.required(Permission::DocumentFoldersWrite));
+    // Additional opt-in does not make conflicting declarations legal.
+    let mut mixed = value.clone();
+    mixed["permission"]["optional"]["notifications"] = json!(true);
+    let mixed: Manifest = serde_json::from_value(mixed).unwrap();
+    assert!(mixed.validate().is_err());
+    let mut required = live_directory_manifest();
+    required["permission"]["required"] = json!({"desktop-settings":true});
+    let required: Manifest = serde_json::from_value(required).unwrap();
+    assert!(required.validate().is_err());
+    // Omit the live mode and workspace declaration: existing Settings-only
+    // manifests continue to use their own normal session bus policy.
+    value.as_object_mut().unwrap().remove("live_file_chooser");
+    value.as_object_mut().unwrap().remove("document_recipient");
+    value["permission"]["optional"] = json!({"desktop-settings":true});
+    let ordinary: Manifest = serde_json::from_value(value).unwrap();
+    ordinary.validate().unwrap();
+    assert!(!ordinary.live_file_chooser_directory_write_v1());
+    assert_eq!(
+        ordinary.builtins().collect::<Vec<_>>(),
+        [Permission::DesktopSettings]
+    );
+    assert!(
+        serde_json::to_value(ordinary)
+            .unwrap()
+            .get("live_file_chooser")
+            .is_none()
+    );
+}
+
+#[test]
+fn live_file_chooser_sdk_reports_only_the_opted_in_declaration() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path();
+    // Use a real ELF without packaging or executing it.
+    fs::copy(env!("CARGO_BIN_EXE_bundle"), p.join("AppRun")).unwrap();
+    fs::set_permissions(p.join("AppRun"), fs::Permissions::from_mode(0o755)).unwrap();
+    let manifest = p.join("manifest.json");
+    let m = live_directory_manifest();
+    fs::write(&manifest, serde_json::to_vec(&m).unwrap()).unwrap();
+    let args = ["--manifest", manifest.to_str().unwrap()];
+    let r = report(&invoke(p, &args));
+    assert_eq!(r["live_file_chooser"], "directory-write-v1");
+    let mut old = m;
+    old.as_object_mut().unwrap().remove("live_file_chooser");
+    old["managed_launch_actions"] = serde_json::json!("permission-workspace-v1");
+    fs::write(&manifest, serde_json::to_vec(&old).unwrap()).unwrap();
+    let r = report(&invoke(p, &args));
+    assert!(r.get("live_file_chooser").is_none());
+    let parsed: bundle_core::Manifest = serde_json::from_value(old).unwrap();
+    parsed.validate().unwrap();
+    assert!(!parsed.live_file_chooser_directory_write_v1());
+    assert!(
+        serde_json::to_value(parsed)
+            .unwrap()
+            .get("live_file_chooser")
+            .is_none()
+    );
+}
+
+#[test]
+fn open_uri_https_scope_is_optional_native_and_independent() {
+    use bundle_core::{Manifest, Permission};
+    use serde_json::json;
+    fn valid(v: &Value) -> bool {
+        serde_json::from_value::<Manifest>(v.clone()).is_ok_and(|m| m.validate().is_ok())
+    }
+    let ordinary = json!({
+        "version":1, "id":"org.example.Links","entrypoint":"AppRun",
+        "local_profile":"native-v1",
+        "permission":{"optional":{"open-uri-https":true}}
+    });
+    let m: Manifest = serde_json::from_value(ordinary.clone()).unwrap();
+    m.validate().unwrap();
+    assert!(m.open_uri_https());
+    assert_eq!(m.builtins().collect::<Vec<_>>(), [Permission::OpenUriHttps]);
+    assert!(m.profile_contract().documents_disabled());
+    assert!(!m.live_file_chooser_directory_write_v1());
+    assert!(!m.required(Permission::OpenUriHttps));
+    assert!(!Permission::OpenUriHttps.supports_optional_launch_request());
+    assert_eq!(
+        Permission::parse("open-uri-https").unwrap(),
+        Permission::OpenUriHttps
+    );
+    let mut mixed = live_directory_manifest();
+    mixed["permission"]["optional"]["open-uri-https"] = json!(true);
+    mixed["permission"]["optional"]["desktop-settings"] = json!(true);
+    assert!(valid(&mixed));
+    for base in [&ordinary, &mixed] {
+        for scope in [
+            "network",
+            "notifications",
+            "x11",
+            "documents",
+            "documents-write",
+            "document-folders",
+        ] {
+            let mut v = base.clone();
+            v["permission"]["optional"][scope] = json!(true);
+            assert!(!valid(&v), "{scope}");
+        }
+        let mut v = base.clone();
+        v["permission"]["optional"]["audio"] = json!(true);
+        v["managed_launch_actions"] = json!("permission-v1");
+        assert!(!valid(&v));
+        let mut v = base.clone();
+        v["permission"]["optional"]
+            .as_object_mut()
+            .unwrap()
+            .remove("open-uri-https");
+        v["permission"]["required"] = json!({"open-uri-https":true});
+        assert!(!valid(&v));
+    }
+    let mut legacy = ordinary.clone();
+    legacy.as_object_mut().unwrap().remove("local_profile");
+    assert!(!valid(&legacy));
+    legacy.as_object_mut().unwrap().remove("permission");
+    legacy["permissions"] = json!(["open-uri-https"]);
+    assert!(!valid(&legacy));
+    for val in [json!(1), json!("true"), json!(null)] {
+        let mut malformed = ordinary.clone();
+        malformed["permission"]["optional"]["open-uri-https"] = val;
+        assert!(!valid(&malformed));
+    }
+}
+
+#[test]
+fn open_uri_https_sdk_reports_declaration_only_for_opt_in() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path();
+    executable(&p.join("AppRun"), b"#!/bin/sh\nexit 0\n");
+    let manifest = p.join("manifest.json");
+    let mut m = serde_json::json!({
+        "version":1,"entrypoint":"AppRun","id":"org.example.Links","local_profile":"native-v1",
+        "permission":{"optional":{"open-uri-https":true}}
+    });
+    let args = ["--manifest", manifest.to_str().unwrap()];
+    fs::write(&manifest, serde_json::to_vec(&m).unwrap()).unwrap();
+    let scoped = report(&invoke(p, &args));
+    assert_eq!(scoped["open_uri_https_declared"], true);
+    assert!(scoped.get("live_file_chooser").is_none());
+    m["permission"]["optional"]["open-uri-https"] = false.into();
+    fs::write(&manifest, serde_json::to_vec(&m).unwrap()).unwrap();
+    assert!(
+        report(&invoke(p, &args))
+            .get("open_uri_https_declared")
+            .is_none()
+    );
+}
+
+#[test]
+fn live_files_v1_independent_optional_scopes_and_no_workspace() {
+    use bundle_core::{Manifest, Permission};
+    use serde_json::json;
+    let base = json!({
+        "version":1, "id":"org.example.Editor","entrypoint":"AppRun",
+        "document_recipient":"profile-v2","live_file_chooser":"files-v1",
+        "permission":{"optional":{}}
+    });
+    let valid = |value: Value| {
+        serde_json::from_value::<Manifest>(value).is_ok_and(|m| m.validate().is_ok())
+    };
+    assert!(!valid(base.clone()));
+    for scope in ["documents", "documents-write"] {
+        let mut v = base.clone();
+        v["permission"]["optional"][scope] = json!(true);
+        let m: Manifest = serde_json::from_value(v.clone()).unwrap();
+        m.validate().unwrap();
+        assert!(m.live_file_chooser_enabled());
+        assert!(m.live_file_chooser_files_v1());
+        assert!(!m.live_file_chooser_directory_write_v1());
+        assert_eq!(
+            m.builtins().collect::<Vec<_>>(),
+            [Permission::parse(scope).unwrap()]
+        );
+        let mut required = base.clone();
+        required["permission"]["required"] = json!({(scope): true});
+        assert!(!valid(required));
+        let mut old = v.clone();
+        old.as_object_mut().unwrap().remove("document_recipient");
+        assert!(!valid(old));
+        let mut mixed = v.clone();
+        mixed["permission"]["optional"]["open-uri-https"] = json!(true);
+        mixed["permission"]["optional"]["desktop-settings"] = json!(true);
+        assert!(valid(mixed));
+        for forbidden in [
+            "document-folders",
+            "document-folders-write",
+            "network",
+            "notifications",
+            "x11",
+        ] {
+            let mut bad = v.clone();
+            bad["permission"]["optional"][forbidden] = json!(true);
+            assert!(!valid(bad), "{forbidden}");
+        }
+        v["permission"]["optional"]["audio"] = json!(true);
+        v["managed_launch_actions"] = json!("permission-v1");
+        assert!(!valid(v));
+    }
+    let mut both = base.clone();
+    both["permission"]["optional"] = json!({"documents":true,"documents-write":true});
+    assert!(valid(both.clone()));
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path();
+    executable(&p.join("AppRun"), b"#!/bin/sh\nexit 0\n");
+    let manifest = p.join("manifest.json");
+    fs::write(&manifest, serde_json::to_vec(&both).unwrap()).unwrap();
+    assert_eq!(
+        report(&invoke(p, &["--manifest", manifest.to_str().unwrap()]))["live_file_chooser"],
+        "files-v1"
+    );
+}
+
+#[test]
+fn portal_notifications_requires_private_profile_and_independent_saved_scope() {
+    use bundle_core::{Manifest, Permission};
+    use serde_json::json;
+
+    let standalone = json!({
+        "version": 1, "id":"org.example.Notices","entrypoint":"AppRun",
+        "local_profile":"native-v1",
+        "permission":{"optional":{"portal-notifications":true}}
+    });
+    let parse = |v: &Value| {
+        serde_json::from_value::<Manifest>(v.clone())
+            .ok()
+            .filter(|m| m.validate().is_ok())
+    };
+    let m = parse(&standalone).unwrap();
+    assert!(m.private_portal_enabled() && m.portal_notifications());
+    assert!(!m.open_uri_https() && !m.live_file_chooser_enabled());
+    assert_eq!(
+        m.builtins().collect::<Vec<_>>(),
+        [Permission::PortalNotifications]
+    );
+    assert_eq!(
+        Permission::parse("portal-notifications").unwrap(),
+        Permission::PortalNotifications
+    );
+    assert!(!Permission::PortalNotifications.supports_optional_launch_request());
+
+    let mut live = live_directory_manifest();
+    live["permission"]["optional"]["portal-notifications"] = json!(true);
+    for base in [&standalone, &live] {
+        let mut mixed = base.clone();
+        for scope in ["open-uri-https", "desktop-settings"] {
+            mixed["permission"]["optional"][scope] = json!(true);
+        }
+        assert!(parse(&mixed).is_some());
+        for incompatible in ["notifications", "x11", "network"] {
+            let mut bad = base.clone();
+            bad["permission"]["optional"][incompatible] = json!(true);
+            assert!(parse(&bad).is_none(), "{incompatible}");
+        }
+    }
+    let mut required = standalone.clone();
+    required["permission"] = json!({"required":{"portal-notifications":true}});
+    assert!(parse(&required).is_none());
+    let mut invalid = standalone.clone();
+    invalid.as_object_mut().unwrap().remove("local_profile");
+    assert!(parse(&invalid).is_none());
+    invalid.as_object_mut().unwrap().remove("permission");
+    invalid["permissions"] = json!(["portal-notifications"]);
+    assert!(parse(&invalid).is_none());
+    invalid["permissions"] = json!(["notifications"]);
+    let legacy = parse(&invalid).unwrap();
+    assert!(!legacy.private_portal_enabled());
+    assert_eq!(
+        legacy.builtins().collect::<Vec<_>>(),
+        [Permission::Notifications]
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    executable(&root.join("AppRun"), b"#!/bin/sh\nexit 0\n");
+    let path = root.join("manifest.json");
+    let args = ["--manifest", path.to_str().unwrap()];
+    for (value, declared) in [(&standalone, true), (&invalid, false)] {
+        fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+        assert_eq!(
+            report(&invoke(root, &args)).get("portal_notifications_declared"),
+            declared.then_some(&Value::Bool(true))
+        );
+    }
+}

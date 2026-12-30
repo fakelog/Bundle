@@ -42,7 +42,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "bundle-cli"
-version = "0.4.0-rc2"
+version = "0.5.0-alpha.1"
 dependencies = [
  "bundle-core",
  "bundle-deploy",
@@ -68,14 +68,14 @@ dependencies = [
 
 [[package]]
 name = "bundle-core"
-version = "0.4.0-rc2"
+version = "0.5.0-alpha.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "bundle-deploy"
-version = "0.4.0-rc2"
+version = "0.5.0-alpha.1"
 dependencies = [
  "bundle-core",
  "bundle-format",
@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "bundle-format"
-version = "0.4.0-rc2"
+version = "0.5.0-alpha.1"
 dependencies = [
  "bundle-core",
  "bundle-fs",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "bundle-fs"
-version = "0.4.0-rc2"
+version = "0.5.0-alpha.1"
 dependencies = [
  "bundle-core",
  "sha2",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "bundle-fs-dwarfs"
-version = "0.4.0-rc2"
+version = "0.5.0-alpha.1"
 dependencies = [
  "bundle-core",
  "bundle-fs",
@@ -119,7 +119,7 @@ dependencies = [
 
 [[package]]
 name = "bundle-fs-erofs"
-version = "0.4.0-rc2"
+version = "0.5.0-alpha.1"
 dependencies = [
  "bundle-core",
  "bundle-fs",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "bundle-fs-squashfs"
-version = "0.4.0-rc2"
+version = "0.5.0-alpha.1"
 dependencies = [
  "bundle-core",
  "bundle-fs",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "bundle-fs-tree"
-version = "0.4.0-rc2"
+version = "0.5.0-alpha.1"
 dependencies = [
  "bundle-core",
  "bundle-fs",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "bundle-permissions"
-version = "0.4.0-rc2"
+version = "0.5.0-alpha.1"
 dependencies = [
  "bundle-core",
  "futures-util",
@@ -168,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "bundle-portal"
-version = "0.4.0-rc2"
+version = "0.5.0-alpha.1"
 dependencies = [
  "bundle-core",
  "bundle-permissions",
@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "bundle-runtime"
-version = "0.4.0-rc2"
+version = "0.5.0-alpha.1"
 dependencies = [
  "bundle-core",
  "bundle-deploy",
@@ -199,7 +199,7 @@ dependencies = [
 
 [[package]]
 name = "bundle-sandbox"
-version = "0.4.0-rc2"
+version = "0.5.0-alpha.1"
 dependencies = [
  "bundle-core",
  "bundle-fs",
@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "bundle-service"
-version = "0.4.0-rc2"
+version = "0.5.0-alpha.1"
 dependencies = [
  "bundle-core",
  "bundle-deploy",
@@ -229,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "bundle-service-guard"
-version = "0.4.0-rc2"
+version = "0.5.0-alpha.1"
 dependencies = [
  "libc",
  "sha2",
@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "bundle-xdg"
-version = "0.4.0-rc2"
+version = "0.5.0-alpha.1"
 dependencies = [
  "bundle-core",
  "libc",

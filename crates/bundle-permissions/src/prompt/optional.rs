@@ -391,7 +391,7 @@ impl Policy {
                     Ok(held)
                 };
                 let name = format!("optional-request-{}", scope.name());
-                crate::native_choice::durable_marker(self, &name, false, &check)?;
+                crate::native_choice::durable_marker(self, &name, false, check)?;
                 let active =
                     crate::native_choice::replace_record(self, &name, None, &[], || Ok(()), check)?;
                 Ok((

@@ -110,10 +110,10 @@ pub(crate) fn select_many(
 }
 
 type PinnedView = (Arc<File>, File);
-struct Entry<'a> {
-    id: &'a str,
-    source: &'a Source,
-    previous: Option<&'a PinnedView>,
+pub(super) struct Entry<'a> {
+    pub(super) id: &'a str,
+    pub(super) source: &'a Source,
+    pub(super) previous: Option<&'a PinnedView>,
 }
 
 #[derive(Debug)]
@@ -129,7 +129,7 @@ impl std::error::Error for InventoryChanged {}
 
 // All entries come from one authenticated bus lifetime and one actual FUSE
 // directory. Do not assemble independent single-file results into a batch.
-async fn verify_view(
+pub(super) async fn verify_view(
     session: &Session,
     app: &str,
     entries: &[Entry<'_>],
@@ -370,10 +370,14 @@ struct Candidate<'a> {
     source: Option<&'a Source>,
 }
 
+struct PortalOwner<'a> {
+    name: &'a str,
+    bus_id: &'a str,
+}
+
 fn compensate(
     app: &str,
-    owner: &str,
-    bus_id: &str,
+    owner: PortalOwner<'_>,
     candidates: &[Candidate<'_>],
     report: &mut BatchFailure,
     current: &impl Fn() -> Result<()>,
@@ -419,7 +423,7 @@ fn compensate(
         } else {
             Session::open(ctx).await?
         };
-        if session.owner != owner || session.bus_id != bus_id {
+        if session.owner != owner.name || session.bus_id != owner.bus_id {
             return Err("documents portal session changed".into());
         }
         for candidate in candidates {
@@ -475,8 +479,10 @@ pub(crate) fn rollback_many(
         if !candidates.is_empty() {
             compensate(
                 &first.app,
-                &first.owner,
-                &first.bus_id,
+                PortalOwner {
+                    name: &first.owner,
+                    bus_id: &first.bus_id,
+                },
                 &candidates,
                 &mut report,
                 &current,
@@ -572,8 +578,10 @@ pub(crate) fn commit_many(
         let before = session
             .prepare(
                 app,
-                first,
-                &mut cleanup_pending,
+                super::FirstEnable {
+                    first,
+                    cleanup_pending: &mut cleanup_pending,
+                },
                 &current,
                 leased,
                 &authorize_reduction,
@@ -729,8 +737,10 @@ pub(crate) fn commit_many(
             }
             compensate(
                 app,
-                &state.owner,
-                &state.bus_id,
+                PortalOwner {
+                    name: &state.owner,
+                    bus_id: &state.bus_id,
+                },
                 &candidates,
                 &mut report,
                 &current,

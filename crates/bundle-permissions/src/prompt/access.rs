@@ -66,6 +66,7 @@ impl<'p> Receipt<'p> {
             Self::Documents(_) => SelectionKind::ReadBatch,
             Self::ChosenDocument(_) => SelectionKind::ChosenRead,
             Self::Existing(_) => SelectionKind::ExistingRead,
+            Self::Folder(f) if f.is_workspace() => SelectionKind::Workspace,
             Self::Folder(_) => SelectionKind::Folder,
             Self::Writable(_) => SelectionKind::Edit,
             Self::Copy(_) => SelectionKind::Copy,
@@ -80,6 +81,7 @@ impl<'p> Receipt<'p> {
             | Self::Existing(_)
             | Self::Copy(_)
             | Self::Copies(_) => Permission::Documents,
+            Self::Folder(f) if f.is_workspace() => Permission::DocumentFoldersWrite,
             Self::Folder(_) => Permission::DocumentFolders,
             Self::Writable(_) => Permission::DocumentsWrite,
         }
@@ -590,6 +592,32 @@ impl Policy {
 }
 
 impl<'p> LaunchAccess<'p> {
+    /// Staging only for a separately verified ordinary managed launch.
+    /// The runtime owns the admission proof; this constructor additionally
+    /// checks the exact signed profile and rejects any selected launch lane.
+    #[doc(hidden)]
+    pub fn prepare_live_file_chooser(&self) -> Result<super::live_file_chooser::Broker<'p>> {
+        if self.selected.is_some() || !self.manifest.private_portal_enabled() {
+            return Err("expected an ordinary opt-in live FileChooser launch".into());
+        }
+        self.validate_portal_local()?;
+        self.with_trust(None, || Ok(()))?;
+        let settings = self
+            .decisions
+            .saved_portal_grant(self.policy, Permission::DesktopSettings)?;
+        super::live_file_chooser::Broker::prepare(
+            self.policy,
+            self.manifest,
+            self.publisher
+                .ok_or("live FileChooser requires a signed build")?,
+            settings,
+            self.decisions
+                .saved_portal_grant(self.policy, Permission::OpenUriHttps)?,
+            self.decisions
+                .saved_portal_grant(self.policy, Permission::PortalNotifications)?,
+        )
+    }
+
     #[doc(hidden)]
     pub fn bus_exclusion(&self) -> Result<Option<crate::session_bus::LeaseExclusion>> {
         self.policy.bus_exclusion()
@@ -752,7 +780,10 @@ impl<'p> LaunchAccess<'p> {
     pub fn selected_folder(&self) -> Option<(&File, &Path)> {
         let s = self.selected.as_ref()?;
         match &s.receipt {
-            Receipt::Folder(folder) => Some((&s.view, Path::new(&folder.info().sandbox_path))),
+            Receipt::Folder(folder) if !folder.is_workspace() => {
+                Some((&s.view, Path::new(&folder.info().sandbox_path)))
+            }
+            Receipt::Folder(_) => None,
             Receipt::Documents(_)
             | Receipt::ChosenDocument(_)
             | Receipt::Existing(_)
@@ -760,6 +791,22 @@ impl<'p> LaunchAccess<'p> {
             | Receipt::Copy(_)
             | Receipt::Copies(_) => None,
         }
+    }
+
+    /// Only the selected FUSE directory itself; a by-app view, host parent
+    /// or original source descriptor is never a writable workspace handle.
+    pub fn selected_workspace(&self) -> Option<(&File, &Path)> {
+        let staged = self.selected.as_ref()?;
+        let Receipt::Folder(folder) = &staged.receipt else {
+            return None;
+        };
+        if !folder.is_workspace() {
+            return None;
+        }
+        let [directory] = staged.virtual_files.as_slice() else {
+            return None;
+        };
+        Some((directory, Path::new(&folder.info().sandbox_path)))
     }
 
     /// Exact selected virtual ID directory, opaque document ID, and sandbox
@@ -841,9 +888,10 @@ impl<'p> LaunchAccess<'p> {
     }
     pub fn allows(&self, p: Permission) -> Result<bool> {
         match p {
-            Permission::Documents | Permission::DocumentFolders | Permission::DocumentsWrite => {
-                Ok(self.portals.allows(p))
-            }
+            Permission::Documents
+            | Permission::DocumentFolders
+            | Permission::DocumentFoldersWrite
+            | Permission::DocumentsWrite => Ok(self.portals.allows(p)),
             _ => Ok(self.decisions.builtin(p)),
         }
     }
