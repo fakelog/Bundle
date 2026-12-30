@@ -45,6 +45,7 @@ name = "bundle-cli"
 version = "0.4.0-rc2"
 dependencies = [
  "bundle-core",
+ "bundle-deploy",
  "bundle-format",
  "bundle-fs",
  "bundle-fs-erofs",
@@ -69,6 +70,16 @@ name = "bundle-core"
 version = "0.4.0-rc2"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "bundle-deploy"
+version = "0.4.0-rc2"
+dependencies = [
+ "bundle-core",
+ "bundle-format",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

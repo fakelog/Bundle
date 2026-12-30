@@ -1,0 +1,12 @@
+[package]
+name = "bundle-deploy"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bundle-core.workspace = true
+bundle-format.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

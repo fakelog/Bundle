@@ -210,7 +210,7 @@ impl TargetFacts {
         effective: Effective,
     ) -> Result<Self> {
         let package = snapshot.package();
-        let identity = RevisionId::new(&hex(package.digest()), &hex(snapshot.require_signed()?))?;
+        let identity = RevisionId::from_service(snapshot)?;
         let manifest_sha256 = hex(&Sha256::digest(package.manifest_bytes()));
         if &effective.resources != &package.manifest().resources
             || effective.resources.network != Network::None
@@ -232,8 +232,7 @@ impl TargetFacts {
         effective: Effective,
     ) -> Result<()> {
         let package = snapshot.package();
-        if self.identity.sha256() != hex(package.digest())
-            || self.identity.publisher() != hex(snapshot.require_signed()?)
+        if self.identity != RevisionId::from_service(snapshot)?
             || self.manifest_sha256 != hex(&Sha256::digest(package.manifest_bytes()))
             || self.artifact_len != snapshot.len()
             || self.effective != effective

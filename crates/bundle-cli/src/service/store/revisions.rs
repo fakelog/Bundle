@@ -47,46 +47,7 @@ fn binding(id: &str, token: &str, account: &Account, expected_token: &str) -> Re
     Ok(())
 }
 
-/// Exact digest and publisher metadata, not a trust or admission witness.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub(super) struct RevisionId {
-    sha256: String,
-    publisher: String,
-}
-impl RevisionId {
-    pub(super) fn new(sha256: &str, publisher: &str) -> Result<Self> {
-        let result = Self {
-            sha256: sha256.to_owned(),
-            publisher: publisher.to_owned(),
-        };
-        result.validate()?;
-        Ok(result)
-    }
-    fn validate(&self) -> Result<()> {
-        if !valid_hashes(&[&self.sha256, &self.publisher]) {
-            return Err(INVALID.into());
-        }
-        Ok(())
-    }
-    pub(super) fn sha256(&self) -> &str {
-        &self.sha256
-    }
-    pub(super) fn publisher(&self) -> &str {
-        &self.publisher
-    }
-}
-impl<'de> Deserialize<'de> for RevisionId {
-    fn deserialize<D: Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Wire {
-            sha256: String,
-            publisher: String,
-        }
-        let w: Wire = policy::object(de)?;
-        Self::new(&w.sha256, &w.publisher).map_err(D::Error::custom)
-    }
-}
+pub(super) use bundle_deploy::RevisionId;
 
 /// One immutable historical materialization row. Fields preserve the old
 /// S2 v1 naming and exact meaning: signed resources, then-admitted policy,
@@ -133,13 +94,10 @@ impl Revision {
         Ok(())
     }
     fn matches(&self, id: &RevisionId) -> bool {
-        self.sha256 == id.sha256 && self.publisher == id.publisher
+        self.sha256 == id.sha256() && self.publisher == id.publisher()
     }
-    fn identity(&self) -> RevisionId {
-        RevisionId {
-            sha256: self.sha256.clone(),
-            publisher: self.publisher.clone(),
-        }
+    fn identity(&self) -> Result<RevisionId> {
+        RevisionId::new(&self.sha256, &self.publisher)
     }
     pub(super) fn sha256(&self) -> &str {
         &self.sha256
@@ -451,7 +409,7 @@ impl RecordV2 {
             if self.state != State::Installed
                 || !valid_hashes(&[p, plan])
                 || !valid_nofile(nofile)
-                || from.sha256 == to.sha256
+                || from.sha256() == to.sha256()
                 || !self.previous.as_ref().is_some_and(|row| row.matches(from))
             {
                 return Err(INVALID.into());
@@ -723,7 +681,7 @@ impl RevisionRecord {
             || !materialization.row.matches(expected_target)
             || self
                 .owned_revisions()
-                .any(|row| row.sha256 == expected_target.sha256)
+                .any(|row| row.sha256 == expected_target.sha256())
             || materialization.row.policy_sha256 != fresh.policy_sha256
             || materialization.row.install_plan_sha256 != fresh.plan_sha256
             || materialization.row.effective.limit_nofile != fresh.limit_nofile
@@ -746,7 +704,7 @@ impl RevisionRecord {
             retired,
             LastTransition::Update {
                 from_generation: self.generation(),
-                from: current.identity(),
+                from: current.identity()?,
                 to: expected_target.clone(),
                 policy_sha256: fresh.policy_sha256.clone(),
                 limit_nofile: fresh.limit_nofile,
@@ -777,8 +735,8 @@ impl RevisionRecord {
             self.retired().to_vec(),
             LastTransition::Rollback {
                 from_generation: self.generation(),
-                from: current.identity(),
-                to: previous.identity(),
+                from: current.identity()?,
+                to: previous.identity()?,
                 policy_sha256: fresh.policy_sha256.clone(),
                 limit_nofile: fresh.limit_nofile,
                 plan_sha256: fresh.plan_sha256.clone(),
@@ -806,7 +764,7 @@ impl RevisionRecord {
             retired,
             LastTransition::Remove {
                 from_generation: self.generation(),
-                from: current.identity(),
+                from: current.identity()?,
                 plan_sha256: plan_sha256.to_owned(),
             },
         )
@@ -974,7 +932,7 @@ mod tests {
     fn expected(record: &RevisionRecord) -> ExpectedCurrent {
         ExpectedCurrent::new(
             record.generation(),
-            record.current().unwrap().identity(),
+            record.current().unwrap().identity().unwrap(),
             record.raw_record_sha256(),
         )
         .unwrap()
@@ -1125,7 +1083,7 @@ mod tests {
         let original_b = b.current().unwrap().clone();
         assert_eq!(original_b.materialization_limit_nofile(), 128);
         let fresh = TransitionFacts::new(&hash(103), 32, &hash(203))?;
-        let back = roundtrip(&b.rolled_back(&expected(&b), &original_a.identity(), &fresh)?);
+        let back = roundtrip(&b.rolled_back(&expected(&b), &original_a.identity()?, &fresh)?);
         assert_eq!(back.generation(), 3);
         assert_eq!(back.current(), Some(&original_a));
         assert_eq!(back.previous(), Some(&original_b));
@@ -1141,23 +1099,23 @@ mod tests {
             panic!("rollback")
         };
         assert_eq!(*from_generation, 2);
-        assert_eq!(*from, original_b.identity());
-        assert_eq!(*to, original_a.identity());
+        assert_eq!(*from, original_b.identity()?);
+        assert_eq!(*to, original_a.identity()?);
         assert_eq!(policy_sha256, &hash(103));
         assert_eq!(*limit_nofile, 32);
         assert_eq!(plan_sha256, &hash(203));
         assert_eq!(original_a.materialization_limit_nofile(), 64);
         assert!(
-            back.rolled_back(&expect_a, &original_b.identity(), &fresh)
+            back.rolled_back(&expect_a, &original_b.identity()?, &fresh)
                 .is_err()
         );
         let wrong_raw = ExpectedCurrent::new(
             back.generation(),
-            original_a.identity(),
+            original_a.identity()?,
             a.raw_record_sha256(),
         )?;
         assert!(
-            back.rolled_back(&wrong_raw, &original_b.identity(), &fresh)
+            back.rolled_back(&wrong_raw, &original_b.identity()?, &fresh)
                 .is_err()
         );
         assert!(
@@ -1254,7 +1212,7 @@ mod tests {
         let account = record.account().clone();
         let mut all = record.owned_revisions().cloned().collect::<Vec<_>>();
         all.sort_by(|a, b| a.sha256.cmp(&b.sha256));
-        let selected = record.current().unwrap().identity();
+        let selected = record.current().unwrap().identity()?;
         let removed = roundtrip(&record.removed(&expected(&record), &hash(400))?);
         assert_eq!(removed.state(), State::Removed);
         assert_eq!(removed.generation(), record.generation() + 1);
@@ -1447,7 +1405,7 @@ mod tests {
         // the predecessor generation, not the successor generation.
         let fresh = TransitionFacts::new(&hash(105), 64, &hash(205))?;
         let back =
-            roundtrip(&b.rolled_back(&expected(&b), &a.current().unwrap().identity(), &fresh)?);
+            roundtrip(&b.rolled_back(&expected(&b), &a.current().unwrap().identity()?, &fresh)?);
         assert!(back.retired().is_empty());
         let mut excess_rollback = body(&back);
         excess_rollback.retired.push(fourth.clone());
@@ -1497,7 +1455,7 @@ mod tests {
         let a = initial();
         let b = update(&a, 2, 22, 102, 64, 202)?;
         let fresh = TransitionFacts::new(&hash(104), 128, &hash(204))?;
-        let back = b.rolled_back(&expected(&b), &a.current().unwrap().identity(), &fresh)?;
+        let back = b.rolled_back(&expected(&b), &a.current().unwrap().identity()?, &fresh)?;
         // Repeated exact rollback swaps can reach arbitrarily high
         // generations without adding or rewriting any historical rows.
         let mut near_end = body(&back);
@@ -1519,7 +1477,7 @@ mod tests {
         let last_update = roundtrip(&update(&near_end, 3, 33, 103, 64, 203)?);
         let last_rollback = roundtrip(&near_end.rolled_back(
             &expected(&near_end),
-            &b.current().unwrap().identity(),
+            &b.current().unwrap().identity()?,
             &fresh,
         )?);
         for last in [last_update, last_rollback] {
@@ -1548,7 +1506,7 @@ mod tests {
                 INVALID
             );
 
-            let previous = last.previous().unwrap().identity();
+            let previous = last.previous().unwrap().identity()?;
             assert_eq!(
                 update(&last, 4, 44, 105, 64, 205)
                     .err()
@@ -1578,7 +1536,7 @@ mod tests {
             // its historical current identity cannot mutate a tombstone.
             let expect_terminal = ExpectedCurrent::new(
                 terminal.generation(),
-                last.current().unwrap().identity(),
+                last.current().unwrap().identity()?,
                 terminal.raw_record_sha256(),
             )?;
             let new = facts(4, 44, 105, 64, 205);
