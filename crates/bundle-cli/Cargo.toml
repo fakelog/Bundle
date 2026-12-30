@@ -10,6 +10,7 @@ libc.workspace = true
 bundle-xdg.workspace = true
 bundle-core.workspace = true
 bundle-deploy.workspace = true
+bundle-service.workspace = true
 bundle-format.workspace = true
 bundle-fs.workspace = true
 bundle-runtime.workspace = true

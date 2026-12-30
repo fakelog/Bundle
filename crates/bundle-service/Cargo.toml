@@ -1,0 +1,20 @@
+[package]
+name = "bundle-service"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bundle-core.workspace = true
+bundle-deploy.workspace = true
+bundle-format.workspace = true
+bundle-permissions.workspace = true
+getrandom = "0.4"
+libc.workspace = true
+rustix = { version = "1", features = ["fs"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+bundle-fs.workspace = true
+tempfile.workspace = true

@@ -52,6 +52,7 @@ dependencies = [
  "bundle-fs-tree",
  "bundle-permissions",
  "bundle-runtime",
+ "bundle-service",
  "bundle-xdg",
  "futures-util",
  "libc",
@@ -204,6 +205,24 @@ dependencies = [
  "bundle-fs",
  "bundle-permissions",
  "libc",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "bundle-service"
+version = "0.4.0-rc2"
+dependencies = [
+ "bundle-core",
+ "bundle-deploy",
+ "bundle-format",
+ "bundle-fs",
+ "bundle-permissions",
+ "getrandom",
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
  "sha2",
  "tempfile",
 ]

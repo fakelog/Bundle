@@ -6,6 +6,7 @@ mod manager;
 #[allow(dead_code)]
 mod manager_jobs;
 mod manager_transport;
+mod personal;
 mod store;
 use bundle_core::{Result, service::Manifest};
 use bundle_format::service::{self, IMAGE_OFFSET};
@@ -39,6 +40,7 @@ const HELP: &str =
   bundle service update-plan ID FILE [--json]
   bundle service rollback-plan ID [--json]
   bundle service remove-plan ID [--json]
+  bundle service personal --help
 
 Pack and sign are ordinary non-root authoring operations.
 Verify supports root and ordinary users; verification is sealed in memory.
@@ -203,6 +205,7 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
     match args {
         [] => println!("{HELP}"),
         [flag] if flag == "--help" || flag == "-h" => println!("{HELP}"),
+        [cmd, rest @ ..] if cmd == "personal" => personal::command(rest)?,
         [cmd, root, mf, source, out, output]
             if cmd == "pack" && mf == "--manifest" && out == "-o" =>
         {

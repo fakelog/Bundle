@@ -13,6 +13,7 @@ bundle-permissions = { path = "crates/bundle-permissions" }
 bundle-sandbox = { path = "crates/bundle-sandbox" }
 bundle-core = { path = "crates/bundle-core" }
 bundle-deploy = { path = "crates/bundle-deploy" }
+bundle-service = { path = "crates/bundle-service" }
 bundle-fs = { path = "crates/bundle-fs" }
 bundle-format = { path = "crates/bundle-format" }
 bundle-fs-dwarfs = { path = "crates/bundle-fs-dwarfs" }

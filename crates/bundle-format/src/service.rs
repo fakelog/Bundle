@@ -138,7 +138,7 @@ const STAMP_MASK: u32 = libc::STATX_TYPE
     | libc::STATX_MTIME
     | libc::STATX_CTIME;
 
-fn require_native_filesystem(file: &File) -> Result<()> {
+pub fn require_native_filesystem(file: &File) -> Result<()> {
     let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: fstatfs writes this record for a live FD on success.
     if unsafe { libc::fstatfs(file.as_raw_fd(), fs.as_mut_ptr()) } != 0 {
