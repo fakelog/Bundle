@@ -595,6 +595,10 @@ impl VerifiedServiceSnapshot {
         self.framing.len
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.framing.len == 0
+    }
+
     /// Copy exactly the immutable verified artifact; no source path reread.
     pub fn copy_bundle(&self, out: &mut impl Write) -> Result<()> {
         still_sealed(&self.file, self.framing.len)?;

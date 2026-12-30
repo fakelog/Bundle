@@ -65,7 +65,7 @@ pub fn digest(value: &str) -> Result<[u8; 32]> {
         }
     };
     let mut out = [0; 32];
-    for (i, pair) in bytes.chunks_exact(2).enumerate() {
+    for (i, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
         out[i] = nibble(pair[0]) * 16 + nibble(pair[1]);
     }
     Ok(out)

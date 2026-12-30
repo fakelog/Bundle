@@ -126,7 +126,8 @@ impl Dir {
             file.sync_all()?;
             // SAFETY: both names are fixed children of the same held and locked directory.
             if unsafe {
-                libc::renameat2(
+                libc::syscall(
+                    libc::SYS_renameat2,
                     dir,
                     temp.as_ptr(),
                     dir,
@@ -167,5 +168,38 @@ impl Drop for LockedDir {
         unsafe {
             libc::flock(self.0.0.as_raw_fd(), libc::LOCK_UN);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn publish_preserves_existing_record_without_replace() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = Dir(File::open(temp.path()).unwrap());
+        let path = temp.path().join("record");
+        dir.publish("record", false, |file| {
+            file.write_all(b"first")?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            dir.publish("record", false, |file| {
+                file.write_all(b"second")?;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        dir.publish("record", true, |file| {
+            file.write_all(b"third")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"third");
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
     }
 }
