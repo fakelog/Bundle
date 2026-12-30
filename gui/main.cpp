@@ -1,6 +1,7 @@
 #include "manager.h"
 #include "managed_apps.h"
 #include "operations.h"
+#include "personal_services.h"
 #include "system_apps.h"
 
 #include <QApplication>
@@ -25,12 +26,20 @@ int main(int argc, char **argv)
     parser.addOption(systemApps);
     QCommandLineOption apps("apps", "Обзор локальных сохранённых разрешений управляемых приложений и отдельный явный отзыв обязательного права");
     parser.addOption(apps);
+    QCommandLineOption personal("personal-services", "Личные службы: выбор версии без запуска");
+    parser.addOption(personal);
     parser.addPositionalArgument("FILE", "Путь к пакету Bundle", "[FILE]");
     parser.process(app);
     const auto files = parser.positionalArguments();
-    const int modes = int(parser.isSet(operations)) + int(parser.isSet(systemApps)) + int(parser.isSet(apps));
+    const int modes = int(parser.isSet(operations)) + int(parser.isSet(systemApps)) + int(parser.isSet(apps)) + int(parser.isSet(personal));
     if (files.size() > 1 || modes > 1 || (modes && !files.isEmpty()))
         parser.showHelp(2);
+
+    if (parser.isSet(personal)) {
+        std::unique_ptr<QWidget> window(createPersonalServices());
+        window->show();
+        return app.exec();
+    }
 
     if (parser.isSet(apps)) {
         std::unique_ptr<QWidget> window(createManagedApps());
