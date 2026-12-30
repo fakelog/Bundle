@@ -233,7 +233,7 @@ impl StoreLock {
     }
 }
 fn positive_backing_flags(flags: u64) -> Result<()> {
-    if flags & u64::from(libc::ST_NOEXEC) != 0 {
+    if flags & libc::ST_NOEXEC != 0 {
         return Err("service backing must allow execution".into());
     }
     Ok(())
@@ -271,7 +271,7 @@ mod historical_lock_tests {
     }
     #[test]
     fn positive_c3_and_install_still_reject_noexec_backing() {
-        assert!(positive_backing_flags(u64::from(libc::ST_NOEXEC)).is_err());
+        assert!(positive_backing_flags(libc::ST_NOEXEC).is_err());
         assert!(positive_backing_flags(0).is_ok());
     }
 }
@@ -554,10 +554,10 @@ impl RegistrationInventory {
         };
         parent_current()?;
         let mut names: BTreeSet<_> = self.records.keys().map(|t| format!("{t}.json")).collect();
-        if let Some(record) = extra {
-            if !names.insert(record.to_str()?.to_owned()) {
-                return Err(CHANGED.into());
-            }
+        if let Some(record) = extra
+            && !names.insert(record.to_str()?.to_owned())
+        {
+            return Err(CHANGED.into());
         }
         if native::names(parent, MAX_RECORDS + 1)? != names {
             return Err(CHANGED.into());
@@ -848,6 +848,10 @@ impl Inventory {
 // Byte-exact legacy witness tuple used by the S2 plan and InstalledAuthority.
 // The latter has always included the binary raw record digest; the S2 plan
 // has not. Keep their original domains, ordering and framing unchanged.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep each identity, witness and operation input explicit"
+)]
 fn frame_legacy_registration(
     h: &mut Witness,
     token: &str,

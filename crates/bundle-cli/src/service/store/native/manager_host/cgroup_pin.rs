@@ -468,6 +468,10 @@ impl Events {
         h.dir(self.stamp);
     }
 }
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the existing owned evidence or record inline"
+)]
 enum Slot {
     Absent,
     Present { dir: Dir, events: Events },

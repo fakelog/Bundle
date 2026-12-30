@@ -39,6 +39,10 @@ fn validate_expected(id: &str, d: &str, p: &str, h: &str, confirm: bool) -> Resu
     }
     Ok(())
 }
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep each identity, witness and operation input explicit"
+)]
 fn composite(
     positive: &InstalledAuthority<'_>,
     guard: &GuardPin,

@@ -191,6 +191,7 @@ impl Properties {
     }
 }
 
+#[cfg(test)]
 pub(super) fn check_manager_reply(reply: &Message) -> Checked<u32> {
     let mut p = Properties::decode(reply)?;
     let version: String = p.take("Version")?;
@@ -484,9 +485,11 @@ impl UnitObservation {
     pub(super) fn dependencies(&self) -> &ForwardDependencies {
         &self.dependencies
     }
+    #[cfg(test)]
     pub(super) fn requires_mounts_for(&self) -> &[String] {
         &self.requires_mounts_for
     }
+    #[cfg(test)]
     pub(super) fn wants_mounts_for(&self) -> &[String] {
         &self.wants_mounts_for
     }
@@ -1097,14 +1100,13 @@ impl PostJobDiagnostic {
             if let (Ok(code), Ok(status)) = (
                 p.take::<i32>("ExecMainCode"),
                 p.take::<i32>("ExecMainStatus"),
-            ) {
-                if let Some(kind) = post_job_exec_kind(code, status) {
-                    diagnostic.exec_main_kind = Some(kind);
-                    diagnostic.exec_main_code = Some(code);
-                    diagnostic.exec_main_status = Some(status);
-                    if code == libc::CLD_EXITED {
-                        diagnostic.guard_stage_hint = post_job_guard_stage_hint(status);
-                    }
+            ) && let Some(kind) = post_job_exec_kind(code, status)
+            {
+                diagnostic.exec_main_kind = Some(kind);
+                diagnostic.exec_main_code = Some(code);
+                diagnostic.exec_main_status = Some(status);
+                if code == libc::CLD_EXITED {
+                    diagnostic.guard_stage_hint = post_job_guard_stage_hint(status);
                 }
             }
         }
@@ -1252,6 +1254,7 @@ impl LoadedObservation {
     pub(super) fn configuration_argv(&self) -> &[String] {
         &self.configuration_argv
     }
+    #[cfg(test)]
     pub(super) fn historical_effective(&self) -> Option<HistoricalEffective> {
         self.historical_effective
     }
@@ -1368,7 +1371,7 @@ fn check_service_reply_inner(
     p.equal("CapabilityBoundingSet", 0u64)?;
     p.equal("AmbientCapabilities", 0u64)?;
     p.equal("RestrictNamespaces", 0u64)?;
-    p.equal("MountFlags", libc::MS_SLAVE as u64)?;
+    p.equal("MountFlags", libc::MS_SLAVE)?;
     p.equal("RestrictAddressFamilies", (true, Vec::<String>::new()))?;
     p.equal("SystemCallArchitectures", vec!["native".to_owned()])?;
     syscall_filter(&mut p)?;
@@ -1643,7 +1646,7 @@ mod tests {
         ] {
             put(&mut p, name, 0u64);
         }
-        put(&mut p, "MountFlags", libc::MS_SLAVE as u64);
+        put(&mut p, "MountFlags", libc::MS_SLAVE);
         put(
             &mut p,
             "RestrictAddressFamilies",

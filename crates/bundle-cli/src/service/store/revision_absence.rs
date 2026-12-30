@@ -177,6 +177,10 @@ impl<'a> RevisionDefinitionAbsence<'a> {
     /// Full current proof with original native target/index/quiet custody
     /// bracketing the original strict, negative UnitPath lookup. No new
     /// capture, slot/alias exception, or independent root/lock adoption.
+    #[allow(
+        dead_code,
+        reason = "Retained for the unfinished corporate service lifecycle"
+    )]
     pub(super) fn current(&self, paths: &UnitPaths) -> Result<()> {
         self.current_custody(paths)?;
         self.search.current(

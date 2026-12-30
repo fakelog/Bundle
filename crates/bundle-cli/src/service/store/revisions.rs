@@ -271,7 +271,7 @@ impl<'de> Deserialize<'de> for LastTransition {
     }
 }
 impl LastTransition {
-    fn from_generation(&self) -> u64 {
+    fn source_generation(&self) -> u64 {
         match self {
             Self::Update {
                 from_generation, ..
@@ -350,7 +350,7 @@ impl RecordV2 {
     }
     fn validate(&self, expected_token: &str) -> Result<()> {
         binding(&self.id, &self.token, &self.account, expected_token)?;
-        let from_generation = self.last_transition.from_generation();
+        let from_generation = self.last_transition.source_generation();
         if self.schema != SCHEMA
             || self.generation < 2
             || from_generation == 0
@@ -482,6 +482,10 @@ struct Legacy {
     account: Account,
     current: Revision,
 }
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the existing owned evidence or record inline"
+)]
 enum Body {
     V1(Legacy),
     V2(RecordV2),

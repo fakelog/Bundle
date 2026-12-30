@@ -1527,14 +1527,16 @@ impl<'a> PendingFence<'a> {
             request.require_cut(manager, &cut)
         })?);
         stage.current_deactivation_stage(prepared, &pending_sha256)?;
-        let request = DeactivationCutRequest::fence_staged(prepared, &stage, pending_sha256);
-        let cut = manager.check_deactivation_cut(prepared.admin(), &request)?;
-        request.current_short(cut.paths())?;
-        let slot = request.slot_sha256();
+        let (cut, slot) = {
+            let request = DeactivationCutRequest::fence_staged(prepared, &stage, pending_sha256);
+            let cut = manager.check_deactivation_cut(prepared.admin(), &request)?;
+            request.current_short(cut.paths())?;
+            let slot = request.slot_sha256();
+            (cut, slot)
+        };
         // The same original stage is consumed, never another pin with
         // matching bytes. Recheck its exact named/held identity and all
         // current historical custody immediately before the live cut.
-        drop(request);
         stage.current_deactivation_stage(prepared, &pending_sha256)?;
         prepared.current_quiet()?;
         parent.current(store.var.end())?;
@@ -1616,15 +1618,17 @@ impl<'a> PendingFence<'a> {
             request.require_cut(manager, &cut)
         })?);
         stage.current_boot_stage(prepared, &pending_sha256)?;
-        let request = BootCutRequest::fence_staged(prepared, &stage, pending_sha256);
-        let cut = manager.check_boot_cut(prepared.admin(), &request)?;
-        request.current_short(cut.paths())?;
-        let slot = request.slot_sha256();
+        let (cut, slot) = {
+            let request = BootCutRequest::fence_staged(prepared, &stage, pending_sha256);
+            let cut = manager.check_boot_cut(prepared.admin(), &request)?;
+            request.current_short(cut.paths())?;
+            let slot = request.slot_sha256();
+            (cut, slot)
+        };
         // No borrowed stage crosses its own consuming publication. The
         // already checked actual typed stage fingerprint must match the
         // retained private latest cut. Pin::publish separately rechecks
         // the same actual named+held stage and absent destination.
-        drop(request);
         stage.current_boot_stage(prepared, &pending_sha256)?;
         parent.current(store.var.end())?;
         let pin = stage.0.publish(&parent.file, progress, || {
@@ -2332,9 +2336,17 @@ impl<'a> PendingFence<'a> {
         }
         Ok(())
     }
+    #[allow(
+        dead_code,
+        reason = "Retained for the unfinished corporate service lifecycle"
+    )]
     pub(in crate::service) fn token(&self) -> &str {
         &self.pin.body.token
     }
+    #[allow(
+        dead_code,
+        reason = "Retained for the unfinished corporate service lifecycle"
+    )]
     pub(in crate::service) fn plan_sha256(&self) -> &str {
         &self.pin.body.activation_plan_sha256
     }
@@ -2344,9 +2356,17 @@ impl<'a> PendingFence<'a> {
     pub(in crate::service) fn unit_sha256(&self) -> &str {
         &self.pin.body.unit_sha256
     }
+    #[allow(
+        dead_code,
+        reason = "Retained for the unfinished corporate service lifecycle"
+    )]
     pub(in crate::service) fn manager_epoch_sha256(&self) -> &str {
         &self.pin.body.manager_epoch_sha256
     }
+    #[allow(
+        dead_code,
+        reason = "Retained for the unfinished corporate service lifecycle"
+    )]
     pub(in crate::service) fn boot_sha256(&self) -> &str {
         &self.pin.body.boot_sha256
     }

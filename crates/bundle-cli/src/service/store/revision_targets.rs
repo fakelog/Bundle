@@ -212,7 +212,7 @@ impl TargetFacts {
         let package = snapshot.package();
         let identity = RevisionId::from_service(snapshot)?;
         let manifest_sha256 = hex(&Sha256::digest(package.manifest_bytes()));
-        if &effective.resources != &package.manifest().resources
+        if effective.resources != package.manifest().resources
             || effective.resources.network != Network::None
             || !(32..=4096).contains(&effective.limit_nofile)
         {
@@ -236,7 +236,7 @@ impl TargetFacts {
             || self.manifest_sha256 != hex(&Sha256::digest(package.manifest_bytes()))
             || self.artifact_len != snapshot.len()
             || self.effective != effective
-            || &self.effective.resources != &package.manifest().resources
+            || self.effective.resources != package.manifest().resources
         {
             return Err(CHANGED.into());
         }

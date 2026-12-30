@@ -217,6 +217,10 @@ impl<'a> LocalDefinitionTargets<'a> {
             )
         })
     }
+    #[allow(
+        dead_code,
+        reason = "Retained for the unfinished corporate service lifecycle"
+    )]
     pub(super) fn unit_parent_identity_with_fence(
         &self,
         fence: &PendingFence<'_>,

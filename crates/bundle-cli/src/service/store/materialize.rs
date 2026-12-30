@@ -189,6 +189,10 @@ fn require_names(dir: &File, expected: BTreeSet<String>, max: usize) -> Result<(
     }
     Ok(())
 }
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep each identity, witness and operation input explicit"
+)]
 fn verify_dir(
     admin: &Admin,
     dir: &File,

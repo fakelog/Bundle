@@ -128,7 +128,7 @@ fn parse_boot_id(bytes: &[u8]) -> Result<[u8; 16]> {
             b'a'..=b'f' => b - b'a' + 10,
             _ => return fail(),
         };
-        raw[nibble / 2] |= v << if nibble % 2 == 0 { 4 } else { 0 };
+        raw[nibble / 2] |= v << if nibble.is_multiple_of(2) { 4 } else { 0 };
         nibble += 1;
     }
     if nibble != 32 || raw == [0; 16] {
@@ -1027,6 +1027,10 @@ impl BusAccountPin {
         self.route.current()
     }
 }
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the existing owned evidence or record inline"
+)]
 enum PeerClass {
     Root,
     Dedicated {

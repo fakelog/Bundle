@@ -1071,10 +1071,18 @@ fn file_state(value: String) -> Checked<UnitFileObservation> {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 /// Manager-reported link inventory, not actual held filesystem links.
+#[allow(
+    dead_code,
+    reason = "Retained for the unfinished corporate service lifecycle"
+)]
 pub(super) struct UnitFileLinks {
     persistent: bool,
     runtime: bool,
 }
+#[allow(
+    dead_code,
+    reason = "Retained for the unfinished corporate service lifecycle"
+)]
 impl UnitFileLinks {
     pub(super) fn persistent(&self) -> bool {
         self.persistent
@@ -1156,6 +1164,10 @@ impl ManagerEpoch {
         &self.boot_sha256
     }
 }
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep each identity, witness and operation input explicit"
+)]
 fn stable_manager_epoch(
     host: &[u8; 32],
     boot: &[u8; 32],
@@ -1836,6 +1848,10 @@ impl DefinitionObserved {
         &self.loaded
     }
 }
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the existing owned evidence or record inline"
+)]
 pub(super) enum DefinitionRefOutcome {
     NotAttempted(TransportError),
     AttemptUnknown(TransportError),
@@ -1956,6 +1972,10 @@ pub(super) struct LifecycleReferenced {
     tag: LifecycleTag,
     before: Before,
 }
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the existing owned evidence or record inline"
+)]
 pub(super) enum LifecycleRefOutcome {
     NotAttempted(TransportError),
     AttemptUnknown(TransportError),
@@ -2030,6 +2050,10 @@ impl LifecycleFinalObserved {
         self.rechecked
     }
 }
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the existing owned evidence or record inline"
+)]
 pub(super) enum LifecycleJobOutcome {
     // RefUnit was already observed; this means *job send* not attempted,
     // not that the transaction had no effects or may clear/retry a fence.
@@ -5008,15 +5032,31 @@ impl Manager {
             Ok(observed)
         })
     }
+    #[allow(
+        dead_code,
+        reason = "Retained for the unfinished corporate service lifecycle"
+    )]
     pub(super) fn major(&mut self) -> Checked<u32> {
         self.transact(async |s| Ok(s.epoch.major))
     }
+    #[allow(
+        dead_code,
+        reason = "Retained for the unfinished corporate service lifecycle"
+    )]
     pub(super) fn lookup(&mut self, key: &UnitKey) -> Checked<UnitLookup> {
         self.transact(async |s| s.lookup(key).await)
     }
+    #[allow(
+        dead_code,
+        reason = "Retained for the unfinished corporate service lifecycle"
+    )]
     pub(super) fn file_state(&mut self, key: &UnitKey) -> Checked<UnitFileObservation> {
         self.transact(async |s| s.file_state(key).await)
     }
+    #[allow(
+        dead_code,
+        reason = "Retained for the unfinished corporate service lifecycle"
+    )]
     pub(super) fn links(&mut self, key: &UnitKey) -> Checked<UnitFileLinks> {
         self.transact(async |s| {
             Ok(UnitFileLinks {
@@ -5156,6 +5196,10 @@ impl Manager {
     /// lifecycle session, drain queued owner changes without a new
     /// message, and enforce the same original deadline immediately
     /// before a separate concrete native mutation. No manager mutation.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Keep each identity, witness and operation input explicit"
+    )]
     pub(super) fn require_boot_cut(
         &mut self,
         cut: &BootCutObserved,
@@ -5333,6 +5377,10 @@ impl Manager {
         }
     }
 
+    #[allow(
+        dead_code,
+        reason = "Retained for the unfinished corporate service lifecycle"
+    )]
     pub(super) fn definition_absent(&mut self, key: &UnitKey) -> Checked<UnitPaths> {
         let purpose = self.purpose;
         self.transact(async |s| {
@@ -5342,6 +5390,10 @@ impl Manager {
     }
     /// As above, with the caller's separately proven durable, own unit
     /// already present on disk and the manager still reporting NotLoaded.
+    #[allow(
+        dead_code,
+        reason = "Retained for the unfinished corporate service lifecycle"
+    )]
     pub(super) fn definition_owned_unloaded(&mut self, key: &UnitKey) -> Checked<UnitPaths> {
         let purpose = self.purpose;
         self.transact(async |s| {
@@ -5349,6 +5401,10 @@ impl Manager {
                 .await
         })
     }
+    #[allow(
+        dead_code,
+        reason = "Retained for the unfinished corporate service lifecycle"
+    )]
     pub(super) fn unit(
         &mut self,
         key: &UnitKey,
@@ -5358,6 +5414,10 @@ impl Manager {
     }
     // Remains private, sealed, unwired: no S3b2 caller can supply the
     // actual local fragment witness, and no fake witness is used in tests.
+    #[allow(
+        dead_code,
+        reason = "Retained for the unfinished corporate service lifecycle"
+    )]
     fn loaded<W: fragment_gate::Sealed>(
         &mut self,
         plan: &ActivationPlan,
@@ -6080,8 +6140,10 @@ mod tests {
             .unwrap();
         assert!(state.receive(&acquire, CLIENT).is_ok());
         assert_eq!(state.receive(&acquire, CLIENT), Err(TransportError::Stale));
-        let mut closed = SignalState::default();
-        closed.allow_initial = false;
+        let mut closed = SignalState {
+            allow_initial: false,
+            ..SignalState::default()
+        };
         assert_eq!(closed.receive(&acquire, CLIENT), Err(TransportError::Stale));
 
         let mut state = SignalState::default();

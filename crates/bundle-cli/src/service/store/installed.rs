@@ -53,6 +53,10 @@ pub(in crate::service) struct InstalledEvidence<'a> {
     pub artifact_sha256: &'a str,
     pub record_sha256: &'a str,
     pub installed_policy_sha256: &'a str,
+    #[allow(
+        dead_code,
+        reason = "Retained for the unfinished corporate service lifecycle"
+    )]
     pub install_plan_sha256: &'a str,
     pub account: AccountEvidence<'a>,
     pub resources: &'a Resources,
@@ -277,6 +281,10 @@ impl<'a> InstalledAuthority<'a> {
     pub(in crate::service) fn store_authority_sha256(&self) -> &[u8; 32] {
         &self.authority_sha256
     }
+    #[allow(
+        dead_code,
+        reason = "Retained for the unfinished corporate service lifecycle"
+    )]
     pub(in crate::service) fn entry(&self) -> Result<&tree::FileRange> {
         let package = self.snapshot().package();
         package
@@ -460,6 +468,10 @@ fn verify_record_claims(
 /// Pure comparison shared by the existing legacy current and the explicit
 /// historical previous-revision proof. The caller must pass an actual row
 /// borrowed from this original canonical record and its sealed artifact.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep each identity, witness and operation input explicit"
+)]
 pub(super) fn verify_revision_claims(
     record: &RevisionRecord,
     revision: &Revision,

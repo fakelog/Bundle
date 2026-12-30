@@ -562,7 +562,7 @@ impl HistoricalUnitDirectory {
     /// still permit RO backing; this narrowly requires actual RW flags.
     pub(super) fn sync_boot_ancestors(&self, admin: &Admin) -> Result<()> {
         self.current(admin)?;
-        if self.flags() & libc::ST_RDONLY as u64 != 0 {
+        if self.flags() & libc::ST_RDONLY != 0 {
             return Err("service boot link requires writable native backing".into());
         }
         self.0.route.sync_ancestors()?;
@@ -573,7 +573,7 @@ impl HistoricalUnitDirectory {
     /// route is reacquired and no other file publication is admitted.
     pub(super) fn sync_deactivation_ancestors(&self, admin: &Admin) -> Result<()> {
         self.current(admin)?;
-        if self.flags() & libc::ST_RDONLY as u64 != 0 {
+        if self.flags() & libc::ST_RDONLY != 0 {
             return Err("service deactivation requires writable native unit backing".into());
         }
         self.0.route.sync_ancestors()?;
@@ -1058,6 +1058,37 @@ pub(super) fn names(dir: &File, max: usize) -> Result<BTreeSet<String>> {
     Ok(set)
 }
 
+/// Bound the actual low-numbered FD allocation headroom before any service
+/// store mutation, without proc directory walks or raising a process limit.
+fn fd_window() -> Result<u64> {
+    const WINDOW: u64 = 4096;
+    let mut limit = MaybeUninit::<libc::rlimit>::uninit();
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(unsafe { limit.assume_init() }.rlim_cur.min(WINDOW))
+}
+fn low_fd_headroom(needed: usize) -> Result<()> {
+    let max = fd_window()?;
+    if u64::try_from(needed)? > max {
+        return Err("insufficient service store descriptor budget".into());
+    }
+    let mut free = 0usize;
+    for fd in 0..max {
+        if unsafe { libc::fcntl(fd as i32, libc::F_GETFD) } < 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::EBADF) {
+                return Err(e.into());
+            }
+            free += 1;
+        }
+    }
+    if free < needed {
+        return Err("insufficient service store descriptor budget".into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1090,35 +1121,4 @@ mod tests {
         );
         assert!(names(&dir, 1).is_err());
     }
-}
-
-/// Bound the actual low-numbered FD allocation headroom before any service
-/// store mutation, without proc directory walks or raising a process limit.
-fn fd_window() -> Result<u64> {
-    const WINDOW: u64 = 4096;
-    let mut limit = MaybeUninit::<libc::rlimit>::uninit();
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    Ok(unsafe { limit.assume_init() }.rlim_cur.min(WINDOW))
-}
-fn low_fd_headroom(needed: usize) -> Result<()> {
-    let max = fd_window()?;
-    if u64::try_from(needed)? > max {
-        return Err("insufficient service store descriptor budget".into());
-    }
-    let mut free = 0usize;
-    for fd in 0..max {
-        if unsafe { libc::fcntl(fd as i32, libc::F_GETFD) } < 0 {
-            let e = io::Error::last_os_error();
-            if e.raw_os_error() != Some(libc::EBADF) {
-                return Err(e.into());
-            }
-            free += 1;
-        }
-    }
-    if free < needed {
-        return Err("insufficient service store descriptor budget".into());
-    }
-    Ok(())
 }

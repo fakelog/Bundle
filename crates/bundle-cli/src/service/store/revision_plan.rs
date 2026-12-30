@@ -304,6 +304,10 @@ fn plan_for(
 /// original shared Store lock and Administrator are the ones borrowed for
 /// the manager and native definition-absence component. No reacquisition,
 /// detached metadata permit or generic caller-supplied positive witness.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the existing owned evidence or record inline"
+)]
 enum PreparedTarget<'a> {
     Update(UpdateTarget<'a>),
     Rollback(RollbackTarget<'a>),

@@ -392,10 +392,10 @@ impl PreparedBoot<'_> {
         if !std::ptr::eq(original, self.original_record()) {
             return Err(CHANGED.into());
         }
-        if let Some(bytes) = successor_bytes {
-            if self.successor.encode()? != bytes {
-                return Err(CHANGED.into());
-            }
+        if let Some(bytes) = successor_bytes
+            && self.successor.encode()? != bytes
+        {
+            return Err(CHANGED.into());
         }
         Ok(())
     }
@@ -613,87 +613,88 @@ impl<'p, 'a: 'p> BootCutRequest<'p, 'a> {
         use BootMarkerSlot as Marker;
         use BootOperation as Op;
         use BootRecordSlot as Record;
-        let exact = match (
-            self.operation(),
-            self.kind,
-            self.marker,
-            self.record,
-            self.link,
-        ) {
-            (_, Cut::FenceStageCreate, Marker::Absent, Record::Original(_), Link::Original)
-            | (_, Cut::FencePublish, Marker::Staged(_), Record::Original(_), Link::Original)
-            | (
+        let exact = matches!(
+            (
+                self.operation(),
+                self.kind,
+                self.marker,
+                self.record,
+                self.link,
+            ),
+            (
+                _,
+                Cut::FenceStageCreate,
+                Marker::Absent,
+                Record::Original(_),
+                Link::Original
+            ) | (
+                _,
+                Cut::FencePublish,
+                Marker::Staged(_),
+                Record::Original(_),
+                Link::Original
+            ) | (
                 Op::Enable,
                 Cut::RecordStageCreate,
                 Marker::Durable(_),
                 Record::Original(_),
                 Link::Original,
-            )
-            | (
+            ) | (
                 Op::Enable,
                 Cut::RecordExchange,
                 Marker::Durable(_),
                 Record::Staged(_),
                 Link::Original,
-            )
-            | (
+            ) | (
                 Op::Enable,
                 Cut::RecordRetire,
                 Marker::Durable(_),
                 Record::Exchanged(_),
                 Link::Original,
-            )
-            | (
+            ) | (
                 Op::Enable,
                 Cut::LinkCreate,
                 Marker::Durable(_),
                 Record::Retired(_),
                 Link::Original,
-            )
-            | (
+            ) | (
                 Op::Enable,
                 Cut::FenceClear,
                 Marker::Durable(_),
                 Record::Retired(_),
                 Link::Created(_),
-            )
-            | (
+            ) | (
                 Op::Disable,
                 Cut::LinkRemove,
                 Marker::Durable(_),
                 Record::Original(_),
                 Link::Original,
-            )
-            | (
+            ) | (
                 Op::Disable,
                 Cut::RecordStageCreate,
                 Marker::Durable(_),
                 Record::Original(_),
                 Link::Removed(_),
-            )
-            | (
+            ) | (
                 Op::Disable,
                 Cut::RecordExchange,
                 Marker::Durable(_),
                 Record::Staged(_),
                 Link::Removed(_),
-            )
-            | (
+            ) | (
                 Op::Disable,
                 Cut::RecordRetire,
                 Marker::Durable(_),
                 Record::Exchanged(_),
                 Link::Removed(_),
-            )
-            | (
+            ) | (
                 Op::Disable,
                 Cut::FenceClear,
                 Marker::Durable(_),
                 Record::Retired(_),
                 Link::Removed(_),
-            ) => true,
-            _ => false,
-        };
+            )
+        );
         if !exact {
             return Err(CHANGED.into());
         }
@@ -1012,6 +1013,10 @@ impl BootProgress {
         self.next_generation = Some(prepared.successor.boot_generation());
         Ok(())
     }
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Keep each identity, witness and operation input explicit"
+    )]
     fn receipt(
         self,
         operation: BootOperation,
@@ -1154,26 +1159,28 @@ fn commit_record<'a>(
     let cut = manager.check_boot_cut(prepared.admin, &request)?;
     let stage = BootRecordStage::create(&permit, manager, &cut, &mut progress.record)?;
     progress.phase = "record_exchange";
-    let request = BootCutRequest::durable(
-        prepared,
-        fence,
-        BootRecordSlot::Staged(&stage),
-        link,
-        BootCutKind::RecordExchange,
-    )?;
-    let cut = manager.check_boot_cut(prepared.admin, &request)?;
-    drop(request);
+    let cut = {
+        let request = BootCutRequest::durable(
+            prepared,
+            fence,
+            BootRecordSlot::Staged(&stage),
+            link,
+            BootCutKind::RecordExchange,
+        )?;
+        manager.check_boot_cut(prepared.admin, &request)?
+    };
     let exchanged = stage.exchange(&permit, manager, &cut, &mut progress.record)?;
     progress.phase = "record_retire";
-    let request = BootCutRequest::durable(
-        prepared,
-        fence,
-        BootRecordSlot::Exchanged(&exchanged),
-        link,
-        BootCutKind::RecordRetire,
-    )?;
-    let cut = manager.check_boot_cut(prepared.admin, &request)?;
-    drop(request);
+    let cut = {
+        let request = BootCutRequest::durable(
+            prepared,
+            fence,
+            BootRecordSlot::Exchanged(&exchanged),
+            link,
+            BootCutKind::RecordRetire,
+        )?;
+        manager.check_boot_cut(prepared.admin, &request)?
+    };
     exchanged.retire(&permit, manager, &cut, &mut progress.record)
 }
 

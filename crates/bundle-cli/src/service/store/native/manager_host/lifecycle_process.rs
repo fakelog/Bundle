@@ -444,6 +444,10 @@ impl From<&ManagerExpectation<'_>> for ExpectedLimits {
 /// read-only observation wait. The actual signed entry produces a
 /// PayloadPin. Any other executable/identity/exit is unknown; no new PID
 /// may replace the original main pin and no manager action is retried.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the existing owned evidence or record inline"
+)]
 pub(in crate::service::store) enum ExecutableObservation<'a> {
     Guard,
     Payload(PayloadPin<'a>),

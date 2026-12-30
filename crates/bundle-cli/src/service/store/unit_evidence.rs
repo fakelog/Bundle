@@ -104,7 +104,7 @@ fn flags(file: &File) -> Result<u64> {
     if unsafe { libc::fstatvfs(file.as_raw_fd(), raw.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error().into());
     }
-    Ok(unsafe { raw.assume_init() }.f_flag as u64)
+    Ok(unsafe { raw.assume_init() }.f_flag)
 }
 
 #[derive(Clone, Copy)]
@@ -422,8 +422,8 @@ impl BootAbsentSlot {
         Ok(slot)
     }
     fn require_writable_same_mount(&self) -> Result<()> {
-        if self.parent.flags & libc::ST_RDONLY as u64 != 0
-            || self.wants.mark.flags & libc::ST_RDONLY as u64 != 0
+        if self.parent.flags & libc::ST_RDONLY != 0
+            || self.wants.mark.flags & libc::ST_RDONLY != 0
             || self.parent.flags != self.wants.mark.flags
             || self.parent.stamp.id.mount != self.wants.mark.stamp.id.mount
         {
@@ -1340,7 +1340,7 @@ impl DeactivationUnitSlot {
             || unit.leaf() != self.leaf.as_c_str()
             || self.leaf.as_bytes() != local.unit.as_bytes()
             || self.parent.stamp.id != local.unit_parent
-            || self.parent.flags & libc::ST_RDONLY as u64 != 0
+            || self.parent.flags & libc::ST_RDONLY != 0
             || local.ordered_paths.as_slice() != paths
             || local.witness() != local.sha256
         {
@@ -1404,7 +1404,7 @@ impl<'admin, 'held> DeactivationUnitPin<'admin, 'held> {
         let admin = search.admin;
         admin.fd_headroom(FD_RESERVE)?;
         units.current(admin)?;
-        if units.flags() & libc::ST_RDONLY as u64 != 0 {
+        if units.flags() & libc::ST_RDONLY != 0 {
             return Err("service deactivation requires writable native unit backing".into());
         }
         let slot = DeactivationUnitSlot::capture(
@@ -1606,7 +1606,7 @@ impl<'admin, 'held> BootAbsentPin<'admin, 'held> {
         if search.local.boot_link.is_some()
             || search.local.historical_unit != Some(unit.authority_sha256())
             || search.local.unit_parent != parent
-            || units.flags() & libc::ST_RDONLY as u64 != 0
+            || units.flags() & libc::ST_RDONLY != 0
         {
             return Err(CHANGED.into());
         }
@@ -1733,7 +1733,7 @@ impl<'admin, 'held> BootPresentPin<'admin, 'held> {
             || local.unit.as_bytes() != self.boot.link.leaf.as_bytes()
             || local.unit_parent != self.boot.parent
             || Stamp::fd(self.units.end())?.id != self.boot.parent
-            || self.units.flags() & libc::ST_RDONLY as u64 != 0
+            || self.units.flags() & libc::ST_RDONLY != 0
             || self.boot.wants.mark.flags != self.units.flags()
             || self.boot.wants.mark.stamp.id.mount != self.boot.parent.mount
             || local.ordered_paths.as_slice() != paths.paths()
@@ -2320,10 +2320,10 @@ mod tests {
         // No mount mutation in synthetic fixtures. Test the checked
         // read-only / mismatched mount facts directly as pure values.
         let mut wrong = BootAbsentSlot::capture(&parent, f.owner, &unit(), &owned)?;
-        wrong.parent.flags |= libc::ST_RDONLY as u64;
+        wrong.parent.flags |= libc::ST_RDONLY;
         assert!(wrong.require_writable_same_mount().is_err());
         let mut wrong = BootAbsentSlot::capture(&parent, f.owner, &unit(), &owned)?;
-        wrong.wants.mark.flags |= libc::ST_RDONLY as u64;
+        wrong.wants.mark.flags |= libc::ST_RDONLY;
         assert!(wrong.require_writable_same_mount().is_err());
         let mut wrong = BootAbsentSlot::capture(&parent, f.owner, &unit(), &owned)?;
         wrong.wants.mark.stamp.id.mount ^= 1;

@@ -184,6 +184,7 @@ impl ActivationRecord {
     /// Strict, bounded historical ownership candidate. No current package or
     /// policy is required for this pure validation; actual native record/unit
     /// ownership and manager identity are separate later checks.
+    #[cfg(test)]
     pub(in crate::service) fn decode(bytes: &[u8], expected_token: &str) -> Result<Self> {
         // Existing callers remain schema1-only until their actual owned
         // boot-link and manager-state checks become enabled-aware.
@@ -264,9 +265,11 @@ impl ActivationRecord {
     pub(in crate::service) fn authority_sha256(&self) -> &str {
         &self.plan.authority_sha256
     }
+    #[cfg(test)]
     pub(in crate::service) fn installed_record_sha256(&self) -> &str {
         &self.plan.installed_record_sha256
     }
+    #[cfg(test)]
     pub(in crate::service) fn current_policy_sha256(&self) -> &str {
         &self.plan.current_policy_sha256
     }
@@ -575,6 +578,10 @@ mod tests {
         let decoded = ActivationRecord::decode(&encoded, record.token()).unwrap();
         assert_eq!(decoded.encode().unwrap(), encoded);
         assert_eq!(decoded.plan_sha256(), plan.sha256());
+        assert_eq!(
+            decoded.installed_record_sha256(),
+            plan.manager_expectation().installed_record_sha256()
+        );
         assert_eq!(decoded.unit_name(), plan.unit_name());
         assert_eq!(decoded.unit_bytes(), plan.unit_contents().as_bytes());
         assert_eq!(decoded.unit_sha256(), sha256(decoded.unit_bytes()));
