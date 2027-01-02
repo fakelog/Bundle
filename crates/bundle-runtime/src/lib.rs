@@ -2310,7 +2310,7 @@ mod tests {
     fn embedded_execution_preserves_application_arguments_and_control_switches() {
         let ordinary = ["--workspace".into(), "project".into()];
         assert!(
-            matches!(embedded_action(&ordinary), Action::Launch(Launch::Desktop(args)) if args == &ordinary)
+            matches!(embedded_action(&ordinary), Action::Launch(Launch::Desktop(args)) if args == ordinary)
         );
         assert!(matches!(
             embedded_action(&[]),
