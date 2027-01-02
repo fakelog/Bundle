@@ -201,6 +201,8 @@ fn change_permissions(path: &Path, expected: Option<&str>, name: &str, grant: bo
     let document_scope = matches!(name, "documents" | "document-folders" | "documents-write");
     let (package, policy) = if document_scope {
         bundle_runtime::document_policy_pinned(&mut File::open(path)?, digest.as_deref())?
+    } else if grant && name == "network" {
+        bundle_runtime::network_grant_policy_pinned(&mut File::open(path)?, digest.as_deref())?
     } else {
         bundle_runtime::policy_pinned(&mut File::open(path)?, digest.as_deref())?
     };
@@ -304,6 +306,13 @@ fn serial_access_observation(
     }
 }
 
+fn live_chooser_scope_is_transient(manifest: &Manifest, scope: Permission) -> bool {
+    (manifest.live_file_chooser_files_v1()
+        && matches!(scope, Permission::Documents | Permission::DocumentsWrite))
+        || (manifest.live_file_chooser_shared_network_v1()
+            && scope == Permission::DocumentFoldersWrite)
+}
+
 fn report_permissions(path: &Path) -> Result<()> {
     let (package, policy) = bundle_runtime::inspect_permissions(&mut File::open(path)?)?;
     let allowed = bundle_runtime::require_trust(&package).is_ok()
@@ -341,9 +350,7 @@ fn report_permissions(path: &Path) -> Result<()> {
         seen.push(p);
         // New live file declarations describe eligibility to ask. An old
         // local marker is not evidence of active, per-instance rights.
-        let mut row = if package.manifest.live_file_chooser_files_v1()
-            && matches!(p, Permission::Documents | Permission::DocumentsWrite)
-        {
+        let mut row = if live_chooser_scope_is_transient(&package.manifest, p) {
             serde_json::json!({"name": p.name(), "granted": false})
         } else {
             scope_row(p.name())?
@@ -690,9 +697,7 @@ fn main() -> Result<()> {
             println!("{} {}", package.manifest.id, package.key());
             for p in package.manifest.builtins() {
                 let key = p.name();
-                if package.manifest.live_file_chooser_files_v1()
-                    && matches!(p, Permission::Documents | Permission::DocumentsWrite)
-                {
+                if live_chooser_scope_is_transient(&package.manifest, p) {
                     println!(
                         "{key}: independent per-request live selection (no saved grant; running instance not inspected)"
                     );
@@ -863,6 +868,31 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_network_folder_reporting_is_transient_not_a_saved_grant() {
+        let mut manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "version":1,"id":"org.example.Project","entrypoint":"app",
+            "document_recipient":"profile-v2",
+            "live_file_chooser":"directory-write-shared-network-v1",
+            "permission":{"required":{"network":true},"optional":{"document-folders-write":true}}
+        }))
+        .unwrap();
+        manifest.validate().unwrap();
+        assert!(live_chooser_scope_is_transient(
+            &manifest,
+            Permission::DocumentFoldersWrite
+        ));
+        assert!(!live_chooser_scope_is_transient(
+            &manifest,
+            Permission::Network
+        ));
+        manifest.live_file_chooser = None;
+        assert!(!live_chooser_scope_is_transient(
+            &manifest,
+            Permission::DocumentFoldersWrite
+        ));
+    }
 
     #[test]
     fn authored_pack_requires_complete_unambiguous_options() {

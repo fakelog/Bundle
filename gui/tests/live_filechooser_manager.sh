@@ -24,6 +24,35 @@ elif mode == "required":
     row["required"] = True
 elif mode == "mixed":
     report["permissions"].append(dict(name="notifications", granted=False, required=False))
+elif mode == "isolated-network":
+    report["permissions"].append(dict(name="network", granted=False, required=True))
+elif mode.startswith("shared-"):
+    report["live_file_chooser"] = "directory-write-shared-network-v1"
+    net = dict(name="network", granted=mode == "shared-granted", required=True,
+               decision={"shared-granted":"granted", "shared-denied":"denied"}.get(mode,"pending"))
+    report["permissions"].append(net)
+    if mode == "shared-no-network":
+        report["permissions"].remove(net)
+    elif mode == "shared-optional":
+        net["required"] = False
+        del net["decision"]
+    elif mode == "shared-legacy":
+        del net["required"]
+        del net["decision"]
+    elif mode == "shared-folder-saved":
+        row["granted"] = True
+    elif mode == "shared-folder-missing":
+        report["permissions"].remove(row)
+    elif mode == "shared-native":
+        report["local_profile"] = "native-v1"
+    elif mode in ("shared-settings", "shared-uri", "shared-portal-notifications",
+                  "shared-x11", "shared-notifications", "shared-other-doc"):
+        name = {"shared-settings":"desktop-settings", "shared-uri":"open-uri-https",
+                "shared-portal-notifications":"portal-notifications", "shared-x11":"x11",
+                "shared-notifications":"notifications", "shared-other-doc":"documents"}[mode]
+        report["permissions"].append(dict(name=name, granted=False, required=False))
+    else:
+        assert mode in ("shared-pending", "shared-granted", "shared-denied")
 elif mode.startswith("files-"):
     report["live_file_chooser"] = "files-v1"
     report["permissions"] = []
@@ -50,6 +79,8 @@ elif mode.startswith("files-"):
             report["permissions"].append(dict(name="desktop-settings", granted=False, required=False))
         elif mode == "files-wrong-profile":
             report["local_profile"] = "native-v1"
+        elif mode == "files-network":
+            report["permissions"].append(dict(name="network", granted=False, required=True))
         else:
             assert mode == "files-both"
 elif mode.startswith("notify-"):
@@ -85,6 +116,6 @@ else:
 print(json.dumps(report))
 PY
 chmod 700 "$tmp/bundle"
-for mode in notify-off notify-on notify-required notify-profile notify-legacy valid settings-off settings-on unknown null missing-scope required mixed settings-required settings-legacy uri-off uri-on uri-live uri-required uri-legacy uri-scope-legacy uri-network files-read files-write files-both files-missing files-mixed files-required files-saved files-legacy files-uri-settings files-wrong-profile; do
+for mode in notify-off notify-on notify-required notify-profile notify-legacy valid settings-off settings-on unknown null missing-scope required mixed settings-required settings-legacy uri-off uri-on uri-live uri-required uri-legacy uri-scope-legacy uri-network files-read files-write files-both files-missing files-mixed files-required files-saved files-legacy files-uri-settings files-wrong-profile isolated-network files-network shared-pending shared-granted shared-denied shared-no-network shared-optional shared-legacy shared-folder-saved shared-folder-missing shared-native shared-settings shared-uri shared-portal-notifications shared-x11 shared-notifications shared-other-doc; do
     FIXTURE_MODE="$mode" QT_QPA_PLATFORM=offscreen "$tmp/manager-test"
 done

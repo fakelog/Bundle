@@ -806,3 +806,176 @@ fn portal_notifications_explain_and_direct_launch_do_not_acquire_authority() {
     );
     assert!(!t.path("xdg-state").exists());
 }
+
+#[test]
+fn shared_network_file_chooser_network_pregrant_stops_before_profile_creation() {
+    let t = Case::new();
+    let manifest: Manifest = serde_json::from_value(serde_json::json!({
+        "version":1, "id":ID, "entrypoint":"AppRun",
+        "live_file_chooser":"directory-write-shared-network-v1",
+        "document_recipient":"profile-v2",
+        "permission":{"required":{"network":true,"wayland":true},
+                      "optional":{"document-folders-write":true}}
+    }))
+    .unwrap();
+    t.make_manifest("shared.bundle", &manifest);
+    let inspected = t.ok(&["inspect", "shared.bundle"]);
+    let digest = inspected
+        .lines()
+        .find_map(|line| line.strip_prefix("sha256="))
+        .unwrap();
+    assert!(
+        t.fail(&["grant", "--sha256", digest, "shared.bundle", "network"])
+            .contains("interactive network consent")
+    );
+    assert!(!t.path("xdg-state").exists(), "pregrant created a profile");
+    assert!(
+        t.fail(&[
+            "grant",
+            "--sha256",
+            &"0".repeat(64),
+            "shared.bundle",
+            "network"
+        ])
+        .contains("does not match expected digest")
+    );
+    assert!(
+        !t.path("xdg-state").exists(),
+        "stale grant created a profile"
+    );
+}
+
+#[test]
+fn shared_network_bulk_plan_is_blocked_without_affecting_ordinary_network() {
+    use sha2::{Digest, Sha256};
+    let t = Case::new();
+    let shared: Manifest = serde_json::from_value(serde_json::json!({
+        "version":1, "id":ID, "entrypoint":"AppRun",
+        "live_file_chooser":"directory-write-shared-network-v1",
+        "document_recipient":"profile-v2",
+        "permission":{"required":{"network":true,"wayland":true},
+                      "optional":{"document-folders-write":true}}
+    }))
+    .unwrap();
+    let ordinary: Manifest = serde_json::from_value(serde_json::json!({
+        "version":1, "id":ID, "entrypoint":"AppRun",
+        "permission":{"required":{"network":true,"wayland":true}}
+    }))
+    .unwrap();
+    t.make_manifest("shared", &shared);
+    t.make_manifest("ordinary", &ordinary);
+    for args in [
+        vec!["genpkey", "-algorithm", "ED25519", "-out", "fixture.key"],
+        vec![
+            "pkey",
+            "-in",
+            "fixture.key",
+            "-pubout",
+            "-out",
+            "fixture.pem",
+        ],
+    ] {
+        assert!(
+            Command::new("/usr/bin/openssl")
+                .current_dir(t.0.path())
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    t.ok(&["sign", "shared", "fixture.key", "-o", "shared-signed"]);
+    t.ok(&["sign", "ordinary", "fixture.key", "-o", "ordinary-signed"]);
+    t.ok(&["trust", ID, "fixture.pem"]);
+    let inspect = |name| {
+        let info = t.ok(&["inspect", name]);
+        let digest = info
+            .lines()
+            .find_map(|l| l.strip_prefix("sha256="))
+            .unwrap()
+            .to_owned();
+        let pubkey = info
+            .lines()
+            .find_map(|l| l.strip_prefix("publisher-sha256="))
+            .unwrap()
+            .to_owned();
+        (digest, pubkey)
+    };
+    let (shared_digest, publisher) = inspect("shared-signed");
+    let (ordinary_digest, ordinary_publisher) = inspect("ordinary-signed");
+    assert_eq!(ordinary_publisher, publisher);
+    fs::write(
+        t.path("policy.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schema":1,"require_signed":true,
+            "apps":[{"id":ID,"digests":[shared_digest,ordinary_digest],"publishers":[publisher],
+                     "allowed_scopes":["network","wayland","document-folders-write"]}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let plan = |file| {
+        t.call(&[
+            "ops",
+            "permissions",
+            "plan",
+            file,
+            "--policy",
+            "policy.json",
+            "--json",
+        ])
+    };
+    let old = plan("ordinary-signed");
+    assert!(old.status.success(), "{old:?}");
+    let old: Value = serde_json::from_slice(&old.stdout).unwrap();
+    assert_eq!(old["status"], "eligible");
+    let blocked = plan("shared-signed");
+    assert!(!blocked.status.success(), "{blocked:?}");
+    if blocked.status.code() == Some(2) {
+        let report: Value = serde_json::from_slice(&blocked.stdout).unwrap();
+        assert_eq!(report["status"], "blocked");
+        assert!(
+            report["blockers"]
+                .as_array()
+                .unwrap()
+                .contains(&Value::from("interactive_network_consent_required"))
+        );
+        assert!(
+            report["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["action"] == "blocked")
+        );
+        fs::write(t.path("plan.json"), &blocked.stdout).unwrap();
+        let expected = format!("{:x}", Sha256::digest(&blocked.stdout));
+        let apply = t.call(&[
+            "ops",
+            "permissions",
+            "grant",
+            "shared-signed",
+            "--policy",
+            "policy.json",
+            "--plan",
+            "plan.json",
+            "--expected-plan-sha256",
+            &expected,
+        ]);
+        assert_eq!(apply.status.code(), Some(2), "{apply:?}");
+        assert_eq!(apply.stdout, blocked.stdout);
+    } else {
+        // The disposable test HOME need not be an authenticated account
+        // route. Refusal at that earlier boundary is safe and cannot be
+        // represented as an observed plan; the pure blocker test covers it.
+        let diagnostic = String::from_utf8_lossy(&blocked.stderr);
+        assert!(diagnostic.contains("system preapproval requires verified canonical account state")
+            || diagnostic.contains("system preapproval requires the literal account HOME and default XDG_STATE_HOME"),"{blocked:?}");
+        assert!(blocked.stdout.is_empty());
+    }
+    for digest in [shared_digest, ordinary_digest] {
+        assert!(
+            !t.path(&format!("xdg-state/bundle/{digest}")).exists(),
+            "plan provisioned a profile"
+        );
+    }
+}

@@ -177,6 +177,9 @@ where
 pub enum LiveFileChooser {
     #[serde(rename = "directory-write-v1")]
     DirectoryWriteV1,
+    /// Same per-instance directory picker with explicitly shared host network.
+    #[serde(rename = "directory-write-shared-network-v1")]
+    DirectoryWriteSharedNetworkV1,
     #[serde(rename = "files-v1")]
     FilesV1,
 }
@@ -191,10 +194,17 @@ where
     let value = String::deserialize(deserializer)?;
     match value.as_str() {
         "directory-write-v1" => Ok(Some(LiveFileChooser::DirectoryWriteV1)),
+        "directory-write-shared-network-v1" => {
+            Ok(Some(LiveFileChooser::DirectoryWriteSharedNetworkV1))
+        }
         "files-v1" => Ok(Some(LiveFileChooser::FilesV1)),
         _ => Err(serde::de::Error::unknown_variant(
             &value,
-            &["directory-write-v1", "files-v1"],
+            &[
+                "directory-write-v1",
+                "directory-write-shared-network-v1",
+                "files-v1",
+            ],
         )),
     }
 }
@@ -364,12 +374,23 @@ impl Manifest {
         )
     }
 
-    /// The exact live broker mode does not imply any existing saved grants
-    /// or widen the meaning of an optional document permission.
+    /// Both directory modes use the same explicit per-instance chooser
+    /// protocol. Neither implies any existing saved document grant.
     pub const fn live_file_chooser_directory_write_v1(&self) -> bool {
         matches!(
             self.live_file_chooser,
-            Some(LiveFileChooser::DirectoryWriteV1)
+            Some(
+                LiveFileChooser::DirectoryWriteV1 | LiveFileChooser::DirectoryWriteSharedNetworkV1
+            )
+        )
+    }
+
+    /// The separately declared shared-network mode requires actual network
+    /// consent. It does not authorize network or a directory by itself.
+    pub const fn live_file_chooser_shared_network_v1(&self) -> bool {
+        matches!(
+            self.live_file_chooser,
+            Some(LiveFileChooser::DirectoryWriteSharedNetworkV1)
         )
     }
 
@@ -525,6 +546,7 @@ impl Manifest {
         }
         let live_chooser = self.live_file_chooser_enabled();
         let live_files = self.live_file_chooser_files_v1();
+        let shared_network = self.live_file_chooser_shared_network_v1();
         if self.portal_notifications()
             && !live_chooser
             && !self.profile_contract().documents_disabled()
@@ -539,7 +561,20 @@ impl Manifest {
         if self.live_file_chooser_directory_write_v1()
             && (!self.document_recipient_profile_v2() || !workspace)
         {
-            return Err("live_file_chooser = directory-write-v1 requires document_recipient = profile-v2 and grouped optional document-folders-write".into());
+            return Err("live directory FileChooser requires document_recipient = profile-v2 and grouped optional document-folders-write".into());
+        }
+        // The network-sharing declaration is not an optional upgrade of
+        // the isolated directory mode. Require the normal, grouped required
+        // network permission and keep every other private portal isolated.
+        if shared_network && !self.required(Permission::Network) {
+            return Err("live_file_chooser = directory-write-shared-network-v1 requires grouped required network".into());
+        }
+        if shared_network
+            && (self.portal_notifications()
+                || self.open_uri_https()
+                || self.builtins().any(|p| p == Permission::DesktopSettings))
+        {
+            return Err("shared-network live directory FileChooser conflicts with additional private portal interfaces".into());
         }
         if live_files
             && (!self.document_recipient_profile_v2()
@@ -553,6 +588,8 @@ impl Manifest {
         if self.private_portal_enabled() {
             let mode = if live_files {
                 "live_file_chooser = files-v1"
+            } else if shared_network {
+                "live_file_chooser = directory-write-shared-network-v1"
             } else if live_chooser {
                 "live_file_chooser = directory-write-v1"
             } else if self.portal_notifications() {
@@ -565,20 +602,19 @@ impl Manifest {
             }
             // A single private broker is the app's session bus. Settings
             // and each side-effecting portal require independent optional grants.
-            // No saved document lane, Notifications policy, or ambient
-            // network/X11 access may join it.
+            // No saved document lane or X11/Notifications policy may join
+            // it. Host networking is a separate required user permission
+            // only for the explicitly named shared-network directory mode.
             for permission in self.builtins() {
                 if matches!(
                     permission,
-                    Permission::DocumentFolders
-                        | Permission::Notifications
-                        | Permission::Network
-                        | Permission::X11
-                ) || (!live_files
-                    && matches!(
-                        permission,
-                        Permission::Documents | Permission::DocumentsWrite
-                    ))
+                    Permission::DocumentFolders | Permission::Notifications | Permission::X11
+                ) || (!shared_network && permission == Permission::Network)
+                    || (!live_files
+                        && matches!(
+                            permission,
+                            Permission::Documents | Permission::DocumentsWrite
+                        ))
                     || (live_files && permission == Permission::DocumentFoldersWrite)
                 {
                     return Err(format!("{mode} conflicts with {}", permission.name()).into());

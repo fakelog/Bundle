@@ -31,28 +31,37 @@ Flatpak API**. Цель — стандартные интерфейсы прил
 
 | Интерфейс | Поддержка в текущей разработке |
 | --- | --- |
-| [FileChooser](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html) | **Host, поднабор**: явный `OpenFile` (файлы и папки), `SaveFile` (отдельный редактируемый документ/выбор имени). [Выбор writable-папки при запуске](workspaces.md) монтирует только выбранный каталог портала. **App, начальный поднабор**: [live FileChooser](live-file-chooser.md) — `directory-write-v1`, `OpenFile` только для одного writable-каталога, свойства версии 3 и `Request.Response`/`Close`, изолированное представление для одного экземпляра. Отдельный [`files-v1`](live-files.md) поддерживает `OpenFile` для 1–16 обычных файлов только на чтение (`documents`), а также `SaveFile` для существующего файла или нового имени (`documents-write`). Независимые временные получатели, без монтирования рабочей папки. `SaveFiles` резервирует 1–8 новых имён после выбора папки и отдельного согласия на перечисленные цели; коллизии отклоняются, результат упорядочен, права на папку нет. Реализован [точечный просмотр/отзыв временной файловой выдачи](live-files.md#остановка-отзыв-и-повторный-запуск) (CLI/Manager, подтверждение на реальном Documents Portal/FUSE ещё необходимо); открытые FD отдельно не отзываются, при неопределённой мутации возможен fail-closed останов затронутого экземпляра. Принимаются только ограниченные toolkit-shaped подсказки: у папок пустые фильтры и варианты; в `files-v1` также ограниченные glob/MIME фильтры и `current_filter`. Подсказки не становятся полномочием выбора; остальные опции отклоняются. |
+| [FileChooser](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html) | **Host, поднабор**: явный `OpenFile` (файлы и папки), `SaveFile` (отдельный редактируемый документ/выбор имени). [Выбор writable-папки при запуске](workspaces.md) монтирует только выбранный каталог портала. **App, начальный поднабор**: [live FileChooser](live-file-chooser.md) — `directory-write-v1` или отдельно объявленный `directory-write-shared-network-v1` с обязательным согласием на сеть хоста, `OpenFile` только для одного writable-каталога, свойства версии 3 и `Request.Response`/`Close`, изолированное представление для одного экземпляра. Отдельный [`files-v1`](live-files.md) поддерживает `OpenFile` для 1–16 обычных файлов только на чтение (`documents`), а также `SaveFile` для существующего файла или нового имени (`documents-write`). Независимые временные получатели, без монтирования рабочей папки. `SaveFiles` резервирует 1–8 новых имён после выбора папки и отдельного согласия на перечисленные цели; коллизии отклоняются, результат упорядочен, права на папку нет. Реализован [точечный просмотр/отзыв временной файловой выдачи](live-files.md#остановка-отзыв-и-повторный-запуск) (CLI/Manager, подтверждение на реальном Documents Portal/FUSE ещё необходимо); открытые FD отдельно не отзываются, при неопределённой мутации возможен fail-closed останов затронутого экземпляра. Принимаются только ограниченные toolkit-shaped подсказки: у папок пустые фильтры и варианты; в `files-v1` также ограниченные glob/MIME фильтры и `current_filter`. Подсказки не становятся полномочием выбора; остальные опции отклоняются. |
 | [Documents](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Documents.html) | **Host, поднабор**: проверенные явные экспорты, получение FUSE-представлений и точные отзывы. Четыре отдельные области `documents`, `document-folders`, `documents-write`, `document-folders-write`; [profile-v2](document-recipient-profile-v2.md). Новое временное представление live-режима не переиспользует сохранённые разрешения. Это не предоставление приложениям всего интерфейса Documents D-Bus. |
-| [Settings](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Settings.html) | **App, поднабор**: вне приватного брокера работают существующие `Read`, `ReadOne`, `ReadAll` и входящий `SettingChanged` через [узкий фильтр](filtered-bus.md) по выданному `desktop-settings`. В приватном брокере (live FileChooser, OpenURI или Notification) собственный API версии 2 обслуживает только пять стандартизованных ключей `org.freedesktop.appearance`: `color-scheme`, `contrast`, `reduced-motion`, `accent-color`, `button-placement`. Требуется отдельная сохранённая выдача `desktop-settings` на момент запуска; собственный проверенный снимок, локальные методы/свойства и восстановленные сигналы об изменениях, а не передача D-Bus-сообщений хосту. Совместимость конкретных клиентов ещё не подтверждена. |
+| [Settings](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Settings.html) | **App, поднабор**: вне приватного брокера работают существующие `Read`, `ReadOne`, `ReadAll` и входящий `SettingChanged` через [узкий фильтр](filtered-bus.md) по выданному `desktop-settings`. В совместимом приватном брокере (`directory-write-v1`, `files-v1`, OpenURI или Notification без общей сети) собственный API версии 2 обслуживает только пять стандартизованных ключей `org.freedesktop.appearance`: `color-scheme`, `contrast`, `reduced-motion`, `accent-color`, `button-placement`. Требуется отдельная сохранённая выдача `desktop-settings` на момент запуска; собственный проверенный снимок, локальные методы/свойства и восстановленные сигналы об изменениях, а не передача D-Bus-сообщений хосту. Совместимость конкретных клиентов ещё не подтверждена. |
 | [Notification](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Notification.html) | **App, текстовый поднабор v1**: отдельный optional `portal-notifications`, добавление/замена/снятие только своих id, без активации и действий; [контракт и условия приёмки](portal-notifications.md). |
-| [OpenURI](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.OpenURI.html) | **App, поднабор**: один метод `OpenURI` приватного брокера для ограниченных HTTPS-адресов. Отдельный optional `open-uri-https`, проверенная сборка и согласие на точный адрес при каждом вызове; не даёт `network` или доступа к документам. Доступен автономно (`local_profile = "native-v1"`, без workspace) или как независимая область рядом с live FileChooser. Нет FD-методов `OpenFile`/`OpenDirectory`, запуска произвольных обработчиков или иных схем. [Ограничения и нативная приёмка GIO/Qt](open-uri.md). |
+| [OpenURI](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.OpenURI.html) | **App, поднабор**: один метод `OpenURI` приватного брокера для ограниченных HTTPS-адресов. Отдельный optional `open-uri-https`, проверенная сборка и согласие на точный адрес при каждом вызове; не даёт `network` или доступа к документам. Доступен автономно (`local_profile = "native-v1"`, без workspace) или как независимая область рядом с `directory-write-v1` или `files-v1`. Нет FD-методов `OpenFile`/`OpenDirectory`, запуска произвольных обработчиков или иных схем. [Ограничения и нативная приёмка GIO/Qt](open-uri.md). |
 
 [Workspaces](workspaces.md) и [live FileChooser](live-file-chooser.md) имеют разные
 контракты. Первый требует нового выбора при специальном управляемом запуске.
 Второй предназначен для обычного управляемого запуска подписанной локально
-доверенной сборки с `live_file_chooser = "directory-write-v1"`, `profile-v2`
-и optional `document-folders-write`. В live-режиме разрешения на папки выдаются
+доверенной сборки с `live_file_chooser = "directory-write-v1"` или
+`"directory-write-shared-network-v1"`, `profile-v2` и optional
+`document-folders-write`. Вариант с сетью требует grouped required
+`network` и отдельного согласия в доверенном диалоге запуска; прямой
+или embedded-запуск не поддерживается. В live-режиме разрешения на папки выдаются
 после запуска через доверенный UI, сохраняются в отдельном представлении одного
 экземпляра и не переносятся в следующий экземпляр. Если отмена пересекается с
 попыткой выдачи или после отправки запроса на экспорт проверка выдачи не завершена
 достоверно, реализация останавливает экземпляр и пытается отозвать его записи: отзыв
 имени сам по себе не закрывает ранее открытые файловые дескрипторы. Успех Close
-в таком случае не обещается. Режим `directory-write-v1` не совмещается с другими
+в таком случае не обещается. Оба режима папок не совмещаются с другими
 декларациями документов. Режим `files-v1` вместо этого требует optional
-`documents` и/или `documents-write`, без folder scopes. Оба несовместимы с
-`managed_launch_actions`, `notifications`, `network`
-и `x11`. Отдельно сохранённое optional `desktop-settings` теперь может
-сочетаться с live-режимом: без выдачи обработчик не создаётся, при изменении
+`documents` и/или `documents-write`, без folder scopes. Все несовместимы с
+`managed_launch_actions`, `notifications` и `x11`. Базовый
+`directory-write-v1` и `files-v1` также несовместимы с сетью.
+[Вариант общей сети](live-file-chooser.md#сеть-хоста-и-рабочая-папка)
+не фильтрует адреса/домены: доступны локальные службы и абстрактные
+AF_UNIX-сокеты хоста, что может позволить обход приватной шины;
+содержимое выбранного проекта может быть передано по сети.
+Дополнительные Settings, Notification и OpenURI в нём запрещены.
+Отдельно сохранённое optional `desktop-settings` может
+сочетаться только с остальными совместимыми live-режимами: без выдачи обработчик не создаётся, при изменении
 проверенного локального разрешения/издателя прекращается выдача новых данных.
 Данные Settings — ограниченный проверенный снимок, а не синхронная гарантия
 актуального состояния рабочего стола. Снимок обновляется периодически и
@@ -72,7 +81,8 @@ RUN в среде разработки.** Нужна одноразовая ре
 сценарий [GTK3](../tests/live-gtk3-filechooser-vm.sh), в том числе опциональная
 проверка Appearance Settings), [GTK3 для файлов и сохранения](../tests/live-files-vm.sh), отдельные [точечный отзыв](../tests/live-file-revoke-vm.sh) и [пакетное сохранение по D-Bus](../tests/live-save-files-vm.sh), а также [нативный OpenURI с гостевым HTTPS-обработчиком](open-uri.md). Не считать успешную
 сборку, unit-тесты, offscreen GUI или mock D-Bus доказательством работы с
-реальными порталами или IDE.
+реальными порталами или IDE. Режим общей сети требует отдельной
+целевой приёмки; базовые сценарии её не заменяют.
 
 ### Инфраструктура, которая не считается отдельными пользовательскими правами
 
@@ -162,8 +172,8 @@ IDE/обычным desktop, L: полезно специализированны
    Особо проверить [OpenURI](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.OpenURI.html),
    включая ограничения URI/FD; [Notification](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Notification.html),
    включая действия и активацию; [FileTransfer](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileTransfer.html),
-   включая перенос через Documents Portal. Новый ограниченный Settings уже может сочетаться с live FileChooser при
-   независимо сохранённой выдаче. Безопасно расширить совместимые режимы и
+   включая перенос через Documents Portal. Новый ограниченный Settings уже может сочетаться с базовыми режимами
+   live FileChooser при независимо сохранённой выдаче. Безопасно расширить совместимые режимы и
    проверить все сочетания до заявления о совместимости обычной IDE.
 3. **Информация об окружении, длительная работа и личные данные**, затем
    аппаратные/мультимедийные интерфейсы. У [Usb](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Usb.html)

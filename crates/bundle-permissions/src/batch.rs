@@ -140,6 +140,9 @@ impl Policy {
         expected: &ReviewedStates,
         publisher: &[u8; 32],
     ) -> Result<BatchOutcome> {
+        if self.shared_network_chooser {
+            return Err("shared-network FileChooser requires interactive network consent; reviewed bulk grants are unavailable".into());
+        }
         if self.profile_contract.requires_native_local() {
             let stamp = self.with_captured_publisher(Some(publisher), Ok)?;
             return self.grant_reviewed_inner(expected, Some((&stamp, publisher)));

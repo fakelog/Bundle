@@ -34,7 +34,9 @@ int main(int argc, char **argv) {
     const bool withFiles = mode == "files-read" || mode == "files-write" || mode == "files-both" || mode == "files-uri-settings";
     const bool withUri = mode == "uri-off" || mode == "uri-on" || mode == "uri-live" || mode == "files-uri-settings";
     const bool withNotification = mode == "notify-on" || mode == "notify-off";
-    if (mode != "valid" && !withNotification && !withSettings && !withUri && !withFiles) {
+    const bool withSharedNetwork = mode == "shared-pending" || mode == "shared-granted"
+        || mode == "shared-denied";
+    if (mode != "valid" && !withNotification && !withSettings && !withUri && !withFiles && !withSharedNetwork) {
         require(error->isVisible() && !manager->findChild<QLabel *>("packageId"),
                 "malformed live chooser declaration was accepted");
         return 0;
@@ -53,6 +55,13 @@ int main(int argc, char **argv) {
                 "live chooser offered host persistent selection");
     }
     bool describesLive = false, scopeFound = false, describesSettings = false, describesFiles = false;
+    bool describesSharedNetwork = false, distinguishesFolder = false, savedNetworkDecision = false;
+    if (withSharedNetwork) {
+        require(!button("grant-network"), "shared network offered a generic pregrant");
+        require((button("revoke-network") != nullptr) == (mode != "shared-denied")
+            && (button("retry-network") != nullptr) == (mode == "shared-denied"),
+            "required network denial/revoke/retry controls changed");
+    }
     require((button("grant-portal-notifications") != nullptr) == (mode == "notify-off")
         && (button("revoke-portal-notifications") != nullptr) == (mode == "notify-on"),
         "Notification must have its own optional grant/revoke controls");
@@ -77,12 +86,21 @@ int main(int argc, char **argv) {
         scopeFound |= label->text() == "Редактирование выбранной папки проекта";
         describesFiles |= label->text().contains("Нет сохранённой выдачи; каждый запрос требует нового выбора");
         describesSettings |= label->text().contains("через приватный XDG-брокер, без прямого доступа к шине хоста");
+        describesSharedNetwork |= label->text().contains("абстрактным UNIX-сокетам хоста")
+            && label->text().contains("Приватный XDG-брокер не изолирует эти сокеты")
+            && label->text().contains("при обычном запуске");
+        distinguishesFolder |= label->text().contains("только выбранной папки, не сети хоста");
+        savedNetworkDecision |= label->text() == "Решение сохранено";
         require(!label->text().contains("--bundle-edit-folder"),
                 "live chooser suggested unrelated stage-1 launch argument");
     }
     const bool expectChooser = (!withUri && !withFiles && !withNotification) || mode == "uri-live";
     require(describesLive == expectChooser && scopeFound == expectChooser,
             "live chooser mode and transient lifetime mismatch");
+    require(describesSharedNetwork == withSharedNetwork && distinguishesFolder == withSharedNetwork,
+            "shared-network limitation missing or old isolated modes changed");
+    require(savedNetworkDecision == (mode == "shared-granted"),
+            "saved shared-network decision misrepresented as current access");
     require(describesFiles == withFiles, "live file declaration description mismatch");
     require(describesSettings == (withSettings || mode == "uri-off" || mode == "files-uri-settings"), "private Settings scope description mismatch");
     return 0;

@@ -174,7 +174,8 @@ bool validPackage(const QJsonObject &data)
 
     const bool liveChooser = data.contains("live_file_chooser");
     const auto liveMode = data["live_file_chooser"].toString();
-    const bool liveWorkspace = liveMode == "directory-write-v1";
+    const bool sharedNetwork = liveMode == "directory-write-shared-network-v1";
+    const bool liveWorkspace = liveMode == "directory-write-v1" || sharedNetwork;
     const bool liveFiles = liveMode == "files-v1";
     if (liveChooser && ((!liveWorkspace && !liveFiles) || data.contains("local_profile")))
         return false;
@@ -199,10 +200,21 @@ bool validPackage(const QJsonObject &data)
         } else if (name == "device=dri") {
             ++activeDeviceRows;
         }
-        // The declared live mode is not a broad portal or host-bus grant.
-        // Conflicting resource scopes indicate an inconsistent CLI report.
+        // Host networking is a separate required permission only in the
+        // explicitly named shared-network directory mode. All other live
+        // modes retain their previous exclusions.
         if (liveChooser && (name == "document-folders"
-                || name == "network" || name == "x11" || name == "notifications"))
+                || (!sharedNetwork && name == "network") || name == "x11" || name == "notifications"))
+            return false;
+        if (sharedNetwork && (name == "desktop-settings" || name == "open-uri-https"
+                || name == "portal-notifications"))
+            return false;
+        if (sharedNetwork && name == "network"
+            && (!permission["required"].isBool() || !permission["required"].toBool()))
+            return false;
+        if (sharedNetwork && name == "document-folders-write"
+            && (!permission["required"].isBool() || permission["required"].toBool()
+                || !permission["granted"].isBool() || permission["granted"].toBool()))
             return false;
         if (liveWorkspace && (name == "documents" || name == "documents-write"))
             return false;
@@ -261,6 +273,7 @@ bool validPackage(const QJsonObject &data)
             return false;
     }
     return (!liveWorkspace || seen.contains("document-folders-write"))
+        && (!sharedNetwork || seen.contains("network"))
         && (!liveFiles || seen.contains("documents") || seen.contains("documents-write"))
         && (!hasSerial || activeDeviceRows == 1);
 }
@@ -2030,15 +2043,25 @@ private:
                 }
             }
             const bool workspace = name == "document-folders-write";
+            const auto liveMode = shownPackage["live_file_chooser"].toString();
+            const bool sharedNetwork = liveMode == "directory-write-shared-network-v1";
             const bool liveWorkspace = workspace
-                && shownPackage["live_file_chooser"].toString() == "directory-write-v1";
+                && (liveMode == "directory-write-v1" || sharedNetwork);
+            const bool sharedNetworkScope = sharedNetwork && name == "network";
             if (liveWorkspace)
                 scope.description = "Установленная доверенная сборка может обратиться к FileChooser во время работы. "
                     "Каждая папка выбирается в системном диалоге отдельно; "
                     "приложение сможет создавать, изменять и удалять файлы всего выбранного дерева, включая скрытые. "
                     "Доступ изолирован для этого экземпляра, не является сохранённой выдачей. "
                     "Этот экран не проверяет разрешения работающих экземпляров.";
-            const bool liveFiles = shownPackage["live_file_chooser"].toString() == "files-v1"
+            if (liveWorkspace && sharedNetwork)
+                scope.description += " Это ограничение касается только выбранной папки, не сети хоста.";
+            if (sharedNetworkScope)
+                scope.description = "Доступ к сети хоста, включая потенциальный доступ к абстрактным UNIX-сокетам хоста. "
+                    "Приватный XDG-брокер не изолирует эти сокеты. "
+                    "Сеть разрешается только отдельным предупреждением при обычном запуске; "
+                    "этот экран не выдаёт её заранее. Сохранённое решение не подтверждает текущий доступ.";
+            const bool liveFiles = liveMode == "files-v1"
                 && (name == "documents" || name == "documents-write");
             if (liveFiles) {
                 scope.description = name == "documents"
@@ -2073,6 +2096,8 @@ private:
                 state = "Отдельный выбор в каждом экземпляре";
             else if (workspace)
                 state = liveWorkspace ? "Отдельный выбор в каждом экземпляре" : "Только при явном выборе";
+            else if (sharedNetworkScope && granted)
+                state = "Решение сохранено";
             else if (name == "x11")
                 state = granted ? "Разрешено" : "Не выдано";
             else if (name == "cups" || name == "pcsc" || name == "open-uri-https" || name == "portal-notifications")
@@ -2113,7 +2138,7 @@ private:
                 actions->addWidget(serialPickerAction(name, deviceMode));
             else if (named && !serial && deviceMode != "all_matching")
                 actions->addWidget(action("grant", "Разрешить все совпадения…", name));
-            else if (!named && !documents && !granted)
+            else if (!named && !documents && !granted && !sharedNetworkScope)
                 actions->addWidget(action("grant", "Разрешить", name));
             // Persistent entry inventory is not an inventory of live grants.
             if (documents && !liveWorkspace && !liveFiles)

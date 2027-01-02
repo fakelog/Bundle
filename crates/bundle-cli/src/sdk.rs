@@ -163,6 +163,9 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
         if let Some(mode) = manifest.live_file_chooser {
             let mode = match mode {
                 bundle_core::LiveFileChooser::DirectoryWriteV1 => "directory-write-v1",
+                bundle_core::LiveFileChooser::DirectoryWriteSharedNetworkV1 => {
+                    "directory-write-shared-network-v1"
+                }
                 bundle_core::LiveFileChooser::FilesV1 => "files-v1",
             };
             println!("  live_file_chooser: {mode} (declared; runtime not checked)");

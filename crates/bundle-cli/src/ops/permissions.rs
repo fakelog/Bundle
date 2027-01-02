@@ -40,6 +40,12 @@ struct Plan {
     legacy_unchanged: BTreeSet<String>,
 }
 
+fn manifest_pregrant_blocker(manifest: &bundle_core::Manifest) -> Option<&'static str> {
+    manifest
+        .live_file_chooser_shared_network_v1()
+        .then_some("interactive_network_consent_required")
+}
+
 fn plan(file: &mut File, policy_path: &Path) -> Result<(Plan, Package, ReviewedStates)> {
     let (policy, bytes) = Policy::load_with_bytes(policy_path)?;
     let (package, view) = bundle_runtime::inspect_permissions(file)?;
@@ -55,6 +61,11 @@ fn plan(file: &mut File, policy_path: &Path) -> Result<(Plan, Package, ReviewedS
     }
     if !violations.is_empty() {
         blockers.insert("policy_violation");
+    }
+    // This compatibility mode requires the actual warned desktop network
+    // decision, never a prospective reviewed bulk grant.
+    if let Some(blocker) = manifest_pregrant_blocker(&package.manifest) {
+        blockers.insert(blocker);
     }
     for (name, state) in &states {
         if !batch_scope_allowed(name) {
@@ -210,5 +221,34 @@ pub(super) fn command(args: &[OsString]) -> Result<()> {
             )
         }
         _ => Err(USAGE.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bundle_core::Manifest;
+
+    #[test]
+    fn shared_network_manifest_blocks_reviewed_pregrant_plan_only_in_exact_mode() {
+        let shared: Manifest = serde_json::from_value(serde_json::json!({
+            "version":1,"id":"org.example.Project","entrypoint":"app",
+            "document_recipient":"profile-v2",
+            "live_file_chooser":"directory-write-shared-network-v1",
+            "permission":{"required":{"network":true},"optional":{"document-folders-write":true}}
+        }))
+        .unwrap();
+        shared.validate().unwrap();
+        assert_eq!(
+            manifest_pregrant_blocker(&shared),
+            Some("interactive_network_consent_required")
+        );
+        let ordinary: Manifest = serde_json::from_value(serde_json::json!({
+            "version":1,"id":"org.example.Project","entrypoint":"app",
+            "permission":{"required":{"network":true}}
+        }))
+        .unwrap();
+        ordinary.validate().unwrap();
+        assert_eq!(manifest_pregrant_blocker(&ordinary), None);
     }
 }

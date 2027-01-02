@@ -167,6 +167,7 @@ pub struct Policy {
     serial_devices: BTreeSet<String>,
     required: Vec<String>,
     profile_contract: ProfileContract,
+    shared_network_chooser: bool,
     document_binding: DocumentBinding,
     document_root: Option<document_root::DocumentRootProof>,
     document_runtime: bool,
@@ -475,6 +476,7 @@ impl Policy {
                 .collect(),
             serial_devices: device_grants::serial_keys(manifest),
             profile_contract: contract,
+            shared_network_chooser: manifest.live_file_chooser_shared_network_v1(),
             document_binding: if contract.documents_disabled() {
                 DocumentBinding::no_documents()
             } else {
@@ -525,6 +527,12 @@ impl Policy {
     // The native document-free lane must not borrow a supplied manifest
     // with a different meaning, even from a direct library caller.
     fn validate_native_manifest_contract(&self, manifest: &Manifest) -> Result<()> {
+        if self.shared_network_chooser != manifest.live_file_chooser_shared_network_v1() {
+            return Err("permission policy does not match verified package".into());
+        }
+        if self.shared_network_chooser {
+            manifest.validate()?;
+        }
         let supplied = manifest.profile_contract();
         if self.profile_contract.documents_disabled() || supplied.documents_disabled() {
             if supplied != self.profile_contract {
@@ -874,6 +882,9 @@ impl Policy {
         &self,
         native: Option<(&prompt::PublisherStamp, Option<&[u8; 32]>)>,
     ) -> Result<()> {
+        if self.shared_network_chooser {
+            return Err("shared-network FileChooser requires interactive network consent; bulk/default grants are unavailable".into());
+        }
         // X11, CUPS and PC/SC are intentionally not eligible for the bulk/default operation.
         // Refuse the whole operation before writing even another scope.
         if self
@@ -993,6 +1004,9 @@ impl Policy {
             return self.change_native_device_verified(key, publisher);
         }
         let p = Permission::parse(name)?;
+        if self.shared_network_chooser && p == Permission::Network {
+            return Err("shared-network FileChooser requires interactive network consent; explicit network grant is unavailable".into());
+        }
         if !self.requested.contains(&p)
             || matches!(
                 p,
@@ -1510,6 +1524,9 @@ impl Policy {
     }
 
     pub fn set(&self, p: Permission, grant: bool) -> Result<()> {
+        if grant && self.shared_network_chooser && p == Permission::Network {
+            return Err("shared-network FileChooser requires interactive network consent; explicit network grant is unavailable".into());
+        }
         if p == Permission::PortalNotifications && grant {
             return Err("use the signed private notification portal grant".into());
         }

@@ -124,3 +124,75 @@ fn existing_grants_bypass_prompt_and_launch_serializes_with_revocation() -> Resu
     assert!(p.lock_required_for_launch().is_err());
     Ok(())
 }
+
+#[test]
+fn shared_network_warning_is_a_separate_exact_network_request() -> Result<()> {
+    let m: Manifest = serde_json::from_value(serde_json::json!({
+        "version":1, "id":"org.example.Project", "entrypoint":"app",
+        "document_recipient":"profile-v2",
+        "live_file_chooser":"directory-write-shared-network-v1",
+        "permission":{"required":{"network":true,"wayland":true},
+                      "optional":{"document-folders-write":true}}
+    }))?;
+    m.validate()?;
+    let observed = [
+        ("network".to_owned(), ReviewedState::RetryPending),
+        ("wayland".to_owned(), ReviewedState::Undecided),
+    ]
+    .into_iter()
+    .collect();
+    let request = shared_network_request(&m, &["network", "wayland"], &observed).unwrap();
+    assert_eq!(request.keys, ["network"]);
+    assert_eq!(request.pending.len(), 1);
+    assert_eq!(request.pending["network"], ReviewedState::RetryPending);
+    for text in ["AF_UNIX", "сеть хоста", "вне фильтрованной", "папки"]
+    {
+        assert!(request.access.contains(text), "{text}");
+    }
+    assert!(shared_network_request(&m, &["wayland"], &observed).is_none());
+    assert!(shared_network_request(&manifest(), &["network"], &observed).is_none());
+    Ok(())
+}
+
+#[test]
+fn shared_network_chooser_refuses_unwarned_host_and_bulk_pregrants() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let m: Manifest = serde_json::from_value(serde_json::json!({
+        "version":1, "id":"org.example.Project", "entrypoint":"app",
+        "document_recipient":"profile-v2",
+        "live_file_chooser":"directory-write-shared-network-v1",
+        "permission":{"required":{"network":true,"wayland":true},
+                      "optional":{"document-folders-write":true}}
+    }))?;
+    m.validate()?;
+    // Synthetic private profile, no D-Bus or real publisher policy. Every
+    // forbidden acquisition must stop before asking for native proof.
+    let p = crate::test_profile(dir.path(), &[8; 32], &m)?;
+    assert!(p.validate_native_manifest_contract(&manifest()).is_err());
+    for error in [
+        p.set(Permission::Network, true).unwrap_err(),
+        p.change_verified("network", Some(&[7; 32])).unwrap_err(),
+        p.grant_required_defaults_inner(None).unwrap_err(),
+    ] {
+        assert!(
+            error.to_string().contains("interactive network consent"),
+            "{error}"
+        );
+    }
+    let expected = [
+        ("network".to_owned(), ReviewedState::Undecided),
+        ("wayland".to_owned(), ReviewedState::Undecided),
+    ]
+    .into_iter()
+    .collect();
+    assert!(
+        p.grant_reviewed_required_verified(&expected, &[7; 32])
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("interactive network consent")
+    );
+    assert!(!p.base.join("network").exists());
+    assert!(!p.base.join("wayland").exists());
+    Ok(())
+}

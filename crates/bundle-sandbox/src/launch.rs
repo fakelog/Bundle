@@ -413,6 +413,16 @@ enum LaunchPayload<'a> {
     Tree(super::TreePreflight<'a>),
 }
 
+fn check_private_portal_network(shared_network: bool, effective: bool) -> Result<()> {
+    match (shared_network, effective) {
+        (true, false) => {
+            Err("shared-network FileChooser requires effective host network consent".into())
+        }
+        (false, true) => Err("private portal conflicts with effective network".into()),
+        _ => Ok(()),
+    }
+}
+
 fn launch_payload(
     bwrap: &super::CheckedBwrap,
     payload: LaunchPayload<'_>,
@@ -488,8 +498,11 @@ fn launch_payload(
         {
             return Err("private portal requires a signed ordinary native-profile launch without another selection".into());
         }
+        check_private_portal_network(
+            manifest.live_file_chooser_shared_network_v1(),
+            access.allows(Permission::Network)?,
+        )?;
         for conflict in [
-            Permission::Network,
             Permission::X11,
             Permission::Notifications,
             Permission::Documents,
@@ -1839,6 +1852,14 @@ fn launch_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_network_private_portal_requires_effective_network_only_in_new_mode() {
+        assert!(check_private_portal_network(false, false).is_ok());
+        assert!(check_private_portal_network(false, true).is_err());
+        assert!(check_private_portal_network(true, true).is_ok());
+        assert!(check_private_portal_network(true, false).is_err());
+    }
 
     #[test]
     fn wayland_socket_path_accepts_default_and_both_session_spellings() {

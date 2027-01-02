@@ -12,7 +12,7 @@ local_profile = "native-v1"
 portal-notifications = true
 ```
 
-После установки пакета пользователь отдельно выдаёт `bundle grant editor.bundle portal-notifications` и запускает установленное приложение обычным управляемым способом. Декларация сама по себе, прямая загрузка исполняемого .bundle, системный слот и headless-запуск не дают права на отправку. Можно добавить независимую optional-область к существующему live FileChooser или OpenURI. Ни сеть, ни документы, ни собственный Wayland-доступ этим не выдаются. Сохранение разрешения во время работы не добавляет его текущему экземпляру. Отзыв: `bundle revoke editor.bundle portal-notifications`.
+После установки пакета пользователь отдельно выдаёт `bundle grant editor.bundle portal-notifications` и запускает установленное приложение обычным управляемым способом. Декларация сама по себе, прямая загрузка исполняемого .bundle, системный слот и headless-запуск не дают права на отправку. Можно добавить независимую optional-область к `directory-write-v1`, `files-v1` или OpenURI; с `directory-write-shared-network-v1` она несовместима. Ни сеть, ни документы, ни собственный Wayland-доступ этим не выдаются. Сохранение разрешения во время работы не добавляет его текущему экземпляру. Отзыв: `bundle revoke editor.bundle portal-notifications`.
 
 **Контракт приложения.** На приватном `org.freedesktop.portal.Desktop` по стандартному пути `/org/freedesktop/portal/desktop`, интерфейс `org.freedesktop.portal.Notification`:
 

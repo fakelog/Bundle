@@ -35,6 +35,31 @@ struct Request<'a> {
     access: String,
 }
 
+// This mode deliberately retains the host network namespace. The private
+// portal bus is still the configured application bus, but it cannot promise
+// isolation from host abstract AF_UNIX sockets in the shared namespace.
+const SHARED_NETWORK_WARNING: &str = "общую сеть хоста: Интернет, локальные службы и абстрактные UNIX-сокеты хоста (AF_UNIX). Приложение может обращаться к службам через эти сокеты вне фильтрованной или приватной шины D-Bus; сетевой доступ не изолирован. Выбор папки выполняется отдельно";
+
+fn shared_network_request<'a>(
+    manifest: &Manifest,
+    pending: &[&'a str],
+    observed: &ReviewedStates,
+) -> Option<Request<'a>> {
+    if !manifest.live_file_chooser_shared_network_v1() {
+        return None;
+    }
+    let key = pending
+        .iter()
+        .copied()
+        .find(|key| *key == Permission::Network.name())?;
+    let state = *observed.get(key)?;
+    Some(Request {
+        pending: [(key.to_owned(), state)].into_iter().collect(),
+        keys: vec![key],
+        access: SHARED_NETWORK_WARNING.into(),
+    })
+}
+
 #[derive(Clone, Copy)]
 struct NativeCommit<'a> {
     stamp: &'a PublisherStamp,
@@ -103,6 +128,10 @@ impl Policy {
         }
         if pending.is_empty() {
             return Ok(None);
+        }
+        // Never bundle the compatibility-risk decision with unrelated scopes.
+        if let Some(request) = shared_network_request(manifest, &pending, &observed) {
+            return Ok(Some(request));
         }
         let mut keys = Vec::new();
         let mut access = Vec::new();
@@ -471,6 +500,9 @@ impl Policy {
         }
         if manifest.required(Permission::Pcsc) && publisher.is_none() {
             return Err("pcsc requires a signed, locally trusted publisher".into());
+        }
+        if self.shared_network_chooser && approved.is_some() {
+            return Err("shared-network FileChooser requires ordinary interactive consent".into());
         }
         if approved.is_some() != self.system.is_some() {
             return Err("system approval requires the exact canonical profile".into());

@@ -39,7 +39,7 @@ bundle app shortcut org.example.Editor
 entry=$(bundle app launcher-path org.example.Editor) && "$entry"
 ```
 
-Не совмещать с `directory-write-v1`, `document-folders`,
+Не совмещать с `directory-write-v1`, `directory-write-shared-network-v1`, `document-folders`,
 `document-folders-write`, `managed_launch_actions`, `network`, `x11`
 или `notifications`. Отдельно разрешённые `desktop-settings` и
 [`open-uri-https`](open-uri.md) могут работать на том же приватном

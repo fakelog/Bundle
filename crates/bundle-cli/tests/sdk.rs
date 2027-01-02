@@ -343,6 +343,111 @@ fn live_file_chooser_mode_requires_exact_grouped_authority_and_private_bus_contr
     assert!(valid(m));
 }
 
+fn shared_network_directory_manifest() -> Value {
+    let mut value = live_directory_manifest();
+    value["live_file_chooser"] = serde_json::json!("directory-write-shared-network-v1");
+    value["permission"]["required"] = serde_json::json!({"network":true});
+    value
+}
+
+#[test]
+fn live_directory_shared_network_is_an_explicit_required_permission_mode() {
+    use bundle_core::{LiveFileChooser, Manifest, Permission};
+    use serde_json::json;
+    let base = shared_network_directory_manifest();
+    let parse = |value: Value| serde_json::from_value::<Manifest>(value).unwrap();
+    let valid = |value: Value| {
+        serde_json::from_value::<Manifest>(value).is_ok_and(|m| m.validate().is_ok())
+    };
+    let m = parse(base.clone());
+    m.validate().unwrap();
+    assert_eq!(
+        m.live_file_chooser,
+        Some(LiveFileChooser::DirectoryWriteSharedNetworkV1)
+    );
+    assert!(m.live_file_chooser_directory_write_v1());
+    assert!(m.live_file_chooser_shared_network_v1());
+    assert!(m.private_portal_enabled() && m.document_recipient_profile_v2());
+    assert!(!m.live_file_chooser_files_v1());
+    assert!(m.required(Permission::Network));
+    assert!(!m.required(Permission::DocumentFoldersWrite));
+    assert_eq!(
+        serde_json::to_value(&m).unwrap()["live_file_chooser"],
+        "directory-write-shared-network-v1"
+    );
+    assert_eq!(
+        m.builtins().collect::<Vec<_>>(),
+        [Permission::Network, Permission::DocumentFoldersWrite]
+    );
+
+    let mut old = base.clone();
+    old["live_file_chooser"] = json!("directory-write-v1");
+    assert!(!valid(old));
+    let isolated = parse(live_directory_manifest());
+    isolated.validate().unwrap();
+    assert!(isolated.live_file_chooser_directory_write_v1());
+    assert!(!isolated.live_file_chooser_shared_network_v1());
+
+    let mut absent = base.clone();
+    absent["permission"]
+        .as_object_mut()
+        .unwrap()
+        .remove("required");
+    assert!(!valid(absent.clone()));
+    absent["permission"]["optional"]["network"] = json!(true);
+    assert!(!valid(absent));
+    let mut disabled = base.clone();
+    disabled["permission"]["required"]["network"] = json!(false);
+    assert!(!valid(disabled));
+    let mut duplicate = base.clone();
+    duplicate["permission"]["optional"]["network"] = json!(true);
+    assert!(!valid(duplicate));
+    let mut legacy = base.clone();
+    legacy["permissions"] = json!(["network"]);
+    assert!(!valid(legacy));
+    let mut no_profile = base.clone();
+    no_profile
+        .as_object_mut()
+        .unwrap()
+        .remove("document_recipient");
+    assert!(!valid(no_profile));
+    let mut wrong_profile = base.clone();
+    wrong_profile["local_profile"] = json!("native-v1");
+    assert!(!valid(wrong_profile));
+    let mut no_folder = base.clone();
+    no_folder["permission"]["optional"] = json!({});
+    assert!(!valid(no_folder));
+    let mut required_folder = base.clone();
+    required_folder["permission"]["optional"] = json!({});
+    required_folder["permission"]["required"]["document-folders-write"] = json!(true);
+    assert!(!valid(required_folder));
+
+    for scope in [
+        "documents",
+        "document-folders",
+        "documents-write",
+        "notifications",
+        "x11",
+        "portal-notifications",
+        "desktop-settings",
+        "open-uri-https",
+    ] {
+        for group in ["required", "optional"] {
+            let mut mixed = base.clone();
+            mixed["permission"][group][scope] = json!(true);
+            assert!(!valid(mixed), "{group}.{scope}");
+        }
+    }
+    let mut managed = base.clone();
+    managed["managed_launch_actions"] = json!("permission-workspace-v1");
+    assert!(!valid(managed));
+    let mut display = base;
+    display["permission"]["required"]["wayland"] = json!(true);
+    display["permission"]["required"]["device"] = json!({"dri":true});
+    display["permission"]["optional"]["audio"] = json!(true);
+    assert!(valid(display));
+}
+
 #[test]
 fn live_file_chooser_settings_are_optional_separate_and_do_not_widen_other_scopes() {
     use bundle_core::{Manifest, Permission};
@@ -403,6 +508,24 @@ fn live_file_chooser_sdk_reports_only_the_opted_in_declaration() {
     let args = ["--manifest", manifest.to_str().unwrap()];
     let r = report(&invoke(p, &args));
     assert_eq!(r["live_file_chooser"], "directory-write-v1");
+    fs::write(
+        &manifest,
+        serde_json::to_vec(&shared_network_directory_manifest()).unwrap(),
+    )
+    .unwrap();
+    let r = report(&invoke(p, &args));
+    assert_eq!(r["live_file_chooser"], "directory-write-shared-network-v1");
+    let plain = Command::new(env!("CARGO_BIN_EXE_bundle"))
+        .current_dir(p)
+        .args(["sdk", "inspect"])
+        .arg(p)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(plain.status.success());
+    assert!(String::from_utf8_lossy(&plain.stdout).contains(
+        "live_file_chooser: directory-write-shared-network-v1 (declared; runtime not checked)"
+    ));
     let mut old = m;
     old.as_object_mut().unwrap().remove("live_file_chooser");
     old["managed_launch_actions"] = serde_json::json!("permission-workspace-v1");

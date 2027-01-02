@@ -332,6 +332,9 @@ pub fn grant_reviewed_required(
     if package.key() != digest || package.publisher.as_ref() != Some(publisher) {
         return Err("verified build or signing key changed; review a fresh plan".into());
     }
+    if package.manifest.live_file_chooser_shared_network_v1() {
+        return Err("shared-network FileChooser requires interactive network consent; reviewed bulk grants are unavailable".into());
+    }
     if package.manifest.profile_contract().requires_native_local() {
         // No host-route acquisitions beneath a publisher lock. A reviewed
         // no-op can use the same exact rooted read-only audit, without
@@ -371,6 +374,21 @@ pub fn policy_pinned(
     expected: Option<&str>,
 ) -> Result<(Package, bundle_permissions::Policy)> {
     policy_pinned_inner(file, expected, false)
+}
+
+/// Reject a compatibility-mode network pregrant before provisioning any
+/// writable profile. Ordinary manifests retain the same explicit grant path.
+#[doc(hidden)]
+pub fn network_grant_policy_pinned(
+    file: &mut std::fs::File,
+    expected: Option<&str>,
+) -> Result<(Package, bundle_permissions::Policy)> {
+    let package = verified_permission_package(file, expected, false)?;
+    if package.manifest.live_file_chooser_shared_network_v1() {
+        return Err("shared-network FileChooser requires interactive network consent; explicit network grant is unavailable".into());
+    }
+    let policy = bundle_permissions::Policy::open(&package.digest, &package.manifest)?;
+    Ok((package, policy))
 }
 
 /// Verify the package and document scheme before creating a document profile.
@@ -583,6 +601,11 @@ fn check_live_chooser_origin(
     action: &Action<'_>,
     admitted: bool,
 ) -> Result<()> {
+    if package.manifest.live_file_chooser_shared_network_v1()
+        && matches!(action, Action::GrantRequired)
+    {
+        return Err("shared-network FileChooser requires interactive network consent; bulk/default grants are unavailable".into());
+    }
     if !package.manifest.private_portal_enabled() || !matches!(action, Action::Launch(_)) {
         return Ok(());
     }
@@ -2147,6 +2170,47 @@ mod tests {
         check_live_chooser_origin(&package, &Action::GrantRequired, false).unwrap();
         package.manifest.live_file_chooser = None;
         check_live_chooser_origin(&package, &Action::Launch(Launch::Run(&[])), false).unwrap();
+    }
+
+    #[test]
+    fn shared_network_file_chooser_does_not_enable_direct_or_bulk_launch() {
+        let manifest: bundle_core::Manifest = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "id": "org.example.SharedNetworkChooser",
+            "entrypoint": "bin/app",
+            "document_recipient": "profile-v2",
+            "live_file_chooser": "directory-write-shared-network-v1",
+            "permission": {"required": {"network": true},
+                           "optional": {"document-folders-write": true}}
+        }))
+        .unwrap();
+        manifest.validate().unwrap();
+        let package = bundle_format::Package {
+            publisher: Some([7; 32]),
+            digest: [11; 32],
+            filesystem: "tree-v1",
+            offset: 0,
+            size: 0,
+            manifest,
+        };
+        for action in [
+            Action::Launch(Launch::Run(&[])),
+            Action::Launch(Launch::Desktop(&[])),
+            Action::Launch(Launch::OpenFolder),
+        ] {
+            assert!(
+                check_live_chooser_origin(&package, &action, false)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("installed managed launcher")
+            );
+        }
+        assert!(
+            check_live_chooser_origin(&package, &Action::GrantRequired, false)
+                .unwrap_err()
+                .to_string()
+                .contains("interactive network consent")
+        );
     }
 
     #[test]
