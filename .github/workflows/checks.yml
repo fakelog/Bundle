@@ -88,11 +88,11 @@ jobs:
           fsck="$tools/bin/fsck.erofs"
           version=$("$mkfs" -V)
           printf '%s\n' "$version"
-          [[ "${version%%$'\n'*}" == "mkfs.erofs (erofs-utils) 1.8.6" ]]
+          [[ "${version%%$'\n'*}" == "mkfs.erofs (erofs-utils) 1.8.6-g3689cbc2" ]]
           grep -Eq '^available compressors: ([^,]+, )*lz4(, |$)' <<< "$version"
           version=$("$fsck" -V)
           printf '%s\n' "$version"
-          [[ "${version%%$'\n'*}" == "fsck.erofs (erofs-utils) 1.8.6" ]]
+          [[ "${version%%$'\n'*}" == "fsck.erofs (erofs-utils) 1.8.6-g3689cbc2" ]]
           # These hashes bind this source-built tool pair to the test. They
           # are not claims of byte-identical Debian package provenance.
           mkfs_sha=$(sha256sum "$mkfs"); mkfs_sha=${mkfs_sha%% *}

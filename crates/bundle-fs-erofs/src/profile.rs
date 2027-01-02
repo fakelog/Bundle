@@ -45,7 +45,11 @@ fn supports_lz4(version: &[u8]) -> bool {
     let mut lines = text.lines();
     if !matches!(
         lines.next(),
-        Some("mkfs.erofs (erofs-utils) 1.8.6" | "mkfs.erofs (erofs-utils) 1.9.4")
+        Some(
+            "mkfs.erofs (erofs-utils) 1.8.6"
+                | "mkfs.erofs (erofs-utils) 1.8.6-g3689cbc2"
+                | "mkfs.erofs (erofs-utils) 1.9.4"
+        )
     ) {
         return false;
     }
@@ -77,7 +81,7 @@ impl Erofs {
         };
         let version = command().arg("-V").output()?;
         if !version.status.success() || !supports_lz4(&version.stdout) {
-            return Err("EROFS compression profile requires reviewed native mkfs.erofs 1.8.6 or 1.9.4 with LZ4 support".into());
+            return Err("EROFS compression profile requires reviewed native mkfs.erofs 1.8.6, 1.8.6-g3689cbc2, or 1.9.4 with LZ4 support".into());
         }
         // Caller supplies fresh private staging. No overwritten output or
         // automatic alternate codec, dedupe mode, or uncompressed retry.
@@ -123,7 +127,7 @@ mod tests {
 
     #[test]
     fn profile_requires_exact_reviewed_native_version_and_codec() {
-        for version in ["1.8.6", "1.9.4"] {
+        for version in ["1.8.6", "1.8.6-g3689cbc2", "1.9.4"] {
             assert!(supports_lz4(
                 format!(
                     "mkfs.erofs (erofs-utils) {version}\navailable compressors: lz4, lz4hc, zstd\n"
@@ -133,6 +137,10 @@ mod tests {
         }
         for version in [
             "mkfs.erofs (erofs-utils) 1.8.5\navailable compressors: lz4\n",
+            "mkfs.erofs (erofs-utils) 1.8.6-gdeadbeef\navailable compressors: lz4\n",
+            "mkfs.erofs (erofs-utils) 1.8.6-g3689cbc2-dirty\navailable compressors: lz4\n",
+            "mkfs.erofs (erofs-utils) 1.8.6-g3689cbc\navailable compressors: lz4\n",
+            "mkfs.erofs (erofs-utils) 1.9.4-g3689cbc2\navailable compressors: lz4\n",
             "mkfs.erofs (erofs-utils) 1.9.4\navailable compressors: lz4hc, zstd\n",
             "mkfs.erofs (erofs-utils) 1.8.6\n",
             "unknown tool\navailable compressors: lz4\n",

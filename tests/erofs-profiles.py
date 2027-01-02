@@ -85,9 +85,15 @@ def run(cli, mkfs, fsck, mkfs_sha, fsck_sha, work):
         "TMPDIR": str(work), "LC_ALL": "C", "TZ": "UTC",
     }
     assert Path(shutil.which("mkfs.erofs", path=env["PATH"])).resolve() == mkfs
-    assert invoke([mkfs, "-V"], env).splitlines()[0] in (
-        b"mkfs.erofs (erofs-utils) 1.8.6", b"mkfs.erofs (erofs-utils) 1.9.4"
+    mkfs_version = invoke([mkfs, "-V"], env).splitlines()[0]
+    assert mkfs_version in (
+        b"mkfs.erofs (erofs-utils) 1.8.6",
+        b"mkfs.erofs (erofs-utils) 1.8.6-g3689cbc2",
+        b"mkfs.erofs (erofs-utils) 1.9.4",
     )
+    assert invoke([fsck, "-V"], env).splitlines()[0] == mkfs_version.replace(
+        b"mkfs.erofs", b"fsck.erofs", 1
+    ), "mkfs/fsck version mismatch"
     manifest = work / "manifest.json"
     manifest.write_text(json.dumps(MANIFEST))
     source = work / "source"
