@@ -14,8 +14,11 @@ pub use device_access::{
 };
 mod explain;
 mod managed;
+mod portal_open;
 #[doc(hidden)]
 pub use managed::{ManagedInput, run_managed_pinned};
+#[doc(hidden)]
+pub use portal_open::{PortalOpenInput, ReviewedPortalOpen};
 mod system_apps;
 use bundle_core::{Permission, Result};
 use bundle_format::Package;
@@ -550,6 +553,7 @@ enum Launch<'a> {
     Run(&'a [std::ffi::OsString]),
     Managed(managed::Managed<'a>),
     Desktop(&'a [std::ffi::OsString]),
+    PortalOpen(&'a ReviewedPortalOpen),
     ChooseFile,
     OpenFile,
     OpenFilePath(Option<&'a std::ffi::OsStr>),
@@ -593,9 +597,9 @@ fn desktop_session() -> bool {
     present("WAYLAND_DISPLAY") || present("DISPLAY")
 }
 
-/// The live FileChooser transport exists only in an ordinary managed launch
-/// of an opted-in installed build. A direct package, embedded runtime or
-/// administrator admission must not accidentally inherit this new authority.
+/// Private portal authority is normally confined to an installed managed
+/// launch. Only shared-network directory mode also accepts the distinct
+/// trusted host portal opener; embedded/direct/system origins stay excluded.
 fn check_live_chooser_origin(
     package: &bundle_format::Package,
     action: &Action<'_>,
@@ -605,6 +609,9 @@ fn check_live_chooser_origin(
         && matches!(action, Action::GrantRequired)
     {
         return Err("shared-network FileChooser requires interactive network consent; bulk/default grants are unavailable".into());
+    }
+    if let Action::Launch(Launch::PortalOpen(open)) = action {
+        return open.check(package, admitted);
     }
     if !package.manifest.private_portal_enabled() || !matches!(action, Action::Launch(_)) {
         return Ok(());
@@ -795,7 +802,12 @@ fn launch(
     expected: Option<&str>,
     admission: Option<&system_apps::Admission>,
 ) -> Result<i32> {
-    if admission.is_some() && matches!(&action, Action::Launch(Launch::Managed(_))) {
+    if admission.is_some()
+        && matches!(
+            &action,
+            Action::Launch(Launch::Managed(_) | Launch::PortalOpen(_))
+        )
+    {
         return Err("managed applications cannot use system-slot admission".into());
     }
     // Capture genuine existing output before opening any snapshot/profile or
@@ -928,7 +940,7 @@ fn launch(
     // consent semantics. The legacy choose-file action is refused for a
     // nonempty system rule rather than falling into an alternate profile.
     let use_preapproval = admission.is_some()
-        && matches!(&action, Action::Launch(mode) if !matches!(mode, Launch::Run(_) | Launch::Managed(_) | Launch::ChooseFile));
+        && matches!(&action, Action::Launch(mode) if !matches!(mode, Launch::Run(_) | Launch::Managed(_) | Launch::PortalOpen(_) | Launch::ChooseFile));
     let mut shared = shared::acquire(
         file,
         |source, package| {
@@ -974,6 +986,7 @@ fn launch(
                         Launch::Run(_)
                         | Launch::Managed(_)
                         | Launch::Desktop(_)
+                        | Launch::PortalOpen(_)
                         | Launch::RequestOptional(_),
                     ) => {}
                 }
@@ -1217,7 +1230,14 @@ fn launch(
         )?
     };
     let launching_tree = package.filesystem == tree::NAME && matches!(&action, Action::Launch(_));
+    let portal_open = match &action {
+        Action::Launch(Launch::PortalOpen(open)) => Some(*open),
+        _ => None,
+    };
     let check_system = || -> Result<()> {
+        if let Some(open) = portal_open {
+            open.check(package, admission.is_some() || shared.system.is_some())?;
+        }
         if launching_tree {
             require_tree_launch_credentials()?;
             if shared.system.is_none() && !native_local {
@@ -1582,6 +1602,14 @@ fn launch(
             }
         },
         Launch::Desktop(args) => (args, desktop_consent()?),
+        Launch::PortalOpen(open) => {
+            // A portable host open never becomes saved-only when the initial
+            // interactive context disappears. Recheck around the real dialog.
+            open.check(package, shared.system.is_some())?;
+            let once = desktop_consent()?;
+            open.check(package, shared.system.is_some())?;
+            (&[][..], once)
+        }
         Launch::RequestOptional(_) => {
             let scope = optional.ok_or("missing validated optional permission")?;
             let required_once = desktop_consent()?;
@@ -2097,6 +2125,9 @@ fn launch(
                 required_signer,
                 before_publisher: check_system,
                 before_spawn: || {
+                    if let Some(open) = portal_open {
+                        open.check_eligible()?;
+                    }
                     require_tree_launch_credentials()?;
                     if let Some(admission) = admission {
                         admission.revalidate_metadata(file)?;
@@ -2118,6 +2149,9 @@ fn launch(
         serial_stdio,
         check_system,
         || {
+            if let Some(open) = portal_open {
+                open.check_eligible()?;
+            }
             if let Some(admission) = admission {
                 admission.revalidate_metadata(file)?;
             }

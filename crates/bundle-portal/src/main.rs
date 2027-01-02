@@ -16,7 +16,7 @@ fn open_regular(path: &Path) -> Result<File> {
     Ok(File::open(format!("/proc/self/fd/{}", pin.as_raw_fd()))?)
 }
 
-fn open_package(path: &Path) -> Result<i32> {
+fn open_package(path: &Path, input: bundle_runtime::PortalOpenInput) -> Result<i32> {
     // SAFETY: identity queries have no preconditions. The UI and app must
     // run in the ordinary user's session, never root or a mixed identity.
     if unsafe { libc::getuid() == 0 || libc::getuid() != libc::geteuid() } {
@@ -25,6 +25,11 @@ fn open_package(path: &Path) -> Result<i32> {
     let mut file = open_regular(path)?;
     let package = bundle_runtime::verify_snapshot(&mut file)?;
     let tree = package.filesystem == "tree-v1";
+    let portable = if package.manifest.live_file_chooser_shared_network_v1() {
+        Some(input.review(&package)?)
+    } else {
+        None
+    };
     if tree && package.publisher.is_none() {
         return Err("tree-v1 execution requires a signed package".into());
     }
@@ -35,7 +40,7 @@ fn open_package(path: &Path) -> Result<i32> {
         if !bundle_permissions::confirm_publisher(&package.manifest.id, publisher)? {
             return Err("publisher enrollment cancelled; no trust recorded".into());
         }
-        if tree {
+        if tree || portable.is_some() {
             // Confirmation concerns the original actual verified build,
             // not whatever currently occupies a pathname. Reverify a fresh
             // sealed snapshot from this same held FD after the dialog and
@@ -48,20 +53,33 @@ fn open_package(path: &Path) -> Result<i32> {
                 || reviewed.offset != package.offset
                 || reviewed.size != package.size
             {
-                return Err(
+                return Err(if portable.is_some() {
+                    "portable package changed during publisher confirmation; no trust recorded"
+                } else {
                     "tree-v1 package changed during publisher confirmation; no trust recorded"
-                        .into(),
-                );
+                }
+                .into());
+            }
+            if let Some(open) = &portable {
+                open.recheck(&reviewed)?;
             }
         }
         bundle_permissions::enroll_publisher_if_absent(&package.manifest.id, publisher)?;
     }
     bundle_runtime::require_trust(&package)?;
     bundle_runtime::require_tree_execution(&package)?;
-    bundle_runtime::run_desktop_expected(&mut file, &package.key())
+    if let Some(open) = portable {
+        open.run(&mut file)
+    } else {
+        bundle_runtime::run_desktop_expected(&mut file, &package.key())
+    }
 }
 
 fn main() -> Result<()> {
+    let input = std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "open")
+        .then(bundle_runtime::PortalOpenInput::capture);
     bundle_runtime::enter_if_helper()?;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
@@ -71,7 +89,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         [cmd, path] if cmd == "open" => {
-            let code = open_package(Path::new(path))?;
+            let code = open_package(Path::new(path), input.ok_or("missing host open input")?)?;
             std::process::exit(code)
         }
         _ => Err("usage: bundle-portal open FILE | serve | --version".into()),

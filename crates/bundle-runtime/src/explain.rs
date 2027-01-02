@@ -145,7 +145,8 @@ pub fn explain_permissions_with_scratch(
     let mut blockers = BTreeSet::new();
     if live_file_chooser {
         // These two explanation entry paths are direct/embedded and
-        // pinned-file, not the installed managed launcher. They are rejected
+        // pinned-file, not the installed managed launcher or trusted host
+        // MIME opener for shared-network directory mode. They are rejected
         // before acquiring a launch profile or prompting for consent.
         blockers.insert("live_file_chooser_managed_launch_required");
         if package.publisher.is_none() {
@@ -421,7 +422,11 @@ pub fn explain_permissions_with_scratch(
             row.fact = "dynamic_unchecked";
             row.effect = "unverified";
             row.reason_code = "live_file_chooser_confirmation_required";
-            row.detail = "A fresh request in an installed managed instance needs explicit user confirmation; neither the declaration nor a saved marker authorizes mounting previously selected content.";
+            row.detail = if manifest.live_file_chooser_shared_network_v1() {
+                "A fresh request in an installed managed or trusted host-opened instance needs explicit user confirmation; neither the declaration nor a saved marker authorizes mounting previously selected content."
+            } else {
+                "A fresh request in an installed managed instance needs explicit user confirmation; neither the declaration nor a saved marker authorizes mounting previously selected content."
+            };
             continue;
         }
         if unsigned_required_x11 && row.scope == Permission::X11.name() {

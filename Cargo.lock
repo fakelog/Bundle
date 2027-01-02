@@ -154,9 +154,13 @@ name = "bundle-portal"
 version = "0.4.1"
 dependencies = [
  "bundle-core",
+ "bundle-format",
+ "bundle-fs-erofs",
  "bundle-permissions",
  "bundle-runtime",
  "libc",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
