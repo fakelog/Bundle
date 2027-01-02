@@ -12,7 +12,13 @@ pub use device_access::{
     DeviceCandidate, DeviceInventory, change_named_device, device_inventory,
     device_inventory_pinned, grant_device_paths, grant_device_paths_conditional,
 };
+mod embedded_direct;
 mod explain;
+#[doc(hidden)]
+pub use embedded_direct::EmbeddedDirectInput;
+mod publisher_enrollment;
+#[doc(hidden)]
+pub use publisher_enrollment::ensure_reviewed_portable_publisher;
 mod managed;
 mod portal_open;
 #[doc(hidden)]
@@ -554,6 +560,7 @@ enum Launch<'a> {
     Managed(managed::Managed<'a>),
     Desktop(&'a [std::ffi::OsString]),
     PortalOpen(&'a ReviewedPortalOpen),
+    EmbeddedDirect(&'a embedded_direct::ReviewedEmbeddedDirect),
     ChooseFile,
     OpenFile,
     OpenFilePath(Option<&'a std::ffi::OsStr>),
@@ -599,7 +606,8 @@ fn desktop_session() -> bool {
 
 /// Private portal authority is normally confined to an installed managed
 /// launch. Only shared-network directory mode also accepts the distinct
-/// trusted host portal opener; embedded/direct/system origins stay excluded.
+/// trusted host portal opener or exact ordinary autonomous embedded origin;
+/// generic Desktop/Run and system origins stay excluded.
 fn check_live_chooser_origin(
     package: &bundle_format::Package,
     action: &Action<'_>,
@@ -611,6 +619,9 @@ fn check_live_chooser_origin(
         return Err("shared-network FileChooser requires interactive network consent; bulk/default grants are unavailable".into());
     }
     if let Action::Launch(Launch::PortalOpen(open)) = action {
+        return open.check(package, admitted);
+    }
+    if let Action::Launch(Launch::EmbeddedDirect(open)) = action {
         return open.check(package, admitted);
     }
     if !package.manifest.private_portal_enabled() || !matches!(action, Action::Launch(_)) {
@@ -784,6 +795,30 @@ fn embedded_action(args: &[std::ffi::OsString]) -> Action<'_> {
     }
 }
 
+/// Actual binary entrypoint: only a plain invocation of its own held ELF
+/// may select the new embedded lane. Keep all special/application arguments
+/// and other manifest modes on the preexisting generic route.
+#[doc(hidden)]
+pub fn run_embedded_entrypoint(
+    args: &[std::ffi::OsString],
+    direct: Option<EmbeddedDirectInput>,
+) -> Result<i32> {
+    let mut file = std::fs::File::open("/proc/self/exe")?;
+    if args.is_empty()
+        && let Some(input) = direct
+    {
+        let admission = system_apps::Admission::prepare(&file)?;
+        if admission.is_none() {
+            let observed = verify(&mut file)?;
+            if observed.manifest.live_file_chooser_shared_network_v1() {
+                return input.run(&mut file, &observed);
+            }
+        }
+        return launch(&mut file, embedded_action(args), None, admission.as_ref());
+    }
+    run_embedded(&mut file, args)
+}
+
 pub fn run_embedded(file: &mut std::fs::File, args: &[std::ffi::OsString]) -> Result<i32> {
     let action = embedded_action(args);
     // Admission is an execution boundary, not a restriction on withdrawal
@@ -805,7 +840,7 @@ fn launch(
     if admission.is_some()
         && matches!(
             &action,
-            Action::Launch(Launch::Managed(_) | Launch::PortalOpen(_))
+            Action::Launch(Launch::Managed(_) | Launch::PortalOpen(_) | Launch::EmbeddedDirect(_))
         )
     {
         return Err("managed applications cannot use system-slot admission".into());
@@ -940,7 +975,7 @@ fn launch(
     // consent semantics. The legacy choose-file action is refused for a
     // nonempty system rule rather than falling into an alternate profile.
     let use_preapproval = admission.is_some()
-        && matches!(&action, Action::Launch(mode) if !matches!(mode, Launch::Run(_) | Launch::Managed(_) | Launch::PortalOpen(_) | Launch::ChooseFile));
+        && matches!(&action, Action::Launch(mode) if !matches!(mode, Launch::Run(_) | Launch::Managed(_) | Launch::PortalOpen(_) | Launch::EmbeddedDirect(_) | Launch::ChooseFile));
     let mut shared = shared::acquire(
         file,
         |source, package| {
@@ -949,6 +984,9 @@ fn launch(
             let contract = package.manifest.profile_contract();
             let native_local = contract.requires_native_local();
             check_live_chooser_origin(package, &action, admission.is_some())?;
+            if let Action::Launch(Launch::EmbeddedDirect(open)) = &action {
+                open.check_source(source)?;
+            }
             if let Action::Launch(Launch::Managed(selected)) = &action {
                 selected.check(package)?;
             }
@@ -987,6 +1025,7 @@ fn launch(
                         | Launch::Managed(_)
                         | Launch::Desktop(_)
                         | Launch::PortalOpen(_)
+                        | Launch::EmbeddedDirect(_)
                         | Launch::RequestOptional(_),
                     ) => {}
                 }
@@ -1234,7 +1273,15 @@ fn launch(
         Action::Launch(Launch::PortalOpen(open)) => Some(*open),
         _ => None,
     };
+    let embedded_direct = match &action {
+        Action::Launch(Launch::EmbeddedDirect(open)) => Some(*open),
+        _ => None,
+    };
     let check_system = || -> Result<()> {
+        if let Some(open) = embedded_direct {
+            open.check_source(file)?;
+            open.check(package, admission.is_some() || shared.system.is_some())?;
+        }
         if let Some(open) = portal_open {
             open.check(package, admission.is_some() || shared.system.is_some())?;
         }
@@ -1605,6 +1652,12 @@ fn launch(
         Launch::PortalOpen(open) => {
             // A portable host open never becomes saved-only when the initial
             // interactive context disappears. Recheck around the real dialog.
+            open.check(package, shared.system.is_some())?;
+            let once = desktop_consent()?;
+            open.check(package, shared.system.is_some())?;
+            (&[][..], once)
+        }
+        Launch::EmbeddedDirect(open) => {
             open.check(package, shared.system.is_some())?;
             let once = desktop_consent()?;
             open.check(package, shared.system.is_some())?;
@@ -2125,6 +2178,9 @@ fn launch(
                 required_signer,
                 before_publisher: check_system,
                 before_spawn: || {
+                    if let Some(open) = embedded_direct {
+                        open.check_eligible()?;
+                    }
                     if let Some(open) = portal_open {
                         open.check_eligible()?;
                     }
@@ -2149,6 +2205,9 @@ fn launch(
         serial_stdio,
         check_system,
         || {
+            if let Some(open) = embedded_direct {
+                open.check_eligible()?;
+            }
             if let Some(open) = portal_open {
                 open.check_eligible()?;
             }
@@ -2249,6 +2308,10 @@ mod tests {
 
     #[test]
     fn embedded_execution_preserves_application_arguments_and_control_switches() {
+        let ordinary = ["--workspace".into(), "project".into()];
+        assert!(
+            matches!(embedded_action(&ordinary), Action::Launch(Launch::Desktop(args)) if args == &ordinary)
+        );
         assert!(matches!(
             embedded_action(&[]),
             Action::Launch(Launch::Desktop([]))

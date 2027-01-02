@@ -19,24 +19,13 @@ impl PortalOpenInput {
     /// Review the already verified snapshot before any publisher dialog.
     /// This does not enroll a publisher, create a profile, or grant access.
     pub fn review(self, package: &Package) -> Result<ReviewedPortalOpen> {
-        let origin = ReviewedPortalOpen {
-            input: self.0,
-            id: package.manifest.id.clone(),
-            digest: package.digest,
-            publisher: package
-                .publisher
-                .ok_or("shared-network FileChooser requires a signed, locally trusted publisher")?,
-            filesystem: package.filesystem,
-            offset: package.offset,
-            size: package.size,
-        };
-        origin.check(package, false)?;
-        Ok(origin)
+        Ok(ReviewedPortalOpen(PortableReview::new(self.0, package)?))
     }
 }
 
-#[doc(hidden)]
-pub struct ReviewedPortalOpen {
+/// Exact reviewed package and initial input observation, shared by two
+/// distinct runtime launch origins. It conveys no publisher or portal grant.
+pub(super) struct PortableReview {
     input: ManagedInput,
     id: String,
     digest: [u8; 32],
@@ -46,10 +35,26 @@ pub struct ReviewedPortalOpen {
     size: u64,
 }
 
-impl ReviewedPortalOpen {
+impl PortableReview {
+    pub(super) fn new(input: ManagedInput, package: &Package) -> Result<Self> {
+        let reviewed = Self {
+            input,
+            id: package.manifest.id.clone(),
+            digest: package.digest,
+            publisher: package
+                .publisher
+                .ok_or("shared-network FileChooser requires a signed, locally trusted publisher")?,
+            filesystem: package.filesystem,
+            offset: package.offset,
+            size: package.size,
+        };
+        reviewed.check(package, false)?;
+        Ok(reviewed)
+    }
+
     fn check_identity(&self, package: &Package, admitted: bool) -> Result<()> {
         if admitted || !package.manifest.live_file_chooser_shared_network_v1() {
-            return Err("portable host open is available only for shared-network FileChooser without system admission".into());
+            return Err("portable open is available only for shared-network FileChooser without system admission".into());
         }
         if self.id != package.manifest.id
             || self.digest != package.digest
@@ -73,6 +78,19 @@ impl ReviewedPortalOpen {
     pub(super) fn check(&self, package: &Package, admitted: bool) -> Result<()> {
         self.check_identity(package, admitted)?;
         self.check_eligible()
+    }
+}
+
+#[doc(hidden)]
+pub struct ReviewedPortalOpen(PortableReview);
+
+impl ReviewedPortalOpen {
+    pub(super) fn check_eligible(&self) -> Result<()> {
+        self.0.check_eligible()
+    }
+
+    pub(super) fn check(&self, package: &Package, admitted: bool) -> Result<()> {
+        self.0.check(package, admitted)
     }
 
     /// The host opener revalidates a fresh verified snapshot after any
@@ -113,9 +131,55 @@ mod tests {
     }
 
     #[test]
+    fn embedded_variant_rejects_system_admission_and_changed_review_before_eligibility() {
+        let mut package = package();
+        let reviewed = PortableReview {
+            input: ManagedInput::capture(),
+            id: package.manifest.id.clone(),
+            digest: package.digest,
+            publisher: package.publisher.unwrap(),
+            filesystem: package.filesystem,
+            offset: package.offset,
+            size: package.size,
+        };
+        assert!(reviewed.check_identity(&package, false).is_ok());
+        let direct = crate::embedded_direct::ReviewedEmbeddedDirect::new(reviewed);
+        let action = Action::Launch(Launch::EmbeddedDirect(&direct));
+        assert!(
+            crate::check_live_chooser_origin(&package, &action, true)
+                .unwrap_err()
+                .to_string()
+                .contains("without system admission")
+        );
+        package.digest[0] ^= 1;
+        assert!(
+            crate::check_live_chooser_origin(&package, &action, false)
+                .unwrap_err()
+                .to_string()
+                .contains("changed after review")
+        );
+        package.digest[0] ^= 1;
+        package.publisher = None;
+        assert!(
+            crate::check_live_chooser_origin(&package, &action, false)
+                .unwrap_err()
+                .to_string()
+                .contains("changed after review")
+        );
+        package.publisher = Some([7; 32]);
+        package.manifest.live_file_chooser = Some(bundle_core::LiveFileChooser::DirectoryWriteV1);
+        assert!(
+            crate::check_live_chooser_origin(&package, &action, false)
+                .unwrap_err()
+                .to_string()
+                .contains("only for shared-network")
+        );
+    }
+
+    #[test]
     fn portable_origin_pins_exact_mode_artifact_and_publisher() {
         let mut package = package();
-        let origin = ReviewedPortalOpen {
+        let origin = PortableReview {
             input: ManagedInput::capture(),
             id: package.manifest.id.clone(),
             digest: package.digest,
@@ -146,13 +210,14 @@ mod tests {
         package.manifest.id = "org.example.Other".into();
         assert!(origin.check_identity(&package, false).is_err());
         package.manifest.id = origin.id.clone();
+        let origin = ReviewedPortalOpen(origin);
         for mode in [
             None,
             Some(bundle_core::LiveFileChooser::DirectoryWriteV1),
             Some(bundle_core::LiveFileChooser::FilesV1),
         ] {
             package.manifest.live_file_chooser = mode;
-            assert!(origin.check_identity(&package, false).is_err());
+            assert!(origin.0.check_identity(&package, false).is_err());
             assert!(
                 crate::check_live_chooser_origin(
                     &package,

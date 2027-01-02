@@ -2,9 +2,13 @@ fn main() -> bundle_core::Result<()> {
     // Keep the capability note linked even with section GC/LTO. This is
     // a format capability marker, not an authenticity or ABI claim.
     std::hint::black_box(&TREE_V1_NOTE);
+    let direct = std::env::args_os()
+        .nth(1)
+        .is_none()
+        .then(bundle_runtime::EmbeddedDirectInput::capture);
     bundle_runtime::enter_if_helper()?;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let code = bundle_runtime::run_embedded(&mut std::fs::File::open("/proc/self/exe")?, &args)?;
+    let code = bundle_runtime::run_embedded_entrypoint(&args, direct)?;
     std::process::exit(code)
 }
 

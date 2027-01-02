@@ -90,8 +90,9 @@ pub use account::{account_home, account_home_path, managed_data_home};
 pub mod instances;
 pub mod live_control;
 mod portal;
+pub use portal::confirm_publisher;
 #[cfg(feature = "portal-service")]
-pub use portal::{confirm_publisher, serve_portal};
+pub use portal::serve_portal;
 mod prompt;
 #[doc(hidden)]
 pub use prompt::live_file_chooser;

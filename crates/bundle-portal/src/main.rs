@@ -30,6 +30,12 @@ fn open_package(path: &Path, input: bundle_runtime::PortalOpenInput) -> Result<i
     } else {
         None
     };
+    if let Some(open) = portable {
+        bundle_runtime::ensure_reviewed_portable_publisher(&mut file, &package, |_, reviewed| {
+            open.recheck(reviewed)
+        })?;
+        return open.run(&mut file);
+    }
     if tree && package.publisher.is_none() {
         return Err("tree-v1 execution requires a signed package".into());
     }
@@ -40,7 +46,7 @@ fn open_package(path: &Path, input: bundle_runtime::PortalOpenInput) -> Result<i
         if !bundle_permissions::confirm_publisher(&package.manifest.id, publisher)? {
             return Err("publisher enrollment cancelled; no trust recorded".into());
         }
-        if tree || portable.is_some() {
+        if tree {
             // Confirmation concerns the original actual verified build,
             // not whatever currently occupies a pathname. Reverify a fresh
             // sealed snapshot from this same held FD after the dialog and
@@ -53,26 +59,17 @@ fn open_package(path: &Path, input: bundle_runtime::PortalOpenInput) -> Result<i
                 || reviewed.offset != package.offset
                 || reviewed.size != package.size
             {
-                return Err(if portable.is_some() {
-                    "portable package changed during publisher confirmation; no trust recorded"
-                } else {
+                return Err(
                     "tree-v1 package changed during publisher confirmation; no trust recorded"
-                }
-                .into());
-            }
-            if let Some(open) = &portable {
-                open.recheck(&reviewed)?;
+                        .into(),
+                );
             }
         }
         bundle_permissions::enroll_publisher_if_absent(&package.manifest.id, publisher)?;
     }
     bundle_runtime::require_trust(&package)?;
     bundle_runtime::require_tree_execution(&package)?;
-    if let Some(open) = portable {
-        open.run(&mut file)
-    } else {
-        bundle_runtime::run_desktop_expected(&mut file, &package.key())
-    }
+    bundle_runtime::run_desktop_expected(&mut file, &package.key())
 }
 
 fn main() -> Result<()> {

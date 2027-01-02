@@ -235,7 +235,6 @@ async fn confirm_once(
 
 /// Trusted host opener asks the user to independently verify a new publisher
 /// fingerprint. No approval or pin is created by the portal itself.
-#[cfg(feature = "portal-service")]
 pub fn confirm_publisher(app_id: &str, fingerprint: &[u8; 32]) -> Result<bool> {
     let hex: String = fingerprint.iter().map(|b| format!("{b:02x}")).collect();
     let body = format!(

@@ -144,10 +144,10 @@ pub fn explain_permissions_with_scratch(
     let unsigned_required_pcsc = package.publisher.is_none() && manifest.required(Permission::Pcsc);
     let mut blockers = BTreeSet::new();
     if live_file_chooser {
-        // These two explanation entry paths are direct/embedded and
-        // pinned-file, not the installed managed launcher or trusted host
-        // MIME opener for shared-network directory mode. They are rejected
-        // before acquiring a launch profile or prompting for consent.
+        // Generic direct/embedded and pinned-file entry paths remain
+        // rejected. The narrow current-runtime plain embedded exception
+        // for shared-network mode is projected separately below; this
+        // inspector cannot authenticate an actual executable or its stdin.
         blockers.insert("live_file_chooser_managed_launch_required");
         if package.publisher.is_none() {
             blockers.insert("live_file_chooser_signed_publisher_required");
@@ -527,7 +527,16 @@ pub fn explain_permissions_with_scratch(
         }
     }
     let mut direct = blockers.clone();
+    let mut direct_unknowns = unknowns.clone();
     let mut pinned = blockers;
+    if manifest.live_file_chooser_shared_network_v1() {
+        direct.remove("live_file_chooser_managed_launch_required");
+        direct_unknowns.insert("embedded_plain_launch_origin_and_input_unchecked");
+        runtime_unchecked.insert("portable_publisher_confirmation_and_shared_network_consent");
+        if !host.graphical_session_cue {
+            direct.insert("portable_shared_network_requires_graphical_session");
+        }
+    }
     let mut consent = None;
     if pending {
         pinned.insert("required_pending_no_prompt");
@@ -572,7 +581,7 @@ pub fn explain_permissions_with_scratch(
         publisher_status,
         host_candidates: host,
         entry_paths: EntryPaths {
-            direct: finish(direct, &unknowns, consent),
+            direct: finish(direct, &direct_unknowns, consent),
             pinned: finish(pinned, &unknowns, None),
         },
         permissions: rows,
