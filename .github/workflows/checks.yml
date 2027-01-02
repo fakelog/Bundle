@@ -23,25 +23,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        gate: [native, musl, headless, portability-headless]
+        gate: [native, musl, headless, headless-operations, portability-headless]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+      - name: Refresh system package index
+        run: sudo apt-get update
       - name: Install desktop registration prerequisites for native launcher tests
         if: matrix.gate == 'native'
         run: |
-          sudo apt-get update
           sudo apt-get install --yes --no-install-recommends desktop-file-utils shared-mime-info
       - name: Install system prerequisites for headless integration
-        if: matrix.gate == 'headless' || matrix.gate == 'portability-headless'
+        if: matrix.gate == 'headless' || matrix.gate == 'headless-operations' || matrix.gate == 'portability-headless'
         run: |
-          sudo apt-get update
           sudo apt-get install --yes --no-install-recommends openssl erofs-utils desktop-file-utils shared-mime-info qt6-base-dev qt6-qpa-plugins
       - name: Install musl linker tools
         if: matrix.gate == 'musl' || matrix.gate == 'portability-headless'
         run: |
-          sudo apt-get update
           sudo apt-get install --yes --no-install-recommends musl-tools binutils
       - name: Select pinned toolchain
         run: |

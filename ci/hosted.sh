@@ -3,6 +3,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ $(id -u) != 0 ]] || { echo 'Run checks as a regular user' >&2; exit 2; }
+headless_build() {
+    cargo build --workspace --locked
+    # The GUI Makefile expects its CLI sibling under the repository target/.
+    [[ $(realpath -m "${CARGO_TARGET_DIR:-target}") == "$PWD/target" ]] ||
+        { echo 'headless gate requires the default target directory' >&2; exit 2; }
+}
 case "${1:-}" in
     native)
         cargo fmt --all -- --check
@@ -19,11 +25,9 @@ case "${1:-}" in
         cat "$temp/build/build.json"
         ;;
     headless)
-        cargo build --workspace --locked
-        # The GUI Makefile expects its CLI sibling under the repository target/.
-        [[ $(realpath -m "${CARGO_TARGET_DIR:-target}") == "$PWD/target" ]] ||
-            { echo 'headless gate requires the default target directory' >&2; exit 2; }
-        make -C gui all manager-test operations-test check-workspace-manager check-live-filechooser-manager check-live-grants-manager
+        headless_build
+        make -C gui -j2 all manager-test workspace-manager-test live-filechooser-manager-test live-grants-manager-test
+        make -C gui -j1 check-workspace-manager check-live-filechooser-manager check-live-grants-manager
         # QSaveFile on synthetic local files, not graphical portal/FUSE acceptance.
         python3 tests/live-atomic-save-component.py
         bash ci/headless.sh "$PWD/target/debug"
@@ -33,9 +37,13 @@ case "${1:-}" in
         python3 tests/migration-interoperability-headless.py "$PWD/target/debug/bundle"
         bash tests/desktop-registration.sh
         bash tests/manager.sh "$PWD/target/debug/bundle" --offscreen
-        bash tests/manager-operations.sh "$PWD/target/debug/bundle"
         bash tests/managed-profile.sh "$PWD/target/debug/bundle"
         bash tests/managed-backup.sh "$PWD/target/debug/bundle"
+        ;;
+    headless-operations)
+        headless_build
+        make -C gui -j2 all operations-test
+        bash tests/manager-operations.sh "$PWD/target/debug/bundle"
         bash ci/kit-smoke.sh "$PWD/target/debug/bundle"
         evidence=$(mktemp -d)
         trap 'rm -rf -- "$evidence"' EXIT
@@ -58,5 +66,5 @@ case "${1:-}" in
         # Keep the status distinction visible in hosted logs.
         cat "$work/headless.json"
         ;;
-    *) echo "Usage: $0 native|musl|headless|portability-headless" >&2; exit 2 ;;
+    *) echo "Usage: $0 native|musl|headless|headless-operations|portability-headless" >&2; exit 2 ;;
 esac
