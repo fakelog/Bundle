@@ -53,3 +53,49 @@ jobs:
           cargo -V
       - name: Run as ordinary user
         run: bash ci/hosted.sh "${{ matrix.gate }}"
+      # Keep the existing portability kit's clean-checkout evidence intact:
+      # the additional source checkout occurs only after that gate succeeds.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        if: matrix.gate == 'portability-headless'
+        with:
+          repository: erofs/erofs-utils
+          ref: 3689cbc2349bff05807d2f939146e92eb1bfaea1 # v1.8.6
+          path: .ci-sources/erofs-utils
+          persist-credentials: false
+      - name: Install native EROFS profile test build prerequisites
+        if: matrix.gate == 'portability-headless'
+        run: |
+          sudo apt-get install --yes --no-install-recommends \
+            build-essential pkg-config autoconf automake libtool uuid-dev \
+            liblz4-dev liblzma-dev zlib1g-dev libzstd-dev
+      - name: Verify native EROFS compression profiles (no mount)
+        if: matrix.gate == 'portability-headless'
+        run: |
+          set -euo pipefail
+          source="$GITHUB_WORKSPACE/.ci-sources/erofs-utils"
+          [[ "$(git -C "$source" rev-parse HEAD)" == 3689cbc2349bff05807d2f939146e92eb1bfaea1 ]]
+          [[ -z "$(git -C "$source" status --porcelain)" ]]
+          tools=$(mktemp -d "$RUNNER_TEMP/erofs-tools.XXXXXX")
+          trap 'rm -rf -- "$tools"' EXIT
+          (
+            cd "$source"
+            ./autogen.sh
+            ./configure --prefix="$tools" --enable-multithreading --with-libzstd=yes --disable-fuse
+            make -j"$(nproc)"
+            make install
+          )
+          mkfs="$tools/bin/mkfs.erofs"
+          fsck="$tools/bin/fsck.erofs"
+          version=$("$mkfs" -V)
+          printf '%s\n' "$version"
+          [[ "${version%%$'\n'*}" == "mkfs.erofs (erofs-utils) 1.8.6" ]]
+          grep -Eq '^available compressors: ([^,]+, )*lz4(, |$)' <<< "$version"
+          version=$("$fsck" -V)
+          printf '%s\n' "$version"
+          [[ "${version%%$'\n'*}" == "fsck.erofs (erofs-utils) 1.8.6" ]]
+          # These hashes bind this source-built tool pair to the test. They
+          # are not claims of byte-identical Debian package provenance.
+          mkfs_sha=$(sha256sum "$mkfs"); mkfs_sha=${mkfs_sha%% *}
+          fsck_sha=$(sha256sum "$fsck"); fsck_sha=${fsck_sha%% *}
+          python3 -B tests/erofs-profiles.py "$PWD/target/debug/bundle" \
+            --mkfs "$mkfs" --fsck "$fsck" --mkfs-sha256 "$mkfs_sha" --fsck-sha256 "$fsck_sha"
