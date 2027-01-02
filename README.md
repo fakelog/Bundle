@@ -870,7 +870,9 @@ bundle import-appimage Program.AppImage --manifest app.toml -o Program.bundle
 
 ## SquashFS и DwarFS вместо EROFS
 
-EROFS остаётся форматом по умолчанию. Чтобы упаковать в сжатый SquashFS,
+EROFS остаётся форматом по умолчанию. Для явного манифеста доступны
+[опциональные нативные профили LZ4 и LZ4 с дедупликацией](docs/erofs.md#опциональное-сжатие-authored-пакета).
+Чтобы упаковать в сжатый SquashFS,
 нужен `mksquashfs` из `squashfs-tools`. Для проверки содержимого и запуска
 нужен `squashfuse_ll` из `squashfuse`. Драйвер работает в той же внешней
 изоляции, что и EROFS; песочница приложения не меняется.

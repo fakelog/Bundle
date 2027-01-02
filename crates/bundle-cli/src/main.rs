@@ -16,7 +16,7 @@ mod tree_author;
 use bundle_core::{Manifest, Permission, Result};
 use bundle_format::assemble;
 use bundle_fs::FilesystemBackend;
-use bundle_fs_erofs::Erofs;
+use bundle_fs_erofs::{Erofs, ErofsProfile};
 use bundle_runtime::verify;
 use std::{
     env,
@@ -432,12 +432,18 @@ struct Reproducible {
     mkfs_sha256: String,
 }
 
-fn authored_pack_options(
-    args: &[OsString],
-) -> Result<(&Path, Option<Reproducible>, &'static dyn FilesystemBackend)> {
+struct AuthoredPackOptions<'a> {
+    dest: &'a Path,
+    repro: Option<Reproducible>,
+    backend: &'static dyn FilesystemBackend,
+    profile: Option<ErofsProfile>,
+}
+
+fn authored_pack_options(args: &[OsString]) -> Result<AuthoredPackOptions<'_>> {
     let (mut output, mut epoch, mut digest) = (None, None, None);
     let mut backend = None;
     let mut reproducible = false;
+    let mut erofs_profile = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if arg == "-o" && output.is_none() {
@@ -449,6 +455,10 @@ fn authored_pack_options(
             } else {
                 bundle_runtime::filesystem(name)?
             });
+        } else if arg == "--erofs-profile" && erofs_profile.is_none() {
+            erofs_profile = Some(ErofsProfile::parse(text(
+                args.next().ok_or("missing EROFS profile")?,
+            )?)?);
         } else if arg == "--reproducible" && !reproducible {
             reproducible = true;
         } else if arg == "--source-date-epoch" && epoch.is_none() {
@@ -481,7 +491,15 @@ fn authored_pack_options(
     if options.is_some() && backend.name() != "erofs" {
         return Err("reproducible packing requires EROFS".into());
     }
-    Ok((output.ok_or("missing -o OUTPUT")?, options, backend))
+    if erofs_profile.is_some() && (backend.name() != "erofs" || options.is_some()) {
+        return Err("EROFS compression profile requires EROFS without reproducible options".into());
+    }
+    Ok(AuthoredPackOptions {
+        dest: output.ok_or("missing -o OUTPUT")?,
+        repro: options,
+        backend,
+        profile: erofs_profile,
+    })
 }
 
 fn pack_with(
@@ -491,6 +509,20 @@ fn pack_with(
     backend: &dyn FilesystemBackend,
     repro: Option<&Reproducible>,
 ) -> Result<()> {
+    pack_with_profile(root, manifest, dest, backend, repro, None)
+}
+
+fn pack_with_profile(
+    root: &Path,
+    manifest: Manifest,
+    dest: &Path,
+    backend: &dyn FilesystemBackend,
+    repro: Option<&Reproducible>,
+    erofs_profile: Option<ErofsProfile>,
+) -> Result<()> {
+    if erofs_profile.is_some() && (backend.name() != "erofs" || repro.is_some()) {
+        return Err("EROFS compression profile requires EROFS without reproducible options".into());
+    }
     if backend.id() == bundle_fs::tree::ID {
         if backend.name() != bundle_fs::tree::NAME || repro.is_some() {
             return Err("tree-v1 requires the explicit manifest authoring route without EROFS reproducible options".into());
@@ -516,6 +548,8 @@ fn pack_with(
     let image = temp.path().join("image");
     if let Some(r) = repro {
         Erofs::pack_reproducible(&root, &image, r.epoch, &r.mkfs_sha256)?;
+    } else if let Some(profile) = erofs_profile {
+        Erofs::pack_profile(&root, &image, profile)?;
     } else {
         backend.pack(&root, &image)?;
     }
@@ -546,7 +580,7 @@ const HELP: &str = "Bundle — Linux application containers
   bundle sdk migrate --help
   bundle lint APPDIR [--id ID]
   bundle pack APPDIR -o OUTPUT [network] [wayland] [--device=dri] [audio] [documents] [notifications]
-  bundle pack PAYLOAD --manifest FILE [--filesystem erofs|squashfs|dwarfs|tree-v1] -o OUTPUT [--reproducible --source-date-epoch SECONDS --mkfs-sha256 DIGEST]
+  bundle pack PAYLOAD --manifest FILE [--filesystem erofs|squashfs|dwarfs|tree-v1] -o OUTPUT [--erofs-profile lz4|lz4-dedupe | --reproducible --source-date-epoch SECONDS --mkfs-sha256 DIGEST]
   bundle pack PAYLOAD ID ENTRY OUTPUT [network] [wayland] [--device=dri] [audio] [documents] [notifications]
   bundle sign FILE PRIVATE.pem -o OUTPUT
   bundle trust ID PUBLIC.pem
@@ -831,13 +865,19 @@ fn main() -> Result<()> {
         [cmd, root] if cmd == "lint" => lint(root.as_ref(), "org.example.Preview")?,
         [cmd, root, flag, id] if cmd == "lint" && flag == "--id" => lint(root.as_ref(), text(id)?)?,
         [cmd, root, flag, file, options @ ..] if cmd == "pack" && flag == "--manifest" => {
-            let (dest, repro, backend) = authored_pack_options(options)?;
-            pack_with(
+            let AuthoredPackOptions {
+                dest,
+                repro,
+                backend,
+                profile,
+            } = authored_pack_options(options)?;
+            pack_with_profile(
                 root.as_ref(),
                 read_manifest(file.as_ref())?,
                 dest,
                 backend,
                 repro.as_ref(),
+                profile,
             )?
         }
         [cmd, root, flag, dest, requests @ ..] if cmd == "pack" && flag == "-o" => {
@@ -898,15 +938,29 @@ mod tests {
     fn authored_pack_requires_complete_unambiguous_options() {
         let sha = "89ab".repeat(16);
         let opts = |s: &str| s.split_whitespace().map(OsString::from).collect::<Vec<_>>();
-        assert!(authored_pack_options(&opts("-o dest")).unwrap().1.is_none());
+        let default_args = opts("-o dest");
+        let default = authored_pack_options(&default_args).unwrap();
+        assert!(default.repro.is_none() && default.profile.is_none());
+        assert_eq!(default.backend.name(), "erofs");
+        for (name, expected) in [
+            ("lz4", ErofsProfile::Lz4),
+            ("lz4-dedupe", ErofsProfile::Lz4Dedupe),
+        ] {
+            let profile_args = opts(&format!("-o dest --erofs-profile {name}"));
+            let parsed = authored_pack_options(&profile_args).unwrap();
+            assert!(parsed.repro.is_none());
+            assert_eq!(parsed.backend.name(), "erofs");
+            assert_eq!(parsed.profile, Some(expected));
+        }
         let valid = opts(&format!(
             "--mkfs-sha256 {sha} -o dest --source-date-epoch 0 --reproducible"
         ));
-        let (dest, config, backend) = authored_pack_options(&valid).unwrap();
-        assert_eq!(backend.name(), "erofs");
-        let config = config.unwrap();
+        let parsed = authored_pack_options(&valid).unwrap();
+        assert!(parsed.profile.is_none());
+        assert_eq!(parsed.backend.name(), "erofs");
+        let config = parsed.repro.unwrap();
         assert_eq!(
-            (dest, config.epoch, config.mkfs_sha256),
+            (parsed.dest, config.epoch, config.mkfs_sha256),
             (Path::new("dest"), 0, sha.clone())
         );
         for s in [
@@ -924,6 +978,13 @@ mod tests {
             "-o dest --filesystem unknown",
             "-o dest --filesystem erofs --filesystem squashfs",
             "-o dest --reproducible --reproducible",
+            "-o dest --erofs-profile",
+            "-o dest --erofs-profile lz4hc",
+            "-o dest --erofs-profile dedupe",
+            "-o dest --erofs-profile lz4 --erofs-profile lz4-dedupe",
+            "-o dest --erofs-profile lz4 --filesystem squashfs",
+            "-o dest --erofs-profile lz4 --filesystem dwarfs",
+            "-o dest --erofs-profile lz4 --filesystem tree-v1",
         ] {
             assert!(authored_pack_options(&opts(s)).is_err(), "{s}");
         }
@@ -932,6 +993,7 @@ mod tests {
             "--reproducible",
             "--source-date-epoch 1",
             &format!("--mkfs-sha256 {sha}"),
+            "--erofs-profile lz4",
         ] {
             let mut args = valid.clone();
             args.extend(opts(extra));

@@ -1,6 +1,8 @@
+mod profile;
 mod reproducible;
 use bundle_core::Result;
 use bundle_fs::FilesystemBackend;
+pub use profile::ErofsProfile;
 use std::{io::Read, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
 pub struct Erofs;
