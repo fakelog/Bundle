@@ -51,5 +51,148 @@ jobs:
           esac
           rustc -vV
           cargo -V
+      - name: Prepare optional local compiler cache
+        id: compiler-cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && (matrix.gate == 'native' || matrix.gate == 'headless-operations')
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          CACHE_GATE: ${{ matrix.gate }}
+        run: |
+          set -euo pipefail
+          started=$(date +%s)
+          # Use Ubuntu's signed package repository, not a moving downloaded binary.
+          # An unavailable or incompatible cache must not replace the real gate.
+          sudo apt-get install --yes --no-install-recommends sccache
+          [[ -x /usr/bin/sccache ]]
+          /usr/bin/sccache --version
+          # Do not inherit an unrelated sccache configuration/backend.
+          if compgen -e | grep '^SCCACHE_' >/dev/null; then
+            echo "Unexpected inherited sccache configuration; skipping cache" >&2
+            exit 1
+          fi
+          (
+            probe=$(mktemp -d "$RUNNER_TEMP/bundle-sccache-probe.XXXXXXXX")
+            stop_probe() {
+              /usr/bin/sccache --stop-server >/dev/null 2>&1 || true
+              rm -rf -- "$probe"
+            }
+            trap stop_probe EXIT
+            # The probe gets its own local cache, not a remote cache/token backend.
+            export SCCACHE_DIR="$probe/cache" SCCACHE_CACHE_SIZE=64M SCCACHE_CONF=/dev/null
+            export CARGO_INCREMENTAL=0 RUSTC_WRAPPER=/usr/bin/sccache
+            export CARGO_TARGET_DIR="$probe/target"
+            /usr/bin/sccache --start-server
+            cargo new --lib --vcs none --name bundle_cache_probe "$probe/crate"
+            (
+              cd "$probe/crate"
+              cargo generate-lockfile --offline
+              cargo build --offline --locked
+              rm -rf -- "$CARGO_TARGET_DIR"
+              cargo build --offline --locked
+              cargo test --offline --locked --no-run
+              if [[ "$CACHE_GATE" == native ]]; then
+                cargo clippy --offline --locked --all-targets -- -D warnings
+              fi
+            )
+            stats=$(/usr/bin/sccache --show-stats)
+            printf '%s\n' "$stats"
+            # Require an actual cache hit with the installed Rust/compiler pair.
+            awk '/^Cache hits[[:space:]]+[0-9]+[[:space:]]*$/ && $NF>0 { hit=1 } END { exit !hit }' <<<"$stats"
+            /usr/bin/sccache --stop-server
+            rm -rf -- "$probe"
+            trap - EXIT
+          )
+          # Fingerprint the *installed* runner ABI, toolchain, lock/manifest
+          # graph and build settings; never dump the environment or cache source.
+          fingerprint=$(
+            {
+              printf '%s\n' "$CACHE_GATE" "${ImageOS:-unknown}" "${ImageVersion:-unknown}" "dev/test/check" "CARGO_INCREMENTAL=0"
+              rustc -vV
+              cargo -V
+              rustup target list --installed | LC_ALL=C sort
+              /usr/bin/sccache --version
+              cc --version
+              ld --version
+              dpkg-query -W -f='${binary:Package}=${Version}\n' | LC_ALL=C sort
+              sha256sum Cargo.lock Cargo.toml .github/workflows/checks.yml ci/hosted.sh ci/runtime-framework-check.sh gui/Makefile
+              find crates -type f -name Cargo.toml -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
+              # Explicit compiler/build configuration only (no credentials).
+              # Hash values without printing them to logs.
+              while IFS= read -r name; do
+                case "$name" in
+                  RUSTFLAGS|RUSTDOCFLAGS|RUSTC|RUSTC_WORKSPACE_WRAPPER|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_TARGET|CARGO_TARGET_DIR|CARGO_TARGET_*_LINKER|CARGO_TARGET_*_RUSTFLAGS|CARGO_PROFILE_*|CC|CXX|AR|CFLAGS|CXXFLAGS|CPPFLAGS|LDFLAGS|PKG_CONFIG_PATH|SOURCE_DATE_EPOCH)
+                    printf '%s\0%s\0' "$name" "${!name}"
+                    ;;
+                esac
+              done < <(compgen -e | LC_ALL=C sort)
+            } | sha256sum | cut -d' ' -f1
+          )
+          [[ "$fingerprint" =~ ^[0-9a-f]{64}$ ]]
+          dir="$RUNNER_TEMP/bundle-sccache-$CACHE_GATE"
+          mkdir -m 700 -- "$dir"
+          printf 'dir=%s\nkey=bundle-sccache-v1-%s-%s-%s-%s\nready=true\nrestore_started=%s\n' \
+            "$dir" "$RUNNER_OS" "$RUNNER_ARCH" "$CACHE_GATE" "$fingerprint" "$(date +%s)" >> "$GITHUB_OUTPUT"
+          printf 'Compiler cache setup/probe: %ss\n' "$(( $(date +%s) - started ))"
+      - name: Restore local compiler cache
+        id: compiler-restore
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.ready == 'true'
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ steps.compiler-cache.outputs.dir }}
+          key: ${{ steps.compiler-cache.outputs.key }}
+      - name: Enable restored compiler cache
+        id: compiler-enable
+        if: steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.ready == 'true' && steps.compiler-restore.outcome == 'success'
+          && (steps.compiler-restore.outputs.cache-matched-key == '' || steps.compiler-restore.outputs.cache-matched-key == steps.compiler-cache.outputs.key)
+        continue-on-error: true
+        env:
+          SCCACHE_DIR: ${{ steps.compiler-cache.outputs.dir }}
+          SCCACHE_CACHE_SIZE: 512M
+          SCCACHE_CONF: /dev/null
+          CACHE_HIT: ${{ steps.compiler-restore.outputs.cache-hit }}
+          RESTORE_STARTED: ${{ steps.compiler-cache.outputs.restore_started }}
+        run: |
+          set -euo pipefail
+          printf 'Compiler cache restore interval: %ss (exact hit: %s)\n' \
+            "$(( $(date +%s) - RESTORE_STARTED ))" "${CACHE_HIT:-false}"
+          du -sh -- "$SCCACHE_DIR"
+          /usr/bin/sccache --start-server
+          /usr/bin/sccache --zero-stats
+          # Only after successful optional setup. The mandatory tests still
+          # use their normal commands and target directory.
+          printf 'SCCACHE_DIR=%s\nSCCACHE_CACHE_SIZE=512M\nSCCACHE_CONF=/dev/null\nCARGO_INCREMENTAL=0\nRUSTC_WRAPPER=/usr/bin/sccache\n' "$SCCACHE_DIR" >> "$GITHUB_ENV"
+          printf 'enabled=true\n' >> "$GITHUB_OUTPUT"
       - name: Run as ordinary user
         run: bash ci/hosted.sh "${{ matrix.gate }}"
+      - name: Compiler cache statistics
+        id: compiler-stats
+        if: always() && steps.compiler-enable.outputs.enabled == 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          /usr/bin/sccache --show-stats
+          /usr/bin/sccache --stop-server
+          du -sh -- "$SCCACHE_DIR"
+          printf 'save_started=%s\n' "$(date +%s)" >> "$GITHUB_OUTPUT"
+      - name: Save successful local compiler cache
+        id: compiler-save
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+          && steps.compiler-enable.outcome == 'success' && steps.compiler-enable.outputs.enabled == 'true' && steps.compiler-stats.outcome == 'success' && steps.compiler-restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ steps.compiler-cache.outputs.dir }}
+          key: ${{ steps.compiler-cache.outputs.key }}
+      - name: Report compiler cache save interval
+        if: always() && steps.compiler-save.outcome != 'skipped' && steps.compiler-stats.outputs.save_started != ''
+        continue-on-error: true
+        env:
+          SAVE_STARTED: ${{ steps.compiler-stats.outputs.save_started }}
+          SAVE_OUTCOME: ${{ steps.compiler-save.outcome }}
+        run: |
+          printf 'Compiler cache save interval: %ss (%s)\n' \
+            "$(( $(date +%s) - SAVE_STARTED ))" "$SAVE_OUTCOME"
